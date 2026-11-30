@@ -941,6 +941,8 @@ fn list_aggregates_reject_wrong_item_types() {
             "var xs: list of string; xs.push(\"a\"); print xs.product();",
             "product()",
         ),
+        ("print {TRUE}.min_value();", "min_value()"),
+        ("print {\"a\"; \"b\"}.max_value(it);", "max_value()"),
         (
             "var xs: list of int; xs.push(1); print xs.and_all();",
             "and_all()",
@@ -960,6 +962,37 @@ fn list_aggregates_reject_wrong_item_types() {
         ));
         assert_eq!(diagnostics.len(), 1, "{name}: {diagnostics:?}");
         assert!(diagnostics[0].contains("E0402"), "{name}: {diagnostics:?}");
+    }
+}
+
+#[test]
+fn keyed_list_queries_check_receiver_argument_and_index_ambiguity() {
+    for (source, message) in [
+        (
+            "var xs: list of int; xs.key_exists(1);",
+            "requires a declared keyed list",
+        ),
+        (
+            "var xs: list (key: it) of int; xs.key_exists();",
+            "expects one key",
+        ),
+        (
+            "var xs: list (key: it) of int; xs.key_exists({1});",
+            "expects a scalar key",
+        ),
+        (
+            "var xs: list (key: it) of int = {2}; xs.key_index(1);",
+            "found no matching key",
+        ),
+        (
+            "var xs: list (key: it) of int = {1; 2; 1}; xs.key_index(1);",
+            "requires a unique matching key",
+        ),
+    ] {
+        let diagnostics = run_error(&format!("extend sys {{ run() is also {{ {source} }}; }};"));
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert!(diagnostics[0].contains("E0402"), "{diagnostics:?}");
+        assert!(diagnostics[0].contains(message), "{diagnostics:?}");
     }
 }
 
@@ -4910,6 +4943,24 @@ fn qualified_field_access_reads_when_subtype_fields() {
         1,
     );
     assert_eq!(output, "5\n5\n5\n9\n9\n");
+}
+
+#[test]
+fn qualified_field_pairs_keep_their_determinant() {
+    let result = run_source(
+        include_str!("fixtures/qualified-fields/mismatched-pairs.e"),
+        1,
+    );
+    assert!(result.output.is_empty(), "{}", result.output);
+    let diagnostics: String = result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| format!("{}\n", diagnostic.render()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        include_str!("fixtures/qualified-fields/mismatched-pairs.expected")
+    );
 }
 
 #[test]

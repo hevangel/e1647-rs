@@ -6097,6 +6097,8 @@ It checks non-generative initializers, a constrained generative field,
 and a write retained across the switch. A separate regression retries a
 field with an unsatisfiable constraint in `run()` and `check()`. Both
 attempts report `E0407` without exposing a provisional field value.
+Qualified reads and writes report `E0401` when the value and field names
+are present in the same view but paired with different determinants.
 
 The `live-when-types` fixture checks `is a` on base-typed, explicitly
 qualified, `like`-derived, and unrelated instances. It changes two
@@ -6327,6 +6329,44 @@ fixture, WebAssembly all-target compilation, and `git diff --check`
 passed. All-target tests passed with 600 default-feature tests and 620
 all-feature tests.
 
+## Numeric list aggregate dispatch
+
+The native CLI fixture checks real products for raw values and item
+expressions, real-valued minimum and maximum results, and a struct
+method named `sum` whose receiver increments a counter. The single
+increment verifies that ordinary method dispatch reuses the receiver
+evaluated during list dispatch. Runtime regressions also check that
+`min_value` and `max_value` reject nonnumeric inputs, including a
+singleton Boolean.
+
+## Scalar keyed-list queries
+
+The CLI fixture tests `key_exists` on an empty list, duplicate scalar
+keys, a declared list alias, a typed method parameter, and a method
+return. The receiver is evaluated once. A list keyed by a struct field
+finds a changed key immediately after the stored item's field changes.
+The interpreter regressions check diagnostics for an unkeyed list,
+wrong arity, and a nonscalar argument.
+
+`key_index` returns the zero-based current position for a unique scalar
+key. The fixture exercises whole-item keys, field keys, insert and delete,
+and a method-call receiver evaluated once. Missing and repeated keys
+report E0402. The current runtime has no `UNDEF` result for a missing key.
+
+## Coverage configuration and per-unit options
+
+Elaboration reports `E0224` for unknown declarative options and for
+options placed on a group or item kind that cannot apply them. The native
+`elab` and `run` entry points reject those declarations.
+
+The `configured-policy` fixture sets the coverage mode, integer bucket
+limit, default hit goal, and illegal-value timing in one call. Two unit
+instances exercise a per-unit ignore rule overlapping an illegal value.
+The ignored overlap emits no error, and the other unit's illegal value is
+reported after `check()` and before `finalize()`. Exact callback counts,
+bucket hits, and grades verify that pausing skips callbacks and resuming
+in `count_only` retains the existing counts.
+
 ## Default coverage buckets through scalar aliases
 
 Basic items use the resolved scalar type of their declaration or
@@ -6383,6 +6423,21 @@ Comparisons run within the default build and within the Pumpkin build.
 Formatting, default and all-feature Clippy, WebAssembly all-target
 compilation, and `git diff --check` passed. All-target tests passed with
 602 default-feature tests and 622 all-feature tests.
+
+## Coverage data model and reports
+
+The shared `per-unit-reporting.e` fixture exercises separate counts for
+`sys.a` and `sys.b`. The hidden `state` item contributes to the cross.
+The transition filter skips one observation on `sys.a` while preserving
+the source history for the next transition. The CLI reports group grades
+of 67% and 50%. The browser response reports the underlying grades of
+two-thirds and one-half. Both reports match the expected bucket hits and
+derived combinations.
+
+Formatting, default and all-feature Clippy, the release WebAssembly build,
+and `git diff --check` passed. All-target tests passed with 603 default-feature
+tests and 623 all-feature tests. All 18 browser check groups passed with
+Playwright 1.64.1 and system Chromium 156.0.8078.79.
 
 ## Pluggable bounded integer solvers
 

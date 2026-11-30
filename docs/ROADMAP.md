@@ -304,10 +304,10 @@ not imply full language support or IEEE conformance.
       member list per type (`src/elab.rs`, `e1647 elab`), with
       inheritance-cycle, cross-declaration duplicate-field and
       unmodified-method-redefinition diagnostics. Qualified `when` field
-      access prefers views whose determinants hold, initializes
-      non-generative fields from their declarations, and discards rejected
-      generation candidates. `simple_port` members
-      carry HDL paths taken from `hdl_path()` constraints, and
+      access preserves full value/field pairs and prefers views whose
+      determinants hold. It initializes non-generative fields from their
+      declarations and discards rejected generation candidates.
+      `simple_port` members carry HDL paths taken from `hdl_path()` constraints, and
       `sequence` declarations are recovered into `Elaborated.sequences`.
       `on` members compose through the same fold, base types first and
       extends in declaration order — `on <port>$` members (clause
@@ -512,7 +512,7 @@ not imply full language support or IEEE conformance.
       Static temporal event paths parse. Rechecked waits preserve age and new
       waits reset it. Active event-reference rebinding, indexed temporal path
       syntax and complete event-specific timelines remain gaps
-- [~] Coverage data model and reports — started: `src/coverage.rs`
+- [x] Coverage data model and reports — `src/coverage.rs`
       builds buckets and grades from the recorded groups (14.3's
       ranges/defaults, 14.6 merging), the interpreter samples on the
       group's event, derived items collect (14.5 transitions as
@@ -533,11 +533,14 @@ not imply full language support or IEEE conformance.
       Runtime collection starts disabled until enabled explicitly.
       Per-unit scoping follows the nearest requested unit in the field
       tree, including inherited units, flattened lists and unsampled
-      instances. Group/basic-item `when` filters run in the owner context;
-      hidden sources remain available to derived items. Full option type
-      checking and remaining option semantics are unfinished
-- [~] Coverage configuration options (14.9) and per-unit-instance options (14.2.2) —
-      started: the configuration record (`CoverageConfig`: the
+      instances. Group/basic-item `when` filters run in the owner context.
+      Hidden sources remain available to derived items. The shared
+      `per-unit-reporting.e` fixture verifies separate unit grades, hidden
+      sources, and filtered transitions in the native CLI and browser API.
+      The next milestone tracks remaining coverage option semantics and
+      type checking.
+- [x] Coverage configuration (14.9) and per-unit-instance options (14.2.2)
+      for the supported sampler. The configuration record (`CoverageConfig`: the
       coverage mode per 14.2's NOTE, `max_int_buckets` per 14.3's
       bracket) is honored through the `build_with_config` builder API,
       and through `set_config(cover, ...)` (29.9). Modes `normal` and
@@ -554,7 +557,9 @@ not imply full language support or IEEE conformance.
       `per_unit_instance [= unit_type]` and `instance_no_collect` with
       `inst` collect and present per-unit data (14.2.2/14.3.4).
       Counts follow the physical unit when aliases move it to a new path.
-      Structural option/scope errors are E0224. Other runtime configuration
+      Structural option/scope errors are E0224. Unknown or unsupported option
+      names are diagnosed at their declaration, including options placed on a
+      group or item kind that cannot apply them. Other runtime configuration
       categories/options, composite-valued predicates,
       general real predicates, general constant/type resolution,
       remaining filter semantics and full option type checking
@@ -624,7 +629,9 @@ not imply full language support or IEEE conformance.
       gaps; constant predicates work over nested sources. Unit scope freezes
       after all instance-dependent coverage options. Source-kind-aware metadata
       lookup resolves aliased items despite physically earlier extensions.
-      Exact overlap/phase/filter-side-effect behavior needs qualification
+      A mixed per-unit regression checks ignore/illegal overlap, deferred
+      diagnostics, callback evaluation counts, and count retention across a
+      pause and resume. Broader filter-side-effect behavior remains open.
 - [~] Part 2 predefined routine library — started with the reflection
       set: `set_of_values(<type>)`/`full_set_of_values(<type>)`
       (5.10.5/5.10.6 — the argument parses as a type) build the
@@ -654,8 +661,17 @@ not imply full language support or IEEE conformance.
       using raw items or one scalar key expression. `sort_by_field` uses a
       named scalar field on each struct item. `get_indices` selects multiple
       indexes in argument order and shares individual indexing's bounds checks.
-      The remaining expression-taking forms, the 27.6 CRC family and
-      27.7 keyed lists are documented gaps in `src/interp.rs`).
+      Real `product()` uses the multiplicative identity. The numeric
+      `min_value` and `max_value` methods reject nonnumeric results, including
+      singleton lists. A struct method sharing an aggregate name evaluates
+      its receiver once before dispatch.
+      Declared keyed lists support `key_exists` and `key_index` (27.7) for
+      scalar keys drawn from the item itself or a named field. Lookups read
+      current field values and positions. `key_index` returns a zero-based
+      position for a unique match. Multiple matches and missing keys report
+      E0402 in this profile. The `UNDEF` result, duplicate-key selection,
+      remaining expression-taking forms, CRC routines, and struct-valued
+      keys remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,

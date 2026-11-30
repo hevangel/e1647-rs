@@ -185,8 +185,9 @@
 //! this subset can produce a nested list: a list argument to a modifying
 //! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
 //! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
-//! notes the polynomials but not the full algorithm parameters), and keyed
-//! lists (27.7).
+//! notes the polynomials but not the full algorithm parameters). Declared
+//! keyed lists support `key_exists` and unique scalar `key_index` lookups
+//! over whole items and fields (27.7). Other keyed-list routines remain open.
 //!
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
@@ -10612,7 +10613,7 @@ impl<'a> Interp<'a> {
             "product" => 1,
             _ => 0,
         };
-        let mut real_result = 0.0f64;
+        let mut real_result = int_result as f64;
         let mut is_real = false;
         let mut count = 0usize;
         // The extreme trackers (max_value/min_value) start at nothing.
@@ -10625,6 +10626,13 @@ impl<'a> Interp<'a> {
             };
             count += 1;
             if matches!(name, "max_value" | "min_value") {
+                if !matches!(value, Value::Int(_) | Value::Real(_)) {
+                    return Err(self.error(
+                        "E0402",
+                        format!("{name}() expects a numeric item expression"),
+                        span,
+                    ));
+                }
                 let takes_over = match &extreme {
                     None => true,
                     Some(best) => {
@@ -13080,6 +13088,115 @@ impl<'a> Interp<'a> {
         Some(result)
     }
 
+    /// Clause 27.7 queries for a declared keyed list with scalar keys.
+    fn query_keyed_list(
+        &self,
+        name: &str,
+        receiver_type: Option<TypeExpr>,
+        items: &[Value],
+        args: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [searched] = args else {
+            return Err(self.error("E0402", format!("{name}() expects one key"), span));
+        };
+        let Some(TypeExpr::List { key: Some(key), .. }) =
+            receiver_type.and_then(|ty| self.resolved_hint_type(&ty, 0))
+        else {
+            return Err(self.error(
+                "E0402",
+                format!("{name}() requires a declared keyed list"),
+                span,
+            ));
+        };
+
+        let mut fields = Vec::new();
+        let mut part = key.as_ref();
+        loop {
+            match part {
+                Expr::Paren { expr, .. } => part = expr,
+                Expr::MemberAccess { object, name, .. } => {
+                    fields.push(name.as_str());
+                    part = object;
+                }
+                Expr::Ident { name, .. } => {
+                    if name != "it" {
+                        fields.push(name);
+                    }
+                    break;
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("{name}() requires an item or field key"),
+                        key.span(),
+                    ));
+                }
+            }
+        }
+
+        let is_scalar_key = |value: &Value| {
+            matches!(
+                value,
+                Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Real(_)
+                    | Value::Str(_)
+                    | Value::Enum { .. }
+            )
+        };
+        if !is_scalar_key(searched) {
+            return Err(self.error("E0402", format!("{name}() expects a scalar key"), span));
+        }
+        let mut matched_index = None;
+        for (position, item) in items.iter().enumerate() {
+            let mut candidate = item;
+            for field in fields.iter().rev() {
+                let Value::Object(index) = candidate else {
+                    return Err(self.error(
+                        "E0402",
+                        "key field requires a struct item",
+                        key.span(),
+                    ));
+                };
+                candidate = self.instances[*index].get(field).ok_or_else(|| {
+                    self.error("E0401", format!("unknown key field '{field}'"), key.span())
+                })?;
+            }
+            if !is_scalar_key(candidate) {
+                return Err(self.error(
+                    "E0402",
+                    format!("{name}() requires scalar list keys"),
+                    key.span(),
+                ));
+            }
+            if values_equal(candidate, searched) {
+                if name == "key_exists" {
+                    return Ok(Value::Bool(true));
+                }
+                if matched_index.replace(position).is_some() {
+                    return Err(self.error(
+                        "E0402",
+                        "key_index() requires a unique matching key",
+                        span,
+                    ));
+                }
+            }
+        }
+        if name == "key_exists" {
+            return Ok(Value::Bool(false));
+        }
+        matched_index
+            .map(|position| Value::Int(position as i128))
+            .ok_or_else(|| {
+                self.error(
+                    "E0402",
+                    "key_index() found no matching key (UNDEF is not modeled)",
+                    span,
+                )
+            })
+    }
+
     /// The clause 27 list pseudo-methods, dispatched on a `Value::List`
     /// receiver. Pseudo-methods are macros, not struct methods (27.1) —
     /// they attach to any list expression. A modifying one mutates the
@@ -14334,17 +14451,20 @@ impl<'a> Interp<'a> {
                     }
                     extreme_receiver = Some(receiver);
                 }
-                // Numeric aggregates also evaluate per-item expressions;
-                // their existing non-list fallback uses ordinary dispatch.
+                // Numeric aggregates evaluate per-item expressions. A non-list
+                // with the same method name still uses ordinary dispatch.
                 if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
                     && matches!(
                         name.as_str(),
                         "sum" | "product" | "average" | "max_value" | "min_value"
                     )
-                    && let Value::List(list) = self.eval(object, frame, me)?
                 {
-                    let items = list.items.borrow().clone();
-                    return self.atomic_value(|this| this.call_list_aggregate(&items, name, args, frame, me, *span));
+                    let receiver = self.eval(object, frame, me)?;
+                    if let Value::List(list) = receiver {
+                        let items = list.items.borrow().clone();
+                        return self.atomic_value(|this| this.call_list_aggregate(&items, name, args, frame, me, *span));
+                    }
+                    extreme_receiver = Some(receiver);
                 }
                 // A call argument's parameter type is the inference
                 // context for an untyped `evaluate { ... }` in the
@@ -14476,6 +14596,13 @@ impl<'a> Interp<'a> {
                                 name: port_name,
                             } => self.call_port_method(owner, &port_name, name, values, *span),
                             Value::List(list) => {
+                                if matches!(name.as_str(), "key_exists" | "key_index") {
+                                    return self.query_keyed_list(
+                                        name,
+                                        self.contextual_type_of(object, frame, me),
+                                        &list.items.borrow(), &values, *span,
+                                    );
+                                }
                                 // The modifying pseudo-methods mutate the
                                 // shared storage through the handle; the
                                 // dispatch reads a snapshot of the items.
@@ -16378,8 +16505,8 @@ impl<'a> Interp<'a> {
 
     /// The elaborated subtype view a subtype-qualified access (4.17.3)
     /// resolves against: a view derived from the instance's root base
-    /// type whose when-of set contains every qualifier word and whose
-    /// fields include the accessed one. A qualifier word matches a
+    /// type whose when-of set satisfies the qualifiers and whose fields
+    /// include the accessed one. A short qualifier matches a
     /// (field id, value) pair by value (`red` for `red'color`) or, for a
     /// Boolean determinant's short form, by field id (`good` for
     /// `TRUE'good`). Prefer a view whose determinants currently hold, then
@@ -16391,7 +16518,6 @@ impl<'a> Interp<'a> {
         qualifiers: &[WhenQualifier],
         field: &str,
     ) -> Option<&'a crate::elab::ElaboratedType> {
-        let words: Vec<&str> = qualifiers.iter().map(|q| q.value.as_str()).collect();
         let mut best = None;
         let mut best_rank = None;
         for view in self.types {
@@ -16401,7 +16527,7 @@ impl<'a> Interp<'a> {
             if !view.fields.iter().any(|f| f.name == field) {
                 continue;
             }
-            if !view_contains_words(view, &words) {
+            if !view_matches_qualifiers(view, qualifiers) {
                 continue;
             }
             if !self.instance_in_view_family(index, view) {
@@ -17346,21 +17472,39 @@ fn when_view_base(base: &TypeExpr) -> Option<String> {
     }
 }
 
-/// Whether a view's when-of set contains every qualifier word (4.17.3's
-/// legality reading): each word denotes a (field id, value) determinant
-/// of the view — by value (`red` for `red'color`, `TRUE` for
-/// `TRUE'good`) or by field id (a determinant's full or short spelling,
-/// `color` for `red'color`, `good` for `TRUE'good`). Several words may
-/// denote the same determinant (the full `TRUE'good` spelling of the
-/// short `good`), and qualifiers already implied by the static type are
-/// simply absent — so the words only need to cover a subset of the
-/// view's determinants; the subtype check below verifies the rest.
-fn view_contains_words(view: &crate::elab::ElaboratedType, words: &[&str]) -> bool {
-    words.iter().all(|word| {
-        view.when_of
-            .iter()
-            .any(|(id, value)| value == word || id == word)
-    })
+/// Resolve the flattened qualifier tokens as short qualifiers or full
+/// determinant pairs (4.17.3). Both readings of a prefix can be viable.
+fn view_matches_qualifiers(
+    view: &crate::elab::ElaboratedType,
+    qualifiers: &[WhenQualifier],
+) -> bool {
+    let mut matched_prefix = vec![false; qualifiers.len() + 1];
+    matched_prefix[0] = true;
+    for (index, qualifier) in qualifiers.iter().enumerate() {
+        if !matched_prefix[index] {
+            continue;
+        }
+        let matches_pair = |field: &str| {
+            view.when_of
+                .iter()
+                .any(|(id, value)| id == field && *value == qualifier.value)
+        };
+        if let Some((field, _)) = &qualifier.id {
+            matched_prefix[index + 1] |= matches_pair(field);
+            continue;
+        }
+        matched_prefix[index + 1] |= view.when_of.iter().any(|(id, value)| {
+            *value == qualifier.value
+                || (*id == qualifier.value && value.eq_ignore_ascii_case("true"))
+        });
+        if let Some(next) = qualifiers.get(index + 1)
+            && next.id.is_none()
+            && matches_pair(&next.value)
+        {
+            matched_prefix[index + 2] = true;
+        }
+    }
+    matched_prefix[qualifiers.len()]
 }
 
 /// Whether a determinant value word holds on a field value: an
