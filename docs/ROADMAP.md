@@ -333,8 +333,10 @@ not imply full language support or IEEE conformance.
       storage. Event declarations, `on` actions, HDL event ports, coverage
       groups and temporal rules follow the live view. `start` and `compute`
       retain the selected method and entry event across suspension.
-      The solver cannot combine arbitrary constraints across independent active
-      subtypes yet; the conservative type pass checks composed views
+      Independent active branches can jointly constrain their shared fields
+      with parent-only scalar predicates. Relations that require solving
+      branch-local fields together across separate branches remain open.
+      The conservative type pass checks composed views.
 - [x] Constraint IR for bounded-integer `keep` expressions. `src/solve.rs`
       translates conjunctions of linear comparisons over bounded integer
       fields into a solver problem; range membership (`x in [lo..hi]`)

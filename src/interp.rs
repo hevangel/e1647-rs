@@ -4451,10 +4451,12 @@ impl<'a> Interp<'a> {
                     enclosing,
                     &constraints,
                     include_soft,
+                    &[],
                 );
                 let base_succeeded = base.is_ok();
-                let outcome = base
-                    .and_then(|()| self.gen_active_subtypes(index, ty, enclosing, include_soft));
+                let outcome = base.and_then(|()| {
+                    self.gen_active_subtypes(index, ty, enclosing, include_soft, &[])
+                });
                 if outcome.is_err()
                     && let Some(checkpoint) = &checkpoint
                 {
@@ -4488,6 +4490,7 @@ impl<'a> Interp<'a> {
         parent: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         include_soft: bool,
+        fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         if parent.whens.is_empty() {
             return Ok(());
@@ -4506,6 +4509,54 @@ impl<'a> Interp<'a> {
             .iter()
             .map(|field| field.name.clone())
             .collect();
+        if active.len() > 1 {
+            let shared = active
+                .iter()
+                .flat_map(|view| {
+                    view.constraints[parent.constraints.len()..]
+                        .iter()
+                        .filter(|keep| !keep.is_bind)
+                        .flat_map(|keep| {
+                            generation_predicates(std::slice::from_ref(&keep.expr))
+                                .into_iter()
+                                .filter(|expr| shared_generation_predicate(expr, &parent_fields))
+                                .map(|expr| KeepConstraint {
+                                    expr: expr.clone(),
+                                    ..keep.clone()
+                                })
+                        })
+                })
+                .collect::<Vec<_>>();
+            if !shared.is_empty() {
+                let constraints = parent
+                    .constraints
+                    .iter()
+                    .chain(enclosing)
+                    .chain(&shared)
+                    .filter(|keep| include_soft || !keep.is_soft)
+                    .collect::<Vec<_>>();
+                let mut held = fixed.to_vec();
+                // Every child selector is fixed by the branch selection already made.
+                held.extend(
+                    parent
+                        .fields
+                        .iter()
+                        .filter(|field| {
+                            self.types.iter().any(|view| {
+                                view.base.as_deref() == Some(parent.name.as_str())
+                                    && view.when_of.iter().any(|(name, _)| name == &field.name)
+                            })
+                        })
+                        .cloned(),
+                );
+                self.gen_selected_view(index, parent, enclosing, &constraints, &held)?;
+            }
+        }
+        let descendant_fixed = if active.len() > 1 {
+            &parent.fields[..]
+        } else {
+            fixed
+        };
         for view in &active {
             let fields = &view.fields[parent.fields.len()..];
             let constraints = &view.constraints[parent.constraints.len()..];
@@ -4524,34 +4575,44 @@ impl<'a> Interp<'a> {
                     .chain(enclosing)
                     .filter(|keep| include_soft || !keep.is_soft)
                     .collect::<Vec<_>>();
-                let checkpoint = (self.instances.len(), self.instances[index].clone());
-                let mut passes = generation_constraint_passes(&constraints).peekable();
-                while let Some((with_soft, expressions)) = passes.next() {
-                    match self.gen_object_with_constraints(
-                        index,
-                        view,
-                        enclosing,
-                        &expressions,
-                        with_soft,
-                    ) {
-                        Err(ExecError::Diagnostic(Diagnostic {
-                            code: "E0407" | "E0417",
-                            ..
-                        })) if passes.peek().is_some() => {
-                            self.restore_generation_candidate(index, &checkpoint)
-                        }
-                        result => {
-                            result?;
-                            break;
-                        }
-                    }
-                }
+                self.gen_selected_view(index, view, enclosing, &constraints, fixed)?;
             } else if !fields.is_empty() || !constraints.is_empty() {
                 self.gen_subtype_fields(index, view, fields, constraints, true)?;
             }
-            self.gen_active_subtypes(index, view, enclosing, include_soft)?;
+            self.gen_active_subtypes(index, view, enclosing, include_soft, descendant_fixed)?;
         }
         Ok(())
+    }
+
+    fn gen_selected_view(
+        &mut self,
+        index: usize,
+        view: &crate::elab::ElaboratedType,
+        enclosing: &[KeepConstraint],
+        constraints: &[&KeepConstraint],
+        fixed: &[crate::ast::Field],
+    ) -> Result<(), ExecError> {
+        let checkpoint = (self.instances.len(), self.instances[index].clone());
+        let mut passes = generation_constraint_passes(constraints).peekable();
+        while let Some((with_soft, expressions)) = passes.next() {
+            match self.gen_object_with_constraints(
+                index,
+                view,
+                enclosing,
+                &expressions,
+                with_soft,
+                fixed,
+            ) {
+                Err(ExecError::Diagnostic(Diagnostic {
+                    code: "E0407" | "E0417",
+                    ..
+                })) if passes.peek().is_some() => {
+                    self.restore_generation_candidate(index, &checkpoint)
+                }
+                result => return result,
+            }
+        }
+        unreachable!("generation always attempts its declared constraints")
     }
 
     fn restore_generation_candidate(&mut self, index: usize, checkpoint: &(usize, ObjectInstance)) {
@@ -4610,7 +4671,24 @@ impl<'a> Interp<'a> {
         for (_, constraints) in generation_constraint_passes(&constraints) {
             let (plain, per_field) =
                 self.split_rgf_constraints(&constraints, &rgf_fields, view.span)?;
-            let domains = self.constraint_domains(&plain, &field_types)?;
+            let mut sampling = plain.clone();
+            for expr in &mut sampling {
+                fold_generation_integers(expr, &|name| {
+                    if added.iter().any(|field| field.name == name) {
+                        return None;
+                    }
+                    let instance = &self.instances[index];
+                    let value = self
+                        .subtype_field_slot(index, Some(&view.name), name)
+                        .and_then(|(slot, _)| instance.subtype_fields.get(&slot))
+                        .or_else(|| instance.get(name));
+                    match value {
+                        Some(Value::Int(value)) => Some(*value),
+                        _ => None,
+                    }
+                });
+            }
+            let domains = self.constraint_domains(&sampling, &field_types)?;
             let predicates = generation_predicates(&plain);
             let attempts = if fields.is_empty() { 1 } else { 1000 };
             for _ in 0..attempts {
@@ -4664,10 +4742,13 @@ impl<'a> Interp<'a> {
         enclosing: &[KeepConstraint],
         constraints: &[Expr],
         include_soft: bool,
+        fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         let type_name = &ty.name;
         let type_span = ty.span;
         let dynamic = self.instances[index].type_name != ty.name;
+        let joint = dynamic || !fixed.is_empty();
+        let is_fixed = |name: &str| fixed.iter().any(|field| field.name == name);
         let mut frame = Frame {
             method_owner: dynamic.then(|| ty.name.clone()),
             ..Frame::default()
@@ -4683,7 +4764,7 @@ impl<'a> Interp<'a> {
         } else {
             BTreeSet::new()
         };
-        let referenced = if dynamic {
+        let referenced = if joint {
             let names = ty.fields.iter().map(|field| field.name.clone()).collect();
             constraints
                 .iter()
@@ -4699,7 +4780,7 @@ impl<'a> Interp<'a> {
         let rgf_fields: Vec<(String, TypeExpr)> = ty
             .fields
             .iter()
-            .filter(|field| field.range_gen && !field.is_static)
+            .filter(|field| field.range_gen && !field.is_static && !is_fixed(&field.name))
             .map(|field| (field.name.clone(), field.ty.clone()))
             .collect();
         // `!` fields keep their value; instance (unit-typed) fields are
@@ -4723,7 +4804,8 @@ impl<'a> Interp<'a> {
                     && !self.is_non_generatable_builtin(&field.ty)
                     && !ty.when_of.iter().any(|(id, _)| id == &field.name)
                     && !selectors.contains(field.name.as_str())
-                    && (!dynamic
+                    && !is_fixed(&field.name)
+                    && (!joint
                         || referenced.contains(&field.name)
                         || self
                             .subtype_field_slot(index, Some(type_name), &field.name)
@@ -4769,7 +4851,9 @@ impl<'a> Interp<'a> {
                     constraint.span(),
                 ));
             };
-            chosen_specs.push((field.clone(), list.as_ref().clone()));
+            if !is_fixed(field) {
+                chosen_specs.push((field.clone(), list.as_ref().clone()));
+            }
         }
         let chosen_names: std::collections::BTreeSet<String> = chosen_specs
             .iter()
@@ -4781,7 +4865,7 @@ impl<'a> Interp<'a> {
         // domains; everything else is enforced by the rejection predicate.
         let domains = self.constraint_domains(&plain_constraints, &field_types)?;
         let predicates = generation_predicates(&plain_constraints);
-        let checkpoint = dynamic.then(|| (self.instances.len(), self.instances[index].clone()));
+        let checkpoint = joint.then(|| (self.instances.len(), self.instances[index].clone()));
         // Solver-backed path: linear problems go to the backend
         // conjunction solver (pumpkin with the cargo feature; without it
         // the outcome is Unsupported), non-linear problems to the
@@ -4791,7 +4875,7 @@ impl<'a> Interp<'a> {
             &plain_constraints,
             type_name,
             type_span,
-            dynamic,
+            joint,
         )? {
             for (name, field_ty) in &field_types {
                 match assignment.iter().find(|(assigned, _)| assigned == name) {
@@ -4841,7 +4925,7 @@ impl<'a> Interp<'a> {
                 result => return result,
             }
         }
-        let equalities = if dynamic {
+        let equalities = if joint {
             self.joint_field_equalities(&field_types, &predicates)?
         } else {
             Vec::new()
@@ -4908,7 +4992,7 @@ impl<'a> Interp<'a> {
             }
             if self.generation_candidate_matches(&predicates, Some(&mut frame), index, type_span)? {
                 match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
-                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if dynamic => {}
+                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if joint => {}
                     result => return result,
                 }
             }
@@ -5482,44 +5566,11 @@ impl<'a> Interp<'a> {
     }
 
     fn fold_solver_integer_constants(&self, expr: &mut Expr) {
-        match expr {
-            Expr::Ident { name, span } => {
-                let constant = match self.defines.get(name) {
-                    Some(Value::Int(value)) => Some(*value),
-                    Some(_) => None,
-                    None => predefined_constant(name),
-                };
-                if let Some(value) = constant {
-                    *expr = Expr::IntLiteral {
-                        text: value.to_string(),
-                        span: *span,
-                    };
-                }
-            }
-            Expr::Binary { lhs, rhs, .. } => {
-                self.fold_solver_integer_constants(lhs);
-                self.fold_solver_integer_constants(rhs);
-            }
-            Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
-                self.fold_solver_integer_constants(expr)
-            }
-            Expr::InSet { element, set, .. } => {
-                self.fold_solver_integer_constants(element);
-                match set {
-                    crate::ast::InSetExpr::Range(low, high) => {
-                        self.fold_solver_integer_constants(low);
-                        self.fold_solver_integer_constants(high);
-                    }
-                    crate::ast::InSetExpr::Items(items) => {
-                        for item in items {
-                            self.fold_solver_integer_constants(item);
-                        }
-                    }
-                    crate::ast::InSetExpr::Expr(_) => {}
-                }
-            }
-            _ => {}
-        }
+        fold_generation_integers(expr, &|name| match self.defines.get(name) {
+            Some(Value::Int(value)) => Some(*value),
+            Some(_) => None,
+            None => predefined_constant(name),
+        });
     }
 
     /// Per-field sampling domains implied by the constraint list's simple
@@ -18600,6 +18651,62 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
         collect(constraint, &mut predicates);
     }
     predicates
+}
+
+fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<i128>) {
+    match expr {
+        Expr::Ident { name, span } => {
+            let constant = constant(name);
+            if let Some(value) = constant {
+                *expr = Expr::IntLiteral {
+                    text: value.to_string(),
+                    span: *span,
+                };
+            }
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            fold_generation_integers(lhs, constant);
+            fold_generation_integers(rhs, constant);
+        }
+        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+            fold_generation_integers(expr, constant)
+        }
+        Expr::InSet { element, set, .. } => {
+            fold_generation_integers(element, constant);
+            match set {
+                crate::ast::InSetExpr::Range(low, high) => {
+                    fold_generation_integers(low, constant);
+                    fold_generation_integers(high, constant);
+                }
+                crate::ast::InSetExpr::Items(items) => {
+                    for item in items {
+                        fold_generation_integers(item, constant);
+                    }
+                }
+                crate::ast::InSetExpr::Expr(_) => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Predicates that can run in the parent view without looking up branch fields.
+fn shared_generation_predicate(expr: &Expr, fields: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Ident { name, .. } => fields.contains(name) || predefined_constant(name).is_some(),
+        Expr::MemberAccess { object, name, .. } => {
+            matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self")
+                && fields.contains(name)
+        }
+        Expr::IntLiteral { .. } | Expr::BoolLiteral { .. } => true,
+        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+            shared_generation_predicate(expr, fields)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            shared_generation_predicate(lhs, fields) && shared_generation_predicate(rhs, fields)
+        }
+        _ => false,
+    }
 }
 
 fn generation_metadata(expr: &Expr) -> bool {
