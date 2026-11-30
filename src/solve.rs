@@ -1121,23 +1121,23 @@ fn solve_with_pumpkin_branches(problem: &Problem, seed: u64) -> SolveOutcome {
     }
 }
 
-/// Narrow conjunctive linear equalities before checking the enumeration cap.
-pub(crate) fn solve_with_equality_bounds(problem: &Problem, seed: u64) -> SolveOutcome {
-    fn collect_equalities<'a>(node: &'a BoolNode, equalities: &mut Vec<&'a Linear>) {
+/// Narrow conjunctive linear comparisons before checking the enumeration cap.
+pub(crate) fn solve_with_linear_bounds(problem: &Problem, seed: u64) -> SolveOutcome {
+    fn collect_comparisons<'a>(node: &'a BoolNode, comparisons: &mut Vec<&'a Linear>) {
         match node {
             BoolNode::All(children) => {
                 for child in children {
-                    collect_equalities(child, equalities);
+                    collect_comparisons(child, comparisons);
                 }
             }
-            BoolNode::Atom(atom) if atom.cmp == Cmp::Eq => equalities.push(atom),
+            BoolNode::Atom(atom) if atom.cmp != Cmp::Ne => comparisons.push(atom),
             _ => {}
         }
     }
 
-    let mut equalities = Vec::new();
+    let mut comparisons = Vec::new();
     for node in &problem.constraints {
-        collect_equalities(node, &mut equalities);
+        collect_comparisons(node, &mut comparisons);
     }
     let mut bounds: BTreeMap<_, _> = problem
         .vars
@@ -1151,28 +1151,39 @@ pub(crate) fn solve_with_equality_bounds(problem: &Problem, seed: u64) -> SolveO
         .collect();
     for _ in 0..bounds.len() {
         let mut changed = false;
-        for eq in &equalities {
-            for (target, coefficient) in &eq.terms {
+        for comparison in &comparisons {
+            for (target, coefficient) in &comparison.terms {
                 if !matches!(coefficient, -1 | 1) {
                     continue;
                 }
-                let remaining = eq.terms.iter().filter(|(name, _)| name != target).try_fold(
-                    (0i128, 0i128),
-                    |(low, high), (name, coefficient)| {
+                let remaining = comparison
+                    .terms
+                    .iter()
+                    .filter(|(name, _)| name != target)
+                    .try_fold((0i128, 0i128), |(low, high), (name, coefficient)| {
                         let (from, to) = bounds[name.as_str()];
                         let a = from * i128::from(*coefficient);
                         let b = to * i128::from(*coefficient);
                         Some((low.checked_add(a.min(b))?, high.checked_add(a.max(b))?))
-                    },
-                );
+                    });
                 let Some((low, high)) = remaining else {
                     continue;
                 };
-                let rhs = i128::from(eq.rhs);
+                let rhs = i128::from(comparison.rhs);
+                let minimum = match comparison.cmp {
+                    Cmp::Eq | Cmp::Ge => rhs.saturating_sub(high),
+                    Cmp::Gt => (rhs + 1).saturating_sub(high),
+                    _ => i128::MIN,
+                };
+                let maximum = match comparison.cmp {
+                    Cmp::Eq | Cmp::Le => rhs.saturating_sub(low),
+                    Cmp::Lt => (rhs - 1).saturating_sub(low),
+                    _ => i128::MAX,
+                };
                 let narrowed = if *coefficient == 1 {
-                    (rhs.saturating_sub(high), rhs.saturating_sub(low))
+                    (minimum, maximum)
                 } else {
-                    (low.saturating_sub(rhs), high.saturating_sub(rhs))
+                    (maximum.saturating_neg(), minimum.saturating_neg())
                 };
                 let old = bounds[target.as_str()];
                 let new = (old.0.max(narrowed.0), old.1.min(narrowed.1));

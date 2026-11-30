@@ -6165,6 +6165,12 @@ An additional field checks that generation retains the complete reduced
 set and chooses its minimum. The unsatisfiable fixture checks that failure
 preserves both the previous scalar assignment and its reduced ranges.
 
+`dynamic-when-inherited-range` checks that sibling constraints using
+same-named local bounds narrow one inherited range. The base and both
+qualified accesses report the same intersection. The empty-intersection
+fixture checks that failed regeneration preserves the earlier reduced
+range and the concrete value last written through `rgf=`.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

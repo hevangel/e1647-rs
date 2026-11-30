@@ -4659,8 +4659,16 @@ impl<'a> Interp<'a> {
                     .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
                     .map(|keep| keep.expr.clone())
                     .collect::<Vec<_>>();
-                let split =
-                    self.split_rgf_constraints(&constraints, &range_fields[scope], view.span)?;
+                let visible_ranges = if scope == 0 {
+                    range_fields[0].clone()
+                } else {
+                    range_fields[0]
+                        .iter()
+                        .chain(&range_fields[scope])
+                        .cloned()
+                        .collect()
+                };
+                let split = self.split_rgf_constraints(&constraints, &visible_ranges, view.span)?;
                 validation.push(split);
                 for mut expr in constraints {
                     let mut bind = |name: &str, span| {
@@ -4690,12 +4698,14 @@ impl<'a> Interp<'a> {
                                 ..
                             })
                         );
-                        // An inherited range belongs to its declaring view. A
-                        // sibling keep on that inherited range needs a
-                        // cross-scope reduction pass, so leave it to staging.
+                        let owner = if position < parent.fields.len() {
+                            0
+                        } else {
+                            scope
+                        };
                         if field.is_static
                             || (field.range_gen
-                                && !range_fields[scope]
+                                && !range_fields[owner]
                                     .iter()
                                     .any(|(name, _)| name == &field.name))
                         {
@@ -4731,11 +4741,7 @@ impl<'a> Interp<'a> {
                                 _ => None,
                             };
                         }
-                        let scope = if position < parent.fields.len() {
-                            0
-                        } else {
-                            scope
-                        };
+                        let scope = owner;
                         let (low, high) = if boolean {
                             (0, 1)
                         } else {
@@ -4761,7 +4767,12 @@ impl<'a> Interp<'a> {
                     expressions.push(expr);
                 }
             }
-            if fields.values().all(|(scope, _, _)| *scope == 0) {
+            let inherited_used = validation.iter().skip(1).any(|(_, ranges)| {
+                range_fields[0]
+                    .iter()
+                    .any(|(name, _)| ranges.contains_key(name))
+            });
+            if !inherited_used && fields.values().all(|(scope, _, _)| *scope == 0) {
                 return Ok(None);
             }
             let Ok(problem) = crate::solve::translate(&expressions, &bounds) else {
@@ -4769,7 +4780,7 @@ impl<'a> Interp<'a> {
             };
             let assignment = match self.solver.solve(&problem, self.seed) {
                 crate::solve::SolveOutcome::Unsupported => {
-                    crate::solve::solve_with_equality_bounds(&problem, self.seed)
+                    crate::solve::solve_with_linear_bounds(&problem, self.seed)
                 }
                 outcome => outcome,
             };
@@ -4829,8 +4840,34 @@ impl<'a> Interp<'a> {
                     )? {
                         return Ok(false);
                     }
-                    self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
-                    held[scope].extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
+                    if scope != 0 {
+                        self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
+                        held[scope]
+                            .extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
+                    }
+                }
+                for (name, field_ty) in &range_fields[0] {
+                    let scoped_constraints =
+                        views
+                            .iter()
+                            .zip(&validation)
+                            .flat_map(|(view, (_, ranges))| {
+                                ranges
+                                    .get(name)
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|expr| (*view, expr))
+                            });
+                    self.generate_scoped_rgf_field(
+                        index,
+                        parent,
+                        name,
+                        field_ty,
+                        scoped_constraints,
+                    )?;
+                }
+                for scope in &mut held {
+                    scope.extend(range_fields[0].iter().map(|(name, _)| name.clone()));
                 }
                 Ok(true)
             })();
@@ -4904,7 +4941,11 @@ impl<'a> Interp<'a> {
         held: Option<&BTreeSet<String>>,
     ) -> Result<(), ExecError> {
         let mut fields = Vec::new();
-        let mut rgf_fields = Vec::new();
+        let mut rgf_fields: Vec<_> = view.fields[..view.fields.len() - added.len()]
+            .iter()
+            .filter(|field| field.range_gen && held.is_some_and(|held| held.contains(&field.name)))
+            .map(|field| (field.name.clone(), field.ty.clone()))
+            .collect();
         for field in added {
             let Some((slot, _)) = self.subtype_field_slot(index, Some(&view.name), &field.name)
             else {
@@ -5442,48 +5483,65 @@ impl<'a> Interp<'a> {
         per_field: &RangeConstraints,
         view: &crate::elab::ElaboratedType,
     ) -> Result<(), ExecError> {
-        let span = view.span;
-        let type_name = &view.name;
-        let mut frame = Frame {
-            method_owner: Some(view.name.clone()),
-            ..Frame::default()
-        };
         for (name, field_ty) in rgf_fields {
-            let Some(full_range) = self.type_value_range_at(field_ty, false, 0) else {
-                return Err(self.error(
-                    "E0402",
-                    format!("range-generated field '{name}' has no representable value range"),
-                    span,
-                ));
+            let constraints = per_field
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|expr| (view, expr));
+            self.generate_scoped_rgf_field(index, view, name, field_ty, constraints)?;
+        }
+        Ok(())
+    }
+
+    /// Intersect each contribution in its own declaration scope and
+    /// publish exactly one reduced set in the field's declaring view.
+    fn generate_scoped_rgf_field<'view>(
+        &mut self,
+        index: usize,
+        owner: &crate::elab::ElaboratedType,
+        name: &str,
+        field_ty: &TypeExpr,
+        constraints: impl Iterator<Item = (&'view crate::elab::ElaboratedType, &'view Expr)>,
+    ) -> Result<(), ExecError> {
+        let Some(full_range) = self.type_value_range_at(field_ty, false, 0) else {
+            return Err(self.error(
+                "E0402",
+                format!("range-generated field '{name}' has no representable value range"),
+                owner.span,
+            ));
+        };
+        let full_set = vec![full_range];
+        let mut set = full_set.clone();
+        for (view, constraint) in constraints {
+            let mut frame = Frame {
+                method_owner: Some(view.name.clone()),
+                ..Frame::default()
             };
-            let full_set = vec![full_range];
-            let mut set = full_set.clone();
-            for constraint in per_field.get(name).into_iter().flatten() {
-                let contribution =
-                    self.rgf_contribution(constraint, name, index, &full_set, span, &mut frame)?;
-                set = intersect_interval_sets(&set, &contribution);
-            }
-            if set.is_empty() {
-                return Err(self.error(
-                    "E0407",
-                    format!(
-                        "the constraints of '{type_name}' leave no value for range-generated field '{name}'"
-                    ),
-                    span,
-                ));
-            }
-            let reduced = set != full_set;
-            let concrete = self.rgf_concrete_value(field_ty, set[0].0, span)?;
-            self.set_generated_field(index, type_name, name, concrete);
-            let state = RgfState {
-                ranges: set,
-                reduced,
-            };
-            if let Some((slot, _)) = self.subtype_field_slot(index, Some(type_name), name) {
-                self.instances[index].subtype_rgf.insert(slot, state);
-            } else {
-                self.instances[index].rgf.insert(name.clone(), state);
-            }
+            let contribution =
+                self.rgf_contribution(constraint, name, index, &full_set, view.span, &mut frame)?;
+            set = intersect_interval_sets(&set, &contribution);
+        }
+        if set.is_empty() {
+            return Err(self.error(
+                "E0407",
+                format!(
+                    "the constraints of '{}' leave no value for range-generated field '{name}'",
+                    owner.name
+                ),
+                owner.span,
+            ));
+        }
+        let concrete = self.rgf_concrete_value(field_ty, set[0].0, owner.span)?;
+        self.set_generated_field(index, &owner.name, name, concrete);
+        let state = RgfState {
+            reduced: set != full_set,
+            ranges: set,
+        };
+        if let Some((slot, _)) = self.subtype_field_slot(index, Some(&owner.name), name) {
+            self.instances[index].subtype_rgf.insert(slot, state);
+        } else {
+            self.instances[index].rgf.insert(name.to_owned(), state);
         }
         Ok(())
     }
