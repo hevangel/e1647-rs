@@ -6159,6 +6159,12 @@ Boolean fields, a Boolean alias, and a fixed Boolean input. An implication
 from one sibling constrains a shared integer field. The fixture checks the
 result on initial generation and explicit `gen`.
 
+`dynamic-when-sibling-ranges` checks that sibling range constraints can
+force a shared scalar value. Each sibling keeps its own same-named range.
+An additional field checks that generation retains the complete reduced
+set and chooses its minimum. The unsatisfiable fixture checks that failure
+preserves both the previous scalar assignment and its reduced ranges.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

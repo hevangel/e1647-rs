@@ -336,8 +336,10 @@ not imply full language support or IEEE conformance.
       Independent active branches can jointly constrain their shared fields
       with parent-only scalar predicates or solve supported integer and
       Boolean constraints over shared and branch-local fields together. Each sibling
-      retains its own local bindings. Problems outside those scalar constraints
-      still use staged generation. The conservative type pass checks composed
+      retains its own local bindings and reduced ranges. The solver uses
+      supported range constraints to find a feasible scalar assignment.
+      Generation then computes the complete reduced ranges in each view.
+      Unsupported shapes still use staged generation. The conservative type pass checks composed
       views.
 - [x] Constraint IR for bounded-integer `keep` expressions. `src/solve.rs`
       translates conjunctions of linear comparisons over bounded integer

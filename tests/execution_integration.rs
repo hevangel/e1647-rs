@@ -13,6 +13,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-siblings",
         "dynamic-when-coupled-fields",
         "dynamic-when-coupled-booleans",
+        "dynamic-when-sibling-ranges",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -190,6 +191,29 @@ fn incompatible_coupled_siblings_restore_the_previous_assignment() {
     );
     let result = e1647::interp::run(&elaborated, 1);
     assert_eq!(result.output, "47 7 0\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
+fn empty_joint_sibling_ranges_restore_previous_values_and_ranges() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-sibling-ranges-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "46 6 2\n[7] [2]\n");
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     assert_eq!(result.diagnostics[0].code, "E0407");
     assert!(

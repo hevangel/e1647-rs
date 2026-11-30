@@ -4605,12 +4605,22 @@ impl<'a> Interp<'a> {
         let views: Vec<_> = std::iter::once(parent)
             .chain(siblings.iter().copied())
             .collect();
-        if views
+        let range_fields: Vec<Vec<_>> = views
             .iter()
-            .any(|view| view.fields.iter().any(|field| field.range_gen))
-        {
-            return Ok(None);
-        }
+            .enumerate()
+            .map(|(scope, view)| {
+                let start = if scope == 0 { 0 } else { parent.fields.len() };
+                view.fields[start..]
+                    .iter()
+                    .filter(|field| {
+                        field.range_gen
+                            && !field.is_static
+                            && (scope != 0 || !fixed.iter().any(|held| held.name == field.name))
+                    })
+                    .map(|field| (field.name.clone(), field.ty.clone()))
+                    .collect()
+            })
+            .collect();
         let selectors: BTreeSet<_> = self
             .types
             .iter()
@@ -4642,12 +4652,17 @@ impl<'a> Interp<'a> {
             let mut bounds = BTreeMap::new();
             let mut fields = BTreeMap::new();
             let mut expressions = Vec::new();
+            let mut validation = Vec::new();
             for (scope, (view, keeps)) in views.iter().zip(&constraint_sets).enumerate() {
-                for keep in keeps
+                let constraints = keeps
                     .iter()
                     .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
-                {
-                    let mut expr = keep.expr.clone();
+                    .map(|keep| keep.expr.clone())
+                    .collect::<Vec<_>>();
+                let split =
+                    self.split_rgf_constraints(&constraints, &range_fields[scope], view.span)?;
+                validation.push(split);
+                for mut expr in constraints {
                     let mut bind = |name: &str, span| {
                         let Some(position) =
                             view.fields.iter().position(|field| field.name == name)
@@ -4675,7 +4690,15 @@ impl<'a> Interp<'a> {
                                 ..
                             })
                         );
-                        if field.is_static {
+                        // An inherited range belongs to its declaring view. A
+                        // sibling keep on that inherited range needs a
+                        // cross-scope reduction pass, so leave it to staging.
+                        if field.is_static
+                            || (field.range_gen
+                                && !range_fields[scope]
+                                    .iter()
+                                    .any(|(name, _)| name == &field.name))
+                        {
                             return None;
                         }
                         if field.no_gen
@@ -4776,6 +4799,11 @@ impl<'a> Interp<'a> {
             let mut held = vec![BTreeSet::new(); views.len()];
             for (variable, value) in problem.vars.iter().zip(values) {
                 let (scope, field, boolean) = fields[&variable.name];
+                // Range variables are existential witnesses. The range
+                // pass computes their complete sets and concrete values.
+                if field.range_gen {
+                    continue;
+                }
                 let value = if boolean {
                     Value::Bool(value == 1)
                 } else {
@@ -4784,25 +4812,37 @@ impl<'a> Interp<'a> {
                 self.set_generated_field(index, &views[scope].name, &field.name, value);
                 held[scope].insert(field.name.clone());
             }
-            // The runtime remains authoritative for signedness and width.
-            for (view, keeps) in views.iter().zip(&constraint_sets) {
-                let mut frame = Frame {
-                    method_owner: Some(view.name.clone()),
-                    ..Frame::default()
-                };
-                let predicates = keeps
-                    .iter()
-                    .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
-                    .map(|keep| &keep.expr)
-                    .collect::<Vec<_>>();
-                if !self.generation_candidate_matches(
-                    &predicates,
-                    Some(&mut frame),
-                    index,
-                    view.span,
-                )? {
+            // Validate in the original scopes and reduce ranges from the
+            // committed scalar candidate rather than the solver's witnesses.
+            let outcome = (|| {
+                for (scope, (view, (plain, ranges))) in views.iter().zip(&validation).enumerate() {
+                    let mut frame = Frame {
+                        method_owner: Some(view.name.clone()),
+                        ..Frame::default()
+                    };
+                    let predicates = plain.iter().collect::<Vec<_>>();
+                    if !self.generation_candidate_matches(
+                        &predicates,
+                        Some(&mut frame),
+                        index,
+                        view.span,
+                    )? {
+                        return Ok(false);
+                    }
+                    self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
+                    held[scope].extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
+                }
+                Ok(true)
+            })();
+            match outcome {
+                Ok(true) => {}
+                Ok(false) | Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {
                     self.restore_generation_candidate(index, &checkpoint);
                     return Ok(None);
+                }
+                Err(error) => {
+                    self.restore_generation_candidate(index, &checkpoint);
+                    return Err(error);
                 }
             }
             return Ok(Some(held));
@@ -4882,7 +4922,11 @@ impl<'a> Interp<'a> {
             }
             let regenerate_field =
                 regenerate && held.is_none_or(|held| !held.contains(&field.name));
-            if generative && (regenerate_field || !present) {
+            if generative
+                && (regenerate_field
+                    || !present
+                    || (field.range_gen && held.is_some_and(|held| held.contains(&field.name))))
+            {
                 let layout = (field.name.clone(), field.ty.clone());
                 if field.range_gen {
                     rgf_fields.push(layout);
@@ -4891,6 +4935,11 @@ impl<'a> Interp<'a> {
                 }
             }
         }
+        let ranges_to_generate: Vec<_> = rgf_fields
+            .iter()
+            .filter(|(name, _)| held.is_none_or(|held| !held.contains(name)))
+            .cloned()
+            .collect();
         let field_types: Vec<_> = fields.iter().map(|(_, field)| field.clone()).collect();
         let constraints: Vec<_> = constraints.iter().collect();
         let mut frame = Frame {
@@ -4944,7 +4993,7 @@ impl<'a> Interp<'a> {
                     )
                 })();
                 if matches!(outcome, Ok(true)) {
-                    match self.generate_rgf_fields(index, &rgf_fields, &per_field, view) {
+                    match self.generate_rgf_fields(index, &ranges_to_generate, &per_field, view) {
                         Ok(()) => return Ok(()),
                         Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {}
                         Err(error) => return Err(error),
