@@ -1121,6 +1121,81 @@ fn solve_with_pumpkin_branches(problem: &Problem, seed: u64) -> SolveOutcome {
     }
 }
 
+/// Narrow conjunctive linear equalities before checking the enumeration cap.
+pub(crate) fn solve_with_equality_bounds(problem: &Problem, seed: u64) -> SolveOutcome {
+    fn collect_equalities<'a>(node: &'a BoolNode, equalities: &mut Vec<&'a Linear>) {
+        match node {
+            BoolNode::All(children) => {
+                for child in children {
+                    collect_equalities(child, equalities);
+                }
+            }
+            BoolNode::Atom(atom) if atom.cmp == Cmp::Eq => equalities.push(atom),
+            _ => {}
+        }
+    }
+
+    let mut equalities = Vec::new();
+    for node in &problem.constraints {
+        collect_equalities(node, &mut equalities);
+    }
+    let mut bounds: BTreeMap<_, _> = problem
+        .vars
+        .iter()
+        .map(|var| {
+            (
+                var.name.as_str(),
+                (i128::from(var.lower), i128::from(var.upper)),
+            )
+        })
+        .collect();
+    for _ in 0..bounds.len() {
+        let mut changed = false;
+        for eq in &equalities {
+            for (target, coefficient) in &eq.terms {
+                if !matches!(coefficient, -1 | 1) {
+                    continue;
+                }
+                let remaining = eq.terms.iter().filter(|(name, _)| name != target).try_fold(
+                    (0i128, 0i128),
+                    |(low, high), (name, coefficient)| {
+                        let (from, to) = bounds[name.as_str()];
+                        let a = from * i128::from(*coefficient);
+                        let b = to * i128::from(*coefficient);
+                        Some((low.checked_add(a.min(b))?, high.checked_add(a.max(b))?))
+                    },
+                );
+                let Some((low, high)) = remaining else {
+                    continue;
+                };
+                let rhs = i128::from(eq.rhs);
+                let narrowed = if *coefficient == 1 {
+                    (rhs.saturating_sub(high), rhs.saturating_sub(low))
+                } else {
+                    (low.saturating_sub(rhs), high.saturating_sub(rhs))
+                };
+                let old = bounds[target.as_str()];
+                let new = (old.0.max(narrowed.0), old.1.min(narrowed.1));
+                if new.0 > new.1 {
+                    return SolveOutcome::Unsat;
+                }
+                changed |= new != old;
+                bounds.insert(target.as_str(), new);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut narrowed = problem.clone();
+    for var in &mut narrowed.vars {
+        let (low, high) = bounds[var.name.as_str()];
+        var.lower = low as i64;
+        var.upper = high as i64;
+    }
+    solve_by_enumeration(&narrowed, seed)
+}
+
 /// The bounded enumeration solver: the declared domains' product is
 /// capped, the constraint tree is enumerated depth-first (variables in
 /// name order, values ascending — so the k-th solution is a stable

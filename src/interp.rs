@@ -4509,7 +4509,12 @@ impl<'a> Interp<'a> {
             .iter()
             .map(|field| field.name.clone())
             .collect();
-        if active.len() > 1 {
+        let solved = if active.len() > 1 {
+            self.solve_active_siblings(index, parent, &active, enclosing, include_soft, fixed)?
+        } else {
+            None
+        };
+        if active.len() > 1 && solved.is_none() {
             let shared = active
                 .iter()
                 .flat_map(|view| {
@@ -4557,7 +4562,7 @@ impl<'a> Interp<'a> {
         } else {
             fixed
         };
-        for view in &active {
+        for (branch, view) in active.iter().enumerate() {
             let fields = &view.fields[parent.fields.len()..];
             let constraints = &view.constraints[parent.constraints.len()..];
             let couples_parent = constraints.iter().any(|keep| {
@@ -4577,11 +4582,198 @@ impl<'a> Interp<'a> {
                     .collect::<Vec<_>>();
                 self.gen_selected_view(index, view, enclosing, &constraints, fixed)?;
             } else if !fields.is_empty() || !constraints.is_empty() {
-                self.gen_subtype_fields(index, view, fields, constraints, true)?;
+                let held = solved.as_ref().map(|scopes| &scopes[branch + 1]);
+                self.gen_subtype_fields(index, view, fields, constraints, true, held)?;
             }
             self.gen_active_subtypes(index, view, enclosing, include_soft, descendant_fixed)?;
         }
         Ok(())
+    }
+
+    /// Build one bounded-integer problem for independently active siblings.
+    /// The parent contributes one binding per shared field, while each
+    /// sibling gets its own bindings even when two declarations share a name.
+    fn solve_active_siblings(
+        &mut self,
+        index: usize,
+        parent: &'a crate::elab::ElaboratedType,
+        siblings: &[&'a crate::elab::ElaboratedType],
+        enclosing: &[KeepConstraint],
+        include_soft: bool,
+        fixed: &[crate::ast::Field],
+    ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
+        let views: Vec<_> = std::iter::once(parent)
+            .chain(siblings.iter().copied())
+            .collect();
+        if views
+            .iter()
+            .any(|view| view.fields.iter().any(|field| field.range_gen))
+        {
+            return Ok(None);
+        }
+        let selectors: BTreeSet<_> = self
+            .types
+            .iter()
+            .filter(|view| {
+                view.base.as_deref() == Some(parent.name.as_str()) && !view.when_of.is_empty()
+            })
+            .flat_map(|view| view.when_of.iter().map(|(name, _)| name.as_str()))
+            .chain(parent.when_of.iter().map(|(name, _)| name.as_str()))
+            .collect();
+        let constraint_sets: Vec<Vec<&KeepConstraint>> = views
+            .iter()
+            .enumerate()
+            .map(|(scope, view)| {
+                if scope == 0 {
+                    parent.constraints.iter().chain(enclosing).collect()
+                } else {
+                    view.constraints[parent.constraints.len()..]
+                        .iter()
+                        .collect()
+                }
+            })
+            .collect();
+        let has_soft = include_soft
+            && constraint_sets
+                .iter()
+                .flatten()
+                .any(|keep| keep.is_soft && !keep.is_bind);
+        for with_soft in std::iter::once(include_soft).chain(has_soft.then_some(false)) {
+            let mut bounds = BTreeMap::new();
+            let mut fields = BTreeMap::new();
+            let mut expressions = Vec::new();
+            for (scope, (view, keeps)) in views.iter().zip(&constraint_sets).enumerate() {
+                for keep in keeps
+                    .iter()
+                    .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
+                {
+                    let mut expr = keep.expr.clone();
+                    let mut bind = |name: &str, span| {
+                        let Some(position) =
+                            view.fields.iter().position(|field| field.name == name)
+                        else {
+                            return match self.defines.get(name) {
+                                Some(Value::Int(value)) => Some(*value),
+                                Some(_) => None,
+                                None => predefined_constant(name),
+                            }
+                            .map(|value| Expr::IntLiteral {
+                                text: value.to_string(),
+                                span,
+                            });
+                        };
+                        let field = &view.fields[position];
+                        if field.is_static {
+                            return None;
+                        }
+                        if field.no_gen
+                            || field.is_const
+                            || selectors.contains(name)
+                            || fixed
+                                .iter()
+                                .any(|field| field.name == name && position < parent.fields.len())
+                        {
+                            let instance = &self.instances[index];
+                            let value = self
+                                .subtype_field_slot(index, Some(&view.name), name)
+                                .and_then(|(slot, _)| instance.subtype_fields.get(&slot))
+                                .or_else(|| instance.get(name));
+                            return match value {
+                                Some(Value::Int(value)) => Some(Expr::IntLiteral {
+                                    text: value.to_string(),
+                                    span,
+                                }),
+                                _ => None,
+                            };
+                        }
+                        let scope = if position < parent.fields.len() {
+                            0
+                        } else {
+                            scope
+                        };
+                        let (low, high) = self.generation_int_range(&field.ty).ok().flatten()?;
+                        let binding = format!("{scope}:{name}");
+                        bounds.insert(
+                            binding.clone(),
+                            (i64::try_from(low).ok()?, i64::try_from(high).ok()?),
+                        );
+                        fields.insert(binding.clone(), (scope, field));
+                        Some(Expr::Ident {
+                            name: binding,
+                            span,
+                        })
+                    };
+                    if !scope_generation_expr(&mut expr, &mut bind) {
+                        return Ok(None);
+                    }
+                    expressions.push(expr);
+                }
+            }
+            if fields.values().all(|(scope, _)| *scope == 0) {
+                return Ok(None);
+            }
+            let Ok(problem) = crate::solve::translate(&expressions, &bounds) else {
+                return Ok(None);
+            };
+            let assignment = match self.solver.solve(&problem, self.seed) {
+                crate::solve::SolveOutcome::Unsupported => {
+                    crate::solve::solve_with_equality_bounds(&problem, self.seed)
+                }
+                outcome => outcome,
+            };
+            let values = match assignment {
+                crate::solve::SolveOutcome::Solved(values)
+                    if values.len() == problem.vars.len()
+                        && problem.vars.iter().zip(&values).all(|(var, value)| {
+                            (i128::from(var.lower)..=i128::from(var.upper)).contains(value)
+                        }) =>
+                {
+                    values
+                }
+                crate::solve::SolveOutcome::Unsat if with_soft && has_soft => continue,
+                crate::solve::SolveOutcome::Unsat => {
+                    return Err(self.error(
+                        "E0407",
+                        format!(
+                            "the constraints of active when subtypes of '{}' are unsatisfiable",
+                            parent.name
+                        ),
+                        parent.span,
+                    ));
+                }
+                _ => return Ok(None),
+            };
+            let checkpoint = (self.instances.len(), self.instances[index].clone());
+            let mut held = vec![BTreeSet::new(); views.len()];
+            for (variable, value) in problem.vars.iter().zip(values) {
+                let (scope, field) = fields[&variable.name];
+                self.set_generated_field(index, &views[scope].name, &field.name, Value::Int(value));
+                held[scope].insert(field.name.clone());
+            }
+            // The runtime remains authoritative for signedness and width.
+            for (view, keeps) in views.iter().zip(&constraint_sets) {
+                let mut frame = Frame {
+                    method_owner: Some(view.name.clone()),
+                    ..Frame::default()
+                };
+                let predicates = keeps
+                    .iter()
+                    .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
+                    .map(|keep| &keep.expr)
+                    .collect::<Vec<_>>();
+                if !self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    view.span,
+                )? {
+                    self.restore_generation_candidate(index, &checkpoint);
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(held));
+        }
+        unreachable!("at least one constraint pass is required")
     }
 
     fn gen_selected_view(
@@ -4635,6 +4827,7 @@ impl<'a> Interp<'a> {
         added: &[crate::ast::Field],
         constraints: &[KeepConstraint],
         regenerate: bool,
+        held: Option<&BTreeSet<String>>,
     ) -> Result<(), ExecError> {
         let mut fields = Vec::new();
         let mut rgf_fields = Vec::new();
@@ -4653,7 +4846,9 @@ impl<'a> Interp<'a> {
                 };
                 self.instances[index].subtype_fields.insert(slot, value);
             }
-            if generative && (regenerate || !present) {
+            let regenerate_field =
+                regenerate && held.is_none_or(|held| !held.contains(&field.name));
+            if generative && (regenerate_field || !present) {
                 let layout = (field.name.clone(), field.ty.clone());
                 if field.range_gen {
                     rgf_fields.push(layout);
@@ -4674,7 +4869,9 @@ impl<'a> Interp<'a> {
             let mut sampling = plain.clone();
             for expr in &mut sampling {
                 fold_generation_integers(expr, &|name| {
-                    if added.iter().any(|field| field.name == name) {
+                    if added.iter().any(|field| field.name == name)
+                        && held.is_none_or(|held| !held.contains(name))
+                    {
                         return None;
                     }
                     let instance = &self.instances[index];
@@ -16474,6 +16671,7 @@ impl<'a> Interp<'a> {
                 &declaring_view.fields[field_start..],
                 &declaring_view.constraints[constraint_start..],
                 false,
+                None,
             );
             if let Err(error) = result {
                 self.restore_generation_candidate(index, &checkpoint);
@@ -18651,6 +18849,49 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
         collect(constraint, &mut predicates);
     }
     predicates
+}
+
+/// Rewrite only expression forms the integer translator can consume.
+fn scope_generation_expr(
+    expr: &mut Expr,
+    bind: &mut impl FnMut(&str, crate::ast::Span) -> Option<Expr>,
+) -> bool {
+    let binding = match expr {
+        Expr::Ident { name, span } => bind(name, *span),
+        Expr::MemberAccess {
+            object, name, span, ..
+        } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
+            bind(name, *span)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            return scope_generation_expr(lhs, bind) && scope_generation_expr(rhs, bind);
+        }
+        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+            return scope_generation_expr(expr, bind);
+        }
+        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } | Expr::BoolLiteral { .. } => {
+            return true;
+        }
+        Expr::InSet { element, set, .. } => {
+            return scope_generation_expr(element, bind)
+                && match set {
+                    crate::ast::InSetExpr::Range(low, high) => {
+                        scope_generation_expr(low, bind) && scope_generation_expr(high, bind)
+                    }
+                    crate::ast::InSetExpr::Items(items) => items
+                        .iter_mut()
+                        .all(|item| scope_generation_expr(item, bind)),
+                    crate::ast::InSetExpr::Expr(_) => false,
+                };
+        }
+        _ => None,
+    };
+    if let Some(binding) = binding {
+        *expr = binding;
+        true
+    } else {
+        false
+    }
 }
 
 fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<i128>) {
