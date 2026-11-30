@@ -4590,7 +4590,7 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// Build one bounded-integer problem for independently active siblings.
+    /// Build one scalar constraint problem for independently active siblings.
     /// The parent contributes one binding per shared field, while each
     /// sibling gets its own bindings even when two declarations share a name.
     fn solve_active_siblings(
@@ -4657,12 +4657,24 @@ impl<'a> Interp<'a> {
                                 Some(_) => None,
                                 None => predefined_constant(name),
                             }
-                            .map(|value| Expr::IntLiteral {
-                                text: value.to_string(),
-                                span,
+                            .map(|value| {
+                                (
+                                    Expr::IntLiteral {
+                                        text: value.to_string(),
+                                        span,
+                                    },
+                                    false,
+                                )
                             });
                         };
                         let field = &view.fields[position];
+                        let boolean = matches!(
+                            self.resolved_hint_type(&field.ty, 0),
+                            Some(TypeExpr::Scalar {
+                                base: ScalarBase::Bool,
+                                ..
+                            })
+                        );
                         if field.is_static {
                             return None;
                         }
@@ -4679,10 +4691,20 @@ impl<'a> Interp<'a> {
                                 .and_then(|(slot, _)| instance.subtype_fields.get(&slot))
                                 .or_else(|| instance.get(name));
                             return match value {
-                                Some(Value::Int(value)) => Some(Expr::IntLiteral {
-                                    text: value.to_string(),
-                                    span,
-                                }),
+                                Some(Value::Int(value)) => Some((
+                                    Expr::IntLiteral {
+                                        text: value.to_string(),
+                                        span,
+                                    },
+                                    false,
+                                )),
+                                Some(Value::Bool(value)) => Some((
+                                    Expr::IntLiteral {
+                                        text: u8::from(*value).to_string(),
+                                        span,
+                                    },
+                                    true,
+                                )),
                                 _ => None,
                             };
                         }
@@ -4691,25 +4713,32 @@ impl<'a> Interp<'a> {
                         } else {
                             scope
                         };
-                        let (low, high) = self.generation_int_range(&field.ty).ok().flatten()?;
+                        let (low, high) = if boolean {
+                            (0, 1)
+                        } else {
+                            self.generation_int_range(&field.ty).ok().flatten()?
+                        };
                         let binding = format!("{scope}:{name}");
                         bounds.insert(
                             binding.clone(),
                             (i64::try_from(low).ok()?, i64::try_from(high).ok()?),
                         );
-                        fields.insert(binding.clone(), (scope, field));
-                        Some(Expr::Ident {
-                            name: binding,
-                            span,
-                        })
+                        fields.insert(binding.clone(), (scope, field, boolean));
+                        Some((
+                            Expr::Ident {
+                                name: binding,
+                                span,
+                            },
+                            boolean,
+                        ))
                     };
-                    if !scope_generation_expr(&mut expr, &mut bind) {
+                    if !scope_generation_expr(&mut expr, true, &mut bind) {
                         return Ok(None);
                     }
                     expressions.push(expr);
                 }
             }
-            if fields.values().all(|(scope, _)| *scope == 0) {
+            if fields.values().all(|(scope, _, _)| *scope == 0) {
                 return Ok(None);
             }
             let Ok(problem) = crate::solve::translate(&expressions, &bounds) else {
@@ -4746,8 +4775,13 @@ impl<'a> Interp<'a> {
             let checkpoint = (self.instances.len(), self.instances[index].clone());
             let mut held = vec![BTreeSet::new(); views.len()];
             for (variable, value) in problem.vars.iter().zip(values) {
-                let (scope, field) = fields[&variable.name];
-                self.set_generated_field(index, &views[scope].name, &field.name, Value::Int(value));
+                let (scope, field, boolean) = fields[&variable.name];
+                let value = if boolean {
+                    Value::Bool(value == 1)
+                } else {
+                    Value::Int(value)
+                };
+                self.set_generated_field(index, &views[scope].name, &field.name, value);
                 held[scope].insert(field.name.clone());
             }
             // The runtime remains authoritative for signedness and width.
@@ -18851,10 +18885,12 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
     predicates
 }
 
-/// Rewrite only expression forms the integer translator can consume.
+/// Lower Boolean values to 0/1 in solver expressions. A Boolean used
+/// as a predicate becomes a comparison, so the integer IR stays unchanged.
 fn scope_generation_expr(
     expr: &mut Expr,
-    bind: &mut impl FnMut(&str, crate::ast::Span) -> Option<Expr>,
+    predicate: bool,
+    bind: &mut impl FnMut(&str, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
         Expr::Ident { name, span } => bind(name, *span),
@@ -18863,35 +18899,90 @@ fn scope_generation_expr(
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
             bind(name, *span)
         }
-        Expr::Binary { lhs, rhs, .. } => {
-            return scope_generation_expr(lhs, bind) && scope_generation_expr(rhs, bind);
+        Expr::BoolLiteral { value, span } => Some((
+            Expr::IntLiteral {
+                text: u8::from(*value).to_string(),
+                span: *span,
+            },
+            true,
+        )),
+        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => return !predicate,
+        Expr::Paren { expr, .. } => return scope_generation_expr(expr, predicate, bind),
+        Expr::Unary { op, expr, .. } => {
+            return (*op == UnaryOp::Not) == predicate
+                && scope_generation_expr(expr, predicate, bind);
         }
-        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
-            return scope_generation_expr(expr, bind);
-        }
-        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } | Expr::BoolLiteral { .. } => {
-            return true;
+        Expr::Binary { op, lhs, rhs, span } => {
+            if matches!(
+                op,
+                BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Imply
+            ) {
+                if !predicate
+                    || !scope_generation_expr(lhs, true, bind)
+                    || !scope_generation_expr(rhs, true, bind)
+                {
+                    return false;
+                }
+                if *op == BinaryOp::Imply {
+                    *op = BinaryOp::LogicalOr;
+                    **lhs = Expr::Unary {
+                        op: UnaryOp::Not,
+                        expr: lhs.clone(),
+                        span: *span,
+                    };
+                }
+                return true;
+            }
+            let comparison = matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::NotEq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            );
+            return comparison == predicate
+                && scope_generation_expr(lhs, false, bind)
+                && scope_generation_expr(rhs, false, bind);
         }
         Expr::InSet { element, set, .. } => {
-            return scope_generation_expr(element, bind)
+            return predicate
+                && scope_generation_expr(element, false, bind)
                 && match set {
                     crate::ast::InSetExpr::Range(low, high) => {
-                        scope_generation_expr(low, bind) && scope_generation_expr(high, bind)
+                        scope_generation_expr(low, false, bind)
+                            && scope_generation_expr(high, false, bind)
                     }
                     crate::ast::InSetExpr::Items(items) => items
                         .iter_mut()
-                        .all(|item| scope_generation_expr(item, bind)),
+                        .all(|item| scope_generation_expr(item, false, bind)),
                     crate::ast::InSetExpr::Expr(_) => false,
                 };
         }
         _ => None,
     };
-    if let Some(binding) = binding {
-        *expr = binding;
-        true
+    let Some((binding, boolean)) = binding else {
+        return false;
+    };
+    if predicate {
+        if !boolean {
+            return false;
+        }
+        let span = binding.span();
+        *expr = Expr::Binary {
+            op: BinaryOp::Eq,
+            lhs: Box::new(binding),
+            rhs: Box::new(Expr::IntLiteral {
+                text: "1".to_owned(),
+                span,
+            }),
+            span,
+        };
     } else {
-        false
+        *expr = binding;
     }
+    true
 }
 
 fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<i128>) {

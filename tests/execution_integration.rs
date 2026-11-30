@@ -12,6 +12,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-joint-rgf",
         "dynamic-when-siblings",
         "dynamic-when-coupled-fields",
+        "dynamic-when-coupled-booleans",
         "nested-edges",
         "entry-alias",
         "coverage-owners",

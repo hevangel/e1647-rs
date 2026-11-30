@@ -6154,6 +6154,11 @@ single value both views can accept. The fixture checks initial generation
 and explicit `gen`. `dynamic-when-coupled-unsat` makes the two equations
 incompatible and checks that the prior assignment survives the failure.
 
+`dynamic-when-coupled-booleans` combines shared and independently scoped
+Boolean fields, a Boolean alias, and a fixed Boolean input. An implication
+from one sibling constrains a shared integer field. The fixture checks the
+result on initial generation and explicit `gen`.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
