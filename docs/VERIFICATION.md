@@ -6148,6 +6148,12 @@ the committed shared value. The rollback fixture forces the second view's
 local predicate to fail and checks that the prior shared and sibling
 values are restored.
 
+`dynamic-when-coupled-fields` gives two active views a same-named local
+field. Their integer equations constrain one wide shared field to the
+single value both views can accept. The fixture checks initial generation
+and explicit `gen`. `dynamic-when-coupled-unsat` makes the two equations
+incompatible and checks that the prior assignment survives the failure.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
