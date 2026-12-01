@@ -6171,6 +6171,12 @@ qualified accesses report the same intersection. The empty-intersection
 fixture checks that failed regeneration preserves the earlier reduced
 range and the concrete value last written through `rgf=`.
 
+`dynamic-when-list-lengths` checks implicit and explicit generation of
+two same-named sibling lists, one declared through an alias. The list
+sizes constrain the same shared integer using `me` and `self` paths.
+The incompatible fixture checks that the earlier scalar, lengths, and
+distinct list elements survive an unsatisfiable regeneration.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
