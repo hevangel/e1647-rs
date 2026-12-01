@@ -337,11 +337,12 @@ not imply full language support or IEEE conformance.
       with parent-only scalar predicates or solve supported integer,
       Boolean, list-length and list element constraints over shared and
       branch-local fields together. List indexes can use literals or
-      arithmetic on inputs held fixed during generation. A direct generated
-      integer index with at most eight nonnegative choices can also be
-      solved jointly in a mandatory constraint. Each sibling retains its own local bindings and
-      reduced ranges. The solver uses
-      supported range constraints to find a feasible scalar assignment.
+      arithmetic on inputs held fixed during generation. A generated
+      integer field with at most eight nonnegative choices can index a list
+      directly or with a nonnegative literal offset in a mandatory joint
+      constraint. Each sibling retains its own local bindings and reduced
+      ranges. The solver uses supported range constraints to find a feasible
+      scalar assignment.
       Generation then computes each complete reduced range. For an inherited
       field, it intersects the parent and sibling contributions in their
       original views and stores one result at the field's declaration.

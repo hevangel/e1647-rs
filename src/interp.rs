@@ -4739,7 +4739,7 @@ impl<'a> Interp<'a> {
                                 if !required || field.is_static || field.range_gen {
                                     return None;
                                 }
-                                let index_name = scoped_field_name(item)?;
+                                let (index_name, offset) = generated_index_offset(item)?;
                                 let index_position = view
                                     .fields
                                     .iter()
@@ -4775,8 +4775,9 @@ impl<'a> Interp<'a> {
                                 );
                                 let (low, high) =
                                     self.generation_int_range(&index_field.ty).ok().flatten()?;
+                                let last_slot = high.checked_add(offset)?;
                                 if low < 0
-                                    || high >= MAX_GENERATED_LIST_LENGTH
+                                    || last_slot >= MAX_GENERATED_LIST_LENGTH
                                     || high - low >= MAX_JOINT_INDEX_CHOICES
                                 {
                                     return None;
@@ -4793,7 +4794,7 @@ impl<'a> Interp<'a> {
                                 };
                                 let list_binding = format!("{list_scope}:{name}");
                                 let index_binding = format!("{index_scope}:{index_name}");
-                                let selected = format!("{list_binding}[{index_binding}]");
+                                let selected = format!("{list_binding}[{index_binding}+{offset}]");
                                 bounds
                                     .entry(index_binding.clone())
                                     .or_insert((low as i64, high as i64));
@@ -4819,14 +4820,15 @@ impl<'a> Interp<'a> {
                                 dynamic_lengths
                                     .entry(list_binding.clone())
                                     .and_modify(|limit: &mut i64| {
-                                        *limit = (*limit).max(high as i64 + 1)
+                                        *limit = (*limit).max(last_slot as i64 + 1)
                                     })
-                                    .or_insert(high as i64 + 1);
+                                    .or_insert(last_slot as i64 + 1);
                                 indexed_choices.entry(selected.clone()).or_insert_with(|| {
                                     use crate::solve::{BoolNode, Cmp, Linear};
                                     BoolNode::Any(
                                         (low as i64..=high as i64)
-                                            .map(|slot| {
+                                            .map(|index_value| {
+                                                let slot = index_value + offset as i64;
                                                 let binding = format!("{list_binding}[{slot}]");
                                                 bounds
                                                     .entry(binding.clone())
@@ -4842,7 +4844,7 @@ impl<'a> Interp<'a> {
                                                 BoolNode::All(vec![
                                                     BoolNode::Atom(Linear {
                                                         terms: vec![(index_binding.clone(), 1)],
-                                                        rhs: slot,
+                                                        rhs: index_value,
                                                         cmp: Cmp::Eq,
                                                     }),
                                                     BoolNode::Atom(Linear {
@@ -19428,6 +19430,31 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
             Some(name)
         }
         _ => None,
+    }
+}
+
+/// Accept a direct generated field or its sum with a nonnegative
+/// literal. The joint solver checks that all resulting slots fit.
+fn generated_index_offset(expr: &Expr) -> Option<(&str, i128)> {
+    fn offset(expr: &Expr) -> Option<i128> {
+        match expr {
+            Expr::IntLiteral { text, .. } => parse_int_literal(text).filter(|value| *value >= 0),
+            Expr::Paren { expr, .. } => offset(expr),
+            _ => None,
+        }
+    }
+
+    match expr {
+        Expr::Paren { expr, .. } => generated_index_offset(expr),
+        Expr::Binary {
+            op: BinaryOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => scoped_field_name(lhs)
+            .zip(offset(rhs))
+            .or_else(|| scoped_field_name(rhs).zip(offset(lhs))),
+        _ => scoped_field_name(expr).map(|name| (name, 0)),
     }
 }
 

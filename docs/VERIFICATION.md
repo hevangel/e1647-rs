@@ -6195,6 +6195,11 @@ The incompatible fixture makes the only feasible index exceed the
 constrained length. It checks that the previous index, shared value, and
 both lists survive the failed generation.
 
+`dynamic-when-generated-index-offset` checks that `items[pick + 1]`
+chooses a one-bit field, the shifted slot's element, and the shared value
+together. The shorter-list fixture checks that an infeasible shifted slot
+preserves the previous index, shared value, and both lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
