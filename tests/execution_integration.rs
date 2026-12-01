@@ -16,6 +16,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-sibling-ranges",
         "dynamic-when-inherited-range",
         "dynamic-when-list-lengths",
+        "dynamic-when-list-elements",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -262,6 +263,29 @@ fn incompatible_sibling_list_lengths_restore_previous_lists() {
     );
     let result = e1647::interp::run(&elaborated, 1);
     assert_eq!(result.output, "5 5 6\n7 11\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
+fn conflicting_sibling_list_elements_restore_lists_and_shared_value() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-list-elements-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "9 [3] [4, 3]\n");
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     assert_eq!(result.diagnostics[0].code, "E0407");
     assert!(

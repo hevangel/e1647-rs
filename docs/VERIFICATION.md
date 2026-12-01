@@ -6177,6 +6177,12 @@ sizes constrain the same shared integer using `me` and `self` paths.
 The incompatible fixture checks that the earlier scalar, lengths, and
 distinct list elements survive an unsatisfiable regeneration.
 
+`dynamic-when-list-elements` checks that fixed indexes in two
+same-named sibling lists constrain a shared integer during initial and
+explicit generation. It covers an implicit minimum length and a list
+with an explicit size constraint. The incompatible fixture verifies
+rollback of the previous shared value and both complete lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
