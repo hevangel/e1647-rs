@@ -929,6 +929,7 @@ type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
+const MAX_JOINT_INDEX_CHOICES: i128 = 8;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -4606,6 +4607,7 @@ impl<'a> Interp<'a> {
             Integer,
             Boolean,
             ListLength(TypeExpr),
+            ListSelection,
             ListElement { position: usize, boolean: bool },
         }
 
@@ -4658,6 +4660,8 @@ impl<'a> Interp<'a> {
         for with_soft in std::iter::once(include_soft).chain(has_soft.then_some(false)) {
             let mut bounds = BTreeMap::new();
             let mut explicit_lengths = BTreeSet::new();
+            let mut dynamic_lengths = BTreeMap::new();
+            let mut indexed_choices = BTreeMap::new();
             let mut fields = BTreeMap::new();
             let mut expressions = Vec::new();
             let mut validation = Vec::new();
@@ -4688,6 +4692,7 @@ impl<'a> Interp<'a> {
                 for mut expr in constraints {
                     let mut bind = |target: GenerationTarget<'_>,
                                     item: Option<&Expr>,
+                                    required: bool,
                                     span: crate::ast::Span| {
                         let (name, length) = match target {
                             GenerationTarget::Integer(name) => (name, false),
@@ -4731,7 +4736,140 @@ impl<'a> Interp<'a> {
                                 }
                             };
                             if !fixed_generation_index(item, &is_fixed_name) {
-                                return None;
+                                if !required || field.is_static || field.range_gen {
+                                    return None;
+                                }
+                                let index_name = scoped_field_name(item)?;
+                                let index_position = view
+                                    .fields
+                                    .iter()
+                                    .position(|field| field.name == index_name)?;
+                                let index_field = &view.fields[index_position];
+                                if index_field.is_static
+                                    || index_field.range_gen
+                                    || field_is_fixed(index_position, index_field)
+                                    || field_is_fixed(position, field)
+                                {
+                                    return None;
+                                }
+                                let Some(TypeExpr::List { element, .. }) =
+                                    self.resolved_hint_type(&field.ty, 0)
+                                else {
+                                    return None;
+                                };
+                                let boolean = matches!(
+                                    self.resolved_hint_type(&element, 0),
+                                    Some(TypeExpr::Scalar {
+                                        base: ScalarBase::Bool,
+                                        ..
+                                    })
+                                );
+                                let (element_low, element_high) = if boolean {
+                                    (0, 1)
+                                } else {
+                                    self.generation_int_range(&element).ok().flatten()?
+                                };
+                                let element_bounds = (
+                                    i64::try_from(element_low).ok()?,
+                                    i64::try_from(element_high).ok()?,
+                                );
+                                let (low, high) =
+                                    self.generation_int_range(&index_field.ty).ok().flatten()?;
+                                if low < 0
+                                    || high >= MAX_GENERATED_LIST_LENGTH
+                                    || high - low >= MAX_JOINT_INDEX_CHOICES
+                                {
+                                    return None;
+                                }
+                                let list_scope = if position < parent.fields.len() {
+                                    0
+                                } else {
+                                    scope
+                                };
+                                let index_scope = if index_position < parent.fields.len() {
+                                    0
+                                } else {
+                                    scope
+                                };
+                                let list_binding = format!("{list_scope}:{name}");
+                                let index_binding = format!("{index_scope}:{index_name}");
+                                let selected = format!("{list_binding}[{index_binding}]");
+                                bounds
+                                    .entry(index_binding.clone())
+                                    .or_insert((low as i64, high as i64));
+                                fields.entry(index_binding.clone()).or_insert((
+                                    index_scope,
+                                    index_field,
+                                    JointFieldKind::Integer,
+                                ));
+                                bounds
+                                    .entry(list_binding.clone())
+                                    .or_insert((0, MAX_GENERATED_LIST_LENGTH as i64));
+                                fields.entry(list_binding.clone()).or_insert((
+                                    list_scope,
+                                    field,
+                                    JointFieldKind::ListLength(*element),
+                                ));
+                                bounds.entry(selected.clone()).or_insert(element_bounds);
+                                fields.entry(selected.clone()).or_insert((
+                                    list_scope,
+                                    field,
+                                    JointFieldKind::ListSelection,
+                                ));
+                                dynamic_lengths
+                                    .entry(list_binding.clone())
+                                    .and_modify(|limit: &mut i64| {
+                                        *limit = (*limit).max(high as i64 + 1)
+                                    })
+                                    .or_insert(high as i64 + 1);
+                                indexed_choices.entry(selected.clone()).or_insert_with(|| {
+                                    use crate::solve::{BoolNode, Cmp, Linear};
+                                    BoolNode::Any(
+                                        (low as i64..=high as i64)
+                                            .map(|slot| {
+                                                let binding = format!("{list_binding}[{slot}]");
+                                                bounds
+                                                    .entry(binding.clone())
+                                                    .or_insert(element_bounds);
+                                                fields.entry(binding.clone()).or_insert((
+                                                    list_scope,
+                                                    field,
+                                                    JointFieldKind::ListElement {
+                                                        position: slot as usize,
+                                                        boolean,
+                                                    },
+                                                ));
+                                                BoolNode::All(vec![
+                                                    BoolNode::Atom(Linear {
+                                                        terms: vec![(index_binding.clone(), 1)],
+                                                        rhs: slot,
+                                                        cmp: Cmp::Eq,
+                                                    }),
+                                                    BoolNode::Atom(Linear {
+                                                        terms: vec![
+                                                            (selected.clone(), 1),
+                                                            (binding, -1),
+                                                        ],
+                                                        rhs: 0,
+                                                        cmp: Cmp::Eq,
+                                                    }),
+                                                    BoolNode::Atom(Linear {
+                                                        terms: vec![(list_binding.clone(), 1)],
+                                                        rhs: slot + 1,
+                                                        cmp: Cmp::Ge,
+                                                    }),
+                                                ])
+                                            })
+                                            .collect(),
+                                    )
+                                });
+                                return Some((
+                                    Expr::Ident {
+                                        name: selected,
+                                        span,
+                                    },
+                                    boolean,
+                                ));
                             }
                             let mut frame = Frame {
                                 method_owner: Some(view.name.clone()),
@@ -4831,6 +4969,9 @@ impl<'a> Interp<'a> {
                                 (field_binding, low, high)
                             }
                             JointFieldKind::Boolean => (field_binding, 0, 1),
+                            JointFieldKind::ListSelection => {
+                                unreachable!("selection bindings are lowered separately")
+                            }
                             JointFieldKind::ListLength(_) => {
                                 explicit_lengths.insert(field_binding.clone());
                                 (field_binding, 0, MAX_GENERATED_LIST_LENGTH)
@@ -4877,7 +5018,7 @@ impl<'a> Interp<'a> {
                             boolean,
                         ))
                     };
-                    if !scope_generation_expr(&mut expr, true, &mut bind) {
+                    if !scope_generation_expr(&mut expr, true, true, &mut bind) {
                         return Ok(None);
                     }
                     expressions.push(expr);
@@ -4891,8 +5032,8 @@ impl<'a> Interp<'a> {
             if !inherited_used && fields.values().all(|(scope, _, _)| *scope == 0) {
                 return Ok(None);
             }
-            // A list mentioned only through fixed indexes has no length
-            // predicate. Use the smallest list that contains those indexes.
+            // Index-only lists need no elements beyond the largest
+            // referenced slot. Fixed indexes already impose that length.
             for (binding, (_, _, kind)) in &fields {
                 if matches!(kind, JointFieldKind::ListLength(_))
                     && !explicit_lengths.contains(binding)
@@ -4900,12 +5041,17 @@ impl<'a> Interp<'a> {
                     let bounds = bounds
                         .get_mut(binding)
                         .expect("every joint field has bounds");
-                    bounds.1 = bounds.0;
+                    bounds.1 = dynamic_lengths
+                        .get(binding)
+                        .copied()
+                        .unwrap_or(bounds.0)
+                        .max(bounds.0);
                 }
             }
-            let Ok(problem) = crate::solve::translate(&expressions, &bounds) else {
+            let Ok(mut problem) = crate::solve::translate(&expressions, &bounds) else {
                 return Ok(None);
             };
+            problem.constraints.extend(indexed_choices.into_values());
             let assignment = match self.solver.solve(&problem, self.seed) {
                 crate::solve::SolveOutcome::Unsupported => {
                     crate::solve::solve_with_linear_bounds(&problem, self.seed)
@@ -4950,7 +5096,9 @@ impl<'a> Interp<'a> {
                         JointFieldKind::ListLength(element) => {
                             self.sample_list(element, value as usize)?
                         }
-                        JointFieldKind::ListElement { .. } => continue,
+                        JointFieldKind::ListElement { .. } | JointFieldKind::ListSelection => {
+                            continue;
+                        }
                     };
                     self.set_generated_field(index, &views[*scope].name, &field.name, value);
                     held[*scope].insert(field.name.clone());
@@ -4967,7 +5115,9 @@ impl<'a> Interp<'a> {
                     };
                     let mut items = list.items.borrow_mut();
                     let Some(item) = items.get_mut(*position) else {
-                        return Ok(false);
+                        // Slots that belong only to an unselected index are
+                        // witnesses, and need not be present in the list.
+                        continue;
                     };
                     *item = if *boolean {
                         Value::Bool(value == 1)
@@ -19148,28 +19298,32 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
 fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
-    bind: &mut impl FnMut(GenerationTarget<'_>, Option<&Expr>, crate::ast::Span) -> Option<(Expr, bool)>,
+    required: bool,
+    bind: &mut impl FnMut(
+        GenerationTarget<'_>,
+        Option<&Expr>,
+        bool,
+        crate::ast::Span,
+    ) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
-        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, *span),
+        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, required, *span),
         Expr::MemberAccess {
             object, name, span, ..
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            bind(GenerationTarget::Integer(name), None, *span)
+            bind(GenerationTarget::Integer(name), None, required, *span)
         }
         Expr::Call { .. } => {
-            generation_target(expr).and_then(|target| bind(target, None, expr.span()))
+            generation_target(expr).and_then(|target| bind(target, None, required, expr.span()))
         }
-        Expr::Index { base, index, span } => {
-            let name = match base.as_ref() {
-                Expr::Ident { name, .. } => Some(name),
-                Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-                    Some(name)
-                }
-                _ => None,
-            };
-            name.and_then(|name| bind(GenerationTarget::ListLength(name), Some(index), *span))
-        }
+        Expr::Index { base, index, span } => scoped_field_name(base).and_then(|name| {
+            bind(
+                GenerationTarget::ListLength(name),
+                Some(index),
+                required,
+                *span,
+            )
+        }),
         Expr::BoolLiteral { value, span } => Some((
             Expr::IntLiteral {
                 text: u8::from(*value).to_string(),
@@ -19178,10 +19332,10 @@ fn scope_generation_expr(
             true,
         )),
         Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => return !predicate,
-        Expr::Paren { expr, .. } => return scope_generation_expr(expr, predicate, bind),
+        Expr::Paren { expr, .. } => return scope_generation_expr(expr, predicate, required, bind),
         Expr::Unary { op, expr, .. } => {
             return (*op == UnaryOp::Not) == predicate
-                && scope_generation_expr(expr, predicate, bind);
+                && scope_generation_expr(expr, predicate, required && *op != UnaryOp::Not, bind);
         }
         Expr::Binary { op, lhs, rhs, span } => {
             if matches!(
@@ -19189,8 +19343,18 @@ fn scope_generation_expr(
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Imply
             ) {
                 if !predicate
-                    || !scope_generation_expr(lhs, true, bind)
-                    || !scope_generation_expr(rhs, true, bind)
+                    || !scope_generation_expr(
+                        lhs,
+                        true,
+                        required && *op == BinaryOp::LogicalAnd,
+                        bind,
+                    )
+                    || !scope_generation_expr(
+                        rhs,
+                        true,
+                        required && *op == BinaryOp::LogicalAnd,
+                        bind,
+                    )
                 {
                     return false;
                 }
@@ -19214,20 +19378,20 @@ fn scope_generation_expr(
                     | BinaryOp::Ge
             );
             return comparison == predicate
-                && scope_generation_expr(lhs, false, bind)
-                && scope_generation_expr(rhs, false, bind);
+                && scope_generation_expr(lhs, false, required, bind)
+                && scope_generation_expr(rhs, false, required, bind);
         }
         Expr::InSet { element, set, .. } => {
             return predicate
-                && scope_generation_expr(element, false, bind)
+                && scope_generation_expr(element, false, required, bind)
                 && match set {
                     crate::ast::InSetExpr::Range(low, high) => {
-                        scope_generation_expr(low, false, bind)
-                            && scope_generation_expr(high, false, bind)
+                        scope_generation_expr(low, false, required, bind)
+                            && scope_generation_expr(high, false, required, bind)
                     }
                     crate::ast::InSetExpr::Items(items) => items
                         .iter_mut()
-                        .all(|item| scope_generation_expr(item, false, bind)),
+                        .all(|item| scope_generation_expr(item, false, required, bind)),
                     crate::ast::InSetExpr::Expr(_) => false,
                 };
         }
@@ -19254,6 +19418,17 @@ fn scope_generation_expr(
         *expr = binding;
     }
     true
+}
+
+fn scoped_field_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident { name, .. } => Some(name),
+        Expr::Paren { expr, .. } => scoped_field_name(expr),
+        Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
+            Some(name)
+        }
+        _ => None,
+    }
 }
 
 // Only evaluate side-effect-free arithmetic over inputs that cannot change

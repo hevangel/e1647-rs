@@ -18,6 +18,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-list-lengths",
         "dynamic-when-list-elements",
         "dynamic-when-computed-index",
+        "dynamic-when-generated-index",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -334,6 +335,29 @@ fn impossible_computed_index_and_conflicting_values_restore_generation_state() {
             "{case}"
         );
     }
+}
+
+#[test]
+fn generated_index_without_a_valid_slot_preserves_previous_values() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-generated-index-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "9 0 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
 }
 
 #[test]
