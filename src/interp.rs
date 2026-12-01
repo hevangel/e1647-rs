@@ -4606,6 +4606,7 @@ impl<'a> Interp<'a> {
             Integer,
             Boolean,
             ListLength(TypeExpr),
+            ListElement { position: usize, boolean: bool },
         }
 
         let views: Vec<_> = std::iter::once(parent)
@@ -4656,6 +4657,7 @@ impl<'a> Interp<'a> {
                 .any(|keep| keep.is_soft && !keep.is_bind);
         for with_soft in std::iter::once(include_soft).chain(has_soft.then_some(false)) {
             let mut bounds = BTreeMap::new();
+            let mut explicit_lengths = BTreeSet::new();
             let mut fields = BTreeMap::new();
             let mut expressions = Vec::new();
             let mut validation = Vec::new();
@@ -4677,7 +4679,9 @@ impl<'a> Interp<'a> {
                 let split = self.split_rgf_constraints(&constraints, &visible_ranges, view.span)?;
                 validation.push(split);
                 for mut expr in constraints {
-                    let mut bind = |target: GenerationTarget<'_>, span: crate::ast::Span| {
+                    let mut bind = |target: GenerationTarget<'_>,
+                                    item: Option<usize>,
+                                    span: crate::ast::Span| {
                         let (name, length) = match target {
                             GenerationTarget::Integer(name) => (name, false),
                             GenerationTarget::ListLength(name) => (name, true),
@@ -4706,7 +4710,18 @@ impl<'a> Interp<'a> {
                         let field = &view.fields[position];
                         let kind = match (length, self.resolved_hint_type(&field.ty, 0)) {
                             (true, Some(TypeExpr::List { element, .. })) => {
-                                JointFieldKind::ListLength(*element)
+                                if let Some(position) = item {
+                                    let boolean = matches!(
+                                        self.resolved_hint_type(&element, 0),
+                                        Some(TypeExpr::Scalar {
+                                            base: ScalarBase::Bool,
+                                            ..
+                                        })
+                                    );
+                                    JointFieldKind::ListElement { position, boolean }
+                                } else {
+                                    JointFieldKind::ListLength(*element)
+                                }
                             }
                             (true, _) => return None,
                             (
@@ -4718,7 +4733,11 @@ impl<'a> Interp<'a> {
                             ) => JointFieldKind::Boolean,
                             _ => JointFieldKind::Integer,
                         };
-                        let boolean = matches!(kind, JointFieldKind::Boolean);
+                        let boolean = matches!(
+                            kind,
+                            JointFieldKind::Boolean
+                                | JointFieldKind::ListElement { boolean: true, .. }
+                        );
                         let owner = if position < parent.fields.len() {
                             0
                         } else {
@@ -4744,44 +4763,80 @@ impl<'a> Interp<'a> {
                                 .subtype_field_slot(index, Some(&view.name), name)
                                 .and_then(|(slot, _)| instance.subtype_fields.get(&slot))
                                 .or_else(|| instance.get(name));
-                            return match (&kind, value) {
-                                (JointFieldKind::ListLength(_), Some(Value::List(list))) => Some((
-                                    Expr::IntLiteral {
-                                        text: list.items.borrow().len().to_string(),
-                                        span,
-                                    },
-                                    false,
-                                )),
-                                (JointFieldKind::Integer, Some(Value::Int(value))) => Some((
-                                    Expr::IntLiteral {
-                                        text: value.to_string(),
-                                        span,
-                                    },
-                                    false,
-                                )),
-                                (JointFieldKind::Boolean, Some(Value::Bool(value))) => Some((
-                                    Expr::IntLiteral {
-                                        text: u8::from(*value).to_string(),
-                                        span,
-                                    },
-                                    true,
-                                )),
-                                _ => None,
+                            let constant = match (&kind, value) {
+                                (JointFieldKind::ListLength(_), Some(Value::List(list))) => {
+                                    list.items.borrow().len().to_string()
+                                }
+                                (
+                                    JointFieldKind::ListElement { position, boolean },
+                                    Some(Value::List(list)),
+                                ) => match (boolean, list.items.borrow().get(*position)?) {
+                                    (false, Value::Int(value)) => value.to_string(),
+                                    (true, Value::Bool(value)) => u8::from(*value).to_string(),
+                                    _ => return None,
+                                },
+                                (JointFieldKind::Integer, Some(Value::Int(value))) => {
+                                    value.to_string()
+                                }
+                                (JointFieldKind::Boolean, Some(Value::Bool(value))) => {
+                                    u8::from(*value).to_string()
+                                }
+                                _ => return None,
                             };
+                            return Some((
+                                Expr::IntLiteral {
+                                    text: constant,
+                                    span,
+                                },
+                                boolean,
+                            ));
                         }
                         let scope = owner;
-                        let (low, high) = match kind {
+                        let field_binding = format!("{scope}:{name}");
+                        let (binding, low, high) = match &kind {
                             JointFieldKind::Integer => {
-                                self.generation_int_range(&field.ty).ok().flatten()?
+                                let (low, high) =
+                                    self.generation_int_range(&field.ty).ok().flatten()?;
+                                (field_binding, low, high)
                             }
-                            JointFieldKind::Boolean => (0, 1),
-                            JointFieldKind::ListLength(_) => (0, MAX_GENERATED_LIST_LENGTH),
+                            JointFieldKind::Boolean => (field_binding, 0, 1),
+                            JointFieldKind::ListLength(_) => {
+                                explicit_lengths.insert(field_binding.clone());
+                                (field_binding, 0, MAX_GENERATED_LIST_LENGTH)
+                            }
+                            JointFieldKind::ListElement { position, boolean } => {
+                                let Some(TypeExpr::List { element, .. }) =
+                                    self.resolved_hint_type(&field.ty, 0)
+                                else {
+                                    return None;
+                                };
+                                let (low, high) = if *boolean {
+                                    (0, 1)
+                                } else {
+                                    self.generation_int_range(&element).ok().flatten()?
+                                };
+                                let required_length =
+                                    i64::try_from(*position).ok()?.checked_add(1)?;
+                                if i128::from(required_length) > MAX_GENERATED_LIST_LENGTH {
+                                    return None;
+                                }
+                                bounds
+                                    .entry(field_binding.clone())
+                                    .and_modify(|(min, _): &mut (i64, i64)| {
+                                        *min = (*min).max(required_length);
+                                    })
+                                    .or_insert((required_length, MAX_GENERATED_LIST_LENGTH as i64));
+                                let binding = format!("{field_binding}[{position}]");
+                                fields.entry(field_binding).or_insert((
+                                    scope,
+                                    field,
+                                    JointFieldKind::ListLength(*element),
+                                ));
+                                (binding, low, high)
+                            }
                         };
-                        let binding = format!("{scope}:{name}");
-                        bounds.insert(
-                            binding.clone(),
-                            (i64::try_from(low).ok()?, i64::try_from(high).ok()?),
-                        );
+                        let interval = (i64::try_from(low).ok()?, i64::try_from(high).ok()?);
+                        bounds.entry(binding.clone()).or_insert(interval);
                         fields.insert(binding.clone(), (scope, field, kind));
                         Some((
                             Expr::Ident {
@@ -4804,6 +4859,18 @@ impl<'a> Interp<'a> {
             });
             if !inherited_used && fields.values().all(|(scope, _, _)| *scope == 0) {
                 return Ok(None);
+            }
+            // A list mentioned only through fixed indexes has no length
+            // predicate. Use the smallest list that contains those indexes.
+            for (binding, (_, _, kind)) in &fields {
+                if matches!(kind, JointFieldKind::ListLength(_))
+                    && !explicit_lengths.contains(binding)
+                {
+                    let bounds = bounds
+                        .get_mut(binding)
+                        .expect("every joint field has bounds");
+                    bounds.1 = bounds.0;
+                }
             }
             let Ok(problem) = crate::solve::translate(&expressions, &bounds) else {
                 return Ok(None);
@@ -4839,7 +4906,7 @@ impl<'a> Interp<'a> {
             let checkpoint = (self.instances.len(), self.instances[index].clone());
             let mut held = vec![BTreeSet::new(); views.len()];
             let outcome = (|| {
-                for (variable, value) in problem.vars.iter().zip(values) {
+                for (variable, &value) in problem.vars.iter().zip(&values) {
                     let (scope, field, kind) = &fields[&variable.name];
                     // Range variables are existential witnesses. The range
                     // pass computes their complete sets and concrete values.
@@ -4852,9 +4919,30 @@ impl<'a> Interp<'a> {
                         JointFieldKind::ListLength(element) => {
                             self.sample_list(element, value as usize)?
                         }
+                        JointFieldKind::ListElement { .. } => continue,
                     };
                     self.set_generated_field(index, &views[*scope].name, &field.name, value);
                     held[*scope].insert(field.name.clone());
+                }
+                for (variable, value) in problem.vars.iter().zip(values) {
+                    let (scope, field, kind) = &fields[&variable.name];
+                    let JointFieldKind::ListElement { position, boolean } = kind else {
+                        continue;
+                    };
+                    let Some(Value::List(list)) =
+                        self.read_instance_field(index, Some(&views[*scope].name), &field.name)?
+                    else {
+                        return Ok(false);
+                    };
+                    let mut items = list.items.borrow_mut();
+                    let Some(item) = items.get_mut(*position) else {
+                        return Ok(false);
+                    };
+                    *item = if *boolean {
+                        Value::Bool(value == 1)
+                    } else {
+                        Value::Int(value)
+                    };
                 }
                 // Validate in the original scopes and reduce ranges from the
                 // committed candidate rather than the solver's witnesses.
@@ -19029,16 +19117,33 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
 fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
-    bind: &mut impl FnMut(GenerationTarget<'_>, crate::ast::Span) -> Option<(Expr, bool)>,
+    bind: &mut impl FnMut(GenerationTarget<'_>, Option<usize>, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
-        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), *span),
+        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, *span),
         Expr::MemberAccess {
             object, name, span, ..
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            bind(GenerationTarget::Integer(name), *span)
+            bind(GenerationTarget::Integer(name), None, *span)
         }
-        Expr::Call { .. } => generation_target(expr).and_then(|target| bind(target, expr.span())),
+        Expr::Call { .. } => {
+            generation_target(expr).and_then(|target| bind(target, None, expr.span()))
+        }
+        Expr::Index { base, index, span } => {
+            let name = match base.as_ref() {
+                Expr::Ident { name, .. } => Some(name),
+                Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
+                    Some(name)
+                }
+                _ => None,
+            };
+            match (name, index.as_ref()) {
+                (Some(name), Expr::IntLiteral { text, .. }) => parse_int_literal(text)
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| bind(GenerationTarget::ListLength(name), Some(index), *span)),
+                _ => None,
+            }
+        }
         Expr::BoolLiteral { value, span } => Some((
             Expr::IntLiteral {
                 text: u8::from(*value).to_string(),
