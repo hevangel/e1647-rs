@@ -307,14 +307,32 @@ fn impossible_computed_index_and_conflicting_values_restore_generation_state() {
         ("conflicting values", conflicting_values.as_str()),
     ] {
         let parsed = e1647::parser::parse(source);
-        assert!(parsed.diagnostics.is_empty(), "{case}: {:?}", parsed.diagnostics);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{case}: {:?}",
+            parsed.diagnostics
+        );
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
-        assert!(elaborated.diagnostics.is_empty(), "{case}: {:?}", elaborated.diagnostics);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{case}: {:?}",
+            elaborated.diagnostics
+        );
         let result = e1647::interp::run(&elaborated, 1);
         assert_eq!(result.output, "9 [3, 4] [2, 6]\n", "{case}");
-        assert_eq!(result.diagnostics.len(), 1, "{case}: {:?}", result.diagnostics);
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{case}: {:?}",
+            result.diagnostics
+        );
         assert_eq!(result.diagnostics[0].code, "E0407", "{case}");
-        assert!(result.diagnostics[0].message.contains("active when subtypes"), "{case}");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes"),
+            "{case}"
+        );
     }
 }
 
