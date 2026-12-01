@@ -334,9 +334,9 @@ not imply full language support or IEEE conformance.
       groups and temporal rules follow the live view. `start` and `compute`
       retain the selected method and entry event across suspension.
       Independent active branches can jointly constrain their shared fields
-      with parent-only scalar predicates or solve supported bounded integer
-      constraints over shared and branch-local fields together. Each sibling
-      retains its own local bindings. Problems outside that integer profile
+      with parent-only scalar predicates or solve supported integer and
+      Boolean constraints over shared and branch-local fields together. Each sibling
+      retains its own local bindings. Problems outside those scalar constraints
       still use staged generation. The conservative type pass checks composed
       views.
 - [x] Constraint IR for bounded-integer `keep` expressions. `src/solve.rs`
