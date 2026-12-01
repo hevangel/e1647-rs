@@ -4678,9 +4678,16 @@ impl<'a> Interp<'a> {
                 };
                 let split = self.split_rgf_constraints(&constraints, &visible_ranges, view.span)?;
                 validation.push(split);
+                let field_is_fixed = |position: usize, field: &crate::ast::Field| {
+                    field.no_gen
+                        || field.is_const
+                        || selectors.contains(field.name.as_str())
+                        || (position < parent.fields.len()
+                            && fixed.iter().any(|held| held.name == field.name))
+                };
                 for mut expr in constraints {
                     let mut bind = |target: GenerationTarget<'_>,
-                                    item: Option<usize>,
+                                    item: Option<&Expr>,
                                     span: crate::ast::Span| {
                         let (name, length) = match target {
                             GenerationTarget::Integer(name) => (name, false),
@@ -4708,6 +4715,36 @@ impl<'a> Interp<'a> {
                             });
                         };
                         let field = &view.fields[position];
+                        let item = if let Some(item) = item {
+                            let is_fixed_name = |name: &str| match view
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .find(|(_, field)| field.name == name)
+                            {
+                                Some((position, field)) => {
+                                    !field.is_static && field_is_fixed(position, field)
+                                }
+                                None => {
+                                    matches!(self.defines.get(name), Some(Value::Int(_)))
+                                        || predefined_constant(name).is_some()
+                                }
+                            };
+                            if !fixed_generation_index(item, &is_fixed_name) {
+                                return None;
+                            }
+                            let mut frame = Frame {
+                                method_owner: Some(view.name.clone()),
+                                ..Frame::default()
+                            };
+                            let Ok(Value::Int(value)) = self.eval(item, &mut frame, Some(index))
+                            else {
+                                return None;
+                            };
+                            Some(usize::try_from(value).ok()?)
+                        } else {
+                            None
+                        };
                         let kind = match (length, self.resolved_hint_type(&field.ty, 0)) {
                             (true, Some(TypeExpr::List { element, .. })) => {
                                 if let Some(position) = item {
@@ -4751,13 +4788,7 @@ impl<'a> Interp<'a> {
                         {
                             return None;
                         }
-                        if field.no_gen
-                            || field.is_const
-                            || selectors.contains(name)
-                            || fixed
-                                .iter()
-                                .any(|field| field.name == name && position < parent.fields.len())
-                        {
+                        if field_is_fixed(position, field) {
                             let instance = &self.instances[index];
                             let value = self
                                 .subtype_field_slot(index, Some(&view.name), name)
@@ -19117,7 +19148,7 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
 fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
-    bind: &mut impl FnMut(GenerationTarget<'_>, Option<usize>, crate::ast::Span) -> Option<(Expr, bool)>,
+    bind: &mut impl FnMut(GenerationTarget<'_>, Option<&Expr>, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
         Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, *span),
@@ -19137,12 +19168,7 @@ fn scope_generation_expr(
                 }
                 _ => None,
             };
-            match (name, index.as_ref()) {
-                (Some(name), Expr::IntLiteral { text, .. }) => parse_int_literal(text)
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| bind(GenerationTarget::ListLength(name), Some(index), *span)),
-                _ => None,
-            }
+            name.and_then(|name| bind(GenerationTarget::ListLength(name), Some(index), *span))
         }
         Expr::BoolLiteral { value, span } => Some((
             Expr::IntLiteral {
@@ -19228,6 +19254,41 @@ fn scope_generation_expr(
         *expr = binding;
     }
     true
+}
+
+// Only evaluate side-effect-free arithmetic over inputs that cannot change
+// while the joint problem is being solved. Keep the original typed expression.
+fn fixed_generation_index(expr: &Expr, is_fixed: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => true,
+        Expr::Ident { name, .. } => is_fixed(name),
+        Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
+            is_fixed(name)
+        }
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Negate | UnaryOp::Plus | UnaryOp::BitNot,
+            expr,
+            ..
+        } => fixed_generation_index(expr, is_fixed),
+        Expr::Binary {
+            op:
+                BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::Mod
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight,
+            lhs,
+            rhs,
+            ..
+        } => fixed_generation_index(lhs, is_fixed) && fixed_generation_index(rhs, is_fixed),
+        _ => false,
+    }
 }
 
 fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<i128>) {

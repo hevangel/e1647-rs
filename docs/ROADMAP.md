@@ -335,8 +335,9 @@ not imply full language support or IEEE conformance.
       retain the selected method and entry event across suspension.
       Independent active branches can jointly constrain their shared fields
       with parent-only scalar predicates or solve supported integer,
-      Boolean, list-length and fixed-index list element constraints over
-      shared and branch-local fields together. Each sibling retains its own local bindings and
+      Boolean, list-length and list element constraints over shared and
+      branch-local fields together. List indexes can use literals or
+      arithmetic on inputs held fixed during generation. Each sibling retains its own local bindings and
       reduced ranges. The solver uses
       supported range constraints to find a feasible scalar assignment.
       Generation then computes each complete reduced range. For an inherited

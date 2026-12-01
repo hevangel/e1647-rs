@@ -17,6 +17,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-inherited-range",
         "dynamic-when-list-lengths",
         "dynamic-when-list-elements",
+        "dynamic-when-computed-index",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -293,6 +294,46 @@ fn conflicting_sibling_list_elements_restore_lists_and_shared_value() {
             .message
             .contains("active when subtypes")
     );
+}
+
+#[test]
+fn impossible_computed_index_and_conflicting_values_restore_generation_state() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-computed-index-unsat.e");
+    let source = fs::read_to_string(path).unwrap();
+    let conflicting_values = source.replace("packet.offset = 1;", "packet.minimum = 6;");
+    for (case, source) in [
+        ("impossible index", source.as_str()),
+        ("conflicting values", conflicting_values.as_str()),
+    ] {
+        let parsed = e1647::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{case}: {:?}",
+            parsed.diagnostics
+        );
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{case}: {:?}",
+            elaborated.diagnostics
+        );
+        let result = e1647::interp::run(&elaborated, 1);
+        assert_eq!(result.output, "9 [3, 4] [2, 6]\n", "{case}");
+        assert_eq!(
+            result.diagnostics.len(),
+            1,
+            "{case}: {:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.diagnostics[0].code, "E0407", "{case}");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes"),
+            "{case}"
+        );
+    }
 }
 
 #[test]

@@ -6183,6 +6183,12 @@ explicit generation. It covers an implicit minimum length and a list
 with an explicit size constraint. The incompatible fixture verifies
 rollback of the previous shared value and both complete lists.
 
+`dynamic-when-computed-index` checks that generation reevaluates a
+fixed field's offset on each call and resolves a sibling-local constant
+in the declaring view. The failure fixture checks that an index beyond
+the constrained length or incompatible sibling constraints leave the
+previous lists and shared value in place.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
