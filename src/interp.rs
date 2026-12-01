@@ -4602,6 +4602,12 @@ impl<'a> Interp<'a> {
         include_soft: bool,
         fixed: &[crate::ast::Field],
     ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
+        enum JointFieldKind {
+            Integer,
+            Boolean,
+            ListLength(TypeExpr),
+        }
+
         let views: Vec<_> = std::iter::once(parent)
             .chain(siblings.iter().copied())
             .collect();
@@ -4671,10 +4677,17 @@ impl<'a> Interp<'a> {
                 let split = self.split_rgf_constraints(&constraints, &visible_ranges, view.span)?;
                 validation.push(split);
                 for mut expr in constraints {
-                    let mut bind = |name: &str, span| {
+                    let mut bind = |target: GenerationTarget<'_>, span: crate::ast::Span| {
+                        let (name, length) = match target {
+                            GenerationTarget::Integer(name) => (name, false),
+                            GenerationTarget::ListLength(name) => (name, true),
+                        };
                         let Some(position) =
                             view.fields.iter().position(|field| field.name == name)
                         else {
+                            if length {
+                                return None;
+                            }
                             return match self.defines.get(name) {
                                 Some(Value::Int(value)) => Some(*value),
                                 Some(_) => None,
@@ -4691,13 +4704,21 @@ impl<'a> Interp<'a> {
                             });
                         };
                         let field = &view.fields[position];
-                        let boolean = matches!(
-                            self.resolved_hint_type(&field.ty, 0),
-                            Some(TypeExpr::Scalar {
-                                base: ScalarBase::Bool,
-                                ..
-                            })
-                        );
+                        let kind = match (length, self.resolved_hint_type(&field.ty, 0)) {
+                            (true, Some(TypeExpr::List { element, .. })) => {
+                                JointFieldKind::ListLength(*element)
+                            }
+                            (true, _) => return None,
+                            (
+                                false,
+                                Some(TypeExpr::Scalar {
+                                    base: ScalarBase::Bool,
+                                    ..
+                                }),
+                            ) => JointFieldKind::Boolean,
+                            _ => JointFieldKind::Integer,
+                        };
+                        let boolean = matches!(kind, JointFieldKind::Boolean);
                         let owner = if position < parent.fields.len() {
                             0
                         } else {
@@ -4723,15 +4744,22 @@ impl<'a> Interp<'a> {
                                 .subtype_field_slot(index, Some(&view.name), name)
                                 .and_then(|(slot, _)| instance.subtype_fields.get(&slot))
                                 .or_else(|| instance.get(name));
-                            return match value {
-                                Some(Value::Int(value)) => Some((
+                            return match (&kind, value) {
+                                (JointFieldKind::ListLength(_), Some(Value::List(list))) => Some((
+                                    Expr::IntLiteral {
+                                        text: list.items.borrow().len().to_string(),
+                                        span,
+                                    },
+                                    false,
+                                )),
+                                (JointFieldKind::Integer, Some(Value::Int(value))) => Some((
                                     Expr::IntLiteral {
                                         text: value.to_string(),
                                         span,
                                     },
                                     false,
                                 )),
-                                Some(Value::Bool(value)) => Some((
+                                (JointFieldKind::Boolean, Some(Value::Bool(value))) => Some((
                                     Expr::IntLiteral {
                                         text: u8::from(*value).to_string(),
                                         span,
@@ -4742,17 +4770,19 @@ impl<'a> Interp<'a> {
                             };
                         }
                         let scope = owner;
-                        let (low, high) = if boolean {
-                            (0, 1)
-                        } else {
-                            self.generation_int_range(&field.ty).ok().flatten()?
+                        let (low, high) = match kind {
+                            JointFieldKind::Integer => {
+                                self.generation_int_range(&field.ty).ok().flatten()?
+                            }
+                            JointFieldKind::Boolean => (0, 1),
+                            JointFieldKind::ListLength(_) => (0, MAX_GENERATED_LIST_LENGTH),
                         };
                         let binding = format!("{scope}:{name}");
                         bounds.insert(
                             binding.clone(),
                             (i64::try_from(low).ok()?, i64::try_from(high).ok()?),
                         );
-                        fields.insert(binding.clone(), (scope, field, boolean));
+                        fields.insert(binding.clone(), (scope, field, kind));
                         Some((
                             Expr::Ident {
                                 name: binding,
@@ -4808,24 +4838,26 @@ impl<'a> Interp<'a> {
             };
             let checkpoint = (self.instances.len(), self.instances[index].clone());
             let mut held = vec![BTreeSet::new(); views.len()];
-            for (variable, value) in problem.vars.iter().zip(values) {
-                let (scope, field, boolean) = fields[&variable.name];
-                // Range variables are existential witnesses. The range
-                // pass computes their complete sets and concrete values.
-                if field.range_gen {
-                    continue;
-                }
-                let value = if boolean {
-                    Value::Bool(value == 1)
-                } else {
-                    Value::Int(value)
-                };
-                self.set_generated_field(index, &views[scope].name, &field.name, value);
-                held[scope].insert(field.name.clone());
-            }
-            // Validate in the original scopes and reduce ranges from the
-            // committed scalar candidate rather than the solver's witnesses.
             let outcome = (|| {
+                for (variable, value) in problem.vars.iter().zip(values) {
+                    let (scope, field, kind) = &fields[&variable.name];
+                    // Range variables are existential witnesses. The range
+                    // pass computes their complete sets and concrete values.
+                    if field.range_gen {
+                        continue;
+                    }
+                    let value = match kind {
+                        JointFieldKind::Integer => Value::Int(value),
+                        JointFieldKind::Boolean => Value::Bool(value == 1),
+                        JointFieldKind::ListLength(element) => {
+                            self.sample_list(element, value as usize)?
+                        }
+                    };
+                    self.set_generated_field(index, &views[*scope].name, &field.name, value);
+                    held[*scope].insert(field.name.clone());
+                }
+                // Validate in the original scopes and reduce ranges from the
+                // committed candidate rather than the solver's witnesses.
                 for (scope, (view, (plain, ranges))) in views.iter().zip(&validation).enumerate() {
                     let mut frame = Frame {
                         method_owner: Some(view.name.clone()),
@@ -18997,15 +19029,16 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
 fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
-    bind: &mut impl FnMut(&str, crate::ast::Span) -> Option<(Expr, bool)>,
+    bind: &mut impl FnMut(GenerationTarget<'_>, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
-        Expr::Ident { name, span } => bind(name, *span),
+        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), *span),
         Expr::MemberAccess {
             object, name, span, ..
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            bind(name, *span)
+            bind(GenerationTarget::Integer(name), *span)
         }
+        Expr::Call { .. } => generation_target(expr).and_then(|target| bind(target, expr.span())),
         Expr::BoolLiteral { value, span } => Some((
             Expr::IntLiteral {
                 text: u8::from(*value).to_string(),

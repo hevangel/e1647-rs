@@ -334,9 +334,10 @@ not imply full language support or IEEE conformance.
       groups and temporal rules follow the live view. `start` and `compute`
       retain the selected method and entry event across suspension.
       Independent active branches can jointly constrain their shared fields
-      with parent-only scalar predicates or solve supported integer and
-      Boolean constraints over shared and branch-local fields together. Each sibling
-      retains its own local bindings and reduced ranges. The solver uses
+      with parent-only scalar predicates or solve supported integer,
+      Boolean and list-length constraints over shared and branch-local
+      fields together. Each sibling retains its own local bindings and
+      reduced ranges. The solver uses
       supported range constraints to find a feasible scalar assignment.
       Generation then computes each complete reduced range. For an inherited
       field, it intersects the parent and sibling contributions in their
