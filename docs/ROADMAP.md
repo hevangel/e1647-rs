@@ -338,9 +338,11 @@ not imply full language support or IEEE conformance.
       Boolean constraints over shared and branch-local fields together. Each sibling
       retains its own local bindings and reduced ranges. The solver uses
       supported range constraints to find a feasible scalar assignment.
-      Generation then computes the complete reduced ranges in each view.
-      Unsupported shapes still use staged generation. The conservative type pass checks composed
-      views.
+      Generation then computes each complete reduced range. For an inherited
+      field, it intersects the parent and sibling contributions in their
+      original views and stores one result at the field's declaration.
+      Unsupported shapes still use staged generation. The conservative type
+      pass checks composed views.
 - [x] Constraint IR for bounded-integer `keep` expressions. `src/solve.rs`
       translates conjunctions of linear comparisons over bounded integer
       fields into a solver problem; range membership (`x in [lo..hi]`)
