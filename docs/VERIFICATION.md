@@ -6189,6 +6189,12 @@ in the declaring view. The failure fixture checks that an index beyond
 the constrained length or incompatible sibling constraints leave the
 previous lists and shared value in place.
 
+`dynamic-when-generated-index` checks that the solver chooses a
+one-bit index, the selected list element, and a shared integer together.
+The incompatible fixture makes the only feasible index exceed the
+constrained length. It checks that the previous index, shared value, and
+both lists survive the failed generation.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
