@@ -6141,6 +6141,13 @@ values while its determinant changes. It checks edge selection, per-unit
 coverage sampling, two rule activations, and cancellation of a pending
 obligation when its subtype deactivates.
 
+`dynamic-when-siblings` checks that two independently active views narrow
+a wide shared field to a common value on initial generation and explicit
+`gen`. Each view keeps its own same-named field and samples it against
+the committed shared value. The rollback fixture forces the second view's
+local predicate to fail and checks that the prior shared and sibling
+values are restored.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
