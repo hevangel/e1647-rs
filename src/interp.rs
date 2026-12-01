@@ -4735,11 +4735,29 @@ impl<'a> Interp<'a> {
                                         || predefined_constant(name).is_some()
                                 }
                             };
+                            let mut frame = Frame {
+                                method_owner: Some(view.name.clone()),
+                                ..Frame::default()
+                            };
                             if !fixed_generation_index(item, &is_fixed_name) {
                                 if !required || field.is_static || field.range_gen {
                                     return None;
                                 }
-                                let (index_name, offset) = generated_index_offset(item)?;
+                                let (index_name, offset_expr) =
+                                    generated_index_offset(item, &is_fixed_name)?;
+                                let offset = if let Some(offset_expr) = offset_expr {
+                                    let Ok(Value::Int(offset)) =
+                                        self.eval(offset_expr, &mut frame, Some(index))
+                                    else {
+                                        return None;
+                                    };
+                                    if offset < 0 {
+                                        return None;
+                                    }
+                                    offset
+                                } else {
+                                    0
+                                };
                                 let index_position = view
                                     .fields
                                     .iter()
@@ -4873,10 +4891,6 @@ impl<'a> Interp<'a> {
                                     boolean,
                                 ));
                             }
-                            let mut frame = Frame {
-                                method_owner: Some(view.name.clone()),
-                                ..Frame::default()
-                            };
                             let Ok(Value::Int(value)) = self.eval(item, &mut frame, Some(index))
                             else {
                                 return None;
@@ -19433,28 +19447,26 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Accept a direct generated field or its sum with a nonnegative
-/// literal. The joint solver checks that all resulting slots fit.
-fn generated_index_offset(expr: &Expr) -> Option<(&str, i128)> {
-    fn offset(expr: &Expr) -> Option<i128> {
-        match expr {
-            Expr::IntLiteral { text, .. } => parse_int_literal(text).filter(|value| *value >= 0),
-            Expr::Paren { expr, .. } => offset(expr),
-            _ => None,
-        }
-    }
-
+/// Accept a generated field directly or in a sum with a fixed expression.
+fn generated_index_offset<'a>(
+    expr: &'a Expr,
+    is_fixed: &impl Fn(&str) -> bool,
+) -> Option<(&'a str, Option<&'a Expr>)> {
+    let generated_field = |expr: &'a Expr| scoped_field_name(expr).filter(|name| !is_fixed(name));
     match expr {
-        Expr::Paren { expr, .. } => generated_index_offset(expr),
+        Expr::Paren { expr, .. } => generated_index_offset(expr, is_fixed),
         Expr::Binary {
             op: BinaryOp::Add,
             lhs,
             rhs,
             ..
-        } => scoped_field_name(lhs)
-            .zip(offset(rhs))
-            .or_else(|| scoped_field_name(rhs).zip(offset(lhs))),
-        _ => scoped_field_name(expr).map(|name| (name, 0)),
+        } => [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+            .into_iter()
+            .find_map(|(field, offset)| {
+                let name = generated_field(field)?;
+                fixed_generation_index(offset, is_fixed).then_some((name, Some(offset)))
+            }),
+        _ => generated_field(expr).map(|name| (name, None)),
     }
 }
 
