@@ -4743,9 +4743,8 @@ impl<'a> Interp<'a> {
                                 if !required || field.is_static || field.range_gen {
                                     return None;
                                 }
-                                let (index_name, offset_expr) =
-                                    generated_index_offset(item, &is_fixed_name)?;
-                                let offset = if let Some(offset_expr) = offset_expr {
+                                let index_expr = generated_index(item, &is_fixed_name)?;
+                                let offset = if let Some(offset_expr) = index_expr.fixed_offset {
                                     let Ok(Value::Int(offset)) =
                                         self.eval(offset_expr, &mut frame, Some(index))
                                     else {
@@ -4758,16 +4757,7 @@ impl<'a> Interp<'a> {
                                 } else {
                                     0
                                 };
-                                let index_position = view
-                                    .fields
-                                    .iter()
-                                    .position(|field| field.name == index_name)?;
-                                let index_field = &view.fields[index_position];
-                                if index_field.is_static
-                                    || index_field.range_gen
-                                    || field_is_fixed(index_position, index_field)
-                                    || field_is_fixed(position, field)
-                                {
+                                if field_is_fixed(position, field) {
                                     return None;
                                 }
                                 let Some(TypeExpr::List { element, .. }) =
@@ -4791,36 +4781,68 @@ impl<'a> Interp<'a> {
                                     i64::try_from(element_low).ok()?,
                                     i64::try_from(element_high).ok()?,
                                 );
-                                let (low, high) =
-                                    self.generation_int_range(&index_field.ty).ok().flatten()?;
-                                let last_slot = high.checked_add(offset)?;
-                                if low < 0
-                                    || last_slot >= MAX_GENERATED_LIST_LENGTH
-                                    || high - low >= MAX_JOINT_INDEX_CHOICES
+                                let mut first_slot = offset;
+                                let mut last_slot = offset;
+                                let mut index_terms = BTreeMap::new();
+                                for index_name in
+                                    std::iter::once(index_expr.field).chain(index_expr.second_field)
                                 {
-                                    return None;
+                                    let index_position = view
+                                        .fields
+                                        .iter()
+                                        .position(|field| field.name == index_name)?;
+                                    let index_field = &view.fields[index_position];
+                                    if index_field.is_static
+                                        || index_field.range_gen
+                                        || field_is_fixed(index_position, index_field)
+                                    {
+                                        return None;
+                                    }
+                                    let (low, high) = self
+                                        .generation_int_range(&index_field.ty)
+                                        .ok()
+                                        .flatten()?;
+                                    if low < 0 {
+                                        return None;
+                                    }
+                                    first_slot = first_slot.checked_add(low)?;
+                                    last_slot = last_slot.checked_add(high)?;
+                                    if last_slot >= MAX_GENERATED_LIST_LENGTH
+                                        || last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES
+                                    {
+                                        return None;
+                                    }
+                                    let index_scope = if index_position < parent.fields.len() {
+                                        0
+                                    } else {
+                                        scope
+                                    };
+                                    let binding = format!("{index_scope}:{index_name}");
+                                    bounds
+                                        .entry(binding.clone())
+                                        .or_insert((low as i64, high as i64));
+                                    fields.entry(binding.clone()).or_insert((
+                                        index_scope,
+                                        index_field,
+                                        JointFieldKind::Integer,
+                                    ));
+                                    *index_terms.entry(binding).or_insert(0) += 1;
                                 }
                                 let list_scope = if position < parent.fields.len() {
                                     0
                                 } else {
                                     scope
                                 };
-                                let index_scope = if index_position < parent.fields.len() {
-                                    0
-                                } else {
-                                    scope
-                                };
                                 let list_binding = format!("{list_scope}:{name}");
-                                let index_binding = format!("{index_scope}:{index_name}");
-                                let selected = format!("{list_binding}[{index_binding}+{offset}]");
-                                bounds
-                                    .entry(index_binding.clone())
-                                    .or_insert((low as i64, high as i64));
-                                fields.entry(index_binding.clone()).or_insert((
-                                    index_scope,
-                                    index_field,
-                                    JointFieldKind::Integer,
-                                ));
+                                let index_key = index_terms
+                                    .iter()
+                                    .map(|(binding, coefficient)| match coefficient {
+                                        1 => binding.clone(),
+                                        _ => format!("{coefficient}*{binding}"),
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("+");
+                                let selected = format!("{list_binding}[{index_key}+{offset}]");
                                 bounds
                                     .entry(list_binding.clone())
                                     .or_insert((0, MAX_GENERATED_LIST_LENGTH as i64));
@@ -4843,10 +4865,10 @@ impl<'a> Interp<'a> {
                                     .or_insert(last_slot as i64 + 1);
                                 indexed_choices.entry(selected.clone()).or_insert_with(|| {
                                     use crate::solve::{BoolNode, Cmp, Linear};
+                                    let index_terms: Vec<_> = index_terms.into_iter().collect();
                                     BoolNode::Any(
-                                        (low as i64..=high as i64)
-                                            .map(|index_value| {
-                                                let slot = index_value + offset as i64;
+                                        (first_slot as i64..=last_slot as i64)
+                                            .map(|slot| {
                                                 let binding = format!("{list_binding}[{slot}]");
                                                 bounds
                                                     .entry(binding.clone())
@@ -4861,8 +4883,8 @@ impl<'a> Interp<'a> {
                                                 ));
                                                 BoolNode::All(vec![
                                                     BoolNode::Atom(Linear {
-                                                        terms: vec![(index_binding.clone(), 1)],
-                                                        rhs: index_value,
+                                                        terms: index_terms.clone(),
+                                                        rhs: slot - offset as i64,
                                                         cmp: Cmp::Eq,
                                                     }),
                                                     BoolNode::Atom(Linear {
@@ -19447,14 +19469,20 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
     }
 }
 
-/// Accept a generated field directly or in a sum with a fixed expression.
-fn generated_index_offset<'a>(
+struct GeneratedIndex<'a> {
+    field: &'a str,
+    second_field: Option<&'a str>,
+    fixed_offset: Option<&'a Expr>,
+}
+
+/// Accept a generated field, a pair of generated fields, or a field plus a fixed expression.
+fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
-) -> Option<(&'a str, Option<&'a Expr>)> {
+) -> Option<GeneratedIndex<'a>> {
     let generated_field = |expr: &'a Expr| scoped_field_name(expr).filter(|name| !is_fixed(name));
     match expr {
-        Expr::Paren { expr, .. } => generated_index_offset(expr, is_fixed),
+        Expr::Paren { expr, .. } => generated_index(expr, is_fixed),
         Expr::Binary {
             op: BinaryOp::Add,
             lhs,
@@ -19462,11 +19490,27 @@ fn generated_index_offset<'a>(
             ..
         } => [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
             .into_iter()
-            .find_map(|(field, offset)| {
+            .find_map(|(field, other)| {
                 let name = generated_field(field)?;
-                fixed_generation_index(offset, is_fixed).then_some((name, Some(offset)))
+                if let Some(other_name) = generated_field(other) {
+                    Some(GeneratedIndex {
+                        field: name,
+                        second_field: Some(other_name),
+                        fixed_offset: None,
+                    })
+                } else {
+                    fixed_generation_index(other, is_fixed).then_some(GeneratedIndex {
+                        field: name,
+                        second_field: None,
+                        fixed_offset: Some(other),
+                    })
+                }
             }),
-        _ => generated_field(expr).map(|name| (name, None)),
+        _ => generated_field(expr).map(|name| GeneratedIndex {
+            field: name,
+            second_field: None,
+            fixed_offset: None,
+        }),
     }
 }
 

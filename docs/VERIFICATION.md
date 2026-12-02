@@ -6205,6 +6205,13 @@ between calls to `gen`. The solver changes the generated index to retain
 the required slot. A shift beyond the constrained list length reports
 `E0407` and preserves the previous generation state.
 
+`dynamic-when-generated-index-sum` checks that `items[pick + offset]`
+chooses a one-bit branch-local field and a one-bit inherited field together
+with the selected element and the value shared by both siblings. It
+checks both initial generation and explicit `gen`. Raising a fixed
+minimum makes the sibling constraints incompatible and reports `E0407`,
+preserving both generated index fields, the shared value, and both lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

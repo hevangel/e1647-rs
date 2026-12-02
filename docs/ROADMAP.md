@@ -337,10 +337,11 @@ not imply full language support or IEEE conformance.
       with parent-only scalar predicates or solve supported integer,
       Boolean, list-length and list element constraints over shared and
       branch-local fields together. List indexes can use literals or
-      arithmetic on inputs held fixed during generation. A generated
-      integer field with at most eight nonnegative choices can index a list
-      directly or with a nonnegative offset from fixed inputs in a mandatory joint
-      constraint. Each sibling retains its own local bindings and reduced
+      arithmetic on inputs held fixed during generation. In a mandatory
+      joint constraint, a list index can use a generated nonnegative integer,
+      that integer plus a nonnegative fixed offset, or the sum of two generated
+      nonnegative integers. The combined index range is capped at eight slots.
+      Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
       Generation then computes each complete reduced range. For an inherited
