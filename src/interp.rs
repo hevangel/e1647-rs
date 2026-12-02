@@ -4784,7 +4784,7 @@ impl<'a> Interp<'a> {
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
-                                for index_name in index_expr.fields {
+                                for (index_name, coefficient) in index_expr.fields {
                                     let index_position = view
                                         .fields
                                         .iter()
@@ -4800,16 +4800,16 @@ impl<'a> Interp<'a> {
                                         .generation_int_range(&index_field.ty)
                                         .ok()
                                         .flatten()?;
-                                    if low < 0 {
+                                    if low < 0 || high >= MAX_GENERATED_LIST_LENGTH {
                                         return None;
                                     }
-                                    first_slot = first_slot.checked_add(low)?;
-                                    last_slot = last_slot.checked_add(high)?;
-                                    if last_slot >= MAX_GENERATED_LIST_LENGTH
-                                        || last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES
-                                    {
-                                        return None;
-                                    }
+                                    let (first, last) = if coefficient == 1 {
+                                        (low, high)
+                                    } else {
+                                        (-high, -low)
+                                    };
+                                    first_slot = first_slot.checked_add(first)?;
+                                    last_slot = last_slot.checked_add(last)?;
                                     let index_scope = if index_position < parent.fields.len() {
                                         0
                                     } else {
@@ -4824,7 +4824,15 @@ impl<'a> Interp<'a> {
                                         index_field,
                                         JointFieldKind::Integer,
                                     ));
-                                    *index_terms.entry(binding).or_insert(0) += 1;
+                                    *index_terms.entry(binding).or_insert(0) += coefficient;
+                                }
+                                // Small negative differences are either negative at
+                                // runtime or wrap above the maximum list length.
+                                let first_slot = first_slot.max(0);
+                                if last_slot >= MAX_GENERATED_LIST_LENGTH
+                                    || last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES
+                                {
+                                    return None;
                                 }
                                 let list_scope = if position < parent.fields.len() {
                                     0
@@ -4832,6 +4840,7 @@ impl<'a> Interp<'a> {
                                     scope
                                 };
                                 let list_binding = format!("{list_scope}:{name}");
+                                index_terms.retain(|_, coefficient| *coefficient != 0);
                                 let index_key = index_terms
                                     .iter()
                                     .map(|(binding, coefficient)| match coefficient {
@@ -4855,12 +4864,13 @@ impl<'a> Interp<'a> {
                                     field,
                                     JointFieldKind::ListSelection,
                                 ));
+                                let length_limit = (last_slot + 1).max(0) as i64;
                                 dynamic_lengths
                                     .entry(list_binding.clone())
                                     .and_modify(|limit: &mut i64| {
-                                        *limit = (*limit).max(last_slot as i64 + 1)
+                                        *limit = (*limit).max(length_limit)
                                     })
-                                    .or_insert(last_slot as i64 + 1);
+                                    .or_insert(length_limit);
                                 indexed_choices.entry(selected.clone()).or_insert_with(|| {
                                     use crate::solve::{BoolNode, Cmp, Linear};
                                     let index_terms: Vec<_> = index_terms.into_iter().collect();
@@ -19469,11 +19479,11 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
 
 #[derive(Default)]
 struct GeneratedIndex<'a> {
-    fields: Vec<&'a str>,
+    fields: Vec<(&'a str, i64)>,
     fixed_offset: Option<&'a Expr>,
 }
 
-/// Collect up to two generated fields and one fixed expression from an index sum.
+/// Collect a bounded index sum or the difference of two generated fields.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
@@ -19501,10 +19511,27 @@ fn generated_index<'a>(
                 if index.fields.len() == 2 {
                     return false;
                 }
-                index.fields.push(field);
+                index.fields.push((field, 1));
                 true
             }
         }
+    }
+
+    let mut expr = expr;
+    while let Expr::Paren { expr: inner, .. } = expr {
+        expr = inner;
+    }
+    if let Expr::Binary {
+        op: BinaryOp::Sub,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    {
+        return Some(GeneratedIndex {
+            fields: vec![(scoped_field_name(lhs)?, 1), (scoped_field_name(rhs)?, -1)],
+            fixed_offset: None,
+        });
     }
 
     let mut index = GeneratedIndex::default();
