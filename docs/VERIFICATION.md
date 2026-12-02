@@ -6212,6 +6212,12 @@ checks both initial generation and explicit `gen`. Raising a fixed
 minimum makes the sibling constraints incompatible and reports `E0407`,
 preserving both generated index fields, the shared value, and both lists.
 
+`dynamic-when-generated-index-sum-fixed-offset` combines the two
+generated one-bit operands with a fixed offset in either grouping.
+Changing the offset between calls selects a different slot. When the
+required slot is beyond the constrained list length, `E0407` preserves
+both generated operands, the shared value, and both lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

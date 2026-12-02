@@ -338,9 +338,9 @@ not imply full language support or IEEE conformance.
       Boolean, list-length and list element constraints over shared and
       branch-local fields together. List indexes can use literals or
       arithmetic on inputs held fixed during generation. In a mandatory
-      joint constraint, a list index can use a generated nonnegative integer,
-      that integer plus a nonnegative fixed offset, or the sum of two generated
-      nonnegative integers. The combined index range is capped at eight slots.
+      joint constraint, a list index can use one or two generated nonnegative
+      integers added to an optional nonnegative offset from one fixed
+      expression. The combined index range is capped at eight slots.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
