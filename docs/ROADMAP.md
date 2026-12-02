@@ -338,10 +338,10 @@ not imply full language support or IEEE conformance.
       Boolean, list-length and list element constraints over shared and
       branch-local fields together. List indexes can use literals or
       arithmetic on inputs held fixed during generation. In a mandatory
-      joint constraint, a list index can use one or two generated nonnegative
+      joint constraint, a list index can use up to three generated nonnegative
       integers added to an optional nonnegative offset from one fixed
       expression. An outer subtraction can combine the same bounded terms,
-      including a sum of two generated fields on either side. The joint model
+      including a generated sum on either side. The joint model
       considers at most eight valid slots.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
