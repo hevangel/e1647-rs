@@ -19484,27 +19484,28 @@ struct GeneratedIndex<'a> {
     fixed_offset: Option<(&'a Expr, i64)>,
 }
 
-/// Collect a bounded index sum or a difference with at least one generated field.
+/// Collect up to two generated fields and one fixed term from sums or an outer subtraction.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
 ) -> Option<GeneratedIndex<'a>> {
     fn collect<'a>(
         expr: &'a Expr,
+        sign: i64,
         is_fixed: &impl Fn(&str) -> bool,
         index: &mut GeneratedIndex<'a>,
     ) -> bool {
         if fixed_generation_index(expr, is_fixed) {
-            return index.fixed_offset.replace((expr, 1)).is_none();
+            return index.fixed_offset.replace((expr, sign)).is_none();
         }
         match expr {
-            Expr::Paren { expr, .. } => collect(expr, is_fixed, index),
+            Expr::Paren { expr, .. } => collect(expr, sign, is_fixed, index),
             Expr::Binary {
                 op: BinaryOp::Add,
                 lhs,
                 rhs,
                 ..
-            } => collect(lhs, is_fixed, index) && collect(rhs, is_fixed, index),
+            } => collect(lhs, sign, is_fixed, index) && collect(rhs, sign, is_fixed, index),
             _ => {
                 let Some(field) = scoped_field_name(expr) else {
                     return false;
@@ -19512,7 +19513,7 @@ fn generated_index<'a>(
                 if index.fields.len() == 2 {
                     return false;
                 }
-                index.fields.push((field, 1));
+                index.fields.push((field, sign));
                 true
             }
         }
@@ -19522,26 +19523,19 @@ fn generated_index<'a>(
     while let Expr::Paren { expr: inner, .. } = expr {
         expr = inner;
     }
-    if let Expr::Binary {
+    let mut index = GeneratedIndex::default();
+    let supported = if let Expr::Binary {
         op: BinaryOp::Sub,
         lhs,
         rhs,
         ..
     } = expr
     {
-        let mut index = GeneratedIndex::default();
-        for (operand, sign) in [(lhs.as_ref(), 1), (rhs.as_ref(), -1)] {
-            if fixed_generation_index(operand, is_fixed) {
-                index.fixed_offset = Some((operand, sign));
-            } else {
-                index.fields.push((scoped_field_name(operand)?, sign));
-            }
-        }
-        return (!index.fields.is_empty()).then_some(index);
-    }
-
-    let mut index = GeneratedIndex::default();
-    (collect(expr, is_fixed, &mut index) && !index.fields.is_empty()).then_some(index)
+        collect(lhs, 1, is_fixed, &mut index) && collect(rhs, -1, is_fixed, &mut index)
+    } else {
+        collect(expr, 1, is_fixed, &mut index)
+    };
+    (supported && !index.fields.is_empty()).then_some(index)
 }
 
 // Only evaluate side-effect-free arithmetic over inputs that cannot change

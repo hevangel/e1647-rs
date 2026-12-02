@@ -6229,6 +6229,12 @@ with a fixed input and a generated one-bit field. Changing the fixed input
 changes the generated field on the next call. When no valid index assignment
 remains, `E0407` preserves both lists, the generated field, and the shared value.
 
+`dynamic-when-generated-index-shifted-difference` places a generated sum
+on either side of a subtraction. Changing the fixed operand from two to
+zero makes both generated one-bit fields change from one to zero. An
+unsatisfiable offset reports `E0407` and preserves both lists and the
+previous field values.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
