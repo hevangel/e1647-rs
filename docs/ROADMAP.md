@@ -343,7 +343,8 @@ not imply full language support or IEEE conformance.
       expression. A generated field can be multiplied by a fixed stride
       from one to eight. An outer subtraction can combine the same terms,
       including a generated sum on either side. The joint model
-      considers at most eight valid slots.
+      considers at most eight valid slots. Generated indexes can select from
+      lists held fixed during generation using their current contents.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
