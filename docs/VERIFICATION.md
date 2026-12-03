@@ -6253,6 +6253,11 @@ into a fixed sibling-local list. Swapping its elements before another
 reports `E0407` and preserves the fixed list, the generated sibling
 list, the index, and the shared value.
 
+`dynamic-when-generated-signed-index` selects a slot using a generated
+two-bit signed field. A constraint that forces the index negative
+reports `E0407` and preserves both lists, the previous index, and the
+shared value.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

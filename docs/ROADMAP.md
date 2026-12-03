@@ -345,6 +345,8 @@ not imply full language support or IEEE conformance.
       including a generated sum on either side. The joint model
       considers at most eight valid slots. Generated indexes can select from
       lists held fixed during generation using their current contents.
+      A direct index can use a bounded signed generated field. Negative
+      values are excluded from the slot choices.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
