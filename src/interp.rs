@@ -4786,7 +4786,8 @@ impl<'a> Interp<'a> {
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
-                                for (index_name, coefficient) in index_expr.fields {
+                                for term in index_expr.fields {
+                                    let index_name = term.name;
                                     let index_position = view
                                         .fields
                                         .iter()
@@ -4805,13 +4806,24 @@ impl<'a> Interp<'a> {
                                     if low < 0 || high >= MAX_GENERATED_LIST_LENGTH {
                                         return None;
                                     }
-                                    let (first, last) = if coefficient == 1 {
-                                        (low, high)
+                                    let stride = if let Some(expr) = term.stride {
+                                        let Ok(Value::Int(stride)) =
+                                            self.eval(expr, &mut frame, Some(index))
+                                        else {
+                                            return None;
+                                        };
+                                        if !(1..=MAX_JOINT_INDEX_CHOICES).contains(&stride) {
+                                            return None;
+                                        }
+                                        stride as i64
                                     } else {
-                                        (-high, -low)
+                                        1
                                     };
-                                    first_slot = first_slot.checked_add(first)?;
-                                    last_slot = last_slot.checked_add(last)?;
+                                    let coefficient = term.sign * stride;
+                                    let a = low * i128::from(coefficient);
+                                    let b = high * i128::from(coefficient);
+                                    first_slot = first_slot.checked_add(a.min(b))?;
+                                    last_slot = last_slot.checked_add(a.max(b))?;
                                     let index_scope = if index_position < parent.fields.len() {
                                         0
                                     } else {
@@ -19479,9 +19491,15 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+struct GeneratedIndexField<'a> {
+    name: &'a str,
+    sign: i64,
+    stride: Option<&'a Expr>,
+}
+
 #[derive(Default)]
 struct GeneratedIndex<'a> {
-    fields: Vec<(&'a str, i64)>,
+    fields: Vec<GeneratedIndexField<'a>>,
     fixed_offset: Option<(&'a Expr, i64)>,
 }
 
@@ -19499,25 +19517,48 @@ fn generated_index<'a>(
         if fixed_generation_index(expr, is_fixed) {
             return index.fixed_offset.replace((expr, sign)).is_none();
         }
-        match expr {
-            Expr::Paren { expr, .. } => collect(expr, sign, is_fixed, index),
+        let (name, stride) = match expr {
+            Expr::Paren { expr, .. } => return collect(expr, sign, is_fixed, index),
             Expr::Binary {
                 op: BinaryOp::Add,
                 lhs,
                 rhs,
                 ..
-            } => collect(lhs, sign, is_fixed, index) && collect(rhs, sign, is_fixed, index),
-            _ => {
-                let Some(field) = scoped_field_name(expr) else {
+            } => {
+                return collect(lhs, sign, is_fixed, index) && collect(rhs, sign, is_fixed, index);
+            }
+            Expr::Binary {
+                op: BinaryOp::Mul,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let Some((name, stride)) =
+                    [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
+                        .into_iter()
+                        .find_map(|(field, stride)| {
+                            let name = scoped_field_name(field).filter(|name| !is_fixed(name))?;
+                            fixed_generation_index(stride, is_fixed).then_some((name, stride))
+                        })
+                else {
                     return false;
                 };
-                if index.fields.len() == MAX_JOINT_INDEX_FIELDS {
-                    return false;
-                }
-                index.fields.push((field, sign));
-                true
+                (name, Some(stride))
             }
+            _ => {
+                let Some(name) = scoped_field_name(expr) else {
+                    return false;
+                };
+                (name, None)
+            }
+        };
+        if index.fields.len() == MAX_JOINT_INDEX_FIELDS {
+            return false;
         }
+        index
+            .fields
+            .push(GeneratedIndexField { name, sign, stride });
+        true
     }
 
     let mut expr = expr;
