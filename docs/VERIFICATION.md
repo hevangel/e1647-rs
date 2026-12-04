@@ -6241,6 +6241,12 @@ checks implicit and explicit generation with sibling constraints on a
 shared value. Reducing the list capacity excludes slot three and reports
 `E0407`, preserving the three operands, the shared value, and both lists.
 
+`dynamic-when-generated-index-stride` combines a generated one-bit
+field, a fixed stride, and a fixed bias in both multiplication orders.
+Changing the stride moves the selected element from slot three to slot two.
+An oversized slot reports `E0407` and preserves the generated field,
+the shared value, and both lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

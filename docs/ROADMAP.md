@@ -340,7 +340,8 @@ not imply full language support or IEEE conformance.
       arithmetic on inputs held fixed during generation. In a mandatory
       joint constraint, a list index can use up to three generated nonnegative
       integers added to an optional nonnegative offset from one fixed
-      expression. An outer subtraction can combine the same bounded terms,
+      expression. A generated field can be multiplied by a fixed stride
+      from one to eight. An outer subtraction can combine the same terms,
       including a generated sum on either side. The joint model
       considers at most eight valid slots.
       Each sibling retains its own local bindings and reduced
