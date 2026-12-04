@@ -4771,6 +4771,7 @@ impl<'a> Interp<'a> {
                                         ..
                                     })
                                 );
+                                let direct_index = scoped_field_name(item).is_some();
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
@@ -4791,9 +4792,19 @@ impl<'a> Interp<'a> {
                                         .generation_int_range(&index_field.ty)
                                         .ok()
                                         .flatten()?;
-                                    if low < 0 || high >= MAX_GENERATED_LIST_LENGTH {
+                                    if high >= MAX_GENERATED_LIST_LENGTH
+                                        || (low < 0
+                                            && (!direct_index || low < -MAX_GENERATED_LIST_LENGTH))
+                                    {
                                         return None;
                                     }
+                                    // A mandatory direct index can only select a nonnegative
+                                    // slot. Keep wholly negative domains for the empty choice.
+                                    let low = if direct_index && high >= 0 {
+                                        low.max(0)
+                                    } else {
+                                        low
+                                    };
                                     let stride = if let Some(expr) = term.stride {
                                         let Ok(Value::Int(stride)) =
                                             self.eval(expr, &mut frame, Some(index))
@@ -4820,6 +4831,9 @@ impl<'a> Interp<'a> {
                                     let binding = format!("{index_scope}:{index_name}");
                                     bounds
                                         .entry(binding.clone())
+                                        .and_modify(|(lower, _): &mut (i64, i64)| {
+                                            *lower = (*lower).max(low as i64)
+                                        })
                                         .or_insert((low as i64, high as i64));
                                     fields.entry(binding.clone()).or_insert((
                                         index_scope,
