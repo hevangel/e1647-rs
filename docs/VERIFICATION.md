@@ -6218,6 +6218,12 @@ Changing the offset between calls selects a different slot. When the
 required slot is beyond the constrained list length, `E0407` preserves
 both generated operands, the shared value, and both lists.
 
+`dynamic-when-generated-index-difference` checks that `items[pick - offset]`
+selects a slot jointly with two generated one-bit operands, the sibling
+lists, and a shared value. Forcing the subtrahend to one leaves only
+slot zero in bounds. Its incompatible value triggers `E0407` and
+preserves both lists, both generated operands, and the shared value.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

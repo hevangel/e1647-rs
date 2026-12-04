@@ -340,7 +340,8 @@ not imply full language support or IEEE conformance.
       arithmetic on inputs held fixed during generation. In a mandatory
       joint constraint, a list index can use one or two generated nonnegative
       integers added to an optional nonnegative offset from one fixed
-      expression. The combined index range is capped at eight slots.
+      expression. An index can also subtract one bounded generated nonnegative
+      integer from another. The joint model considers at most eight valid slots.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
