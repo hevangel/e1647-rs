@@ -4784,9 +4784,7 @@ impl<'a> Interp<'a> {
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
-                                for index_name in
-                                    std::iter::once(index_expr.field).chain(index_expr.second_field)
-                                {
+                                for index_name in index_expr.fields {
                                     let index_position = view
                                         .fields
                                         .iter()
@@ -19469,49 +19467,48 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
     }
 }
 
+#[derive(Default)]
 struct GeneratedIndex<'a> {
-    field: &'a str,
-    second_field: Option<&'a str>,
+    fields: Vec<&'a str>,
     fixed_offset: Option<&'a Expr>,
 }
 
-/// Accept a generated field, a pair of generated fields, or a field plus a fixed expression.
+/// Collect up to two generated fields and one fixed expression from an index sum.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
 ) -> Option<GeneratedIndex<'a>> {
-    let generated_field = |expr: &'a Expr| scoped_field_name(expr).filter(|name| !is_fixed(name));
-    match expr {
-        Expr::Paren { expr, .. } => generated_index(expr, is_fixed),
-        Expr::Binary {
-            op: BinaryOp::Add,
-            lhs,
-            rhs,
-            ..
-        } => [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())]
-            .into_iter()
-            .find_map(|(field, other)| {
-                let name = generated_field(field)?;
-                if let Some(other_name) = generated_field(other) {
-                    Some(GeneratedIndex {
-                        field: name,
-                        second_field: Some(other_name),
-                        fixed_offset: None,
-                    })
-                } else {
-                    fixed_generation_index(other, is_fixed).then_some(GeneratedIndex {
-                        field: name,
-                        second_field: None,
-                        fixed_offset: Some(other),
-                    })
+    fn collect<'a>(
+        expr: &'a Expr,
+        is_fixed: &impl Fn(&str) -> bool,
+        index: &mut GeneratedIndex<'a>,
+    ) -> bool {
+        if fixed_generation_index(expr, is_fixed) {
+            return index.fixed_offset.replace(expr).is_none();
+        }
+        match expr {
+            Expr::Paren { expr, .. } => collect(expr, is_fixed, index),
+            Expr::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => collect(lhs, is_fixed, index) && collect(rhs, is_fixed, index),
+            _ => {
+                let Some(field) = scoped_field_name(expr) else {
+                    return false;
+                };
+                if index.fields.len() == 2 {
+                    return false;
                 }
-            }),
-        _ => generated_field(expr).map(|name| GeneratedIndex {
-            field: name,
-            second_field: None,
-            fixed_offset: None,
-        }),
+                index.fields.push(field);
+                true
+            }
+        }
     }
+
+    let mut index = GeneratedIndex::default();
+    (collect(expr, is_fixed, &mut index) && !index.fields.is_empty()).then_some(index)
 }
 
 // Only evaluate side-effect-free arithmetic over inputs that cannot change
