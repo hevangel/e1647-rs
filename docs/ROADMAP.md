@@ -339,7 +339,7 @@ not imply full language support or IEEE conformance.
       branch-local fields together. List indexes can use literals or
       arithmetic on inputs held fixed during generation. A generated
       integer field with at most eight nonnegative choices can index a list
-      directly or with a nonnegative literal offset in a mandatory joint
+      directly or with a nonnegative offset from fixed inputs in a mandatory joint
       constraint. Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
