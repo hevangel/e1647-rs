@@ -6224,6 +6224,11 @@ lists, and a shared value. Forcing the subtrahend to one leaves only
 slot zero in bounds. Its incompatible value triggers `E0407` and
 preserves both lists, both generated operands, and the shared value.
 
+`dynamic-when-generated-index-fixed-difference` checks both operand orders
+with a fixed input and a generated one-bit field. Changing the fixed input
+changes the generated field on the next call. When no valid index assignment
+remains, `E0407` preserves both lists, the generated field, and the shared value.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

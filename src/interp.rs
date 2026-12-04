@@ -4744,19 +4744,20 @@ impl<'a> Interp<'a> {
                                     return None;
                                 }
                                 let index_expr = generated_index(item, &is_fixed_name)?;
-                                let offset = if let Some(offset_expr) = index_expr.fixed_offset {
-                                    let Ok(Value::Int(offset)) =
-                                        self.eval(offset_expr, &mut frame, Some(index))
-                                    else {
-                                        return None;
+                                let offset =
+                                    if let Some((offset_expr, sign)) = index_expr.fixed_offset {
+                                        let Ok(Value::Int(offset)) =
+                                            self.eval(offset_expr, &mut frame, Some(index))
+                                        else {
+                                            return None;
+                                        };
+                                        if !(0..MAX_GENERATED_LIST_LENGTH).contains(&offset) {
+                                            return None;
+                                        }
+                                        offset * i128::from(sign)
+                                    } else {
+                                        0
                                     };
-                                    if offset < 0 {
-                                        return None;
-                                    }
-                                    offset
-                                } else {
-                                    0
-                                };
                                 if field_is_fixed(position, field) {
                                     return None;
                                 }
@@ -19480,10 +19481,10 @@ fn scoped_field_name(expr: &Expr) -> Option<&str> {
 #[derive(Default)]
 struct GeneratedIndex<'a> {
     fields: Vec<(&'a str, i64)>,
-    fixed_offset: Option<&'a Expr>,
+    fixed_offset: Option<(&'a Expr, i64)>,
 }
 
-/// Collect a bounded index sum or the difference of two generated fields.
+/// Collect a bounded index sum or a difference with at least one generated field.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
@@ -19494,7 +19495,7 @@ fn generated_index<'a>(
         index: &mut GeneratedIndex<'a>,
     ) -> bool {
         if fixed_generation_index(expr, is_fixed) {
-            return index.fixed_offset.replace(expr).is_none();
+            return index.fixed_offset.replace((expr, 1)).is_none();
         }
         match expr {
             Expr::Paren { expr, .. } => collect(expr, is_fixed, index),
@@ -19528,10 +19529,15 @@ fn generated_index<'a>(
         ..
     } = expr
     {
-        return Some(GeneratedIndex {
-            fields: vec![(scoped_field_name(lhs)?, 1), (scoped_field_name(rhs)?, -1)],
-            fixed_offset: None,
-        });
+        let mut index = GeneratedIndex::default();
+        for (operand, sign) in [(lhs.as_ref(), 1), (rhs.as_ref(), -1)] {
+            if fixed_generation_index(operand, is_fixed) {
+                index.fixed_offset = Some((operand, sign));
+            } else {
+                index.fields.push((scoped_field_name(operand)?, sign));
+            }
+        }
+        return (!index.fields.is_empty()).then_some(index);
     }
 
     let mut index = GeneratedIndex::default();
