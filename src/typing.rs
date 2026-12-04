@@ -1168,7 +1168,7 @@ impl<'a> TypeChecker<'a> {
         if name.ends_with('$') || self.defines.contains_key(name) {
             return Ty::Unknown;
         }
-        if matches!(name, "TEST_DONE" | "MAX_INT" | "MIN_INT" | "MAX_UINT") {
+        if name == "TEST_DONE" || crate::interp::predefined_constant(name).is_some() {
             return Ty::Int;
         }
         if name == "NULL" {

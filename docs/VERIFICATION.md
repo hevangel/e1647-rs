@@ -6465,10 +6465,16 @@ finds a changed key immediately after the stored item's field changes.
 The interpreter regressions check diagnostics for an unkeyed list,
 wrong arity, and a nonscalar argument.
 
-`key_index` returns the zero-based current position for a unique scalar
-key. The fixture exercises whole-item keys, field keys, insert and delete,
-and a method-call receiver evaluated once. Missing and repeated keys
-report E0402. The current runtime has no `UNDEF` result for a missing key.
+`key_index` returns the first matching zero-based position in current list
+order. The fixture checks repeated whole-item keys after insert and delete,
+and repeated field keys after a field edit. A typed integer receives
+`UNDEF` (`-1`) after the last matching item is removed. Field-key lookup
+also returns `UNDEF` after the last matching field changes.
+
+The [public keyed-list example](https://stackoverflow.com/questions/26860233/scoreboard-data-check-use-of-associative-arrays-as-storage-structure)
+corroborates the missing-key value and selecting a matching duplicate.
+The first-in-current-order rule is the deterministic policy of this
+implementation. The fixture uses the native runtime without Specman.
 
 ## Coverage configuration and per-unit options
 

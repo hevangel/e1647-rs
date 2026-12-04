@@ -687,10 +687,9 @@ not imply full language support or IEEE conformance.
       its receiver once before dispatch.
       Declared keyed lists support `key_exists` and `key_index` (27.7) for
       scalar keys drawn from the item itself or a named field. Lookups read
-      current field values and positions. `key_index` returns a zero-based
-      position for a unique match. Multiple matches and missing keys report
-      E0402 in this profile. The `UNDEF` result, duplicate-key selection,
-      remaining expression-taking forms, CRC routines, and struct-valued
+      current field values and positions. `key_index` returns the first
+      matching zero-based position or `UNDEF` (`-1`) for a missing key.
+      Remaining expression-taking forms, CRC routines, and struct-valued
       keys remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
