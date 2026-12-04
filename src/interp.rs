@@ -4759,9 +4759,6 @@ impl<'a> Interp<'a> {
                                     } else {
                                         0
                                     };
-                                if field_is_fixed(position, field) {
-                                    return None;
-                                }
                                 let Some(TypeExpr::List { element, .. }) =
                                     self.resolved_hint_type(&field.ty, 0)
                                 else {
@@ -4773,15 +4770,6 @@ impl<'a> Interp<'a> {
                                         base: ScalarBase::Bool,
                                         ..
                                     })
-                                );
-                                let (element_low, element_high) = if boolean {
-                                    (0, 1)
-                                } else {
-                                    self.generation_int_range(&element).ok().flatten()?
-                                };
-                                let element_bounds = (
-                                    i64::try_from(element_low).ok()?,
-                                    i64::try_from(element_high).ok()?,
                                 );
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
@@ -4864,69 +4852,130 @@ impl<'a> Interp<'a> {
                                     .collect::<Vec<_>>()
                                     .join("+");
                                 let selected = format!("{list_binding}[{index_key}+{offset}]");
-                                bounds
-                                    .entry(list_binding.clone())
-                                    .or_insert((0, MAX_GENERATED_LIST_LENGTH as i64));
-                                fields.entry(list_binding.clone()).or_insert((
-                                    list_scope,
-                                    field,
-                                    JointFieldKind::ListLength(*element),
-                                ));
+                                use crate::solve::{BoolNode, Cmp, Linear};
+                                let index_terms: Vec<_> = index_terms.into_iter().collect();
+                                let slot_matches = |slot| {
+                                    BoolNode::Atom(Linear {
+                                        terms: index_terms.clone(),
+                                        rhs: slot - offset as i64,
+                                        cmp: Cmp::Eq,
+                                    })
+                                };
+                                let element_bounds = if field_is_fixed(position, field) {
+                                    let Some(Value::List(list)) = self
+                                        .read_instance_field(index, Some(&view.name), name)
+                                        .ok()?
+                                    else {
+                                        return None;
+                                    };
+                                    let items = list.items.borrow();
+                                    let slots: Vec<_> = items
+                                        .iter()
+                                        .enumerate()
+                                        .take((last_slot + 1).max(0) as usize)
+                                        .skip(first_slot as usize)
+                                        .map(|(slot, value)| {
+                                            let value = match (boolean, value) {
+                                                (true, Value::Bool(value)) => i64::from(*value),
+                                                (false, Value::Int(value)) => {
+                                                    i64::try_from(*value).ok()?
+                                                }
+                                                _ => return None,
+                                            };
+                                            Some((slot as i64, value))
+                                        })
+                                        .collect::<Option<_>>()?;
+                                    let min =
+                                        slots.iter().map(|(_, value)| *value).min().unwrap_or(0);
+                                    let max =
+                                        slots.iter().map(|(_, value)| *value).max().unwrap_or(0);
+                                    indexed_choices.entry(selected.clone()).or_insert_with(|| {
+                                        BoolNode::Any(
+                                            slots
+                                                .into_iter()
+                                                .map(|(slot, value)| {
+                                                    BoolNode::All(vec![
+                                                        slot_matches(slot),
+                                                        BoolNode::Atom(Linear {
+                                                            terms: vec![(selected.clone(), 1)],
+                                                            rhs: value,
+                                                            cmp: Cmp::Eq,
+                                                        }),
+                                                    ])
+                                                })
+                                                .collect(),
+                                        )
+                                    });
+                                    (min, max)
+                                } else {
+                                    let (element_low, element_high) = if boolean {
+                                        (0, 1)
+                                    } else {
+                                        self.generation_int_range(&element).ok().flatten()?
+                                    };
+                                    let element_bounds = (
+                                        i64::try_from(element_low).ok()?,
+                                        i64::try_from(element_high).ok()?,
+                                    );
+                                    bounds
+                                        .entry(list_binding.clone())
+                                        .or_insert((0, MAX_GENERATED_LIST_LENGTH as i64));
+                                    fields.entry(list_binding.clone()).or_insert((
+                                        list_scope,
+                                        field,
+                                        JointFieldKind::ListLength(*element),
+                                    ));
+                                    let length_limit = (last_slot + 1).max(0) as i64;
+                                    dynamic_lengths
+                                        .entry(list_binding.clone())
+                                        .and_modify(|limit: &mut i64| {
+                                            *limit = (*limit).max(length_limit)
+                                        })
+                                        .or_insert(length_limit);
+                                    indexed_choices.entry(selected.clone()).or_insert_with(|| {
+                                        BoolNode::Any(
+                                            (first_slot as i64..=last_slot as i64)
+                                                .map(|slot| {
+                                                    let binding = format!("{list_binding}[{slot}]");
+                                                    bounds
+                                                        .entry(binding.clone())
+                                                        .or_insert(element_bounds);
+                                                    fields.entry(binding.clone()).or_insert((
+                                                        list_scope,
+                                                        field,
+                                                        JointFieldKind::ListElement {
+                                                            position: slot as usize,
+                                                            boolean,
+                                                        },
+                                                    ));
+                                                    BoolNode::All(vec![
+                                                        slot_matches(slot),
+                                                        BoolNode::Atom(Linear {
+                                                            terms: vec![
+                                                                (selected.clone(), 1),
+                                                                (binding, -1),
+                                                            ],
+                                                            rhs: 0,
+                                                            cmp: Cmp::Eq,
+                                                        }),
+                                                        BoolNode::Atom(Linear {
+                                                            terms: vec![(list_binding.clone(), 1)],
+                                                            rhs: slot + 1,
+                                                            cmp: Cmp::Ge,
+                                                        }),
+                                                    ])
+                                                })
+                                                .collect(),
+                                        )
+                                    });
+                                    element_bounds
+                                };
                                 bounds.entry(selected.clone()).or_insert(element_bounds);
                                 fields.entry(selected.clone()).or_insert((
                                     list_scope,
                                     field,
                                     JointFieldKind::ListSelection,
                                 ));
-                                let length_limit = (last_slot + 1).max(0) as i64;
-                                dynamic_lengths
-                                    .entry(list_binding.clone())
-                                    .and_modify(|limit: &mut i64| {
-                                        *limit = (*limit).max(length_limit)
-                                    })
-                                    .or_insert(length_limit);
-                                indexed_choices.entry(selected.clone()).or_insert_with(|| {
-                                    use crate::solve::{BoolNode, Cmp, Linear};
-                                    let index_terms: Vec<_> = index_terms.into_iter().collect();
-                                    BoolNode::Any(
-                                        (first_slot as i64..=last_slot as i64)
-                                            .map(|slot| {
-                                                let binding = format!("{list_binding}[{slot}]");
-                                                bounds
-                                                    .entry(binding.clone())
-                                                    .or_insert(element_bounds);
-                                                fields.entry(binding.clone()).or_insert((
-                                                    list_scope,
-                                                    field,
-                                                    JointFieldKind::ListElement {
-                                                        position: slot as usize,
-                                                        boolean,
-                                                    },
-                                                ));
-                                                BoolNode::All(vec![
-                                                    BoolNode::Atom(Linear {
-                                                        terms: index_terms.clone(),
-                                                        rhs: slot - offset as i64,
-                                                        cmp: Cmp::Eq,
-                                                    }),
-                                                    BoolNode::Atom(Linear {
-                                                        terms: vec![
-                                                            (selected.clone(), 1),
-                                                            (binding, -1),
-                                                        ],
-                                                        rhs: 0,
-                                                        cmp: Cmp::Eq,
-                                                    }),
-                                                    BoolNode::Atom(Linear {
-                                                        terms: vec![(list_binding.clone(), 1)],
-                                                        rhs: slot + 1,
-                                                        cmp: Cmp::Ge,
-                                                    }),
-                                                ])
-                                            })
-                                            .collect(),
-                                    )
-                                });
                                 return Some((
                                     Expr::Ident {
                                         name: selected,

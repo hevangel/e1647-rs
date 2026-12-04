@@ -6247,6 +6247,12 @@ Changing the stride moves the selected element from slot three to slot two.
 An oversized slot reports `E0407` and preserves the generated field,
 the shared value, and both lists.
 
+`dynamic-when-generated-index-fixed-list` solves a generated index
+into a fixed sibling-local list. Swapping its elements before another
+`gen` changes the selected index. Removing the only compatible value
+reports `E0407` and preserves the fixed list, the generated sibling
+list, the index, and the shared value.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through
