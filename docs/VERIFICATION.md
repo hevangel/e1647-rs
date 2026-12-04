@@ -6235,6 +6235,12 @@ zero makes both generated one-bit fields change from one to zero. An
 unsatisfiable offset reports `E0407` and preserves both lists and the
 previous field values.
 
+`dynamic-when-three-generated-index-operands` forces three generated
+one-bit operands to one so their sum selects slot three. The fixture
+checks implicit and explicit generation with sibling constraints on a
+shared value. Reducing the list capacity excludes slot three and reports
+`E0407`, preserving the three operands, the shared value, and both lists.
+
 ## Integer subtype range reflection
 
 `set_of_values` reflects constant integer bounds, including through

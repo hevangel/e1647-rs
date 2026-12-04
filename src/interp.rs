@@ -930,6 +930,7 @@ type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
 const MAX_JOINT_INDEX_CHOICES: i128 = 8;
+const MAX_JOINT_INDEX_FIELDS: usize = 3;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -19484,7 +19485,7 @@ struct GeneratedIndex<'a> {
     fixed_offset: Option<(&'a Expr, i64)>,
 }
 
-/// Collect up to two generated fields and one fixed term from sums or an outer subtraction.
+/// Collect the bounded generated fields and optional fixed term in an index.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
@@ -19510,7 +19511,7 @@ fn generated_index<'a>(
                 let Some(field) = scoped_field_name(expr) else {
                     return false;
                 };
-                if index.fields.len() == 2 {
+                if index.fields.len() == MAX_JOINT_INDEX_FIELDS {
                     return false;
                 }
                 index.fields.push((field, sign));
