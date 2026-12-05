@@ -6650,3 +6650,13 @@ invalid types, argument counts, and out-of-range byte windows.
 The public e Language Reference example corroborates the raw polynomial
 remainder without the ATM wire-format XOR. The 32-bit initial and final
 register settings remain unverified.
+
+
+## Fixed Boolean guards around generated list reads
+
+The `dynamic-when-conditional-index` fixture starts with a false guard
+and an empty list. Branch constraints still generate the shared value.
+Enabling the guard with a one-element list makes both value and
+predicate ternaries read the generated slot. Enabling the guard while
+keeping the required slot out of bounds reports E0407 and preserves the
+previous index, shared value and both lists.
