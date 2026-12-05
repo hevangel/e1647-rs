@@ -989,6 +989,21 @@ fn keyed_list_queries_check_receiver_and_arguments() {
 }
 
 #[test]
+fn crc8_rejects_bad_types_and_byte_windows() {
+    for (source, code) in [
+        ("var xs: list of byte = {8}; out(xs.crc_8(-1, 1));", "E0404"),
+        ("var xs: list of bit = {1}; out(xs.crc_8(0, 1));", "E0404"),
+        ("var xs: list of byte = {8}; out(xs.crc_8(0, -1));", "E0404"),
+        ("var xs: list of int = {8}; out(xs.crc_8(0, 1));", "E0402"),
+        ("var xs: list of byte = {8}; out(xs.crc_8(1));", "E0402"),
+    ] {
+        let diagnostics = run_error(&format!("extend sys {{ run() is also {{ {source} }}; }};"));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].contains(code), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn unsupported_list_methods_report_e0405() {
     let call = "xs.foo();";
     let source = format!(
