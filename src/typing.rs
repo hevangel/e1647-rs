@@ -1414,6 +1414,26 @@ impl<'a> TypeChecker<'a> {
                     }
                     return object_ty;
                 }
+                if matches!(name.as_str(), "apply" | "split")
+                    && let Ty::List(element) = &object_ty
+                {
+                    self.push_scope();
+                    self.bind_local("it", element.as_ref().clone());
+                    self.bind_local("index", Ty::Int);
+                    let mut mapped = Ty::Unknown;
+                    for arg in args {
+                        mapped = self.infer(arg);
+                        if name == "apply" && matches!(mapped, Ty::Void | Ty::List(_)) {
+                            self.diagnostics.push(self.error(
+                                "E0223",
+                                "apply() requires a single value per item".to_owned(),
+                                arg.span(),
+                            ));
+                        }
+                    }
+                    self.pop_scope();
+                    return Ty::List(Box::new(if name == "apply" { mapped } else { Ty::Unknown }));
+                }
                 let predicate = crate::builtins::is_list_predicate(name);
                 if let Ty::List(element) = &object_ty
                     && (predicate
@@ -1473,7 +1493,8 @@ impl<'a> TypeChecker<'a> {
                             self.infer_member(&object_ty, name, *member_span)
                         }
                     }
-                    Ty::List(_) => match name.as_str() {
+                    Ty::List(element) => match name.as_str() {
+                        "key" => element.as_ref().clone(),
                         "size" | "max_index" | "key_index" => Ty::Int,
                         "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
                         _ => Ty::Unknown,
