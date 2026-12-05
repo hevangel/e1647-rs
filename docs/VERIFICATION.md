@@ -6594,3 +6594,19 @@ bundle as a temporary BuildKit secret to verify dependency downloads.
 Formatting, default and all-feature Clippy, and the three Python HDL
 oracle tests passed. All-target test runs passed with 602 default-feature
 tests and 622 all-feature tests. `git diff --check` passed.
+
+
+## Native roadmap follow-ups
+
+- `list-index-bindings` checks zero-based positions in predicates and
+  extrema, reverse traversal, nested queries, and restoration of a
+  shadowed index.
+- `signed-index-arithmetic` generates negative field values that select
+  a nonnegative slot after adding a fixed bias. The incompatible case
+  reports E0407 and preserves the previous fields and lists.
+- `bare-static-calls` checks an inherited static call and composition
+  with an extend. A negative check tests argument and return kinds.
+- `indexed-temporal-waits` checks that only the selected list element's
+  event wakes a temporal wait.
+- `sequence-item-keeping` checks that successive item predicates combine
+  with declared constraints. The incompatible case reports E0407.

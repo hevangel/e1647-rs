@@ -36,6 +36,11 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "root-events",
         "list-aggregates",
         "keyed-list-membership",
+        "list-index-bindings",
+        "signed-index-arithmetic",
+        "bare-static-calls",
+        "indexed-temporal-waits",
+        "sequence-item-keeping",
         "constraint-fallback",
     ] {
         let path = directory.join(format!("{name}.e"));
@@ -827,4 +832,71 @@ fn root_event_aliases_sample_coverage_once_per_emit() {
         .map(|bucket| bucket.hits)
         .collect();
     assert_eq!(hits, [4, 0]);
+}
+
+#[test]
+fn signed_index_arithmetic_and_sequence_keeping_reject_impossible_constraints() {
+    for (name, expected_output) in [
+        ("signed-index-arithmetic", Some("-1 9 [3, 4] [6]\n")),
+        ("sequence-item-keeping", None),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/execution-integration/{name}-unsat.e"
+        ));
+        let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{name}: {:?}",
+            parsed.diagnostics
+        );
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{name}: {:?}",
+            elaborated.diagnostics
+        );
+        let result = e1647::interp::run(&elaborated, 1);
+        if let Some(output) = expected_output {
+            assert_eq!(
+                result.diagnostics.len(),
+                1,
+                "{name}: {:?}",
+                result.diagnostics
+            );
+            assert_eq!(result.diagnostics[0].code, "E0407", "{name}");
+            assert_eq!(result.output, output, "{name}");
+        } else {
+            assert!(result.output.contains("error[E0407]"), "{}", result.output);
+            assert!(result.output.ends_with("\n0\n"), "{}", result.output);
+        }
+    }
+}
+
+#[test]
+fn bare_static_calls_check_inherited_argument_and_result_types() {
+    let parsed = e1647::parser::parse(
+        r#"
+        struct base_s {
+            static add(n: uint): uint is { return n; };
+        };
+        struct derived_s like base_s {
+            static bad_argument(): uint is { return add("wrong"); };
+            static bad_result(): bool is { return add(1); };
+        };
+        "#,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let diagnostics = e1647::typing::check_types(&elaborated);
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == "E0220")
+    );
 }

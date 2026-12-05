@@ -789,7 +789,26 @@ impl<'a> TypeChecker<'a> {
                     self.check_temporal(te);
                 }
             }
-            // These nodes carry no expression children.
+            Stmt::SeqDo { item, keeping, .. } if !keeping.is_empty() => {
+                if let Ty::Object(owner) = self.infer_ident(item)
+                    && let Some(ty) = self.find_type(&owner)
+                {
+                    let original_owner = self.me_type.replace(&ty.name);
+                    let original_scopes =
+                        std::mem::replace(&mut self.locals, vec![BTreeMap::new()]);
+                    for constraint in keeping {
+                        let kind = self.infer(&constraint.expr);
+                        self.check_assignable(
+                            &kind,
+                            &Ty::Bool,
+                            constraint.span,
+                            "keeping constraint",
+                        );
+                    }
+                    self.locals = original_scopes;
+                    self.me_type = original_owner;
+                }
+            }
             Stmt::StopRun { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
@@ -1142,6 +1161,11 @@ impl<'a> TypeChecker<'a> {
             | TemporalExpr::Fail(te)
             | TemporalExpr::Eventually(te)
             | TemporalExpr::Group(te) => self.check_temporal(te),
+            TemporalExpr::IndexedEventRef { target } => {
+                if let Expr::MemberAccess { object, .. } = target {
+                    self.infer(object);
+                }
+            }
             TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
         }
     }
@@ -1318,6 +1342,15 @@ impl<'a> TypeChecker<'a> {
                             .find(|m| m.name == *name && m.modifier.is_none())
                             .or_else(|| t.methods.iter().find(|m| m.name == *name))
                     });
+                let method = method.or_else(|| {
+                    let owner = crate::elab::inherited_static_method_owner(
+                        &self.elaborated.types,
+                        &self.elaborated.static_methods,
+                        self.static_context?,
+                        name,
+                    )?;
+                    self.static_method(owner, name)
+                });
                 let Some(method) = method else {
                     for arg in args {
                         self.infer(arg);
@@ -1397,6 +1430,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     self.push_scope();
                     self.bind_local("it", element.as_ref().clone());
+                    self.bind_local("index", Ty::Int);
                     for arg in args {
                         let argument_ty = self.infer_with_hint(predicate.then_some(Ty::Bool), arg);
                         if predicate {

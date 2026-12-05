@@ -2538,6 +2538,28 @@ impl<'a> Elaborator<'a> {
 /// was built from: the enclosing view's own name for a base type, the
 /// innermost `base` otherwise — every when view's base chain ends at a
 /// type whose [`ElaboratedType::when_of`] is empty.
+pub(crate) fn inherited_static_method_owner<'a>(
+    types: &'a [ElaboratedType],
+    methods: &'a BTreeMap<String, Vec<MethodDecl>>,
+    start: &str,
+    name: &str,
+) -> Option<&'a str> {
+    let mut current = start;
+    for _ in 0..64 {
+        if let Some((owner, blocks)) = methods.get_key_value(current)
+            && blocks.iter().any(|method| method.name == name)
+        {
+            return Some(owner);
+        }
+        current = types
+            .iter()
+            .find(|ty| ty.name == current)?
+            .base
+            .as_deref()?;
+    }
+    None
+}
+
 fn when_root_base_name(types: &[ElaboratedType], index: usize) -> String {
     let mut cursor = index;
     while !types[cursor].when_of.is_empty() {
@@ -2951,6 +2973,11 @@ fn substitute_stmt(statement: &mut Stmt, ctx: &mut Subst) {
             }
         }
         Stmt::Gen { expr, .. } => substitute_expr(expr, ctx),
+        Stmt::SeqDo { keeping, .. } => {
+            for constraint in keeping {
+                substitute_expr(&mut constraint.expr, ctx);
+            }
+        }
         Stmt::Check {
             condition,
             else_body,

@@ -276,8 +276,9 @@ not imply full language support or IEEE conformance.
       static fields and qualified call signatures now retain kinds. Static
       initializers/methods/handlers are checked once in their declaring
       scope, with omitted extension annotations inherited from the prototype.
-      Bare static-field writes and alias defaulting are corrected; bare
-      static method calls and full signature-equivalence checks remain gaps.
+      Bare static-field writes and alias defaulting are corrected. Bare calls
+      in static scopes resolve in the declaring type and its ancestors.
+      Full signature-equivalence checks remain a gap.
       Present concrete implementation prototypes now receive E0311 for definite
       interface contract mismatches (arity, annotation presence, scalar/list/
       nominal kinds, known widths, return types and static implementations).
@@ -346,7 +347,9 @@ not imply full language support or IEEE conformance.
       considers at most eight valid slots. Generated indexes can select from
       lists held fixed during generation using their current contents.
       A direct index can use a bounded signed generated field. Negative
-      values are excluded from the slot choices.
+      values are excluded from the slot choices. An unscaled signed
+      field can also be combined with a bounded fixed operand using
+      addition or an outer subtraction. The final slot must be in bounds.
       Each sibling retains its own local bindings and reduced
       ranges. The solver uses supported range constraints to find a feasible
       scalar assignment.
@@ -468,8 +471,8 @@ not imply full language support or IEEE conformance.
       remain documented gaps reporting `E0405`),
       list containment with duplicate counts (4.11.6), scalar/list membership
       in integer/Boolean/enumeral sets, and
-      struct instances, sequence `do` (generates the item in place; the
-      `keeping` block is not enforced), and `gen`. The optional `do`
+      struct instances, sequence `do` (generates the struct item in place
+      with optional `keeping` predicates in its field scope), and `gen`. The optional `do`
       sugar on `if`/`while` — including the one-statement
       `if cond do <statement>;` form — parses and runs. Entry point is
       the built-in `sys` unit's `run()` methods, and implicit
@@ -530,8 +533,9 @@ not imply full language support or IEEE conformance.
       Callee parameter scopes bind entry events. Each created instance owns
       rule monitors and failure/sample contexts; new instances join monitoring.
       Static temporal event paths parse. Rechecked waits preserve age and new
-      waits reset it. Active event-reference rebinding, indexed temporal path
-      syntax and complete event-specific timelines remain gaps
+      waits reset it. Indexed temporal paths bind to the selected receiver
+      at wait or rule activation. Active reference rebinding and complete
+      event-specific timelines remain gaps.
 - [x] Coverage data model and reports — `src/coverage.rs`
       builds buckets and grades from the recorded groups (14.3's
       ranges/defaults, 14.6 merging), the interpreter samples on the
@@ -669,10 +673,10 @@ not imply full language support or IEEE conformance.
       no-argument general forms and aggregates, numeric expression
       aggregates, and extrema with optional key expressions bound to
       `it`. Keyed extrema select the original item/index, prefer the
-      latest tied item and snapshot traversal; implicit index bindings
-      remain unsupported. `has`/`count`/`all`/`all_indices` accept one
-      boolean expression bound to `it`, preserve order and return fresh
-      filtered/index lists; implicit index bindings are not modeled.
+      latest tied item and snapshot traversal. `has`/`count`/`all`/
+      `all_indices` accept one Boolean expression, preserve order and return
+      fresh filtered/index lists. Item expressions bind `it` and the
+      zero-based snapshot `index`.
       `and_all` and `or_all` accept a Boolean item expression and
       evaluate it for each item (27.5.1/2). `first`, `last`, and their
       index forms short-circuit when a predicate matches. `all_different`

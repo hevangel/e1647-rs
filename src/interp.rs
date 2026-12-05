@@ -168,7 +168,7 @@
 //! evaluated with `it` bound to each item. They select the original
 //! item/index, with the latest tie winning; numeric and string keys
 //! follow the runtime's relational ordering. Traversal snapshots the
-//! receiver; implicit index bindings remain unsupported. `has`, `count`,
+//! receiver. Item expressions can read the snapshot `index`. `has`, `count`,
 //! `all` and `all_indices` evaluate one boolean expression per item with
 //! a scoped `it` binding (27.4.10/4/29/30). `has` stops at the first
 //! match; the others preserve order. Their receiver is snapshotted before
@@ -3175,20 +3175,20 @@ impl<'a> Interp<'a> {
                 self.stop_requested = true;
                 Ok(Flow::Stop)
             }
-            Stmt::SeqDo { item, span } => {
-                // Inline item execution: gen the item field in place.
-                // The sequencer handshake (get_next_item/item_done
-                // blocking) needs the TCM scheduler — a later milestone.
-                self.exec_gen(
-                    &Expr::Ident {
-                        name: item.clone(),
-                        span: *span,
-                    },
-                    frame,
-                    me,
-                    *span,
-                )
-            }
+            Stmt::SeqDo {
+                item,
+                keeping,
+                span,
+            } => self.exec_gen_with_keeping(
+                &Expr::Ident {
+                    name: item.clone(),
+                    span: *span,
+                },
+                keeping,
+                frame,
+                me,
+                *span,
+            ),
             Stmt::Check {
                 condition,
                 else_body,
@@ -3604,15 +3604,24 @@ impl<'a> Interp<'a> {
         me: Option<usize>,
         span: crate::ast::Span,
     ) -> Result<Flow, ExecError> {
-        self.atomic_depth += 1;
-        let result = self.exec_gen_inner(expr, frame, me, span);
-        self.atomic_depth -= 1;
-        result
+        self.exec_gen_with_keeping(expr, &[], frame, me, span)
+    }
+
+    fn exec_gen_with_keeping(
+        &mut self,
+        expr: &Expr,
+        keeping: &[KeepConstraint],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Flow, ExecError> {
+        self.atomic_value(|this| this.exec_gen_inner(expr, keeping, frame, me, span))
     }
 
     fn exec_gen_inner(
         &mut self,
         expr: &Expr,
+        keeping: &[KeepConstraint],
         frame: &mut Frame,
         me: Option<usize>,
         span: crate::ast::Span,
@@ -3652,6 +3661,13 @@ impl<'a> Interp<'a> {
             && let Some((instance, remaining, list)) =
                 self.find_governing_chosen_from(me_index, std::slice::from_ref(name))?
         {
+            if !keeping.is_empty() {
+                return Err(self.error(
+                    "E0402",
+                    "keeping on a chosen_from item is unsupported",
+                    span,
+                ));
+            }
             let Value::Object(_) = current else {
                 return Err(self.error(
                     "E0402",
@@ -3676,10 +3692,14 @@ impl<'a> Interp<'a> {
                 .find(|t| !slot_is_local && t.name == obj_type_name)
                 .map(|t| t.constraints.as_slice())
                 .unwrap_or_default();
-            let rebased =
+            let mut rebased =
                 rebase_constraints(enclosing, name, |name| self.is_generation_constant(name));
+            rebased.extend_from_slice(keeping);
             self.gen_object(index, &rebased)?;
             return Ok(Flow::Normal);
+        }
+        if !keeping.is_empty() {
+            return Err(self.error("E0402", "keeping requires a struct sequence item", span));
         }
         // Sample the declared type of a scalar, list or enumeral target.
         // Instance fields also participate in their owning type's keeps.
@@ -4773,6 +4793,8 @@ impl<'a> Interp<'a> {
                                     })
                                 );
                                 let direct_index = scoped_field_name(item).is_some();
+                                let signed_index = index_expr.fields.len() == 1
+                                    && index_expr.fields[0].stride.is_none();
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
@@ -4795,7 +4817,7 @@ impl<'a> Interp<'a> {
                                         .flatten()?;
                                     if high >= MAX_GENERATED_LIST_LENGTH
                                         || (low < 0
-                                            && (!direct_index || low < -MAX_GENERATED_LIST_LENGTH))
+                                            && (!signed_index || low < -MAX_GENERATED_LIST_LENGTH))
                                     {
                                         return None;
                                     }
@@ -7640,8 +7662,7 @@ impl<'a> Interp<'a> {
     /// 17.2.2): the composed static blocks of the declaring type run
     /// without a receiver. A static method is not a TCM: its body is an
     /// atomic region like an inline call, and bare static-field references
-    /// inside it resolve against `static_context` (this type). Bare method
-    /// calls without a receiver remain unsupported; use Type::name.
+    /// inside it resolve against the declaring type and its ancestors.
     fn call_static_method(
         &mut self,
         type_name: &str,
@@ -11022,30 +11043,43 @@ impl<'a> Interp<'a> {
         Ok(text)
     }
 
-    /// Evaluate a per-item expression with a temporary `it` binding.
-    /// Restore both the value and its type metadata, including on error.
+    /// Evaluate a per-item expression with scoped item and index bindings.
     fn eval_list_item(
         &mut self,
         expr: &Expr,
         item: &Value,
+        index: usize,
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Result<Value, ExecError> {
-        let previous = frame.locals.insert("it".to_owned(), item.clone());
-        let previous_type = frame.local_types.remove("it");
+        let bindings = [("it", item.clone()), ("index", Value::Int(index as i128))];
+        let previous = bindings.map(|(name, value)| {
+            (
+                name,
+                frame.locals.insert(name.to_owned(), value),
+                frame.local_types.remove(name),
+            )
+        });
+        frame.local_types.insert(
+            "index".to_owned(),
+            TypeExpr::Scalar {
+                base: ScalarBase::Int,
+                width: None,
+                span: expr.span(),
+            },
+        );
         let result = self.eval(expr, frame, me);
-        match previous {
-            Some(value) => {
-                frame.locals.insert("it".to_owned(), value);
+        for (name, value, ty) in previous {
+            if let Some(value) = value {
+                frame.locals.insert(name.to_owned(), value);
+            } else {
+                frame.locals.remove(name);
             }
-            None => {
-                frame.locals.remove("it");
+            if let Some(ty) = ty {
+                frame.local_types.insert(name.to_owned(), ty);
+            } else {
+                frame.local_types.remove(name);
             }
-        }
-        if let Some(ty) = previous_type {
-            frame.local_types.insert("it".to_owned(), ty);
-        } else {
-            frame.local_types.remove("it");
         }
         result
     }
@@ -11076,8 +11110,8 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0402", format!("{name} of an empty list"), span));
         }
         let mut keys = Vec::with_capacity(items.len());
-        for item in &items {
-            let key = self.eval_list_item(expr, item, frame, me)?;
+        for (index, item) in items.iter().enumerate() {
+            let key = self.eval_list_item(expr, item, index, frame, me)?;
             // Validate singleton keys too; comparing only subsequent
             // keys would silently accept a single object or boolean.
             if compare_values(&key, &key).is_none() {
@@ -11130,7 +11164,7 @@ impl<'a> Interp<'a> {
                 width: None,
                 span: predicate.span(),
             });
-            let result = self.eval_list_item(predicate, &item, frame, me);
+            let result = self.eval_list_item(predicate, &item, index, frame, me);
             self.expected_type = saved_hint;
             let Value::Bool(selected) = result? else {
                 return Err(self.error(
@@ -11293,10 +11327,10 @@ impl<'a> Interp<'a> {
         }
         let items = list.items.borrow().clone();
         let mut distinct: Vec<(Value, Option<Value>)> = Vec::new();
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
             let (key, original) = match args.first() {
                 Some(expr) => {
-                    let key = self.eval_list_item(expr, &item, frame, me)?;
+                    let key = self.eval_list_item(expr, &item, index, frame, me)?;
                     (key, unique.then_some(item))
                 }
                 None => (item, None),
@@ -11365,9 +11399,9 @@ impl<'a> Interp<'a> {
         let items = list.items.borrow().clone();
         let mut keyed = Vec::with_capacity(items.len());
         let mut key_kind = None;
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
             let key = match key_expr {
-                Some(expr) => self.eval_list_item(expr, &item, frame, me)?,
+                Some(expr) => self.eval_list_item(expr, &item, index, frame, me)?,
                 None => item.clone(),
             };
             let kind = std::mem::discriminant(&key);
@@ -11432,11 +11466,11 @@ impl<'a> Interp<'a> {
         let mut count = 0usize;
         // The extreme trackers (max_value/min_value) start at nothing.
         let mut extreme: Option<Value> = None;
-        for item in items {
+        for (index, item) in items.iter().enumerate() {
             let value = if args.is_empty() {
                 item.clone()
             } else {
-                self.eval_list_item(&args[0], item, frame, me)?
+                self.eval_list_item(&args[0], item, index, frame, me)?
             };
             count += 1;
             if matches!(name, "max_value" | "min_value") {
@@ -11909,14 +11943,19 @@ impl<'a> Interp<'a> {
     }
 
     fn bind_temporal_events(
-        &self,
+        &mut self,
         te: &crate::ast::TemporalExpr,
-        frame: &Frame,
+        frame: &mut Frame,
         me: Option<usize>,
-    ) -> crate::ast::TemporalExpr {
+    ) -> Result<crate::ast::TemporalExpr, ExecError> {
         use crate::ast::TemporalExpr;
         let mut bound = te.clone();
-        fn bind(interp: &Interp, te: &mut TemporalExpr, frame: &Frame, me: Option<usize>) {
+        fn bind(
+            interp: &mut Interp,
+            te: &mut TemporalExpr,
+            frame: &mut Frame,
+            me: Option<usize>,
+        ) -> Result<(), ExecError> {
             match te {
                 TemporalExpr::EventRef { path } => {
                     let key = interp.scoped_event_key(&path.join("."), frame, me);
@@ -11926,33 +11965,43 @@ impl<'a> Interp<'a> {
                         *path = vec![key];
                     }
                 }
+                TemporalExpr::IndexedEventRef { target } => {
+                    let (path, owner) = interp.resolve_emitted_event(target, frame, me)?;
+                    let name = path.rsplit('.').next().unwrap_or(&path);
+                    let key = owner.map_or(path.clone(), |owner| {
+                        let view = frame.method_owner.as_deref().filter(|_| me == Some(owner));
+                        interp.registered_event_key(owner, name, view)
+                    });
+                    *te = TemporalExpr::EventRef { path: vec![key] };
+                }
                 TemporalExpr::Sequence { items } => {
                     for item in items {
-                        bind(interp, item, frame, me);
+                        bind(interp, item, frame, me)?;
                     }
                 }
                 TemporalExpr::Yield { lhs, rhs }
                 | TemporalExpr::And(lhs, rhs)
                 | TemporalExpr::Or(lhs, rhs) => {
-                    bind(interp, lhs, frame, me);
-                    bind(interp, rhs, frame, me);
+                    bind(interp, lhs, frame, me)?;
+                    bind(interp, rhs, frame, me)?;
                 }
                 TemporalExpr::Not(te)
                 | TemporalExpr::Fail(te)
                 | TemporalExpr::Eventually(te)
                 | TemporalExpr::Repeat { te, .. }
-                | TemporalExpr::Group(te) => bind(interp, te, frame, me),
+                | TemporalExpr::Group(te) => bind(interp, te, frame, me)?,
                 TemporalExpr::Sampled { te, event } => {
-                    bind(interp, te, frame, me);
-                    bind(interp, event, frame, me);
+                    bind(interp, te, frame, me)?;
+                    bind(interp, event, frame, me)?;
                 }
                 TemporalExpr::Cycle
                 | TemporalExpr::True { .. }
                 | TemporalExpr::EdgeSample { .. } => {}
             }
+            Ok(())
         }
-        bind(self, &mut bound, frame, me);
-        bound
+        self.atomic_value(|this| bind(this, &mut bound, frame, me))?;
+        Ok(bound)
     }
 
     /// Render a target spelling before binding it to a physical event key.
@@ -12060,11 +12109,18 @@ impl<'a> Interp<'a> {
         view: Option<String>,
         declaration: &crate::ast::ExpectDecl,
     ) {
-        let frame = Frame {
+        let mut frame = Frame {
             method_owner: view.clone(),
             ..Frame::default()
         };
-        let te = self.bind_temporal_events(&declaration.te, &frame, Some(owner));
+        let (te, retired) =
+            match self.bind_temporal_events(&declaration.te, &mut frame, Some(owner)) {
+                Ok(te) => (te, false),
+                Err(error) => {
+                    self.pending_diagnostics.push(error);
+                    (crate::ast::TemporalExpr::Cycle, true)
+                }
+            };
         self.instance_rules.push(InstanceRule {
             monitor: crate::temporal::RuleMonitor::new(&te),
             declaration: declaration.clone(),
@@ -12074,7 +12130,7 @@ impl<'a> Interp<'a> {
             start: self.cycle as usize,
             end: None,
             last_sampled: None,
-            retired: false,
+            retired,
         });
     }
 
@@ -13645,11 +13701,17 @@ impl<'a> Interp<'a> {
             self.next_temporal_context += 1;
             context
         });
-        let bound = self
-            .temporal_wait_sampling
-            .get(&context)
-            .map(|sampling| sampling.te.clone())
-            .unwrap_or_else(|| self.bind_temporal_events(te, frame, me));
+        let bound = if let Some(sampling) = self.temporal_wait_sampling.get(&context) {
+            sampling.te.clone()
+        } else {
+            match self.bind_temporal_events(te, frame, me) {
+                Ok(te) => te,
+                Err(error) => {
+                    self.temporal_wait_contexts.remove(&key);
+                    return Err(error);
+                }
+            }
+        };
         self.temporal_wait_sampling
             .entry(context)
             .and_modify(|sampling| {
@@ -14854,10 +14916,10 @@ impl<'a> Interp<'a> {
         result
     }
 
-    fn atomic_value(
+    fn atomic_value<T>(
         &mut self,
-        execute: impl FnOnce(&mut Self) -> Result<Value, ExecError>,
-    ) -> Result<Value, ExecError> {
+        execute: impl FnOnce(&mut Self) -> Result<T, ExecError>,
+    ) -> Result<T, ExecError> {
         self.atomic_depth += 1;
         let result = execute(self);
         self.atomic_depth -= 1;
@@ -15290,6 +15352,11 @@ impl<'a> Interp<'a> {
                     Expr::Ident { name, .. } => {
                         if crate::builtins::is_builtin_routine(name) {
                             return self.call_builtin(name, values, *span, me);
+                        }
+                        if me.is_none()
+                            && let Some(owner) = self.bare_static_method_owner(name).map(str::to_owned)
+                        {
+                            return self.call_static_method(&owner, name, values, *span);
                         }
                         let Some(index) = me else {
                             return Err(self.error(
@@ -16687,6 +16754,15 @@ impl<'a> Interp<'a> {
         }
     }
 
+    fn bare_static_method_owner(&self, name: &str) -> Option<&str> {
+        crate::elab::inherited_static_method_owner(
+            self.types,
+            self.static_methods,
+            self.static_context.as_deref()?,
+            name,
+        )
+    }
+
     fn context_method(
         &self,
         callee: &Expr,
@@ -16699,7 +16775,11 @@ impl<'a> Interp<'a> {
         }
         let (owner, name, is_static) = match callee {
             Expr::Ident { name, .. } if !crate::builtins::is_builtin_routine(name) => {
-                (self.instances.get(me?)?.type_name.clone(), name, false)
+                if let Some(index) = me {
+                    (self.instances.get(index)?.type_name.clone(), name, false)
+                } else {
+                    (self.bare_static_method_owner(name)?.to_owned(), name, true)
+                }
             }
             Expr::MemberAccess { object, name, .. }
             | Expr::QualifiedField {

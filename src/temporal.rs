@@ -174,7 +174,8 @@ fn normal_form(te: &TemporalExpr, q: &TemporalExpr) -> TemporalExpr {
     match te {
         // Temporal atoms (12.1.1.13): the sampling event attaches to
         // the atom.
-        crate::ast::TemporalExpr::EventRef { .. } => sampled(te.clone()),
+        crate::ast::TemporalExpr::EventRef { .. }
+        | crate::ast::TemporalExpr::IndexedEventRef { .. } => sampled(te.clone()),
         crate::ast::TemporalExpr::Cycle => sampled(te.clone()),
         crate::ast::TemporalExpr::True { expr } => {
             sampled(crate::ast::TemporalExpr::True { expr: expr.clone() })
@@ -304,6 +305,8 @@ fn holds_tight(
         crate::ast::TemporalExpr::EventRef { path } => {
             Ok(states.len() == 1 && states[0].occurs(path))
         }
+        // Indexed receivers must be bound to physical events by the interpreter.
+        crate::ast::TemporalExpr::IndexedEventRef { .. } => Ok(false),
         // One cycle of the sampling event: any single sampling state
         // (12.2.3).
         crate::ast::TemporalExpr::Cycle => Ok(states.len() == 1),
@@ -843,6 +846,7 @@ pub fn collect_exprs<'te>(
         // Edge expressions have their own sampling clocks and are
         // collected separately by collect_edges.
         crate::ast::TemporalExpr::EventRef { .. }
+        | crate::ast::TemporalExpr::IndexedEventRef { .. }
         | crate::ast::TemporalExpr::Cycle
         | crate::ast::TemporalExpr::EdgeSample { .. } => {}
     }
