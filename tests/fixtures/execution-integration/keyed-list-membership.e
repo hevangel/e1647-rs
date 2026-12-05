@@ -24,6 +24,13 @@ extend sys {
         alias.add(12);
         var index: int = get_codes().key_index(12);
         out(index, " ", calls, "\n");
+        alias.insert(0, 8);
+        out(codes.key_index(4), " ");
+        alias.delete(1);
+        out(codes.key_index(4), " ");
+        alias.delete(1);
+        var missing: int = codes.key_index(4);
+        out(missing, " ", missing == UNDEF, " ", codes.key_exists(4), "\n");
         var entry: entry_s = new entry_s;
         entries.add(entry);
         out(entries.key_exists(4), "\n");
@@ -33,7 +40,11 @@ extend sys {
         out(entries.key_index(9), " ");
         entries.insert(0, other);
         out(entries.key_index(9), " ");
+        other.code = 9;
+        out(entries.key_index(9), " ");
         entries.delete(0);
-        out(entries.key_index(9), "\n");
+        out(entries.key_index(9), " ");
+        entry.code = 7;
+        out(entries.key_index(9) == UNDEF, "\n");
     };
 };

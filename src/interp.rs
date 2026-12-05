@@ -186,7 +186,7 @@
 //! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
 //! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
 //! notes the polynomials but not the full algorithm parameters). Declared
-//! keyed lists support `key_exists` and unique scalar `key_index` lookups
+//! keyed lists support scalar `key_exists` and `key_index` lookups
 //! over whole items and fields (27.7). Other keyed-list routines remain open.
 //!
 //! `emit` records the firing and immediately executes the event's `on`
@@ -13961,7 +13961,7 @@ impl<'a> Interp<'a> {
         if !is_scalar_key(searched) {
             return Err(self.error("E0402", format!("{name}() expects a scalar key"), span));
         }
-        let mut matched_index = None;
+        let check_membership = name == "key_exists";
         for (position, item) in items.iter().enumerate() {
             let mut candidate = item;
             for field in fields.iter().rev() {
@@ -13984,30 +13984,18 @@ impl<'a> Interp<'a> {
                 ));
             }
             if values_equal(candidate, searched) {
-                if name == "key_exists" {
-                    return Ok(Value::Bool(true));
-                }
-                if matched_index.replace(position).is_some() {
-                    return Err(self.error(
-                        "E0402",
-                        "key_index() requires a unique matching key",
-                        span,
-                    ));
-                }
+                return Ok(if check_membership {
+                    Value::Bool(true)
+                } else {
+                    Value::Int(position as i128)
+                });
             }
         }
-        if name == "key_exists" {
-            return Ok(Value::Bool(false));
-        }
-        matched_index
-            .map(|position| Value::Int(position as i128))
-            .ok_or_else(|| {
-                self.error(
-                    "E0402",
-                    "key_index() found no matching key (UNDEF is not modeled)",
-                    span,
-                )
-            })
+        Ok(if check_membership {
+            Value::Bool(false)
+        } else {
+            Value::Int(UNDEF)
+        })
     }
 
     /// The clause 27 list pseudo-methods, dispatched on a `Value::List`
@@ -15045,9 +15033,8 @@ impl<'a> Interp<'a> {
                 if name == "TEST_DONE" {
                     return Ok(Value::Int(0));
                 }
-                // The predefined numeric constants (clause 4.1's named
-                // constants; the select-choice evaluator resolves them
-                // too): MAX_UINT, MAX_INT, MIN_INT.
+                // The predefined named numeric constants are also
+                // available to the select-choice evaluator.
                 if let Some(value) = predefined_constant(name) {
                     return Ok(Value::Int(value));
                 }
@@ -18336,15 +18323,15 @@ fn value_holds(value: &Value, word: &str) -> bool {
 /// The MAX_UINT predefined constant (the 28.5 guards' bound).
 const MAX_UINT_VALUE: i128 = (1i128 << 32) - 1;
 
-/// The predefined named numeric constants resolvable as ordinary
-/// expression identifiers: MAX_UINT (2^32-1), MAX_INT (2^31-1) and
-/// MIN_INT (-2^31). The select-choice evaluator resolves the same names
-/// over its recorded tokens.
+const UNDEF: i128 = -1;
+
+/// Named numeric constants used in ordinary expressions and select choices.
 pub(crate) fn predefined_constant(name: &str) -> Option<i128> {
     match name {
         "MAX_UINT" => Some((1i128 << 32) - 1),
         "MAX_INT" => Some((1i128 << 31) - 1),
         "MIN_INT" => Some(-(1i128 << 31)),
+        "UNDEF" => Some(UNDEF),
         _ => None,
     }
 }
