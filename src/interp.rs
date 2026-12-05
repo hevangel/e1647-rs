@@ -163,7 +163,8 @@
 //! (`max_value`, `min_value`, `product`, `sum`, `average`) DO take a
 //! per-item expression — they intercept before the argument evaluation
 //! ([`Interp::call_list_aggregate`]). Empty `average` returns `UNDEF`.
-//! Empty `max_value`/`min_value` report `E0402` pending the Table 54 defaults. `min`/`max`/`min_index`/
+//! Empty signed and unsigned integer extrema use their type-family
+//! defaults. `min`/`max`/`min_index`/
 //! `max_index` (27.4.15–27.4.19) accept an optional key expression
 //! evaluated with `it` bound to each item. They select the original
 //! item/index, with the latest tie winning; numeric and string keys
@@ -181,11 +182,9 @@
 //! the existing prefix and fills new slots with element defaults
 //! (27.3.16). An optional filler supplies new values and an optional
 //! keep-old flag selects whether to retain the prefix.
-//! `flatten` (27.4.8 — no language surface of
-//! this subset can produce a nested list: a list argument to a modifying
-//! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
-//! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
-//! notes the polynomials but not the full algorithm parameters). Declared
+//! `flatten` (27.4.8) copies leaves in list order into a fresh regular
+//! list. The CRC family's (27.6.1-27.6.3) full algorithm parameters
+//! remain open. Declared
 //! keyed lists support `key`, `key_exists`, and `key_index` for scalar and
 //! non-null struct reference keys over whole items and fields (27.7).
 //!
@@ -11095,26 +11094,14 @@ impl<'a> Interp<'a> {
         let [expr] = args else {
             return Err(self.error("E0402", "apply() expects one item expression", span));
         };
-        let mut item_scope = frame.clone();
-        item_scope.locals.remove("it");
-        item_scope.locals.remove("index");
-        item_scope.local_types.remove("it");
-        if let Some(ty) = list
-            .element
-            .as_deref()
-            .and_then(crate::parser::parse_type_text)
-        {
-            item_scope.local_types.insert("it".to_owned(), ty);
-        }
-        item_scope.local_types.insert(
-            "index".to_owned(),
-            TypeExpr::Scalar {
-                base: ScalarBase::Int,
-                width: None,
-                span,
-            },
+        let element = self.list_item_expression_type(
+            expr,
+            list.element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text),
+            frame,
+            me,
         );
-        let element = self.contextual_type_of(expr, &item_scope, me);
         let items = list.items.borrow().clone();
         let mut mapped = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
@@ -11544,6 +11531,96 @@ impl<'a> Interp<'a> {
         }))
     }
 
+    /// Resolve an item expression's type without running it or its callbacks.
+    fn list_item_expression_type(
+        &self,
+        expr: &Expr,
+        element: Option<TypeExpr>,
+        frame: &Frame,
+        me: Option<usize>,
+    ) -> Option<TypeExpr> {
+        let mut scope = frame.clone();
+        scope.locals.remove("it");
+        scope.locals.remove("index");
+        scope.local_types.remove("it");
+        if let Some(ty) = element {
+            scope.local_types.insert("it".to_owned(), ty);
+        }
+        scope.local_types.insert(
+            "index".to_owned(),
+            TypeExpr::Scalar {
+                base: ScalarBase::Int,
+                width: None,
+                span: expr.span(),
+            },
+        );
+        self.aggregate_item_type(expr, &scope, me, 0)
+    }
+
+    fn aggregate_item_type(
+        &self,
+        expr: &Expr,
+        scope: &Frame,
+        me: Option<usize>,
+        depth: usize,
+    ) -> Option<TypeExpr> {
+        if depth > MAX_VALUE_DEPTH {
+            return None;
+        }
+        let base = match expr {
+            Expr::IntLiteral { .. } => ScalarBase::Int,
+            Expr::BitLiteral { .. } => ScalarBase::Uint,
+            Expr::RealLiteral { .. } => ScalarBase::Real,
+            Expr::CastAs { ty, .. } => return Some(ty.clone()),
+            Expr::Paren { expr, .. }
+            | Expr::Unary {
+                op: UnaryOp::Plus | UnaryOp::Negate | UnaryOp::BitNot,
+                expr,
+                ..
+            } => return self.aggregate_item_type(expr, scope, me, depth + 1),
+            Expr::Binary {
+                op:
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let lhs = self
+                    .resolved_hint_type(&self.aggregate_item_type(lhs, scope, me, depth + 1)?, 0)?;
+                let rhs = self
+                    .resolved_hint_type(&self.aggregate_item_type(rhs, scope, me, depth + 1)?, 0)?;
+                if matches!(operand_class(Some(&lhs)), OperandClass::Unknown)
+                    || matches!(operand_class(Some(&rhs)), OperandClass::Unknown)
+                {
+                    return None;
+                }
+                match precision_context(Some(&lhs), Some(&rhs)) {
+                    Precision::Bits32 { unsigned: false } => ScalarBase::Int,
+                    Precision::Bits32 { unsigned: true } => ScalarBase::Uint,
+                    Precision::Bits64 { unsigned: false } => ScalarBase::Longint,
+                    Precision::Bits64 { unsigned: true } => ScalarBase::Longuint,
+                    Precision::Real => ScalarBase::Real,
+                    Precision::Unbounded => return None,
+                }
+            }
+            _ => return self.contextual_type_of(expr, scope, me),
+        };
+        Some(TypeExpr::Scalar {
+            base,
+            width: None,
+            span: expr.span(),
+        })
+    }
+
     /// The 27.4.17/27.4.20/27.5.4-27.5.6 aggregate pseudo-methods with
     /// a per-item expression: `l.sum(it)`, `l.product(it * it)`,
     /// `l.average(it)`, `l.max_value(it)`, `l.min_value(it)` — and
@@ -11553,11 +11630,12 @@ impl<'a> Interp<'a> {
     /// integers, Real over reals; `average` of integers truncates —
     /// integer division keeps the int type). Empty list: `sum` is 0
     /// and `product` is 1 (the prose's stated empty results);
-    /// `average` is UNDEF. `max_value`/`min_value` report `E0402`
-    /// pending the element-type-keyed results in Table 54.
+    /// `average` is UNDEF. Signed integer extrema use the opposite int
+    /// bound; unsigned integer extrema use zero. Other empty result
+    /// kinds report E0402.
     fn call_list_aggregate(
         &mut self,
-        items: &[Value],
+        list: &ListValue,
         name: &str,
         args: &[Expr],
         frame: &mut Frame,
@@ -11570,6 +11648,53 @@ impl<'a> Interp<'a> {
                 format!("'{name}' expects at most one item expression"),
                 span,
             ));
+        }
+        let items = list.items.borrow().clone();
+        if items.is_empty() && matches!(name, "max_value" | "min_value") {
+            let element = list
+                .element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text);
+            let kind = match args.first() {
+                Some(expr) => self.list_item_expression_type(expr, element, frame, me),
+                None => element,
+            };
+            match kind.and_then(|ty| self.resolved_hint_type(&ty, 0)) {
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Int,
+                    width,
+                    ..
+                }) if !is_star_width(&width) && width_bits(&width, 32) <= 32 => {
+                    let bound = if name == "min_value" {
+                        i32::MAX
+                    } else {
+                        i32::MIN
+                    };
+                    return Ok(Value::Int(i128::from(bound)));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Uint,
+                    width,
+                    ..
+                }) if !is_star_width(&width) && width_bits(&width, 32) <= 32 => {
+                    return Ok(Value::Int(0));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Bit | ScalarBase::Byte | ScalarBase::Nibble,
+                    ..
+                }) => {
+                    return Ok(Value::Int(0));
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "{name}() on an empty list requires a supported integer result type"
+                        ),
+                        span,
+                    ));
+                }
+            }
         }
         let mut int_result: i128 = match name {
             "product" => 1,
@@ -11674,14 +11799,9 @@ impl<'a> Interp<'a> {
                     Value::Int(int_result / count as i128)
                 })
             }
-            "max_value" | "min_value" => match extreme {
-                Some(extreme) => Ok(extreme),
-                None => Err(self.error(
-                    "E0402",
-                    format!("{name} of an empty list (the Table 54 empty results are not modeled)"),
-                    span,
-                )),
-            },
+            "max_value" | "min_value" => {
+                Ok(extreme.expect("empty extrema return before traversal"))
+            }
             _ => Err(self.error("E0402", format!("unknown aggregate '{name}'"), span)),
         }
     }
@@ -14243,6 +14363,49 @@ impl<'a> Interp<'a> {
                 items: Rc::new(RefCell::new(items.to_vec())),
                 element: list.element.clone(),
             })),
+            ("flatten", []) => {
+                fn append_leaves(items: &[Value], output: &mut Vec<Value>, depth: usize) -> bool {
+                    if depth > MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    for item in items {
+                        if let Value::List(inner) = item {
+                            if !append_leaves(&inner.items.borrow(), output, depth + 1) {
+                                return false;
+                            }
+                        } else {
+                            output.push(item.clone());
+                        }
+                    }
+                    true
+                }
+                let mut values = Vec::new();
+                if !append_leaves(items, &mut values, 0) {
+                    return Some(Err(self.error(
+                        "E0402",
+                        "flatten() exceeded the list nesting limit",
+                        span,
+                    )));
+                }
+                let mut element = list
+                    .element
+                    .as_deref()
+                    .and_then(crate::parser::parse_type_text);
+                for _ in 0..MAX_VALUE_DEPTH {
+                    let Some(TypeExpr::List { element: inner, .. }) = element
+                        .as_ref()
+                        .and_then(|ty| self.resolved_hint_type(ty, 0))
+                    else {
+                        break;
+                    };
+                    element = Some(*inner);
+                }
+                Ok(Value::List(ListValue {
+                    items: Rc::new(RefCell::new(values)),
+                    element: element.map(|ty| ty.render()),
+                }))
+            }
+            ("flatten", _) => Err(self.error("E0402", "flatten() takes no arguments", span)),
             // 27.4.21 reverse(): a new list of all the items in reverse
             // order (the receiver is unchanged).
             ("reverse", []) => {
@@ -15456,8 +15619,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        let items = list.items.borrow().clone();
-                        return self.atomic_value(|this| this.call_list_aggregate(&items, name, args, frame, me, *span));
+                        return self.atomic_value(|this| this.call_list_aggregate(&list, name, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15729,24 +15891,30 @@ impl<'a> Interp<'a> {
                 }
                 Ok(items[*i as usize].clone())
             }
-            Expr::ListConcat { items, .. } => {
-                // `{ e1; e2; ... }` (clause 4.6, Table 12): a fresh list;
-                // a list element contributes its items, any other element
-                // contributes itself. The creation site cannot know the
-                // element type — a variable's declared type records it at
-                // the `var` initialization.
+            Expr::ListConcat { items, span } => {
+                let element = match self.expected_type.as_ref().and_then(|ty| self.resolved_hint_type(ty, 0)) {
+                    Some(TypeExpr::List { element, .. }) => Some(*element),
+                    _ => None,
+                };
+                let nested = element.as_ref().and_then(|ty| self.resolved_hint_type(ty, 0))
+                    .is_some_and(|ty| matches!(ty, TypeExpr::List { .. }));
                 let mut values = Vec::new();
                 for item in items {
-                    match self.eval(item, frame, me)? {
-                        Value::List(list) => {
-                            values.extend(list.items.borrow().iter().cloned());
-                        }
-                        value => values.push(value),
+                    let value = if nested {
+                        self.eval_with_hint(element.clone(), item, frame, me)?
+                    } else {
+                        self.eval(item, frame, me)?
+                    };
+                    match (nested, value) {
+                        (true, value @ Value::List(_)) => values.push(value),
+                        (true, _) => return Err(self.error("E0402", "a nested list requires list elements", *span)),
+                        (false, Value::List(list)) => values.extend(list.items.borrow().iter().cloned()),
+                        (false, value) => values.push(value),
                     }
                 }
                 Ok(Value::List(ListValue {
                     items: Rc::new(RefCell::new(values)),
-                    element: None,
+                    element: element.map(|ty| ty.render()),
                 }))
             }
             Expr::Binary { op, lhs, rhs, span } => match op {
