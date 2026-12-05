@@ -186,8 +186,9 @@
 //! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
 //! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
 //! notes the polynomials but not the full algorithm parameters). Declared
-//! keyed lists support scalar `key_exists` and `key_index` lookups
-//! over whole items and fields (27.7). Other keyed-list routines remain open.
+//! keyed lists support `key_exists` and `key_index` for scalar and struct
+//! reference keys over whole items and fields (27.7). Other keyed-list
+//! routines remain open.
 //!
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
@@ -13901,7 +13902,7 @@ impl<'a> Interp<'a> {
         Some(result)
     }
 
-    /// Clause 27.7 queries for a declared keyed list with scalar keys.
+    /// Clause 27.7 queries for scalar keys and non-null struct references.
     fn query_keyed_list(
         &self,
         name: &str,
@@ -13948,7 +13949,7 @@ impl<'a> Interp<'a> {
             }
         }
 
-        let is_scalar_key = |value: &Value| {
+        let is_supported_key = |value: &Value| {
             matches!(
                 value,
                 Value::Bool(_)
@@ -13956,10 +13957,15 @@ impl<'a> Interp<'a> {
                     | Value::Real(_)
                     | Value::Str(_)
                     | Value::Enum { .. }
+                    | Value::Object(_)
             )
         };
-        if !is_scalar_key(searched) {
-            return Err(self.error("E0402", format!("{name}() expects a scalar key"), span));
+        if !is_supported_key(searched) {
+            return Err(self.error(
+                "E0402",
+                format!("{name}() expects a scalar key or struct reference"),
+                span,
+            ));
         }
         let check_membership = name == "key_exists";
         for (position, item) in items.iter().enumerate() {
@@ -13976,10 +13982,10 @@ impl<'a> Interp<'a> {
                     self.error("E0401", format!("unknown key field '{field}'"), key.span())
                 })?;
             }
-            if !is_scalar_key(candidate) {
+            if !is_supported_key(candidate) {
                 return Err(self.error(
                     "E0402",
-                    format!("{name}() requires scalar list keys"),
+                    format!("{name}() requires scalar or struct reference keys"),
                     key.span(),
                 ));
             }
