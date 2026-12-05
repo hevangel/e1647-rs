@@ -19914,6 +19914,39 @@ fn scope_generation_expr(
         )),
         Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => return !predicate,
         Expr::Paren { expr, .. } => return scope_generation_expr(expr, predicate, required, bind),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            // A fixed condition selects the only evaluated arm. Lowering the
+            // other arm could impose bounds for an index that is never read.
+            let mut condition = cond.as_ref();
+            while let Expr::Paren { expr, .. } = condition {
+                condition = expr;
+            }
+            let selected = match condition {
+                Expr::BoolLiteral { value, .. } => *value,
+                _ => {
+                    let Some(name) = scoped_field_name(condition) else {
+                        return false;
+                    };
+                    let Some((Expr::IntLiteral { text, .. }, true)) = bind(
+                        GenerationTarget::Integer(name),
+                        None,
+                        required,
+                        condition.span(),
+                    ) else {
+                        return false;
+                    };
+                    text == "1"
+                }
+            };
+            let arm = if selected { then_expr } else { else_expr };
+            *expr = *arm.clone();
+            return scope_generation_expr(expr, predicate, required, bind);
+        }
         Expr::Unary { op, expr, .. } => {
             return (*op == UnaryOp::Not) == predicate
                 && scope_generation_expr(expr, predicate, required && *op != UnaryOp::Not, bind);
