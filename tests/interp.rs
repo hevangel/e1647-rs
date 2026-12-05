@@ -990,19 +990,17 @@ fn keyed_list_queries_check_receiver_and_arguments() {
 
 #[test]
 fn unsupported_list_methods_report_e0405() {
-    // The documented apply gap and unknown names stay E0405.
-    for call in ["xs.apply(1);", "xs.foo();"] {
-        let source = format!(
-            "extend sys {{\n    run() is also {{\n        var xs: list of int;\n        \
-             xs.push(1);\n        {call}\n    }};\n}};\n"
-        );
-        let diagnostics = run_error(&source);
-        assert_eq!(diagnostics.len(), 1, "{call}: {diagnostics:?}");
-        assert!(
-            diagnostics[0].contains("E0405") && diagnostics[0].contains("not supported"),
-            "{call}: {diagnostics:?}"
-        );
-    }
+    let call = "xs.foo();";
+    let source = format!(
+        "extend sys {{\n    run() is also {{\n        var xs: list of int;\n        \
+         xs.push(1);\n        {call}\n    }};\n}};\n"
+    );
+    let diagnostics = run_error(&source);
+    assert_eq!(diagnostics.len(), 1, "{call}: {diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("E0405") && diagnostics[0].contains("not supported"),
+        "{call}: {diagnostics:?}"
+    );
 }
 
 #[test]
@@ -5347,21 +5345,12 @@ fn numeric_list_aggregates_accept_real_and_exp_forms() {
 }
 
 #[test]
-fn average_of_empty_list_is_an_honest_error() {
-    // T8.6: the standard's empty-list average is UNDEF, which the value
-    // model has no representation for — the run reports E0402 instead
-    // of inventing a value.
-    let result = run_source(
-        "extend sys {\n    run() is also { out({}.average(it)); };\n};\n",
+fn average_of_empty_list_returns_undef() {
+    let output = clean_output(
+        "extend sys { run() is also { out({}.average(it), \" \", {}.average() == UNDEF); }; };",
         1,
     );
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0402");
-    assert!(
-        diagnostic.render().contains("average of an empty list"),
-        "rendered: {}",
-        diagnostic.render()
-    );
+    assert_eq!(output, "-1 TRUE");
 }
 
 #[test]

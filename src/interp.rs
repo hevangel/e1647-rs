@@ -151,9 +151,10 @@
 //!
 //! Pseudo-methods are macros, not struct methods (27.1). The ones whose
 //! semantics take a per-item expression argument cannot pass through the
-//! v1 dispatch (it evaluates arguments to values only), so they report
-//! `E0405` "list method ... is not supported": `apply` (27.4.2)
-//! and `split` (27.4.25). `all_different` checks raw or expression keys
+//! value-only dispatch. `apply` (27.4.2) maps an item expression to a
+//! fresh list. `split` (27.4.25) groups consecutive struct items with equal
+//! scalar keys into holders with independent `value` lists.
+//! `all_different` checks raw or expression keys
 //! for duplicates. `unique` (27.4.28) keeps the first original item
 //! for each raw value or expression key.
 //! `sort` (27.4.23) and `sort_by_field` (27.4.24) return stable sorted
@@ -161,9 +162,8 @@
 //! The 27.4.17/27.4.20/27.5.4-27.5.6 aggregates
 //! (`max_value`, `min_value`, `product`, `sum`, `average`) DO take a
 //! per-item expression — they intercept before the argument evaluation
-//! ([`Interp::call_list_aggregate`]); their empty-list `average` and
-//! `max_value`/`min_value` results are the honest `E0402` (UNDEF and
-//! Table 54 are not in the value model). `min`/`max`/`min_index`/
+//! ([`Interp::call_list_aggregate`]). Empty `average` returns `UNDEF`.
+//! Empty `max_value`/`min_value` report `E0402` pending the Table 54 defaults. `min`/`max`/`min_index`/
 //! `max_index` (27.4.15–27.4.19) accept an optional key expression
 //! evaluated with `it` bound to each item. They select the original
 //! item/index, with the latest tie winning; numeric and string keys
@@ -177,7 +177,7 @@
 //! and reduce all of its Boolean results.
 //! `first`/`last` and their index forms stop at the first matching
 //! predicate in the requested direction and report E0402 with no match.
-//! Implicit index bindings are not modeled. `resize(size)` preserves
+//! `resize(size)` preserves
 //! the existing prefix and fills new slots with element defaults
 //! (27.3.16). An optional filler supplies new values and an optional
 //! keep-old flag selects whether to retain the prefix.
@@ -186,9 +186,8 @@
 //! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
 //! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
 //! notes the polynomials but not the full algorithm parameters). Declared
-//! keyed lists support `key_exists` and `key_index` for scalar and struct
-//! reference keys over whole items and fields (27.7). Other keyed-list
-//! routines remain open.
+//! keyed lists support `key`, `key_exists`, and `key_index` for scalar and
+//! non-null struct reference keys over whole items and fields (27.7).
 //!
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
@@ -11084,6 +11083,123 @@ impl<'a> Interp<'a> {
         result
     }
 
+    /// Clause 27.4.2: map an expression over a snapshot into a fresh list.
+    fn call_list_apply(
+        &mut self,
+        list: &ListValue,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [expr] = args else {
+            return Err(self.error("E0402", "apply() expects one item expression", span));
+        };
+        let mut item_scope = frame.clone();
+        item_scope.locals.remove("it");
+        item_scope.locals.remove("index");
+        item_scope.local_types.remove("it");
+        if let Some(ty) = list
+            .element
+            .as_deref()
+            .and_then(crate::parser::parse_type_text)
+        {
+            item_scope.local_types.insert("it".to_owned(), ty);
+        }
+        item_scope.local_types.insert(
+            "index".to_owned(),
+            TypeExpr::Scalar {
+                base: ScalarBase::Int,
+                width: None,
+                span,
+            },
+        );
+        let element = self.contextual_type_of(expr, &item_scope, me);
+        let items = list.items.borrow().clone();
+        let mut mapped = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let value = self.eval_list_item(expr, item, index, frame, me)?;
+            if matches!(value, Value::List(_))
+                || (matches!(value, Value::Void) && element.is_none())
+            {
+                return Err(self.error(
+                    "E0402",
+                    "apply() requires a single value per item",
+                    expr.span(),
+                ));
+            }
+            mapped.push(value);
+        }
+        Ok(Value::List(ListValue {
+            items: Rc::new(RefCell::new(mapped)),
+            element: element.map(|ty| ty.render()),
+        }))
+    }
+
+    /// Clause 27.4.25: group consecutive struct items with the same key.
+    fn call_list_split(
+        &mut self,
+        list: &ListValue,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [expr] = args else {
+            return Err(self.error("E0402", "split() expects one item expression", span));
+        };
+        let items = list.items.borrow().clone();
+        let mut groups: Vec<Vec<Value>> = Vec::new();
+        let mut previous_key = None;
+        for (index, item) in items.into_iter().enumerate() {
+            if !matches!(item, Value::Object(_)) {
+                return Err(self.error("E0402", "split() requires a list of structs", span));
+            }
+            let key = self.eval_list_item(expr, &item, index, frame, me)?;
+            if compare_values(&key, &key).is_none()
+                && !matches!(key, Value::Bool(_) | Value::Enum { .. })
+            {
+                return Err(self.error("E0402", "split() requires a scalar key", expr.span()));
+            }
+            if previous_key
+                .as_ref()
+                .is_none_or(|previous| !values_equal(previous, &key))
+            {
+                groups.push(Vec::new());
+            }
+            groups
+                .last_mut()
+                .expect("each item belongs to a group")
+                .push(item);
+            previous_key = Some(key);
+        }
+        let holders = groups
+            .into_iter()
+            .map(|items| {
+                let holder = self.instances.len();
+                self.instances.push(ObjectInstance {
+                    type_name: "struct-list-holder".to_owned(),
+                    fields: vec![(
+                        "value".to_owned(),
+                        Value::List(ListValue {
+                            items: Rc::new(RefCell::new(items)),
+                            element: list.element.clone(),
+                        }),
+                    )],
+                    subtype_fields: BTreeMap::new(),
+                    ports: Vec::new(),
+                    rgf: BTreeMap::new(),
+                    subtype_rgf: BTreeMap::new(),
+                });
+                Value::Object(holder)
+            })
+            .collect();
+        Ok(Value::List(ListValue {
+            items: Rc::new(RefCell::new(holders)),
+            element: None,
+        }))
+    }
+
     /// Keyed list extrema (27.4.15/16/18/19). Keys choose an item;
     /// unlike max_value/min_value the result is not the key itself.
     fn call_list_extreme(
@@ -11437,10 +11553,8 @@ impl<'a> Interp<'a> {
     /// integers, Real over reals; `average` of integers truncates —
     /// integer division keeps the int type). Empty list: `sum` is 0
     /// and `product` is 1 (the prose's stated empty results);
-    /// `average` reports `E0402` — the standard's UNDEF result has no
-    /// value-model representation here; `max_value`/`min_value`
-    /// likewise report `E0402` (Table 54's element-type-keyed empty
-    /// results are not modeled).
+    /// `average` is UNDEF. `max_value`/`min_value` report `E0402`
+    /// pending the element-type-keyed results in Table 54.
     fn call_list_aggregate(
         &mut self,
         items: &[Value],
@@ -11552,11 +11666,7 @@ impl<'a> Interp<'a> {
             }),
             "average" => {
                 if count == 0 {
-                    return Err(self.error(
-                        "E0402",
-                        "average of an empty list (the standard's UNDEF result is not modeled)",
-                        span,
-                    ));
+                    return Ok(Value::Int(UNDEF));
                 }
                 Ok(if is_real {
                     Value::Real(real_result / count as f64)
@@ -13966,7 +14076,7 @@ impl<'a> Interp<'a> {
 
     /// Clause 27.7 queries for scalar keys and non-null struct references.
     fn query_keyed_list(
-        &self,
+        &mut self,
         name: &str,
         receiver_type: Option<TypeExpr>,
         items: &[Value],
@@ -13976,8 +14086,11 @@ impl<'a> Interp<'a> {
         let [searched] = args else {
             return Err(self.error("E0402", format!("{name}() expects one key"), span));
         };
-        let Some(TypeExpr::List { key: Some(key), .. }) =
-            receiver_type.and_then(|ty| self.resolved_hint_type(&ty, 0))
+        let Some(TypeExpr::List {
+            element,
+            key: Some(key),
+            ..
+        }) = receiver_type.and_then(|ty| self.resolved_hint_type(&ty, 0))
         else {
             return Err(self.error(
                 "E0402",
@@ -14029,7 +14142,6 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let check_membership = name == "key_exists";
         for (position, item) in items.iter().enumerate() {
             let mut candidate = item;
             for field in fields.iter().rev() {
@@ -14052,17 +14164,17 @@ impl<'a> Interp<'a> {
                 ));
             }
             if values_equal(candidate, searched) {
-                return Ok(if check_membership {
-                    Value::Bool(true)
-                } else {
-                    Value::Int(position as i128)
+                return Ok(match name {
+                    "key_exists" => Value::Bool(true),
+                    "key_index" => Value::Int(position as i128),
+                    _ => item.clone(),
                 });
             }
         }
-        Ok(if check_membership {
-            Value::Bool(false)
-        } else {
-            Value::Int(UNDEF)
+        Ok(match name {
+            "key_exists" => Value::Bool(false),
+            "key_index" => Value::Int(UNDEF),
+            _ => self.method_result_default(Some(&element)),
         })
     }
 
@@ -15286,6 +15398,21 @@ impl<'a> Interp<'a> {
                 // non-list receiver for same-named struct methods.
                 let mut extreme_receiver = None;
                 if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
+                    && matches!(name.as_str(), "apply" | "split")
+                {
+                    let receiver = self.eval(object, frame, me)?;
+                    if let Value::List(list) = receiver {
+                        return self.atomic_value(|this| {
+                            if name == "apply" {
+                                this.call_list_apply(&list, args, frame, me, *span)
+                            } else {
+                                this.call_list_split(&list, args, frame, me, *span)
+                            }
+                        });
+                    }
+                    extreme_receiver = Some(receiver);
+                }
+                if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
                     && name == "resize"
                 {
                     let receiver = self.eval(object, frame, me)?;
@@ -15469,12 +15596,10 @@ impl<'a> Interp<'a> {
                                 name: port_name,
                             } => self.call_port_method(owner, &port_name, name, values, *span),
                             Value::List(list) => {
-                                if matches!(name.as_str(), "key_exists" | "key_index") {
-                                    return self.query_keyed_list(
-                                        name,
-                                        self.contextual_type_of(object, frame, me),
-                                        &list.items.borrow(), &values, *span,
-                                    );
+                                if matches!(name.as_str(), "key" | "key_exists" | "key_index") {
+                                    let receiver_type = self.contextual_type_of(object, frame, me);
+                                    let items = list.items.borrow().clone();
+                                    return self.query_keyed_list(name, receiver_type, &items, &values, *span);
                                 }
                                 // The modifying pseudo-methods mutate the
                                 // shared storage through the handle; the
