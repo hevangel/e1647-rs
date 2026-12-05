@@ -697,8 +697,11 @@ not imply full language support or IEEE conformance.
       `key` returns the matching original item or the element's default
       on a miss. `apply` maps an item expression onto a fresh list.
       `split` groups consecutive struct items with matching scalar keys.
-      An empty `average` returns `UNDEF`. CRC routines, the empty
-      `min_value`/`max_value` results, and `flatten` remain open.
+      An empty `average` returns `UNDEF`. For an empty list, signed
+      `min_value`/`max_value` return `MAX_INT`/`MIN_INT`, and the unsigned
+      forms return zero. `flatten` copies leaves of nested lists into a
+      regular list. CRC routines and unsupported empty extrema result
+      kinds remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,

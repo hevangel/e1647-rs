@@ -154,7 +154,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   returns the first matching position in current list order or `UNDEF`
   (`-1`) when the key is missing. `key` returns the matching item or the
   element's default. `apply` maps item expressions into a fresh list.
-  `split` groups consecutive struct items by scalar keys.
+  `split` groups consecutive struct items by scalar keys. `flatten`
+  copies nested list leaves in order. Empty extrema support signed and
+  unsigned integer defaults.
 - **Randomization.** `gen` is a seeded rejection sampler by default;
   for translatable `keep` constraints it solves instead: linear
   problems through the backend conjunction solver (the

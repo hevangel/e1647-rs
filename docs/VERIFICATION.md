@@ -6624,3 +6624,17 @@ item references, and creates independent lists in each holder. The empty
 
 CRC routines remain open. The available references do not establish
 the initialization, bit reflection, and final XOR for all three routines.
+
+
+## List flattening and empty integer extrema
+
+The `flatten-and-empty-extrema` fixture checks typed nested list literals,
+an alias with keyed rows, empty rows, three dimensions, and independent
+result storage. Its empty extrema cover signed and unsigned lists and
+typed item expressions, including a struct field and a cast. It also
+checks that ordinary extrema over a populated list still use the values.
+
+The integer defaults follow the public
+[e Language Reference listing](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf).
+Signed results use the opposite int bound and unsigned results use zero.
+Empty real extrema still report E0402. The fixtures run without Specman.

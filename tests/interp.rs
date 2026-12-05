@@ -5354,6 +5354,20 @@ fn average_of_empty_list_returns_undef() {
 }
 
 #[test]
+fn empty_list_extrema_preserve_errors_for_unsupported_result_types() {
+    for (declaration, call) in [
+        ("var xs: list of longint;", "xs.max_value()"),
+        ("var xs: list of real;", "xs.min_value(it)"),
+    ] {
+        let diagnostics = run_error(&format!(
+            "extend sys {{ run() is also {{ {declaration} out({call}); }}; }};"
+        ));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].contains("E0402"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn deep_copy_mints_a_fresh_list_and_copies_values() {
     // T8.7 (29.2.2): a list deep copy returns a NEW list object whose
     // items are deep copies — the original is untouched by later
