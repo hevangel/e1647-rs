@@ -1511,7 +1511,7 @@ impl<'a> TypeChecker<'a> {
                             Ty::List(Box::new(leaf.clone()))
                         }
                         "key" => element.as_ref().clone(),
-                        "size" | "max_index" | "key_index" => Ty::Int,
+                        "size" | "max_index" | "key_index" | "crc_8" => Ty::Int,
                         "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
                         _ => Ty::Unknown,
                     },

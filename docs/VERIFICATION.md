@@ -6638,3 +6638,15 @@ The integer defaults follow the public
 [e Language Reference listing](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf).
 Signed results use the opposite int bound and unsigned results use zero.
 Empty real extrema still report E0402. The fixtures run without Specman.
+
+
+## CRC-8 list windows
+
+The native `crc8-list` fixture checks the published CRC-8/SMBUS check
+value for ASCII 123456789, byte offsets and counts, an empty window,
+and equivalent full-byte input from a bit list. The bit-list fixture
+packs complete groups most-significant bit first. Separate tests cover
+invalid types, argument counts, and out-of-range byte windows.
+The public e Language Reference example corroborates the raw polynomial
+remainder without the ATM wire-format XOR. The 32-bit initial and final
+register settings remain unverified.

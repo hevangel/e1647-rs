@@ -700,8 +700,9 @@ not imply full language support or IEEE conformance.
       An empty `average` returns `UNDEF`. For an empty list, signed
       `min_value`/`max_value` return `MAX_INT`/`MIN_INT`, and the unsigned
       forms return zero. `flatten` copies leaves of nested lists into a
-      regular list. CRC routines and unsupported empty extrema result
-      kinds remain open.
+      regular list. `crc_8` calculates the raw 8-bit remainder over a
+      byte window in a bit or byte list. The 32-bit CRC routines and
+      unsupported empty extrema result kinds remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,
