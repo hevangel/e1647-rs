@@ -2,6 +2,9 @@ type codes_t: list (key: it) of uint;
 struct entry_s {
     !code: uint = 4;
 };
+struct keyed_entry_s {
+    !reference: entry_s;
+};
 extend sys {
     !codes: codes_t;
     !entries: list (key: it.code) of entry_s;
@@ -46,5 +49,29 @@ extend sys {
         out(entries.key_index(9), " ");
         entry.code = 7;
         out(entries.key_index(9) == UNDEF, "\n");
+
+        var reference: entry_s = entry;
+        var separate: entry_s = new entry_s;
+        separate.code = entry.code;
+        var objects: list (key: it) of entry_s = {entry};
+        out(objects.key_exists(reference), " ", objects.key_index(reference), "\n");
+        out(objects.key_exists(separate), " ", objects.key_index(separate) == UNDEF, "\n");
+        objects.insert(0, separate);
+        out(objects.key_index(reference), " ");
+        objects.delete(1);
+        out(objects.key_exists(reference), " ", objects.key_index(reference) == UNDEF, "\n");
+
+        var wrapper: keyed_entry_s = new keyed_entry_s;
+        wrapper.reference = reference;
+        var references: list (key: it.reference) of keyed_entry_s = {wrapper};
+        var second: keyed_entry_s = new keyed_entry_s;
+        second.reference = reference;
+        references.insert(0, second);
+        out(references.key_exists(entry), " ", references.key_index(entry), " ");
+        second.reference = separate;
+        out(references.key_index(entry), " ", references.key_index(separate), "\n");
+        references.delete(0);
+        out(references.key_index(entry), " ", references.key_exists(separate), " ",
+            references.key_index(separate) == UNDEF, "\n");
     };
 };

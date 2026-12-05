@@ -6456,14 +6456,14 @@ evaluated during list dispatch. Runtime regressions also check that
 `min_value` and `max_value` reject nonnumeric inputs, including a
 singleton Boolean.
 
-## Scalar keyed-list queries
+## Keyed-list queries
 
 The CLI fixture tests `key_exists` on an empty list, duplicate scalar
 keys, a declared list alias, a typed method parameter, and a method
 return. The receiver is evaluated once. A list keyed by a struct field
 finds a changed key immediately after the stored item's field changes.
 The interpreter regressions check diagnostics for an unkeyed list,
-wrong arity, and a nonscalar argument.
+wrong arity, and a list argument used as a key.
 
 `key_index` returns the first matching zero-based position in current list
 order. The fixture checks repeated whole-item keys after insert and delete,
@@ -6475,6 +6475,12 @@ The [public keyed-list example](https://stackoverflow.com/questions/26860233/sco
 corroborates the missing-key value and selecting a matching duplicate.
 The first-in-current-order rule is the deterministic policy of this
 implementation. The fixture uses the native runtime without Specman.
+
+The same fixture checks non-null struct references as whole-item and
+field keys. An alias matches the stored instance, while a different
+instance with the same fields yields false and `UNDEF`. Insertions,
+deletions, and field reassignment update the matching positions. Repeated
+references select the first matching item in current list order.
 
 ## Coverage configuration and per-unit options
 

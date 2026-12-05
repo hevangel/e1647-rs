@@ -978,7 +978,7 @@ fn keyed_list_queries_check_receiver_and_arguments() {
         ),
         (
             "var xs: list (key: it) of int; xs.key_exists({1});",
-            "expects a scalar key",
+            "expects a scalar key or struct reference",
         ),
     ] {
         let diagnostics = run_error(&format!("extend sys {{ run() is also {{ {source} }}; }};"));
