@@ -23,7 +23,7 @@
 //! Semantics are documented per function against their subclauses.
 
 use crate::ast::{EdgeRoutine, RepeatKind, TemporalExpr};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 /// One state of a path (12.1.1.9): which events occurred in this
 /// sampling period, plus scoped proposition and numeric-bound samples.
@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 /// instance keys before feeding this pure core.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct State {
-    occurred: BTreeSet<String>,
+    occurred: BTreeMap<String, usize>,
     booleans: Vec<(u64, crate::ast::Expr, Option<bool>)>,
     numerics: Vec<(u64, crate::ast::Expr, Option<i128>)>,
     edges: Vec<(u64, EdgeRoutine, crate::ast::Expr, Option<bool>)>,
@@ -40,21 +40,25 @@ pub struct State {
 
 impl State {
     pub fn new(occurred: &[&str]) -> Self {
-        Self {
-            occurred: occurred.iter().map(|event| (*event).to_owned()).collect(),
-            ..Self::default()
+        let mut state = Self::default();
+        for event in occurred {
+            state.record(event);
         }
+        state
     }
 
     pub fn occurs(&self, path: &[String]) -> bool {
-        let dotted = path.join(".");
-        self.occurred.contains(&dotted)
+        self.occurrence_count(path) != 0
     }
 
-    /// Record an event occurrence in this state (the interpreter's
-    /// `emit` feeds the run log through this).
+    /// Number of times this event fired in the sampling period.
+    pub fn occurrence_count(&self, path: &[String]) -> usize {
+        self.occurred.get(&path.join(".")).copied().unwrap_or(0)
+    }
+
+    /// Record one event occurrence in this state.
     pub fn record(&mut self, path: &str) {
-        self.occurred.insert(path.to_owned());
+        *self.occurred.entry(path.to_owned()).or_default() += 1;
     }
 
     /// Record a proposition at this sampling point, scoped to its rule
@@ -107,13 +111,18 @@ impl State {
 /// integer rises/falls compare magnitude, rather than testing for 1/0.
 /// With no previous sample, the current value establishes a baseline.
 pub fn sampled_edge(routine: EdgeRoutine, previous: Option<i128>, current: i128) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
+    edge_from_ordering(routine, previous.map(|previous| current.cmp(&previous)))
+}
+
+pub(crate) fn edge_from_ordering(
+    routine: EdgeRoutine,
+    ordering: Option<std::cmp::Ordering>,
+) -> bool {
+    use std::cmp::Ordering::{Greater, Less};
     match routine {
-        EdgeRoutine::Change => current != previous,
-        EdgeRoutine::Rise => current > previous,
-        EdgeRoutine::Fall => current < previous,
+        EdgeRoutine::Change => matches!(ordering, Some(Less | Greater)),
+        EdgeRoutine::Rise => ordering == Some(Greater),
+        EdgeRoutine::Fall => ordering == Some(Less),
     }
 }
 

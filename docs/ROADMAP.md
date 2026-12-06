@@ -246,10 +246,11 @@ not imply full language support or IEEE conformance.
       ambiguous kinds and custom numeric dispatch remain conservative;
       there is no flow-sensitive or interprocedural inference. Coverage
       Boolean options now report definite mismatches in their owner,
-      sampled-source and selected-unit contexts. Define kinds, composite
-      predicate operands, other option types and full name resolution
-      remain unfinished. All statement value children and nested expression
-      operands now traverse, including membership, casts, bit slices,
+      sampled-source and selected-unit contexts. Constant scalar defines,
+      numeric list aggregate results and CRC-8 window arguments carry
+      known kinds. Composite predicate operands, other option types and
+      full name resolution remain unfinished. The pass traverses statement
+      values and nested operands, including membership, casts, bit slices,
       tables, typed/untyped `evaluate` bodies, `new ... with` initializers
       and temporal rule/wait values. New initializers use a fresh frame;
       evaluate locals shadow and restore caller bindings. Known result
@@ -348,7 +349,9 @@ not imply full language support or IEEE conformance.
       considers at most eight valid slots. Generated indexes can select from
       lists held fixed during generation using their current contents.
       A ternary with a fixed Boolean condition lowers only the selected
-      arm, so inactive reads impose no index or list-length bounds.
+      arm. Logical AND, OR and implication also skip their right operand
+      when a fixed Boolean left operand determines the result. Skipped
+      reads impose no index or list-length bounds.
       A direct index can use a bounded signed generated field. Negative
       values are excluded from the slot choices. An unscaled signed
       field can also be combined with a bounded fixed operand using
@@ -513,13 +516,16 @@ not imply full language support or IEEE conformance.
       state and evaluation context: rules sample before a global cycle
       closes and at quit, and waits sample at each check, preserving
       their local context. Later matching uses recorded values. Raw
-      `change`/`rise`/`fall` expressions now sample Boolean, integer and
-      enumeral values (12.2.18), including explicit event-clock gating
-      and late-arriving clock samples for suspended waits. Numeric
-      rise/fall compare magnitude; the first observation is a baseline.
-      Real/MVL/custom-numeric edges, static edge-width checks and general
-      event-specific/per-instance histories remain gaps; multiple
-      occurrences in one virtual cycle collapse to its sample.
+      `change`/`rise`/`fall` expressions sample Boolean, integer, enumeral
+      and finite real values, including explicit event-clock gating and
+      late-arriving clock samples for suspended waits. Numeric rise/fall
+      compare magnitude. The first observation establishes a baseline.
+      Template value arguments substitute into temporal waits, syncs and
+      rules, including failure actions and rules on matching template
+      extensions. The log retains event occurrence counts per virtual
+      cycle. Matching still evaluates one state per cycle. MVL/custom-numeric
+      edges, static edge-width checks and general event-specific and
+      per-instance histories remain gaps.
       Suspension re-enters compound
       statements, including `if`/`case`/`for`/`for each`/`repeat until`;
       statement-position calls and `compute` carry call-stack
@@ -704,8 +710,12 @@ not imply full language support or IEEE conformance.
       `min_value`/`max_value` return `MAX_INT`/`MIN_INT`, and the unsigned
       forms return zero. `flatten` copies leaves of nested lists into a
       regular list. `crc_8` calculates the raw 8-bit remainder over a
-      byte window in a bit or byte list. The 32-bit CRC routines and
-      unsupported empty extrema result kinds remain open.
+      byte window in a bit or byte list. Typed nested lists accept a row
+      as a single item in the add, push and insert routines. A typed list
+      at the same depth splices its rows. Item-returning routines carry
+      declared element types to chained calls and contextual constructors.
+      The 32-bit CRC routines and unsupported empty extrema result kinds
+      remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,

@@ -6670,3 +6670,34 @@ list element ranges and result types. They exercise E0311 for interface
 implementations and E0225 for static and template-substituted extensions.
 The unresolved fixtures retain symbolic bounds to cover conservative
 comparison.
+
+
+## Native elaboration, temporal and list follow-ups
+
+- `dynamic-when-short-circuit-index` starts with an empty list in one
+  active branch and a populated list in its sibling. The fixed guards skip
+  the empty list, then generation solves for the selected element and
+  shared value together when the guards permit the read.
+- `template-temporal-wait` checks substituted values in a repeat bound
+  and a sync proposition. `template-temporal-rules` checks a template
+  assumption and verifies that a matching extension's failing expectation
+  uses the actual argument in its failure action.
+- `real-temporal-edges` checks fractional rises and falls below zero,
+  changes, and the absence of a change for a stable value. The unsupported
+  edge fixture checks a string expression. A temporal unit test checks
+  that repeated event emissions are counted within a cycle.
+- `nested-list-mutations` checks inserting a typed row and splicing a
+  typed list of rows, then flattening the result. It also checks a
+  contextual constructor argument passed to a method on a list item.
+- A type-checking regression checks constant Boolean defines, integer
+  aggregate results, item-expression scope, and CRC-8 window arguments.
+
+The temporal checks use the native cycle log and finite real values.
+Matching evaluates one state per cycle. Differential verification against
+Specman remains pending for real-valued edges.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 642 tests.
+- `cargo test --locked --all-targets --all-features` passed all 662 tests.

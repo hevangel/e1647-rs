@@ -31,6 +31,18 @@ fn event(name: &str) -> TemporalExpr {
 }
 
 #[test]
+fn event_occurrences_retain_multiplicity_within_a_state() {
+    let mut state = State::new(&["a.done", "a.done", "b.done"]);
+    state.record("a.done");
+    let path = |owner: &str| [owner.to_owned(), "done".to_owned()];
+    assert_eq!(state.occurrence_count(&path("a")), 3);
+    assert_eq!(state.occurrence_count(&path("b")), 1);
+    assert_eq!(state.occurrence_count(&path("c")), 0);
+    assert!(state.occurs(&path("a")));
+    assert!(!State::default().occurs(&path("a")));
+}
+
+#[test]
 fn propagation_matches_the_clause_worked_example() {
     // 12.1.4's example: `{@a; ~[..]*cycle; @b} @q` propagates q into
     // every atom: `{@a @q; ~[..]*cycle @q; @b @q} @q`.

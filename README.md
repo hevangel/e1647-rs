@@ -43,8 +43,9 @@ constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound
 values, so later state matching uses the recorded values. Temporal
-`change`/`rise`/`fall` also sample Boolean, integer and enumeral
-expressions; general event-specific timelines remain incomplete.
+`change`/`rise`/`fall` also sample Boolean, integer, enumeral and finite real
+expressions. The event log retains occurrence counts within a cycle, and
+matching evaluates one state per cycle.
 
 Type checking traverses nested value operands, `evaluate` and `new ... with`
 bodies, statement values, and temporal rule/wait values. Explicit evaluate,

@@ -1341,6 +1341,11 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         for on in &mut ons {
             substitute_statements(&mut on.body, &mut ctx);
         }
+        let mut expects: Vec<_> = composed
+            .expects
+            .into_iter()
+            .map(|rule| substitute_expect(rule.clone(), &mut ctx))
+            .collect();
         // 8.7 with 8.2.3: the `implementing` entries substitute — a
         // parameterised interface over the template's formals renders
         // to the instance's canonical name (enqueued above,
@@ -1448,6 +1453,9 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                         substitute_statements(&mut owned.body, &mut extension_ctx);
                         ons.push(owned);
                     }
+                    Member::Expect(rule) => {
+                        expects.push(substitute_expect(rule.clone(), &mut extension_ctx));
+                    }
                     Member::Enumeral(_)
                     | Member::Import { .. }
                     | Member::Define { .. }
@@ -1500,7 +1508,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             whens: composed.whens.into_iter().cloned().collect(),
             ons,
             covers: composed.covers.into_iter().cloned().collect(),
-            expects: composed.expects.into_iter().cloned().collect(),
+            expects,
             when_of: Vec::new(),
             events: Vec::new(),
             underlying: None,
@@ -2919,6 +2927,48 @@ fn substitute_method(mut method: MethodDecl, ctx: &mut Subst) -> MethodDecl {
     method
 }
 
+fn substitute_temporal(te: &mut crate::ast::TemporalExpr, ctx: &mut Subst) {
+    use crate::ast::TemporalExpr;
+    match te {
+        TemporalExpr::IndexedEventRef { target } => substitute_expr(target, ctx),
+        TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => {
+            substitute_expr(expr, ctx);
+        }
+        TemporalExpr::Sequence { items } => {
+            for item in items {
+                substitute_temporal(item, ctx);
+            }
+        }
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs) => {
+            substitute_temporal(lhs, ctx);
+            substitute_temporal(rhs, ctx);
+        }
+        TemporalExpr::Not(inner)
+        | TemporalExpr::Fail(inner)
+        | TemporalExpr::Eventually(inner)
+        | TemporalExpr::Group(inner) => substitute_temporal(inner, ctx),
+        TemporalExpr::Repeat { low, high, te, .. } => {
+            for bound in low.iter_mut().chain(high.iter_mut()) {
+                substitute_expr(bound, ctx);
+            }
+            substitute_temporal(te, ctx);
+        }
+        TemporalExpr::Sampled { te, event } => {
+            substitute_temporal(te, ctx);
+            substitute_temporal(event, ctx);
+        }
+        TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
+    }
+}
+
+fn substitute_expect(mut rule: crate::ast::ExpectDecl, ctx: &mut Subst) -> crate::ast::ExpectDecl {
+    substitute_temporal(&mut rule.te, ctx);
+    substitute_statements(&mut rule.else_body, ctx);
+    rule
+}
+
 /// Substitute every type position inside a statement list, in place.
 fn substitute_statements(statements: &mut [Stmt], ctx: &mut Subst) {
     for statement in statements {
@@ -3001,6 +3051,9 @@ fn substitute_stmt(statement: &mut Stmt, ctx: &mut Subst) {
             substitute_statements(body, ctx);
         }
         Stmt::Wait { cycles, .. } => substitute_expr(cycles, ctx),
+        Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => {
+            substitute_temporal(te, ctx);
+        }
         Stmt::Start { call, .. } | Stmt::Compute { call, .. } => substitute_expr(call, ctx),
         Stmt::Case {
             scrutinee, arms, ..
@@ -3014,10 +3067,7 @@ fn substitute_stmt(statement: &mut Stmt, ctx: &mut Subst) {
             }
         }
         Stmt::Emit { target, .. } => substitute_expr(target, ctx),
-        // Statements without expression or type positions (`break`,
-        // `continue`, `stop_run`, sequence `do`) and the temporal
-        // forms (a `TemporalExpr` carries no type positions) need no
-        // substitution.
+        // Statements without expression or type positions need no substitution.
         _ => {}
     }
 }

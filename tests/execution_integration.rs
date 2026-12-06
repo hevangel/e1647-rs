@@ -45,6 +45,11 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "bare-static-calls",
         "indexed-temporal-waits",
         "sequence-item-keeping",
+        "template-temporal-wait",
+        "template-temporal-rules",
+        "real-temporal-edges",
+        "nested-list-mutations",
+        "dynamic-when-short-circuit-index",
         "constraint-fallback",
     ] {
         let path = directory.join(format!("{name}.e"));
