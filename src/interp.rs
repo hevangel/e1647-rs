@@ -17173,13 +17173,15 @@ impl<'a> Interp<'a> {
             Expr::Call { callee, .. } => {
                 let method = if let Expr::MemberAccess { object, name, .. } = callee.as_ref() {
                     let receiver = self.context_type_of(object, frame, me, depth + 2)?;
-                    if matches!(
-                        name.as_str(),
-                        "key" | "top" | "top0" | "pop" | "pop0" | "first" | "last" | "min" | "max"
-                    ) && let Some(TypeExpr::List { element, .. }) =
+                    if let Some(TypeExpr::List { element, .. }) =
                         self.resolved_hint_type(&receiver, 0)
                     {
-                        return Some(*element);
+                        match name.as_str() {
+                            "key" | "top" | "top0" | "pop" | "pop0" | "first" | "last" | "min"
+                            | "max" => return Some(*element),
+                            "copy" | "reverse" | "get_indices" => return Some(receiver),
+                            _ => {}
+                        }
                     }
                     self.context_named_method(&self.creation_type_name(&receiver)?, name, false)
                 } else {
