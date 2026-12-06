@@ -29,6 +29,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-generated-index-fixed-difference",
         "dynamic-when-generated-index-fixed-list",
         "dynamic-when-generated-index-shifted-difference",
+        "dynamic-when-index-multiple-offsets",
         "dynamic-when-three-generated-index-operands",
         "dynamic-when-generated-index-stride",
         "nested-edges",
@@ -589,6 +590,65 @@ fn generated_index_shifted_difference_conflict_preserves_previous_values() {
     );
     let result = e1647::interp::run(&elaborated, 1);
     assert_eq!(result.output, "9 0 1 3 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
+fn multiple_fixed_offsets_use_the_joint_solver_and_preserve_state_on_failure() {
+    use e1647::solve::{Problem, SolveOutcome, Solver, SolverBackend};
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct TrackedSolver {
+        joint_index_calls: Cell<usize>,
+    }
+
+    impl SolverBackend for TrackedSolver {
+        fn solve(&self, problem: &Problem, seed: u64) -> SolveOutcome {
+            if problem.vars.iter().any(|var| {
+                var.name.contains("items[")
+                    && var.name.contains("pick")
+                    && var.name.contains("offset")
+            }) {
+                self.joint_index_calls.update(|count| count + 1);
+            }
+            Solver::Auto.solve(problem, seed)
+        }
+    }
+
+    let run = |source| {
+        let parsed = e1647::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let solver = TrackedSolver::default();
+        let result = e1647::interp::run_with_solver(&elaborated, 1, &solver);
+        assert_eq!(solver.joint_index_calls.get(), 2);
+        result
+    };
+    let result = run(include_str!(
+        "fixtures/execution-integration/dynamic-when-index-multiple-offsets.e"
+    ));
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.output,
+        include_str!("fixtures/execution-integration/dynamic-when-index-multiple-offsets.out")
+    );
+
+    let result = run(include_str!(
+        "fixtures/execution-integration/dynamic-when-index-multiple-offsets-unsat.e"
+    ));
+    assert_eq!(result.output, "9 0 1 5 1 [3, 4, 6] [6]\n");
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     assert_eq!(result.diagnostics[0].code, "E0407");
     assert!(
