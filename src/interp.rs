@@ -18807,6 +18807,15 @@ pub(crate) fn when_view_name(value: &str, base: &TypeExpr) -> Option<String> {
                 name.push_str(base_name);
                 return Some(name);
             }
+            TypeExpr::TemplateRef {
+                name: template,
+                args,
+                ..
+            } => {
+                name.push(' ');
+                name.push_str(&crate::ast::template_instance_name(template, args));
+                return Some(name);
+            }
             _ => return None,
         }
     }
@@ -18833,6 +18842,9 @@ pub(crate) fn when_spelling_words(value: &str, base: &TypeExpr) -> Vec<String> {
 fn when_view_base(base: &TypeExpr) -> Option<String> {
     match base {
         TypeExpr::Named { name, .. } => Some(name.clone()),
+        TypeExpr::TemplateRef { name, args, .. } => {
+            Some(crate::ast::template_instance_name(name, args))
+        }
         TypeExpr::WhenQualified { base, .. } => when_view_base(base),
         _ => None,
     }

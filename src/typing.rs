@@ -596,7 +596,15 @@ impl<'a> TypeChecker<'a> {
                     _ => Ty::Unknown,
                 }
             }
-            TypeExpr::WhenQualified { base, .. } => self.type_of_at_depth(base, depth + 1),
+            TypeExpr::WhenQualified { value, base, .. } => {
+                if let Some(name) = crate::interp::when_view_name(value, base)
+                    && self.find_type(&name).is_some()
+                {
+                    Ty::Object(name)
+                } else {
+                    self.type_of_at_depth(base, depth + 1)
+                }
+            }
             TypeExpr::InlineEnum { .. } => Ty::Enum("<inline enumeral list>".to_owned()),
             // Template/formal/typeof spellings stay unchecked (v1).
             _ => Ty::Unknown,

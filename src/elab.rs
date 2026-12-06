@@ -1079,80 +1079,9 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     // queued back, and its own nested whens synthesize on top of it
     // until no new views appear (budget-capped — 200 synthesized
     // views — against pathological nesting).
-    let base_count = types.len();
-    let mut worklist: Vec<usize> = (0..base_count).collect();
-    let mut budget = 200usize;
-    while let Some(index) = worklist.pop() {
-        let whens: Vec<crate::ast::WhenDecl> = types[index].whens.clone();
-        let root_base = when_root_base_name(&types, index);
-        for when in whens {
-            let Some(subtype) = when_modifier_pairs(&when, &types[index], &root_base, &types)
-            else {
-                continue;
-            };
-            if budget == 0 {
-                break;
-            }
-            budget -= 1;
-            // The enclosing view's own values (none for a base type)
-            // come first, the inner when's value words follow, and the
-            // root base type's name closes — the reading order the
-            // chained field-type spelling uses (`f: LO HI pkt`). The
-            // name words are the written subtype values (`red good` for
-            // `when red good packet`), not the resolved determinant
-            // values (`TRUE` for the `good` short form).
-            let mut values: Vec<String> = types[index]
-                .when_of
-                .iter()
-                .map(|(_, value)| value.clone())
-                .collect();
-            values.extend(subtype.name_words);
-            let base_name = when_root_base_name(&types, index);
-            let enclosing_name = types[index].name.clone();
-            let mut view = types[index].clone();
-            view.name = format!("{} {}", values.join(" "), base_name);
-            // The combined view's direct base is the view it applies on
-            // top of (`LO HI pkt` → `LO pkt` → `pkt`), so `is a` walks
-            // the containment chain.
-            view.base = Some(enclosing_name);
-            let mut all_pairs = types[index].when_of.clone();
-            all_pairs.extend(subtype.pairs);
-            view.when_of = all_pairs;
-            // The base's other when blocks are alternative subtypes,
-            // not refinements of this one — the view composes only the
-            // when-in-when members of the block it came from.
-            view.whens = Vec::new();
-            let port_paths = elaborator.extract_port_paths(&when.members);
-            for member in &when.members {
-                match member {
-                    crate::ast::Member::Field(field) => view.fields.push(field.clone()),
-                    crate::ast::Member::Constraint(constraint) => {
-                        view.constraints.push(constraint.clone())
-                    }
-                    crate::ast::Member::Method(method) => view.methods.push(method.clone()),
-                    crate::ast::Member::Event(event) => view.events.push(event.clone()),
-                    crate::ast::Member::Port(port) => view.ports.push(PortInfo {
-                        name: port.name.clone(),
-                        hdl_path: port_paths.get(&port.name).cloned(),
-                        is_event: matches!(
-                            &port.element,
-                            crate::ast::TypeExpr::Named { name, .. } if name == "event"
-                        ),
-                    }),
-                    crate::ast::Member::On(on) => view.ons.push(on.clone()),
-                    crate::ast::Member::Cover(cover) => view.covers.push(cover.clone()),
-                    crate::ast::Member::Expect(expect) => view.expects.push(expect.clone()),
-                    // A when-in-when member rides on the synthesized
-                    // view: carry it in the view's whens so the worklist
-                    // applies it on top.
-                    crate::ast::Member::When(inner_when) => view.whens.push(inner_when.clone()),
-                    _ => {}
-                }
-            }
-            types.push(view);
-            worklist.push(types.len() - 1);
-        }
-    }
+    let mut when_budget = 200;
+    let initial_views = (0..types.len()).collect();
+    elaborator.synthesize_when_views(&mut types, initial_views, &mut when_budget);
     // 8.3: monomorphize the template instances the code uses. "A
     // template instance creates a new struct, by substituting an
     // actual parameter for the corresponding template parameter within
@@ -1324,7 +1253,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         let mut fields = Vec::new();
         for (field, _) in composed.fields {
             let mut owned = field.clone();
-            owned.ty = substitute_type(&owned.ty, &mut ctx);
+            substitute_field(&mut owned, &mut ctx);
             fields.push(owned);
         }
         let mut constraints: Vec<KeepConstraint> =
@@ -1346,6 +1275,30 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             .into_iter()
             .map(|rule| substitute_expect(rule.clone(), &mut ctx))
             .collect();
+        let mut whens: Vec<_> = composed.whens.into_iter().cloned().collect();
+        for when in &mut whens {
+            substitute_when(when, &mut ctx);
+        }
+        let mut events: Vec<_> = composed
+            .events
+            .into_iter()
+            .map(|(event, _)| event.clone())
+            .collect();
+        for event in &mut events {
+            substitute_event(event, &mut ctx);
+        }
+        let mut covers: Vec<_> = composed.covers.into_iter().cloned().collect();
+        for cover in &mut covers {
+            substitute_cover(cover, &mut ctx);
+        }
+        let mut ports: Vec<_> = composed
+            .ports
+            .into_iter()
+            .map(|(port, _)| port.clone())
+            .collect();
+        for port in &mut ports {
+            port.element = substitute_type(&port.element, &mut ctx);
+        }
         // 8.7 with 8.2.3: the `implementing` entries substitute — a
         // parameterised interface over the template's formals renders
         // to the instance's canonical name (enqueued above,
@@ -1437,7 +1390,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                 match member {
                     Member::Field(field) => {
                         let mut owned = field.clone();
-                        owned.ty = substitute_type(&owned.ty, &mut extension_ctx);
+                        substitute_field(&mut owned, &mut extension_ctx);
                         fields.push(owned);
                     }
                     Member::Constraint(constraint) => {
@@ -1456,15 +1409,30 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                     Member::Expect(rule) => {
                         expects.push(substitute_expect(rule.clone(), &mut extension_ctx));
                     }
+                    Member::When(when) => {
+                        let mut when = when.clone();
+                        substitute_when(&mut when, &mut extension_ctx);
+                        whens.push(when);
+                    }
+                    Member::Event(event) => {
+                        let mut event = event.clone();
+                        substitute_event(&mut event, &mut extension_ctx);
+                        events.push(event);
+                    }
+                    Member::Cover(cover) => {
+                        let mut cover = cover.clone();
+                        substitute_cover(&mut cover, &mut extension_ctx);
+                        covers.push(cover);
+                    }
+                    Member::Port(port) => {
+                        let mut port = port.clone();
+                        port.element = substitute_type(&port.element, &mut extension_ctx);
+                        ports.push(port);
+                    }
                     Member::Enumeral(_)
                     | Member::Import { .. }
                     | Member::Define { .. }
                     | Member::Macro(_) => {}
-                    // A `when` member of an extension is clause 8.6's
-                    // template subtype instance; cover groups, expects,
-                    // ports and events in an extension body do not
-                    // compose yet — documented gaps.
-                    _ => {}
                 }
             }
             // 8.6: the extension's `implementing` entries add to the
@@ -1498,6 +1466,11 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             }
         });
         drop(base_ctx);
+        let paths = elaborator.port_paths(
+            ports.iter().map(|port| port.name.as_str()).collect(),
+            constraints.iter(),
+        );
+        let ports = ports.iter().map(|port| port_info(port, &paths)).collect();
         types.push(ElaboratedType {
             kind: template.kind,
             name: canonical,
@@ -1505,20 +1478,22 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             fields,
             constraints,
             methods,
-            whens: composed.whens.into_iter().cloned().collect(),
+            whens,
             ons,
-            covers: composed.covers.into_iter().cloned().collect(),
+            covers,
             expects,
             when_of: Vec::new(),
-            events: Vec::new(),
+            events,
             underlying: None,
             enumerals: Vec::new(),
-            ports: Vec::new(),
+            ports,
             unit_attributes: Vec::new(),
             implements,
             interface_bases: Vec::new(),
             span: template.span,
         });
+        let instance = types.len() - 1;
+        elaborator.synthesize_when_views(&mut types, vec![instance], &mut when_budget);
     }
     // 6.7 with 5.9: two final passes over the composed types.
     // (a) every when-qualified type spelling used in a type position
@@ -2290,23 +2265,107 @@ impl<'a> Elaborator<'a> {
 
     /// Resolve `keep <port>.hdl_path() == "path"` constraints of one
     /// declaration into a port-name → HDL-location map.
+    fn synthesize_when_views(
+        &self,
+        types: &mut Vec<ElaboratedType>,
+        mut worklist: Vec<usize>,
+        budget: &mut usize,
+    ) {
+        while let Some(index) = worklist.pop() {
+            let root_base = when_root_base_name(types, index);
+            let mut branches: Vec<(WhenSubtype, Vec<Member>)> = Vec::new();
+            for when in &types[index].whens {
+                let Some(subtype) = when_modifier_pairs(when, &types[index], &root_base, types)
+                else {
+                    continue;
+                };
+                if let Some((_, members)) = branches.iter_mut().find(|(prior, _)| {
+                    prior.name_words == subtype.name_words && prior.pairs == subtype.pairs
+                }) {
+                    members.extend_from_slice(&when.members);
+                } else {
+                    branches.push((subtype, when.members.clone()));
+                }
+            }
+            for (subtype, members) in branches {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
+                // Preserve the enclosing view's written qualifiers. For
+                // a bare Boolean qualifier the determinant value is TRUE,
+                // but the qualifier used in the type name is the field name.
+                let enclosing_name = types[index].name.clone();
+                let prefix = enclosing_name
+                    .strip_suffix(&root_base)
+                    .expect("a synthesized when view ends in its root type name");
+                let mut view = types[index].clone();
+                view.name = format!("{prefix}{} {root_base}", subtype.name_words.join(" "));
+                // The combined view's direct base is the view it applies on
+                // top of (`LO HI pkt` → `LO pkt` → `pkt`), so `is a` walks
+                // the containment chain.
+                view.base = Some(enclosing_name);
+                let mut all_pairs = types[index].when_of.clone();
+                all_pairs.extend(subtype.pairs);
+                view.when_of = all_pairs;
+                // The base's other when blocks are alternative subtypes,
+                // not refinements of this one — the view composes only the
+                // when-in-when members of the block it came from.
+                view.whens = Vec::new();
+                let port_paths = self.extract_port_paths(&members);
+                for member in &members {
+                    match member {
+                        crate::ast::Member::Field(field) => view.fields.push(field.clone()),
+                        crate::ast::Member::Constraint(constraint) => {
+                            view.constraints.push(constraint.clone())
+                        }
+                        crate::ast::Member::Method(method) => view.methods.push(method.clone()),
+                        crate::ast::Member::Event(event) => view.events.push(event.clone()),
+                        crate::ast::Member::Port(port) => {
+                            view.ports.push(port_info(port, &port_paths));
+                        }
+                        crate::ast::Member::On(on) => view.ons.push(on.clone()),
+                        crate::ast::Member::Cover(cover) => view.covers.push(cover.clone()),
+                        crate::ast::Member::Expect(expect) => view.expects.push(expect.clone()),
+                        // A when-in-when member rides on the synthesized
+                        // view: carry it in the view's whens so the worklist
+                        // applies it on top.
+                        crate::ast::Member::When(inner_when) => view.whens.push(inner_when.clone()),
+                        _ => {}
+                    }
+                }
+                types.push(view);
+                worklist.push(types.len() - 1);
+            }
+        }
+    }
+
     fn extract_port_paths(&self, members: &[Member]) -> BTreeMap<String, String> {
-        use crate::ast::{BinaryOp, Expr};
-        let port_names: Vec<&str> = members
+        let port_names = members
             .iter()
             .filter_map(|member| match member {
                 Member::Port(port) => Some(port.name.as_str()),
                 _ => None,
             })
             .collect();
-        if port_names.is_empty() {
-            return BTreeMap::new();
-        }
+        let constraints = members.iter().filter_map(|member| match member {
+            Member::Constraint(constraint) => Some(constraint),
+            _ => None,
+        });
+        self.port_paths(port_names, constraints)
+    }
+
+    fn port_paths<'m>(
+        &self,
+        port_names: Vec<&str>,
+        constraints: impl IntoIterator<Item = &'m KeepConstraint>,
+    ) -> BTreeMap<String, String> {
+        use crate::ast::{BinaryOp, Expr};
         let mut paths = BTreeMap::new();
-        for member in members {
-            let Member::Constraint(constraint) = member else {
-                continue;
-            };
+        if port_names.is_empty() {
+            return paths;
+        }
+        for constraint in constraints {
             let Expr::Binary {
                 op: BinaryOp::Eq,
                 lhs,
@@ -3322,6 +3381,63 @@ pub(crate) fn substitute_condition(
 /// bindings — the formals of the raw template views stay unresolved;
 /// the instances the substitution uncovers materialize through the
 /// worklist.
+fn port_info(port: &crate::ast::PortDecl, paths: &BTreeMap<String, String>) -> PortInfo {
+    PortInfo {
+        name: port.name.clone(),
+        hdl_path: paths.get(&port.name).cloned(),
+        is_event: matches!(&port.element, TypeExpr::Named { name, .. } if name == "event"),
+    }
+}
+
+fn substitute_field(field: &mut Field, ctx: &mut Subst) {
+    field.ty = substitute_type(&field.ty, ctx);
+    if let Some(init) = &mut field.init {
+        substitute_expr(init, ctx);
+    }
+}
+
+fn substitute_event(event: &mut crate::ast::EventDecl, ctx: &mut Subst) {
+    if let Some(trigger) = &mut event.trigger {
+        for item in &mut trigger.items {
+            if let Some(condition) = &mut item.condition {
+                substitute_expr(condition, ctx);
+            }
+        }
+    }
+}
+
+fn substitute_cover(cover: &mut crate::ast::CoverGroupDecl, ctx: &mut Subst) {
+    substitute_expr(&mut cover.event, ctx);
+    for item in &mut cover.items {
+        if let Some(ty) = &mut item.ty {
+            *ty = substitute_type(ty, ctx);
+        }
+        if let Some(expr) = &mut item.expr {
+            substitute_expr(expr, ctx);
+        }
+    }
+}
+
+fn substitute_when(when: &mut WhenDecl, ctx: &mut Subst) {
+    for member in &mut when.members {
+        match member {
+            Member::Field(field) => substitute_field(field, ctx),
+            Member::Constraint(keep) => substitute_expr(&mut keep.expr, ctx),
+            Member::Method(method) => *method = substitute_method(method.clone(), ctx),
+            Member::On(on) => substitute_statements(&mut on.body, ctx),
+            Member::Expect(rule) => {
+                substitute_temporal(&mut rule.te, ctx);
+                substitute_statements(&mut rule.else_body, ctx);
+            }
+            Member::Event(event) => substitute_event(event, ctx),
+            Member::Cover(cover) => substitute_cover(cover, ctx),
+            Member::Port(port) => port.element = substitute_type(&port.element, ctx),
+            Member::When(inner) => substitute_when(inner, ctx),
+            _ => {}
+        }
+    }
+}
+
 fn substitute_entry(
     entry: &mut ElaboratedType,
     declarations: &[Declaration],
@@ -3528,7 +3644,7 @@ fn synthesize_spelled_view(
     words: &[String],
     types: &mut Vec<ElaboratedType>,
 ) -> Option<()> {
-    let root_name = view_name.rsplit(' ').next()?.to_owned();
+    let root_name = view_name.splitn(words.len() + 1, ' ').last()?.to_owned();
     let root_index = types
         .iter()
         .position(|ty| ty.name == root_name && ty.kind != DeclarationKind::Type)?;

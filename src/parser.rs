@@ -4132,32 +4132,17 @@ impl Parser {
             // identifier is the base, the preceding ones qualify it
             // right-to-left, so the rendered name joins the values in
             // written order (`LO HI pkt`).
-            if self.at_identifier() {
-                let mut identifiers = vec![(name, span)];
-                while self.at_identifier() {
-                    identifiers.push(self.take_identifier());
-                }
-                let (base, base_span) = identifiers.pop().expect("at least two identifiers");
-                let mut base = TypeExpr::Named {
-                    name: base,
-                    span: base_span,
-                };
-                while let Some((value, _)) = identifiers.pop() {
-                    base = TypeExpr::WhenQualified {
-                        value,
-                        base: Box::new(base),
-                        span: (start, self.last_end()),
-                    };
-                }
-                return Some(base);
+            let mut identifiers = vec![(name, span)];
+            while self.at_identifier() {
+                identifiers.push(self.take_identifier());
             }
+            let (name, span) = identifiers.pop().expect("at least one identifier");
             // `deque of int` — a template instantiation in a type
             // position (clause 8.7). `list of` never reaches here: the
             // keyword branch handles it first. Each argument is a type
             // or — for a value parameter — a constant expression
             // (clause 8.5.2).
-            if self.at_keyword("of") {
-                self.bump();
+            let mut ty = if self.eat_keyword("of") {
                 let args = if self.eat_punct("(") {
                     let mut args = vec![self.parse_template_argument()?];
                     while self.eat_punct(",") {
@@ -4173,13 +4158,22 @@ impl Parser {
                     vec![self.parse_template_argument()?]
                 };
                 let end = self.last_end();
-                return Some(TypeExpr::TemplateRef {
+                TypeExpr::TemplateRef {
                     name,
                     args,
-                    span: (start, end),
-                });
+                    span: (span.0, end),
+                }
+            } else {
+                TypeExpr::Named { name, span }
+            };
+            for (value, _) in identifiers.into_iter().rev() {
+                ty = TypeExpr::WhenQualified {
+                    value,
+                    base: Box::new(ty),
+                    span: (start, self.last_end()),
+                };
             }
-            return Some(TypeExpr::Named { name, span });
+            return Some(ty);
         }
         let Some(TokenKind::Keyword(keyword)) = self.peek_kind() else {
             self.error_here("E0104", "expected a type");

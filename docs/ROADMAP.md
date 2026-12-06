@@ -182,14 +182,12 @@ not imply full language support or IEEE conformance.
       excluded branches are skipped without parsing. Spanned
       diagnostics and declaration/member/statement-level recovery. The
       CLI resolves `import a.b` to `a/b.e` or `a.b.e` beside the source
-      and checks the merged declarations (not yet: clause 8.4's
-      template when-subtype instances, extension members beyond
-      fields/constraints/methods/`on` blocks and the 8.6 subtype
-      propagation of applied extensions (8.7's NOTE 2
-      actual-category validation stays out with the original
-      template's), the full match-expression grammar (clause 15.4's repetition and
-      category validation — computed macros evaluate their restricted
-      body subset, see M1), the remaining clause 14
+      and checks the merged declarations. The parser accepts a
+      when-qualified template instance, including chained qualifiers.
+      Remaining gaps include propagation of applied template extensions
+      through parameterized inheritance, actual-category validation for
+      original templates (8.7, NOTE 2), the full match-expression grammar
+      (clause 15.4), and the remaining clause 14
       coverage model —
       general real predicates and general constant/type resolution,
       `never` and remaining derived-item filters;
@@ -329,7 +327,12 @@ not imply full language support or IEEE conformance.
       (fields, constraints including select distributions, methods, on
       blocks) apply for those instances; a `when` member nested inside
       a when block applies on top of the enclosing view (a further
-      combined view, budget-capped). `is a` checks use live determinants
+      combined view, budget-capped). Instantiated templates synthesize
+      these views after substituting their actual parameters. Matching
+      template extensions contribute to the same branch when the subtype
+      modifiers agree. Template fields, HDL port paths, handlers, coverage
+      item expressions and temporal expressions use the substituted values.
+      `is a` checks use live determinants
       on base and `like` instances. Generation holds the selected
       determinants while solving coupled base and active-branch fields.
       Reduced ranges and sibling field values use declaration-specific

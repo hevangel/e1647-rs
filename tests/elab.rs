@@ -991,3 +991,37 @@ fn parameterised_implementing_substitutes_on_instantiation() {
         Some("int".to_owned())
     );
 }
+
+#[test]
+fn template_subtypes_register_substituted_port_paths() {
+    let result = elaborated(
+        r#"
+        type mode_t: [alpha, beta];
+        template unit probe_u of (<path'exp>: string) {
+            !mode: mode_t = alpha;
+            input$: in event_port is instance;
+            keep input$.hdl_path() == <path'exp>;
+            when alpha'mode {
+                edge$: in event_port is instance;
+                keep edge$.hdl_path() == <path'exp>;
+            };
+        };
+        extend sys { probe: probe_u of ("top.clk") is instance; };
+        "#,
+    );
+    let view = result
+        .types
+        .iter()
+        .find(|view| view.name.starts_with("alpha probe_u of "))
+        .expect("materialized template subtype");
+    assert_eq!(
+        view.ports
+            .iter()
+            .map(|port| (port.name.as_str(), port.hdl_path.as_deref(), port.is_event))
+            .collect::<Vec<_>>(),
+        [
+            ("input$", Some("top.clk"), true),
+            ("edge$", Some("top.clk"), true),
+        ]
+    );
+}
