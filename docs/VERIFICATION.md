@@ -6660,3 +6660,13 @@ Enabling the guard with a one-element list makes both value and
 predicate ternaries read the generated slot. Enabling the guard while
 keeping the required slot out of bounds reports E0407 and preserves the
 previous index, shared value and both lists.
+
+
+## Constant range aliases in method signatures
+
+The ranged-alias fixtures verify equivalent ranges through multiple aliases,
+a range spanning its full representation, and definite differences in
+list element ranges and result types. They exercise E0311 for interface
+implementations and E0225 for static and template-substituted extensions.
+The unresolved fixtures retain symbolic bounds to cover conservative
+comparison.

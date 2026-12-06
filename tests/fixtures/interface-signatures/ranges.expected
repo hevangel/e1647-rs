@@ -1,0 +1,2 @@
+17:5: error[E0311]: implementation 'ranged_s.smaller' has a different signature from interface 'ranged_i' (clause 6.3)
+18:5: error[E0311]: implementation 'ranged_s.larger' has a different signature from interface 'ranged_i' (clause 6.3)

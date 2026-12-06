@@ -50,7 +50,13 @@ fn method_extension_contract_errors_are_rejected_and_omissions_execute() {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-extension-contracts");
     for command in ["elab", "run"] {
-        for name in ["mismatch", "conditional", "template", "template-reversed"] {
+        for name in [
+            "mismatch",
+            "conditional",
+            "template",
+            "template-reversed",
+            "ranges",
+        ] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
                 .arg(command)
                 .arg(root.join(format!("{name}.e")))
@@ -91,7 +97,7 @@ fn interface_implementation_signature_fixtures_match_expected() {
 fn interface_contract_errors_are_static_but_missing_methods_remain_runtime() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/interface-signatures");
     for command in ["parse", "elab", "run"] {
-        for name in ["mismatch", "composition", "widths"] {
+        for name in ["mismatch", "composition", "widths", "ranges"] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
                 .arg(command)
                 .arg(root.join(format!("{name}.e")))

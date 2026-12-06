@@ -1,4 +1,4 @@
-type ranged_t: uint [0..7];
+type ranged_t: uint [0..UNKNOWN_LIMIT];
 struct unresolved_s {
     width(x: uint(bits: UNKNOWN_WIDTH)) is { };
     ranged(x: ranged_t) is { };
