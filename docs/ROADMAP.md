@@ -714,6 +714,11 @@ not imply full language support or IEEE conformance.
       as a single item in the add, push and insert routines. A typed list
       at the same depth splices its rows. Item-returning routines carry
       declared element types to chained calls and contextual constructors.
+      The conservative type pass also retains item kinds for top and pop
+      variants and list kinds through copies and reversals. It checks known
+      index kinds in exists, delete, fast_delete, insert and get_indices,
+      verifies item or list arguments for add, push and insert, and checks
+      the argument forms of is_a_permutation and sort_by_field.
       The 32-bit CRC routines and unsupported empty extrema result kinds
       remain open.
       `resize(size)` preserves the prefix and

@@ -6701,3 +6701,22 @@ Specman remains pending for real-valued edges.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 642 tests.
 - `cargo test --locked --all-targets --all-features` passed all 662 tests.
+
+
+
+## Predefined list routine type contracts
+
+The `value-contract-errors` fixture checks the result kinds of
+`top`, `top0`, `pop`, `pop0`, `copy`, `reverse`, `exists`,
+`is_a_permutation` and `clear`. It checks diagnostics for incompatible
+mutation items, invalid integer indexes, a non-list permutation argument
+and malformed `sort_by_field` selectors. The native `list-value-contracts`
+fixture exercises valid mutations on scalar and nested lists and passes
+contextual constructor arguments through `copy` and `get_indices` chains.
+Bounds and list contents are evaluated at runtime.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 642 tests.
+- `cargo test --locked --all-targets --all-features` passed all 662 tests.
