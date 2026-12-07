@@ -2721,7 +2721,14 @@ impl Parser {
     /// is a bare dotted event path (`@clk`-style atoms are the unary
     /// operator, 12.2.5).
     fn parse_te_sample(&mut self) -> Option<crate::ast::TemporalExpr> {
-        let mut te = self.parse_te_prefix()?;
+        let te = self.parse_te_prefix()?;
+        self.parse_te_sample_suffix(te)
+    }
+
+    fn parse_te_sample_suffix(
+        &mut self,
+        mut te: crate::ast::TemporalExpr,
+    ) -> Option<crate::ast::TemporalExpr> {
         while self.at_punct("@") {
             self.bump();
             let event = self.parse_te_event_path()?;
@@ -4825,15 +4832,15 @@ impl Parser {
             };
             return self.finish_numeric_wait(start, cycles);
         }
+        if self.at_temporal_wait_start() {
+            return self.finish_temporal_wait(start);
+        }
         if self.eat_keyword("cycle") {
             let cycles = Expr::IntLiteral {
                 text: "1".to_owned(),
                 span: (start, self.last_end()),
             };
             return self.finish_numeric_wait(start, cycles);
-        }
-        if self.at_temporal_wait_start() {
-            return self.finish_temporal_wait(start);
         }
         if self.at_punct("[") {
             // `wait [n];` / `wait [n]*cycle;` stay the plain numeric
@@ -4847,15 +4854,16 @@ impl Parser {
                 self.expect_punct("]", "E0107", "expected ']' to close the wait count")?;
                 if self.at_punct("*") {
                     self.bump(); // '*'
-                    if !self.eat_keyword("cycle") {
+                    if self.at_temporal_wait_start() || !self.eat_keyword("cycle") {
                         let inner = self.parse_te_prefix()?;
-                        let end = self.last_end();
                         let te = crate::ast::TemporalExpr::Repeat {
                             kind: crate::ast::RepeatKind::Fixed,
                             low: Some(count),
                             high: None,
                             te: Box::new(inner),
                         };
+                        let te = self.parse_te_sample_suffix(te)?;
+                        let end = self.last_end();
                         self.expect_stmt_semi("expected ';' after 'wait'")?;
                         return Some(Stmt::WaitTemporal {
                             te,
@@ -4900,6 +4908,11 @@ impl Parser {
     /// repeat, a prefixed operator or a temporal routine.
     fn at_temporal_wait_start(&self) -> bool {
         if self.at_punct("@") || self.at_punct("{") || self.at_punct("~") {
+            return true;
+        }
+        if self.at_keyword("cycle")
+            && matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == "@")
+        {
             return true;
         }
         matches!(

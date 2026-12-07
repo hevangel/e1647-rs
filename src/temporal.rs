@@ -23,6 +23,7 @@
 //! Semantics are documented per function against their subclauses.
 
 use crate::ast::{EdgeRoutine, RepeatKind, TemporalExpr};
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
 /// One state of a path (12.1.1.9): which events occurred in this
@@ -262,6 +263,14 @@ pub fn succeeds(
     path: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
+    succeeds_on(te, path, callbacks)
+}
+
+fn succeeds_on<S: Borrow<State>>(
+    te: &TemporalExpr,
+    path: &[S],
+    callbacks: &EvalCallbacks,
+) -> Result<bool, EvalError> {
     if path.is_empty() {
         return Ok(false);
     }
@@ -290,9 +299,9 @@ pub fn holds_tightly(
 }
 
 /// Tight satisfaction (12.1.1.2) of `te` over the whole state slice.
-fn holds_tight(
+fn holds_tight<S: Borrow<State>>(
     te: &TemporalExpr,
-    states: &[State],
+    states: &[S],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
     if states.is_empty() {
@@ -303,7 +312,7 @@ fn holds_tight(
         // occurs (success is simultaneous with the occurrence,
         // 12.2.5).
         crate::ast::TemporalExpr::EventRef { path } => {
-            Ok(states.len() == 1 && states[0].occurs(path))
+            Ok(states.len() == 1 && states[0].borrow().occurs(path))
         }
         // Indexed receivers must be bound to physical events by the interpreter.
         crate::ast::TemporalExpr::IndexedEventRef { .. } => Ok(false),
@@ -318,6 +327,7 @@ fn holds_tight(
             }
             let value = match callbacks.context {
                 Some(context) => states[0]
+                    .borrow()
                     .booleans
                     .iter()
                     .find(|(id, key, _)| *id == context && key == expr)
@@ -334,6 +344,7 @@ fn holds_tight(
             }
             let sampled = callbacks.context.and_then(|context| {
                 states[0]
+                    .borrow()
                     .edges
                     .iter()
                     .find(|(id, kind, key, _)| *id == context && *kind == *routine && key == expr)
@@ -360,10 +371,10 @@ fn holds_tight(
         crate::ast::TemporalExpr::Not(inner) => Ok(!holds_tight(inner, states, callbacks)?),
         // `fail te` holds when every possibility to satisfy `te` is
         // exhausted on the slice (12.2.13).
-        crate::ast::TemporalExpr::Fail(inner) => Ok(!succeeds(inner, states, callbacks)?),
+        crate::ast::TemporalExpr::Fail(inner) => Ok(!succeeds_on(inner, states, callbacks)?),
         // `eventually te` holds when the sub-expression succeeds at any
         // point of the slice (12.2.15).
-        crate::ast::TemporalExpr::Eventually(inner) => succeeds(inner, states, callbacks),
+        crate::ast::TemporalExpr::Eventually(inner) => succeeds_on(inner, states, callbacks),
         // The yield (12.2.14): "succeeds without evaluating the second
         // expression if the first expression fails. If the first
         // expression succeeds, then the second expression needs to also
@@ -383,7 +394,7 @@ fn holds_tight(
             // vacuously (12.2.14).
             for split in 1..=states.len() {
                 if holds_tight(lhs, &states[..split], callbacks)?
-                    && !succeeds(rhs, &states[split..], callbacks)?
+                    && !succeeds_on(rhs, &states[split..], callbacks)?
                 {
                     return Ok(false);
                 }
@@ -399,7 +410,7 @@ fn holds_tight(
             // `[n]*te` — exactly n consecutive occurrences (12.2.10):
             // the unrolled sequence holds.
             RepeatKind::Fixed => {
-                let n = repeat_bound(low.as_ref(), states.first(), callbacks)?;
+                let n = repeat_bound(low.as_ref(), states.first().map(Borrow::borrow), callbacks)?;
                 let unrolled = unroll(inner, n);
                 holds_tight(&unrolled, states, callbacks)
             }
@@ -409,11 +420,15 @@ fn holds_tight(
             // form, so the range starts at zero.
             RepeatKind::TrueMatch => {
                 let low = match low.as_ref() {
-                    Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+                    Some(expr) => {
+                        repeat_bound(Some(expr), states.first().map(Borrow::borrow), callbacks)?
+                    }
                     None => 0,
                 };
                 let high = match high {
-                    Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+                    Some(expr) => {
+                        repeat_bound(Some(expr), states.first().map(Borrow::borrow), callbacks)?
+                    }
                     None => states.len(),
                 };
                 for k in low..=high.min(states.len()) {
@@ -430,20 +445,55 @@ fn holds_tight(
                 "first-match repeats are sequence constructs",
             )),
         },
-        // In sampled normal form every atom carries the same sampling
-        // event, so a Sampled node evaluates its inner over the same
-        // states; the node is recorded for the engine's bookkeeping.
-        crate::ast::TemporalExpr::Sampled { te: inner, .. } => {
-            holds_tight(inner, states, callbacks)
+        crate::ast::TemporalExpr::Sampled { te: inner, event } => {
+            // Callback-only callers already supply a sampling path.
+            // Logged runs instead carry global cycles. A clocked match
+            // can end only at an occurrence of its clock.
+            if callbacks.context.is_none() {
+                return holds_tight(inner, states, callbacks);
+            }
+            let Some(path) = sampling_event_path(event)? else {
+                return holds_tight(inner, states, callbacks);
+            };
+            if !states
+                .last()
+                .is_some_and(|state| state.borrow().occurs(path))
+            {
+                return Ok(false);
+            }
+            let samples: Vec<&State> = states
+                .iter()
+                .map(Borrow::borrow)
+                .filter(|state| state.occurs(path))
+                .collect();
+            holds_tight(inner, &samples, callbacks)
         }
         crate::ast::TemporalExpr::Group(inner) => holds_tight(inner, states, callbacks),
     }
 }
 
+/// The implicit simulation clocks sample at every virtual cycle.
+pub(crate) fn is_every_cycle_event(path: &str) -> bool {
+    matches!(
+        path,
+        "sys.any" | "any" | "sys.new_time" | "new_time" | "sim"
+    )
+}
+
+fn sampling_event_path(event: &TemporalExpr) -> Result<Option<&[String]>, EvalError> {
+    match event {
+        TemporalExpr::Cycle => Ok(None),
+        TemporalExpr::Group(inner) => sampling_event_path(inner),
+        TemporalExpr::EventRef { path } if is_every_cycle_event(&path.join(".")) => Ok(None),
+        TemporalExpr::EventRef { path } => Ok(Some(path)),
+        _ => Err(EvalError::Unsupported("sampling clock must name an event")),
+    }
+}
+
 /// Sequence matching with strict splits and first-match repeats.
-fn seq_holds(
+fn seq_holds<S: Borrow<State>>(
     items: &[TemporalExpr],
-    states: &[State],
+    states: &[S],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
     let Some((first, rest)) = items.split_first() else {
@@ -462,11 +512,11 @@ fn seq_holds(
     } = first
     {
         let low = match low.as_ref() {
-            Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+            Some(expr) => repeat_bound(Some(expr), states.first().map(Borrow::borrow), callbacks)?,
             None => 0,
         };
         let high = match high {
-            Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+            Some(expr) => repeat_bound(Some(expr), states.first().map(Borrow::borrow), callbacks)?,
             None => states.len(),
         };
         for k in low..=high.min(states.len()) {
@@ -561,6 +611,29 @@ pub fn succeeded_somewhere(
     Ok(false)
 }
 
+fn rule_expression(te: &TemporalExpr) -> std::borrow::Cow<'_, TemporalExpr> {
+    fn ungroup(mut te: &TemporalExpr) -> &TemporalExpr {
+        while let TemporalExpr::Group(inner) = te {
+            te = inner;
+        }
+        te
+    }
+
+    let te = ungroup(te);
+    if let TemporalExpr::Sampled { te: inner, event } = te
+        && matches!(
+            ungroup(inner),
+            TemporalExpr::Not(_)
+                | TemporalExpr::Fail(_)
+                | TemporalExpr::Eventually(_)
+                | TemporalExpr::Yield { .. }
+        )
+    {
+        return std::borrow::Cow::Owned(sampled_normal_form(ungroup(inner), event));
+    }
+    std::borrow::Cow::Borrowed(te)
+}
+
 /// Whether an `expect`/`assume` rule (11.4) failed over a finished run
 /// log — 12.3.3: the rule fails where `fail te` succeeds, i.e. where
 /// all possibilities to satisfy the TE are exhausted. The per-shape
@@ -590,7 +663,7 @@ pub fn rule_failed(
     if log.is_empty() {
         return Ok(false);
     }
-    match te {
+    match rule_expression(te).as_ref() {
         // An obligation pair: violated when some lhs success left no
         // rhs success after it. Enumerate the lhs's tight satisfactions
         // over legal starts and check each one's rhs window.
@@ -667,7 +740,7 @@ impl RuleMonitor {
     /// The monitor for one rule's temporal expression, dispatching on
     /// the shape exactly like [`rule_failed`]'s per-shape arms.
     pub fn new(te: &TemporalExpr) -> Self {
-        match te {
+        match rule_expression(te).as_ref() {
             crate::ast::TemporalExpr::Not(inner) | crate::ast::TemporalExpr::Fail(inner) => {
                 RuleMonitor::Invariant {
                     te: (**inner).clone(),

@@ -42,7 +42,8 @@ already fit. General storage narrowing, unresolved widths, enums and dynamic
 constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound
-values, so later state matching uses the recorded values. Temporal
+values. Explicit clocks restrict matching to virtual cycles where the
+clock occurs. Temporal
 `change`/`rise`/`fall` also sample Boolean, integer and enumeral
 expressions; general event-specific timelines remain incomplete.
 
