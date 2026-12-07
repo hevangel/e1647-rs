@@ -38,6 +38,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "keyed-list-membership",
         "predefined-list-routines",
         "flatten-and-empty-extrema",
+        "crc8-list",
         "list-index-bindings",
         "signed-index-arithmetic",
         "bare-static-calls",

@@ -183,8 +183,8 @@
 //! (27.3.16). An optional filler supplies new values and an optional
 //! keep-old flag selects whether to retain the prefix.
 //! `flatten` (27.4.8) copies leaves in list order into a fresh regular
-//! list. The CRC family's (27.6.1-27.6.3) full algorithm parameters
-//! remain open. Declared
+//! list. `crc_8` (27.6.1) computes an 8-bit remainder over a byte
+//! window. The 32-bit variants remain open. Declared
 //! keyed lists support `key`, `key_exists`, and `key_index` for scalar and
 //! non-null struct reference keys over whole items and fields (27.7).
 //!
@@ -14298,6 +14298,93 @@ impl<'a> Interp<'a> {
         })
     }
 
+    /// Clause 27.6.1: compute the raw CRC-8 over a window measured in bytes.
+    fn list_crc8(
+        &self,
+        list: &ListValue,
+        receiver_type: Option<TypeExpr>,
+        args: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [Value::Int(from), Value::Int(count)] = args else {
+            return Err(self.error("E0402", "crc_8() expects a byte offset and count", span));
+        };
+        let element = receiver_type
+            .and_then(|ty| match self.resolved_hint_type(&ty, 0)? {
+                TypeExpr::List { element, .. } => Some(*element),
+                _ => None,
+            })
+            .or_else(|| {
+                list.element
+                    .as_deref()
+                    .and_then(crate::parser::parse_type_text)
+            })
+            .and_then(|ty| self.resolved_hint_type(&ty, 0));
+        let items_per_byte = match element {
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Bit,
+                ..
+            }) => Some(8),
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Byte,
+                ..
+            }) => Some(1),
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Uint,
+                width,
+                ..
+            }) => match width_bits(&width, 32) {
+                1 => Some(8),
+                8 => Some(1),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| self.error("E0402", "crc_8() requires a list of bits or bytes", span))?;
+
+        let items = list.items.borrow();
+        let byte_len = items.len() / items_per_byte;
+        let end = from
+            .checked_add(*count)
+            .filter(|end| *from >= 0 && *count >= 0 && *end <= byte_len as i128)
+            .ok_or_else(|| {
+                self.error(
+                    "E0404",
+                    format!("crc_8() byte window is out of range (size {byte_len})"),
+                    span,
+                )
+            })?;
+        let from = *from as usize * items_per_byte;
+        let end = end as usize * items_per_byte;
+        let mut crc: u8 = 0;
+        for group in items[from..end].chunks_exact(items_per_byte) {
+            let mut byte = 0;
+            for item in group {
+                let part = match item {
+                    Value::Int(value) if items_per_byte == 8 && (0..=1).contains(value) => {
+                        *value as u8
+                    }
+                    Value::Int(value) if items_per_byte == 1 && (0..=255).contains(value) => {
+                        *value as u8
+                    }
+                    _ => {
+                        return Err(self.error(
+                            "E0402",
+                            "crc_8() encountered an invalid bit or byte",
+                            span,
+                        ));
+                    }
+                };
+                byte = (byte << 1) | part;
+            }
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x80 == 0 { 0 } else { 0x07 };
+            }
+        }
+        Ok(Value::Int(i128::from(crc)))
+    }
+
     /// The clause 27 list pseudo-methods, dispatched on a `Value::List`
     /// receiver. Pseudo-methods are macros, not struct methods (27.1) —
     /// they attach to any list expression. A modifying one mutates the
@@ -15758,6 +15845,11 @@ impl<'a> Interp<'a> {
                                 name: port_name,
                             } => self.call_port_method(owner, &port_name, name, values, *span),
                             Value::List(list) => {
+                                if name == "crc_8" {
+                                    return self.list_crc8(
+                                        &list, self.contextual_type_of(object, frame, me), &values, *span,
+                                    );
+                                }
                                 if matches!(name.as_str(), "key" | "key_exists" | "key_index") {
                                     let receiver_type = self.contextual_type_of(object, frame, me);
                                     let items = list.items.borrow().clone();
