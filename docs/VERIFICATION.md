@@ -6641,3 +6641,27 @@ candidate programs are pending.
   passed all 15 tests.
 - `python3 scripts/qualify.py --native-only` passed all three candidate cases.
 - `python3 scripts/check_recorded_reference.py` matched both recorded cases.
+
+
+## Method calling conventions
+
+The `qualified-tcm` fixture calls a subtype method through an expression
+receiver with a visible side effect. It starts the method, changes the
+determinant before the coroutine resumes, then computes calls under both
+determinants. The trace checks that the started call retains the selected
+body and its wrappers, that later calls dispatch against the live subtype,
+and that each receiver is evaluated once.
+
+The `arity` fixture checks E0226 before execution for an incorrect
+argument count in a known bare, static, dotted, `start` or `compute`
+call. Direct library callers still have runtime arity checks. The
+existing method fixtures also cover wrapper-local returns, implicit
+results, scalar handoff, lifecycle hooks, inline sequence MAIN, and
+suspending value calls. This verifies the supported execution subset.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- Default and all-feature Clippy passed with warnings denied.
+- `cargo test --locked --all-targets` passed all 637 tests.
+- `cargo test --locked --all-targets --all-features` passed all 657 tests.
+- Both recorded comparisons matched, and all three native candidate
+  cases passed with temporary staging.

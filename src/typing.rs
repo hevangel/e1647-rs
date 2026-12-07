@@ -1311,7 +1311,7 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], _span: crate::ast::Span) -> Ty {
+    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {
         // Builtin routines: `out`, `append`, `pack`, ... — the runtime
         // dispatches by name; the checker stays out of their argument
         // shapes (E0402 at run time is the authority there).
@@ -1363,7 +1363,7 @@ impl<'a> TypeChecker<'a> {
                     .map(|rt| self.type_of(rt))
                     .unwrap_or(Ty::Void);
                 let argument_types = self.infer_arguments(args, Some(method));
-                self.check_args(method, args, &argument_types);
+                self.check_args(method, args, &argument_types, span);
                 return_ty
             }
             Expr::MemberAccess {
@@ -1463,7 +1463,7 @@ impl<'a> TypeChecker<'a> {
                 match &object_ty {
                     Ty::Object(_) => {
                         if let Some(method) = method {
-                            self.check_args(method, args, &argument_types);
+                            self.check_args(method, args, &argument_types, span);
                             method
                                 .return_type
                                 .as_ref()
@@ -1502,7 +1502,7 @@ impl<'a> TypeChecker<'a> {
                 });
                 let argument_types = self.infer_arguments(args, method);
                 if let Some(method) = method {
-                    self.check_args(method, args, &argument_types);
+                    self.check_args(method, args, &argument_types, span);
                     return method
                         .return_type
                         .as_ref()
@@ -1519,7 +1519,7 @@ impl<'a> TypeChecker<'a> {
                 let Some(method) = method else {
                     return Ty::Unknown; // E0307 ownership checks belong to elaboration.
                 };
-                self.check_args(method, args, &argument_types);
+                self.check_args(method, args, &argument_types, span);
                 method
                     .return_type
                     .as_ref()
@@ -1539,7 +1539,26 @@ impl<'a> TypeChecker<'a> {
 
     /// Check call arguments against the composed signature's typed
     /// parameters.
-    fn check_args(&mut self, method: &MethodDecl, args: &[Expr], kinds: &[Ty]) {
+    fn check_args(
+        &mut self,
+        method: &MethodDecl,
+        args: &[Expr],
+        kinds: &[Ty],
+        span: crate::ast::Span,
+    ) {
+        if args.len() != method.params.len() {
+            self.diagnostics.push(self.error(
+                "E0226",
+                format!(
+                    "method '{}' expects {} argument(s), got {}",
+                    method.name,
+                    method.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+
         for (position, arg) in args.iter().enumerate() {
             let Some(param) = method.params.get(position) else {
                 break;

@@ -29,6 +29,8 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   conservatively for assignments. Atomic/static calls, suspended inline/started
   calls, lifecycle hooks and inline sequence MAIN share these policies. Full
   language execution and reference-simulator qualification remain incomplete.
+  Subtype-qualified receivers work in `start` and `compute`, and known calls
+  with the wrong argument count report E0226.
 - **Browser sandbox.** An experimental single-source parse/check/run API and
   local demo execute the default-feature WASM library in disposable workers.
   Structured diagnostics, output, DUT failure counts and basic/derived coverage
