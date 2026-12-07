@@ -1,0 +1,11 @@
+3:28: error[E0223]: temporal edge sample has kind 'string' — a numeric, boolean or enumeral value is required
+6:34: error[E0223]: set literal bound has kind 'real' — an integer, boolean or enumeral value is required
+7:42: error[E0223]: reflected set type has kind 'string' — an integer, boolean or enumeral value is required
+8:28: error[E0223]: set membership operand has kind 'real' — an integer, boolean or enumeral value is required
+9:46: error[E0220]: set method argument: a value of kind 'int' cannot be stored into 'set'
+10:33: error[E0226]: set method 'diff' expects 1 argument(s), got 0
+11:36: error[E0220]: variable initialization: a value of kind 'int' cannot be stored into 'string'
+12:30: error[E0220]: variable initialization: a value of kind 'bool' cannot be stored into 'int'
+13:15: error[E0223]: wait count has kind 'bool' — an integer is required
+14:19: error[E0223]: temporal proposition has kind 'string' — a boolean or integer is required
+15:16: error[E0223]: temporal repeat bound has kind 'string' — an integer is required

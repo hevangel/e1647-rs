@@ -17,7 +17,9 @@
 //! - indexing a definitely non-list value (E0222);
 //! - an operator applied to definitely incompatible operand kinds
 //!   (string against a number, an object in arithmetic — E0223),
-//!   including invalid list-index and membership operand kinds.
+//!   including invalid list-index, membership, set, and temporal operands.
+//! - an incorrect argument count for a known composed method or set
+//!   algebra routine (E0226).
 //!
 //! Declared parameter kinds are visible in their method bodies, and
 //! `var x := expression` keeps an inferable initializer kind (clause 18).
@@ -775,7 +777,7 @@ impl<'a> TypeChecker<'a> {
                 self.infer(expr);
             }
             Stmt::Wait { cycles, .. } => {
-                self.infer(cycles);
+                self.check_temporal_bound(cycles, "wait count");
             }
             Stmt::Emit { target, .. } => {
                 self.infer(target);
@@ -990,15 +992,19 @@ impl<'a> TypeChecker<'a> {
                             crate::ast::TableElem::Scalar(expr) => {
                                 self.infer(expr);
                             }
-                            crate::ast::TableElem::Set(set) => self.check_set(set),
-                            crate::ast::TableElem::TypeSet { ty, .. } => self.check_type_expr(ty),
+                            crate::ast::TableElem::Set(set) => {
+                                self.check_table_set(set);
+                            }
+                            crate::ast::TableElem::TypeSet { ty, .. } => {
+                                self.check_reflected_type(ty)
+                            }
                         }
                     }
                 }
                 Ty::Bool
             }
             Expr::SetLiteral { items, .. } => {
-                self.check_set(items);
+                self.check_set_literal(items);
                 Ty::Set
             }
             Expr::ChosenFrom { target, list, .. } => {
@@ -1038,7 +1044,7 @@ impl<'a> TypeChecker<'a> {
                 Ty::Unknown
             }
             Expr::SetOfValues { ty, .. } => {
-                self.check_type_expr(ty);
+                self.check_reflected_type(ty);
                 Ty::Set
             }
         }
@@ -1074,14 +1080,16 @@ impl<'a> TypeChecker<'a> {
                     (&low_kind, low.span()),
                     (&high_kind, high.span()),
                 ] {
-                    self.check_set_scalar(kind, location);
+                    self.check_set_scalar(kind, location, "set membership operand");
                 }
             }
             crate::ast::InSetExpr::Expr(container) => {
                 let container_kind = self.infer_with_hint(None, container);
                 match container_kind {
                     Ty::List(other) => self.check_comparison(item, &other, span),
-                    Ty::Set => self.check_set_scalar(item, element.span()),
+                    Ty::Set => {
+                        self.check_set_scalar(item, element.span(), "set membership operand")
+                    }
                     Ty::Unknown => {}
                     kind => self.diagnostics.push(self.error(
                         "E0223",
@@ -1093,52 +1101,126 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_set_scalar(&mut self, kind: &Ty, span: crate::ast::Span) {
-        // Real/numeric conversion and enumeral domains need finer types;
-        // reject only definitely non-scalar families here (5.2.12).
-        if has_opinion(kind) && !matches!(kind, Ty::Int | Ty::Real | Ty::Enum(_) | Ty::Bool) {
+    fn check_set_scalar(&mut self, kind: &Ty, span: crate::ast::Span, purpose: &str) {
+        self.check_operand_kind(
+            kind,
+            matches!(kind, Ty::Int | Ty::Enum(_) | Ty::Bool),
+            span,
+            purpose,
+            "an integer, boolean or enumeral value",
+        );
+    }
+
+    fn check_operand_kind(
+        &mut self,
+        kind: &Ty,
+        allowed: bool,
+        span: crate::ast::Span,
+        purpose: &str,
+        requirement: &str,
+    ) {
+        if has_opinion(kind) && !allowed {
             self.diagnostics.push(self.error(
                 "E0223",
-                format!("set membership operand has kind '{}' — a numeric, boolean or enumeral value is required", kind.name()),
+                format!(
+                    "{purpose} has kind '{}' — {requirement} is required",
+                    kind.name()
+                ),
                 span,
             ));
         }
     }
 
-    fn check_set(&mut self, set: &crate::ast::InSetExpr) {
+    fn check_reflected_type(&mut self, ty: &TypeExpr) {
+        self.check_type_expr(ty);
+        let kind = self.type_of(ty);
+        self.check_set_scalar(&kind, ty.span(), "reflected set type");
+    }
+
+    fn check_set_literal(&mut self, set: &crate::ast::InSetExpr) {
+        let mut check_item = |item: &Expr, purpose| {
+            let kind = self.infer(item);
+            self.check_set_scalar(&kind, item.span(), purpose);
+        };
         match set {
             crate::ast::InSetExpr::Items(items) => {
+                for item in items {
+                    check_item(item, "set literal item");
+                }
+            }
+            crate::ast::InSetExpr::Range(low, high) => {
+                check_item(low, "set literal bound");
+                check_item(high, "set literal bound");
+            }
+            crate::ast::InSetExpr::Expr(expr) => {
+                let kind = self.infer(expr);
+                self.check_assignable(&kind, &Ty::Set, expr.span(), "set expression");
+            }
+        }
+    }
+
+    fn check_table_set(&mut self, set: &crate::ast::InSetExpr) {
+        match set {
+            crate::ast::InSetExpr::Items(items) => {
+                // Explicit table alternatives use equality, including strings.
                 for item in items {
                     self.infer(item);
                 }
             }
             crate::ast::InSetExpr::Range(low, high) => {
-                self.infer(low);
-                self.infer(high);
+                for bound in [low, high] {
+                    let kind = self.infer(bound);
+                    self.check_operand_kind(
+                        &kind,
+                        kind == Ty::Int,
+                        bound.span(),
+                        "table range bound",
+                        "an integer",
+                    );
+                }
             }
-            crate::ast::InSetExpr::Expr(expr) => {
-                self.infer(expr);
-            }
+            crate::ast::InSetExpr::Expr(_) => self.check_set_literal(set),
         }
     }
 
-    /// Traverse temporal value children without inventing an event type or
-    /// imposing a new temporal operand rule (clauses 11-13).
+    fn check_temporal_bound(&mut self, expr: &Expr, purpose: &str) {
+        let kind = self.infer(expr);
+        self.check_operand_kind(&kind, kind == Ty::Int, expr.span(), purpose, "an integer");
+    }
+
+    /// Validate the known scalar operands of waits and rule expressions.
     fn check_temporal(&mut self, te: &crate::ast::TemporalExpr) {
         use crate::ast::TemporalExpr;
         match te {
-            TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => {
-                self.infer(expr);
+            TemporalExpr::True { expr } => {
+                let kind = self.infer(expr);
+                self.check_operand_kind(
+                    &kind,
+                    matches!(kind, Ty::Bool | Ty::Int),
+                    expr.span(),
+                    "temporal proposition",
+                    "a boolean or integer",
+                );
+            }
+            TemporalExpr::EdgeSample { expr, .. } => {
+                let kind = self.infer(expr);
+                self.check_operand_kind(
+                    &kind,
+                    kind == Ty::Bool || numeric(&kind),
+                    expr.span(),
+                    "temporal edge sample",
+                    "a numeric, boolean or enumeral value",
+                );
             }
             TemporalExpr::Repeat { low, high, te, .. } => {
                 if let Some(low) = low {
-                    self.infer(low);
+                    self.check_temporal_bound(low, "temporal repeat bound");
                 }
                 // ~[n] stores one written expression as both bounds.
                 if high != low
                     && let Some(high) = high
                 {
-                    self.infer(high);
+                    self.check_temporal_bound(high, "temporal repeat bound");
                 }
                 self.check_temporal(te);
             }
@@ -1476,6 +1558,33 @@ impl<'a> TypeChecker<'a> {
                     Ty::List(_) => match name.as_str() {
                         "size" | "max_index" | "key_index" => Ty::Int,
                         "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
+                        _ => Ty::Unknown,
+                    },
+                    Ty::Set => match name.as_str() {
+                        "size" | "uint_size" | "min" | "uint_min" | "int_min" | "max"
+                        | "uint_max" | "int_max" => Ty::Int,
+                        "size_is_uint" | "min_is_uint" => Ty::Bool,
+                        "to_string" => Ty::Str,
+                        "union" | "intersect" | "diff" => {
+                            if let [arg] = args {
+                                self.check_assignable(
+                                    &argument_types[0],
+                                    &Ty::Set,
+                                    arg.span(),
+                                    "set method argument",
+                                );
+                            } else {
+                                self.diagnostics.push(self.error(
+                                    "E0226",
+                                    format!(
+                                        "set method '{name}' expects 1 argument(s), got {}",
+                                        args.len()
+                                    ),
+                                    span,
+                                ));
+                            }
+                            Ty::Set
+                        }
                         _ => Ty::Unknown,
                     },
                     Ty::Sync => match name.as_str() {
