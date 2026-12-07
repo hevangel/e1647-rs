@@ -75,7 +75,9 @@ not imply full language support or IEEE conformance.
       parameters filled from their defaults (defaults referencing
       earlier formals substitute through). A template derived from another
       template composes the concrete base's substituted members and matching
-      extensions before synthesizing its own when views. Identical actuals
+      extensions before synthesizing its own when views. Ordinary structs
+      and units can also derive from a parameterized base, directly or
+      through a named descendant. Identical actuals
       share one instance, and template-typed fields generate and dispatch
       under it. Each template extension applies to an instance when every
       actual complies with the extension's parameter specifications
@@ -185,9 +187,8 @@ not imply full language support or IEEE conformance.
       CLI resolves `import a.b` to `a/b.e` or `a.b.e` beside the source
       and checks the merged declarations. The parser accepts a
       when-qualified template instance, including chained qualifiers.
-      Remaining gaps include parameterized bases of ordinary non-template
-      declarations, actual-category validation for original templates
-      (8.7, NOTE 2), the full match-expression grammar
+      Remaining gaps include actual-category validation for original
+      templates (8.7, NOTE 2), the full match-expression grammar
       (clause 15.4), and the remaining clause 14
       coverage model —
       general real predicates and general constant/type resolution,
@@ -354,8 +355,11 @@ not imply full language support or IEEE conformance.
       lists held fixed during generation using their current contents.
       A ternary with a fixed Boolean condition lowers only the selected
       arm. Logical AND, OR and implication also skip their right operand
-      when a fixed Boolean left operand determines the result. Skipped
-      reads impose no index or list-length bounds.
+      when a fixed Boolean left operand determines the result. Guards
+      can combine scalar comparisons, integer arithmetic and Boolean
+      operators over definitions and fields held fixed for the solve.
+      Skipped reads impose no index or list-length bounds. Guards depending
+      on generated values remain outside this subset.
       A direct index can use a bounded signed generated field. Negative
       values are excluded from the slot choices. An unscaled signed
       field can also be combined with a bounded fixed operand using
