@@ -6758,3 +6758,21 @@ template-level and branch-level event port paths after substitution.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 644 tests.
 - `cargo test --locked --all-targets --all-features` passed all 664 tests.
+
+
+
+## Parameterized base composition
+
+The `template-parameterized-base` fixture materializes a three-level
+template chain with two derived actuals. The base receives an arithmetic
+value actual. Native execution checks its inherited constraint, nested
+member visibility, inherited event handlers, and an extension that
+applies to just one of the concrete bases. Elaboration tests check
+E0301 for a concrete inheritance cycle and E0302/E0303 when a derived
+template redeclares inherited fields or unmodified methods.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 646 tests.
+- `cargo test --locked --all-targets --all-features` passed all 666 tests.

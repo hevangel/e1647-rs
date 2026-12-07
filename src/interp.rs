@@ -17884,6 +17884,7 @@ impl<'a> Interp<'a> {
         qualifiers: &[WhenQualifier],
         field: &str,
     ) -> Option<&'a crate::elab::ElaboratedType> {
+        let nominal = &self.instances[index].type_name;
         let mut best = None;
         let mut best_rank = None;
         for view in self.types {
@@ -17901,6 +17902,9 @@ impl<'a> Interp<'a> {
             }
             let rank = (
                 self.instance_matches_view(index, view, true),
+                // The concrete receiver's view owns the live slot.
+                // Ancestor copies can still resolve missing spellings.
+                self.type_is_a(&view.name, nominal),
                 view.when_of.len(),
             );
             if best_rank.is_none_or(|best| rank > best) {
