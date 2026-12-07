@@ -289,14 +289,14 @@ not imply full language support or IEEE conformance.
       omitted annotations inherit. Checks include when views, static registries
       and substituted templates. Static registries compose declarations before
       extends even when the extend appears first in the file
-- [~] Differential corpus against an authorized reference simulator where
-      available — earlier Specman reference runs via EDA Playground are
-      recorded in docs/VERIFICATION.md. The manifest-driven runner in
-      scripts/qualify.py checks native outputs and explicit reference-adapter
-      envelopes against independent expected values; CI runs native-only
-      candidates and protocol tests. A licensed Specman adapter and actual
-      differential qualification of the new cases remain unfinished; see
-      qualification/README.md
+- [x] Differential corpus against an authorized reference simulator where
+      available — CI compares two source-pinned programs with their
+      observations from authorized Specman 2025.03 runs. It compares all
+      16 deterministic observations from the arithmetic and methods case
+      and the literal and completion observations from the generation
+      example. New candidates can run through the manifest-driven reference
+      adapter. The three newer candidates still await live Specman
+      comparisons. See [qualification/README.md](../qualification/README.md).
 
 ## M2 — Elaboration and randomization
 - [~] `extend`, `when`, units, structs and inheritance — elaboration

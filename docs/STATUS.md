@@ -274,7 +274,12 @@ Recognised-but-unimplemented 2019 library names (the full list sits in
 **E0419** with their clause at run time instead of failing as unknown
 names.
 
-## Differential qualification infrastructure
+## Differential qualification
+
+CI replays two source-pinned examples against observations recorded
+from authorized Specman 2025.03 runs. The replay executes the current
+native interpreter. The three newer candidates still await live
+reference comparisons.
 
 `scripts/qualify.py` checks a self-contained manifest corpus against independently
 expected values. It supports native-only checks and a configured reference

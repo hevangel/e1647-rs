@@ -21,6 +21,8 @@ jobs:
       - run: cargo build --bin e1647
       - name: Native candidate cases (no reference run)
         run: python3 scripts/qualify.py --native-only
+      - name: Compare recorded Specman observations
+        run: python3 scripts/check_recorded_reference.py
 
   # The pumpkin solver backend is verified here: it is a pure-Rust crate,
   # but its build script needs a C compiler, which the local windows-gnu

@@ -23,6 +23,29 @@ reference status to `not_requested` and each comparison to `not_run`.
 The CLI requires either `--native-only` or an explicit reference command;
 missing reference access is never silently treated as a successful comparison.
 
+## Recorded Specman baseline
+
+`qualification/recorded.json` pins two independently authored examples
+to the unchanged source revisions associated with their recorded runs.
+It records the simulator version, seed, Playground link and program-owned
+observations. Re-run the comparison against the current native executable:
+
+```sh
+python3 scripts/check_recorded_reference.py
+```
+
+This command runs the native side on a staged copy. It checks all 16
+deterministic lines of the first example and the literal and completion
+observations from the second. The generation example's random object dump
+is outside the comparison. Its final two calls to `out()` appear
+adjacent in the native output. The comparison checks the source hash and
+fails on changed source, execution failures or differing observations.
+[Historical run evidence](../docs/VERIFICATION.md#reference-simulator-runs-eda-playground)
+
+CI runs the recorded comparison independently of the native-only
+candidates. A fresh live reference run still requires a configured
+adapter and licensed simulator.
+
 ## Authorized reference adapters
 
 Provide an operator-managed wrapper for an authorized local simulator:
