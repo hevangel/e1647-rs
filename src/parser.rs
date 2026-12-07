@@ -2724,8 +2724,7 @@ impl Parser {
         let mut te = self.parse_te_prefix()?;
         while self.at_punct("@") {
             self.bump();
-            let (path, _) = self.parse_te_event_path()?;
-            let event = crate::ast::TemporalExpr::EventRef { path };
+            let event = self.parse_te_event_path()?;
             te = crate::ast::TemporalExpr::Sampled {
                 te: Box::new(te),
                 event: Box::new(event),
@@ -2836,8 +2835,7 @@ impl Parser {
         }
         if self.at_punct("@") {
             self.bump();
-            let (path, _) = self.parse_te_event_path()?;
-            return Some(crate::ast::TemporalExpr::EventRef { path });
+            return self.parse_te_event_path();
         }
         if self.eat_punct("{") {
             let mut items = vec![self.parse_temporal_expr()?];
@@ -2868,7 +2866,7 @@ impl Parser {
 
     /// `@`-event path: dotted words, each optionally `$`-suffixed
     /// (`@sys.cpuclk`, `@driver.p$`).
-    fn parse_te_event_path(&mut self) -> Option<(Vec<String>, crate::ast::Span)> {
+    fn parse_te_event_path(&mut self) -> Option<crate::ast::TemporalExpr> {
         let (start, _) = self.current_span();
         let (first, _) = self.expect_word("E0102", "expected the event name after '@'")?;
         let mut first = first;
@@ -2882,19 +2880,48 @@ impl Parser {
             self.bump();
             first.push('$');
         }
+        let mut target = Expr::Ident {
+            name: first.clone(),
+            span: (start, self.last_end()),
+        };
         let mut path = vec![first];
-        let mut end = self.last_end();
-        while self.eat_punct(".") {
-            let (segment, _) = self.expect_word("E0102", "expected a path segment after '.'")?;
-            let mut segment = segment;
-            while self.at_punct("$") {
-                self.bump();
-                segment.push('$');
+        let mut indexed = false;
+        loop {
+            if self.eat_punct("[") {
+                let index = self.parse_expr()?;
+                self.expect_punct("]", "E0111", "expected ']' after the event receiver index")?;
+                target = Expr::Index {
+                    base: Box::new(target),
+                    index: Box::new(index),
+                    span: (start, self.last_end()),
+                };
+                indexed = true;
+            } else if self.eat_punct(".") {
+                let (mut name, name_span) =
+                    self.expect_word("E0102", "expected a path segment after '.'")?;
+                while self.eat_punct("$") {
+                    name.push('$');
+                }
+                path.push(name.clone());
+                target = Expr::MemberAccess {
+                    object: Box::new(target),
+                    name,
+                    name_span,
+                    span: (start, self.last_end()),
+                };
+            } else {
+                break;
             }
-            path.push(segment);
-            end = self.last_end();
         }
-        Some((path, (start, end)))
+        if indexed {
+            if !matches!(target, Expr::MemberAccess { .. }) {
+                self.error_here("E0102", "expected an event name after the indexed receiver");
+                return None;
+            }
+            Some(crate::ast::TemporalExpr::IndexedEventRef { target })
+        } else {
+            Some(crate::ast::TemporalExpr::EventRef { path })
+        }
     }
 
     /// `on <event-path> { statements };` — an `on` struct member (clause
@@ -4412,18 +4439,37 @@ impl Parser {
                 self.bump();
                 let (item, _) =
                     self.expect_identifier("E0102", "expected the item field after 'do'")?;
-                // The `do trans keeping { … }` form: the boolean block
-                // constrains the generated item; recorded, not enforced
-                // (constraint-scoped gen is a later milestone).
+                let mut keeping = Vec::new();
                 if self.eat_keyword("keeping") {
                     self.expect_punct("{", "E0106", "expected '{' to open the keeping block")?;
-                    self.parse_expr()?;
+                    while !self.at_punct("}") {
+                        if self.at_keyword("keep") {
+                            keeping.push(self.parse_keep()?);
+                        } else {
+                            let expr = self.parse_expr()?;
+                            keeping.push(KeepConstraint {
+                                span: expr.span(),
+                                expr,
+                                is_soft: false,
+                                is_bind: false,
+                                annotations: Vec::new(),
+                            });
+                            if !self.at_punct("}") {
+                                self.expect_punct(
+                                    ";",
+                                    "E0105",
+                                    "expected ';' after the constraint",
+                                )?;
+                            }
+                        }
+                    }
                     self.expect_punct("}", "E0107", "expected '}' to close the keeping block")?;
                 }
                 self.expect_punct(";", "E0105", "expected ';' after the do statement")?;
                 let end = self.last_end();
                 Some(Stmt::SeqDo {
                     item,
+                    keeping,
                     span: (start, end),
                 })
             }

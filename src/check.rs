@@ -2422,7 +2422,7 @@ fn check_statements<'a>(
             }
             Stmt::SeqDo { item, .. } => {
                 // The item field must exist in the enclosing scope.
-                if !seen.contains(item.as_str()) {
+                if !seen.contains(item.as_str()) && !scope.own_fields.contains_key(item.as_str()) {
                     diagnostics.push(Diagnostic::new(
                         "E0204",
                         format!("unknown sequence item '{item}' in 'do'"),

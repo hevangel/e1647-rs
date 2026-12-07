@@ -690,11 +690,12 @@ pub enum Stmt {
         span: Span,
     },
     /// `do <item-field>;` — execute one sequence item inside a sequence
-    /// body (`do trans keeping { … };` records the constraint block).
+    /// body with optional constraints on the generated item.
     /// Scheduling the item through the sequencer handshake is a later
     /// milestone; execution currently generates the item in place.
     SeqDo {
         item: String,
+        keeping: Vec<KeepConstraint>,
         span: Span,
     },
     /// `check that <cond> else { .. }` — on a false condition the else
@@ -1464,6 +1465,8 @@ pub enum TemporalExpr {
     /// last segment may carry the HDL `$` suffix. A static event uses
     /// one type-qualified `Type::event` segment.
     EventRef { path: Vec<String> },
+    /// A receiver path with a list index, bound to an event when activated.
+    IndexedEventRef { target: Expr },
     /// `cycle` (12.2.3).
     Cycle,
     /// `true(exp)` — a proposition (12.2.4).
