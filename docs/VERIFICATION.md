@@ -6610,3 +6610,17 @@ tests and 622 all-feature tests. `git diff --check` passed.
   event wakes a temporal wait.
 - `sequence-item-keeping` checks that successive item predicates combine
   with declared constraints. The incompatible case reports E0407.
+
+
+## Predefined list routines
+
+The `predefined-list-routines` fixture verifies that `key()` follows
+current list order and returns the original struct reference or a typed
+default on a miss. It tests `apply()` with a changed result type, snapshot
+indices, an empty receiver, and independent result storage. It verifies
+that `split()` groups equal scalar keys only when consecutive, preserves
+item references, and creates independent lists in each holder. The empty
+`average()` regression checks the numeric `UNDEF` result in both forms.
+
+CRC routines remain open. The available references do not establish
+the initialization, bit reflection, and final XOR for all three routines.

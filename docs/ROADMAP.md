@@ -689,12 +689,16 @@ not imply full language support or IEEE conformance.
       `min_value` and `max_value` methods reject nonnumeric results, including
       singleton lists. A struct method sharing an aggregate name evaluates
       its receiver once before dispatch.
-      Declared keyed lists support `key_exists` and `key_index` (27.7) for
+      Declared keyed lists support `key`, `key_exists`, and `key_index` (27.7) for
       scalar keys and non-null struct references drawn from the item itself
       or a named field. Struct references compare by identity. Lookups read
       current field values and positions. `key_index` returns the first
       matching zero-based position or `UNDEF` (`-1`) for a missing key.
-      Remaining expression-taking forms and CRC routines remain open.
+      `key` returns the matching original item or the element's default
+      on a miss. `apply` maps an item expression onto a fresh list.
+      `split` groups consecutive struct items with matching scalar keys.
+      An empty `average` returns `UNDEF`. CRC routines, the empty
+      `min_value`/`max_value` results, and `flatten` remain open.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,
