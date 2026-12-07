@@ -96,8 +96,8 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   kinds; static methods/handlers and initializers are checked once in their
   declaring contexts. Static extensions can inherit omitted annotations
   from their declaration. Bare field writes work without an instance in
-  static methods/handlers, including inherited fields; unqualified static
-  method calls remain unsupported. Scalar/list/reference alias defaults
+  static methods/handlers, including inherited fields. Unqualified calls
+  in static scopes resolve against the declaring type and its ancestors. Scalar/list/reference alias defaults
   follow their representation with a 64-alias bound (E0402 on excess).
   Declared method parameters bind within their method, and type-inferring
   local declarations retain known initializer kinds (clause 18),
@@ -138,8 +138,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   Static Type::event paths also parse in temporal expressions. Every created
   instance owns rule monitors and expression/failure-action contexts; new
   instances join monitoring, while unused declarations create no monitors.
-  Event references bind at wait/rule entry. Active reference rebinding,
-  indexed temporal path syntax and full event-specific timelines remain gaps.
+  Event references, including indexed receivers, bind at wait or rule
+  entry. Active reference rebinding and full event-specific timelines
+  remain gaps.
   A suspended wait keeps its age across rechecks; successive waits reset it.
 - **Membership.** Scalar/list membership (4.11.6) executes over lists and
   integer/Boolean/enumeral sets. List-to-list containment is order-independent
