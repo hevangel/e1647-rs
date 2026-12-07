@@ -922,6 +922,15 @@ impl<'a> TypeChecker<'a> {
                 result
             }
             Expr::ListConcat { items, .. } => {
+                if let Some(Ty::List(element)) = self.expected_kind.clone()
+                    && matches!(*element, Ty::List(_))
+                {
+                    for item in items {
+                        let kind = self.infer_with_hint(Some(element.as_ref().clone()), item);
+                        self.check_assignable(&kind, &element, item.span(), "nested list element");
+                    }
+                    return Ty::List(element);
+                }
                 let mut element = None;
                 for item in items {
                     let kind = match self.infer(item) {
@@ -1494,6 +1503,13 @@ impl<'a> TypeChecker<'a> {
                         }
                     }
                     Ty::List(element) => match name.as_str() {
+                        "flatten" => {
+                            let mut leaf = element.as_ref();
+                            while let Ty::List(inner) = leaf {
+                                leaf = inner.as_ref();
+                            }
+                            Ty::List(Box::new(leaf.clone()))
+                        }
                         "key" => element.as_ref().clone(),
                         "size" | "max_index" | "key_index" => Ty::Int,
                         "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
