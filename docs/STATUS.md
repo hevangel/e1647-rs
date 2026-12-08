@@ -155,7 +155,7 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   Declared keyed lists support `key`, `key_exists`, and `key_index` for scalar
   keys and non-null struct references (27.7), taken from the item itself
   or a key field. Struct references compare by identity. `key_index`
-  returns the first matching position in current list order or `UNDEF`
+  returns the highest matching position in current list order or `UNDEF`
   (`-1`) when the key is missing. `key` returns the matching item or the
   element's default. `apply` maps item expressions into a fresh list.
   `split` groups consecutive struct items by scalar keys. `flatten`

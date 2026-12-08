@@ -702,9 +702,11 @@ fn list_aggregate_crc_arguments_and_defines_report_definite_type_mismatches() {
     );
     let diagnostics = e1647::typing::check_types(&elaborated);
     assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
-    assert!(
+    assert_eq!(
         diagnostics
             .iter()
-            .all(|diagnostic| diagnostic.code == "E0220")
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        ["E0220", "E0220", "E0223", "E0223"]
     );
 }

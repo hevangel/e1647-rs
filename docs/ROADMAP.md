@@ -713,7 +713,7 @@ not imply full language support or IEEE conformance.
       Declared keyed lists support `key`, `key_exists`, and `key_index` (27.7) for
       scalar keys and non-null struct references drawn from the item itself
       or a named field. Struct references compare by identity. Lookups read
-      current field values and positions. `key_index` returns the first
+      current field values and positions. `key_index` returns the highest
       matching zero-based position or `UNDEF` (`-1`) for a missing key.
       `key` returns the matching original item or the element's default
       on a miss. `apply` maps an item expression onto a fresh list.
@@ -732,8 +732,9 @@ not imply full language support or IEEE conformance.
       verifies item or list arguments for add, push and insert, and checks
       the argument forms of is_a_permutation and sort_by_field.
       Empty list extrema with a long integer result report E0402.
-      The 32-bit CRC routines and empty real extrema remain open for
-      reference qualification.
+      The type checker recognizes the integer byte-window arguments and
+      integer results of all three CRC routines. The 32-bit CRC runtime
+      routines and empty real extrema remain open for reference qualification.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,

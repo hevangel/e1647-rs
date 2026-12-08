@@ -61,9 +61,10 @@ run. Use both routines on the same input for each probe.
 - **Duplicate keyed lookups.** Insert a new item at the beginning of a
   list with the same key as an older item, and give the two items distinct
   payloads. Record both `key_index()` and the payload returned by
-  `key()` before and after deleting that front item. This distinguishes
-  current list order from insertion order. Also record the missing-key
-  results for an integer item and a struct reference.
+  `key()` after insertion and after deleting the match at the highest
+  index. The public e reference specifies the highest current index for
+  duplicates. Also record the missing-key results for an integer item
+  and a struct reference.
 - **Struct reference keys.** Query a keyed list with an alias of the
   stored object and then with a distinct object carrying identical field
   values. Record `key_exists()` and `key_index()` for both.
