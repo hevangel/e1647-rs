@@ -6797,3 +6797,38 @@ E0407 and restoration of the previous lists and scalar values.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 647 tests.
 - `cargo test --locked --all-targets --all-features` passed all 667 tests.
+
+
+
+## Generated Boolean guards in joint subtype generation
+
+The `dynamic-when-generated-guard` fixtures exercise a generated Boolean
+in an implication, a lazy OR and a ternary. An empty list forces a disabled
+read during the first generation. Later calls require an enabled read,
+then verify that a soft constraint prefers the enabled branch even when
+both values are feasible. The failure fixture makes both branches
+impossible and checks E0407 and restoration of both lists and the prior
+scalars with both seed-dependent branch orders.
+
+The native elaboration checkpoint covers direct named Boolean guards
+within the bounded joint solver. Compound generated guards and solver
+shapes outside the supported domains still use the staged fallback.
+
+
+
+## Empty long integer extrema
+
+The native tests check both extrema for empty `longint` and `longuint`
+lists with and without an item expression. These calls report E0402.
+The public e language reference documents an error for empty long
+integer extrema. The tests also pin the current error for an empty real
+list. The public reference does not establish real empty results or
+the initial CRC-32 register, so the Specman checklist still tracks them.
+
+[Public e Language Reference](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf)
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- Default and all-feature Clippy passed with warnings denied.
+- `cargo test --locked --all-targets` passed all 648 tests.
+- `cargo test --locked --all-targets --all-features` passed all 668 tests.
+- The native CLI parsed the Part 2 CRC reference probe.

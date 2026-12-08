@@ -56,6 +56,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "list-value-contracts",
         "dynamic-when-short-circuit-index",
         "dynamic-when-compound-guard",
+        "dynamic-when-generated-guard",
         "constraint-fallback",
     ] {
         let path = directory.join(format!("{name}.e"));
@@ -1019,4 +1020,31 @@ fn compound_fixed_guards_require_list_bounds_only_when_enabled() {
             .message
             .contains("active when subtypes")
     );
+}
+
+#[test]
+fn generated_guard_conflict_preserves_both_lists_and_scalar_values() {
+    let parsed = e1647::parser::parse(include_str!(
+        "fixtures/execution-integration/dynamic-when-generated-guard-unsat.e"
+    ));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+
+    // Both branch orders need to prove the disabled and enabled cases.
+    for seed in [0, 1] {
+        let result = e1647::interp::run(&elaborated, seed);
+        assert_eq!(result.output, "9 FALSE 0 [3, 4] [2]\n");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0407");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes")
+        );
+    }
 }
