@@ -13,6 +13,7 @@ extend sys {
         outf("E1647_RESULT crc32_window=%08x\n", frame_bytes.crc_32(1, 2).as_a(uint));
         outf("E1647_RESULT crc32_bits=%08x\n", payload_bits.crc_32(0, 2).as_a(uint));
         outf("E1647_RESULT crc32_reversed_bytes=%08x\n", reversed_bytes.crc_32(0, 2).as_a(uint));
+        out("E1647_RESULT crc32_digits_is_negative=", ascii_digits.crc_32(0, 9) < 0, "\n");
         out("E1647_RESULT crc32_window_is_negative=", frame_bytes.crc_32(1, 2) < 0, "\n");
 
         outf("E1647_RESULT flip_zero1=%08x\n", zeroes.crc_32_flip(0, 1).as_a(uint));
@@ -20,6 +21,7 @@ extend sys {
         outf("E1647_RESULT flip_digits=%08x\n", ascii_digits.crc_32_flip(0, 9).as_a(uint));
         outf("E1647_RESULT flip_window=%08x\n", frame_bytes.crc_32_flip(1, 2).as_a(uint));
         outf("E1647_RESULT flip_bits=%08x\n", payload_bits.crc_32_flip(0, 2).as_a(uint));
+        out("E1647_RESULT flip_digits_is_negative=", ascii_digits.crc_32_flip(0, 9) < 0, "\n");
         out("E1647_RESULT flip_window_is_negative=", frame_bytes.crc_32_flip(1, 2) < 0, "\n");
 
         outf("E1647_RESULT crc8_digits=%02x\n", ascii_digits.crc_8(0, 9).as_a(uint));
