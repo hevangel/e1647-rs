@@ -6838,3 +6838,17 @@ the initial CRC-32 register, so the Specman checklist still tracks them.
 - `cargo test --locked --all-targets` passed all 648 tests.
 - `cargo test --locked --all-targets --all-features` passed all 668 tests.
 - The native CLI parsed the Part 2 CRC reference probe.
+
+
+## Shared CRC engine
+
+The CRC-8 list routines exercise the shared byte-window decoder and
+register engine through the native interpreter. Internal tests check
+CRC-32/BZIP2 (`fc891918`) and CRC-32/ISO-HDLC (`cbf43926`) over the ASCII
+check string through equivalent bit and byte windows with nonzero
+offsets. They also cover signed conversion after reflection and the
+existing window rules for complete bytes, overflow and invalid bits.
+These profiles are published check vectors. The Part 2 Specman probes
+remain the source of the settings and edge-case observations needed for
+the e runtime's 32-bit methods.
+[CRC RevEng catalogue](https://reveng.sourceforge.io/crc-catalogue/17plus.htm)

@@ -14495,69 +14495,50 @@ impl<'a> Interp<'a> {
                     .and_then(crate::parser::parse_type_text)
             })
             .and_then(|ty| self.resolved_hint_type(&ty, 0));
-        let items_per_byte = match element {
+        let encoding = match element {
             Some(TypeExpr::Scalar {
                 base: ScalarBase::Bit,
                 ..
-            }) => Some(8),
+            }) => Some(crate::crc::Encoding::Bits),
             Some(TypeExpr::Scalar {
                 base: ScalarBase::Byte,
                 ..
-            }) => Some(1),
+            }) => Some(crate::crc::Encoding::Bytes),
             Some(TypeExpr::Scalar {
                 base: ScalarBase::Uint,
                 width,
                 ..
             }) => match width_bits(&width, 32) {
-                1 => Some(8),
-                8 => Some(1),
+                1 => Some(crate::crc::Encoding::Bits),
+                8 => Some(crate::crc::Encoding::Bytes),
                 _ => None,
             },
             _ => None,
         }
         .ok_or_else(|| self.error("E0402", "crc_8() requires a list of bits or bytes", span))?;
 
-        let items = list.items.borrow();
-        let byte_len = items.len() / items_per_byte;
-        let end = from
-            .checked_add(*count)
-            .filter(|end| *from >= 0 && *count >= 0 && *end <= byte_len as i128)
-            .ok_or_else(|| {
-                self.error(
-                    "E0404",
-                    format!("crc_8() byte window is out of range (size {byte_len})"),
-                    span,
-                )
-            })?;
-        let from = *from as usize * items_per_byte;
-        let end = end as usize * items_per_byte;
-        let mut crc: u8 = 0;
-        for group in items[from..end].chunks_exact(items_per_byte) {
-            let mut byte = 0;
-            for item in group {
-                let part = match item {
-                    Value::Int(value) if items_per_byte == 8 && (0..=1).contains(value) => {
-                        *value as u8
-                    }
-                    Value::Int(value) if items_per_byte == 1 && (0..=255).contains(value) => {
-                        *value as u8
-                    }
-                    _ => {
-                        return Err(self.error(
-                            "E0402",
-                            "crc_8() encountered an invalid bit or byte",
-                            span,
-                        ));
-                    }
-                };
-                byte = (byte << 1) | part;
+        crate::crc::checksum_window(
+            &list.items.borrow(),
+            encoding,
+            *from,
+            *count,
+            |item| match item {
+                Value::Int(value) => u8::try_from(*value).ok(),
+                _ => None,
+            },
+            crate::crc::CRC8,
+        )
+        .map(Value::Int)
+        .map_err(|error| match error {
+            crate::crc::WindowError::OutOfRange { byte_len } => self.error(
+                "E0404",
+                format!("crc_8() byte window is out of range (size {byte_len})"),
+                span,
+            ),
+            crate::crc::WindowError::InvalidItem => {
+                self.error("E0402", "crc_8() encountered an invalid bit or byte", span)
             }
-            crc ^= byte;
-            for _ in 0..8 {
-                crc = (crc << 1) ^ if crc & 0x80 == 0 { 0 } else { 0x07 };
-            }
-        }
-        Ok(Value::Int(i128::from(crc)))
+        })
     }
 
     fn list_argument_is_row(&self, receiver: &ListValue, argument: &ListValue) -> bool {

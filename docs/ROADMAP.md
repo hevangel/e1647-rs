@@ -733,8 +733,10 @@ not imply full language support or IEEE conformance.
       the argument forms of is_a_permutation and sort_by_field.
       Empty list extrema with a long integer result report E0402.
       The type checker recognizes the integer byte-window arguments and
-      integer results of all three CRC routines. The 32-bit CRC runtime
-      routines and empty real extrema remain open for reference qualification.
+      integer results of all three CRC routines. The native CRC engine
+      handles both widths, byte and bit windows, reflection and signed
+      results. The 32-bit runtime routines still need reference settings,
+      and empty real extrema still need reference qualification.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,
