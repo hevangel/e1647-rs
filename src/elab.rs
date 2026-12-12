@@ -1099,6 +1099,8 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     }
     let mut done: BTreeSet<String> = types.iter().map(|t| t.name.clone()).collect();
     let mut reported_extension_arity: BTreeSet<usize> = BTreeSet::new();
+    let mut concrete_instances = Vec::new();
+    let mut parameterized_bases = BTreeMap::new();
     let mut budget = 500;
     while let Some((template_name, args)) = queue.pop() {
         budget -= 1;
@@ -1456,9 +1458,11 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             defines: &defines,
             queue: &mut queue,
         };
+        let instance = types.len();
         let base = template.like_type.as_ref().map(|like_type| {
             match substitute_type(like_type, &mut base_ctx) {
-                crate::ast::TypeExpr::TemplateRef { name, args, .. } => {
+                crate::ast::TypeExpr::TemplateRef { name, args, span } => {
+                    parameterized_bases.insert(instance, span);
                     crate::ast::template_instance_name(&name, &args)
                 }
                 crate::ast::TypeExpr::Named { name, .. } => name,
@@ -1492,9 +1496,10 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             interface_bases: Vec::new(),
             span: template.span,
         });
-        let instance = types.len() - 1;
-        elaborator.synthesize_when_views(&mut types, vec![instance], &mut when_budget);
+        concrete_instances.push(instance);
     }
+    elaborator.compose_parameterized_bases(&mut types, &parameterized_bases);
+    elaborator.synthesize_when_views(&mut types, concrete_instances, &mut when_budget);
     // 6.7 with 5.9: two final passes over the composed types.
     // (a) every when-qualified type spelling used in a type position
     //     names a subtype view; a spelling without a when-block view
@@ -2265,6 +2270,109 @@ impl<'a> Elaborator<'a> {
 
     /// Resolve `keep <port>.hdl_path() == "path"` constraints of one
     /// declaration into a port-name → HDL-location map.
+    fn compose_parameterized_bases(
+        &mut self,
+        types: &mut [ElaboratedType],
+        bases: &BTreeMap<usize, crate::ast::Span>,
+    ) {
+        fn prepend<T>(inherited: &mut Vec<T>, own: &mut Vec<T>) {
+            inherited.append(own);
+            std::mem::swap(inherited, own);
+        }
+        let by_name: BTreeMap<_, _> = types
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (ty.name.clone(), index))
+            .collect();
+        let mut finished = BTreeSet::new();
+        let mut unresolved = BTreeSet::new();
+        for &start in bases.keys() {
+            let mut chain = Vec::new();
+            let mut cursor = start;
+            while bases.contains_key(&cursor)
+                && !finished.contains(&cursor)
+                && !unresolved.contains(&cursor)
+            {
+                if chain.contains(&cursor) {
+                    let span = bases[&cursor];
+                    self.diagnostics.push(Diagnostic::new(
+                        "E0301",
+                        format!("inheritance cycle involving '{}'", types[cursor].name),
+                        span.0,
+                        span.1,
+                    ));
+                    break;
+                }
+                chain.push(cursor);
+                let Some(base) = types[cursor]
+                    .base
+                    .as_ref()
+                    .and_then(|base| by_name.get(base))
+                else {
+                    break;
+                };
+                cursor = *base;
+            }
+            // Resolve base-first, using the substituted members of each
+            // concrete base and the extensions that applied to its actuals.
+            if !bases.contains_key(&cursor) || finished.contains(&cursor) {
+                for child in chain.iter().rev().copied() {
+                    let base = by_name[types[child].base.as_ref().expect("parameterized base")];
+                    let mut inherited = types[base].clone();
+                    let child = &mut types[child];
+                    for field in &child.fields {
+                        if inherited.fields.iter().any(|base| base.name == field.name) {
+                            self.diagnostics.push(Diagnostic::new(
+                                "E0302",
+                                format!(
+                                    "duplicate field '{}' in elaborated type '{}'",
+                                    field.name, child.name
+                                ),
+                                field.name_span.0,
+                                field.name_span.1,
+                            ));
+                        }
+                    }
+                    for method in &child.methods {
+                        if method.modifier.is_none()
+                            && inherited
+                                .methods
+                                .iter()
+                                .any(|base| base.name == method.name)
+                        {
+                            self.diagnostics.push(Diagnostic::new(
+                                "E0303",
+                                format!(
+                                    "method '{}' is redefined in elaborated type '{}' without 'is also', 'is first' or 'is only'",
+                                    method.name, child.name
+                                ),
+                                method.name_span.0,
+                                method.name_span.1,
+                            ));
+                        }
+                    }
+                    prepend(&mut inherited.fields, &mut child.fields);
+                    prepend(&mut inherited.constraints, &mut child.constraints);
+                    prepend(&mut inherited.methods, &mut child.methods);
+                    prepend(&mut inherited.whens, &mut child.whens);
+                    prepend(&mut inherited.ons, &mut child.ons);
+                    prepend(&mut inherited.covers, &mut child.covers);
+                    prepend(&mut inherited.expects, &mut child.expects);
+                    prepend(&mut inherited.events, &mut child.events);
+                    prepend(&mut inherited.ports, &mut child.ports);
+                    prepend(&mut inherited.unit_attributes, &mut child.unit_attributes);
+                    child
+                        .implements
+                        .retain(|interface| !inherited.implements.contains(interface));
+                    prepend(&mut inherited.implements, &mut child.implements);
+                }
+                finished.extend(chain);
+            } else {
+                unresolved.extend(chain);
+            }
+        }
+    }
+
     fn synthesize_when_views(
         &self,
         types: &mut Vec<ElaboratedType>,
@@ -2500,8 +2608,13 @@ impl<'a> Elaborator<'a> {
         }
         stack.push(name);
         let mut composed = match &declaration.like {
-            Some(base) => self.compose(base.as_str(), stack),
-            None => Composed::default(),
+            Some(base)
+                if !matches!(declaration.like_type, Some(TypeExpr::TemplateRef { .. }))
+                    || declaration.template_params.is_empty() =>
+            {
+                self.compose(base.as_str(), stack)
+            }
+            _ => Composed::default(),
         };
         Self::push_members(declaration, index, &mut composed);
         let extend_indices = self
@@ -2847,6 +2960,11 @@ fn substitute_type(ty: &crate::ast::TypeExpr, ctx: &mut Subst) -> crate::ast::Ty
                     name: name.clone(),
                     span: *span,
                 })
+        }
+        TypeExpr::Value { expr, span } => {
+            let mut expr = expr.clone();
+            substitute_expr(&mut expr, ctx);
+            TypeExpr::Value { expr, span: *span }
         }
         // A scalar width is an expression position: a value parameter
         // over it substitutes to the constant (8.5.2 — field widths).

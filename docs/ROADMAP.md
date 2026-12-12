@@ -73,10 +73,11 @@ not imply full language support or IEEE conformance.
       casts, `is a` checks, local types — substitute, and every
       instance a body names joins the worklist), trailing
       parameters filled from their defaults (defaults referencing
-      earlier formals substitute through), and the parameterized base
-      substituted to the base chain; identical actuals share one
-      instance, and template-typed fields generate and dispatch under
-      it. Each template extension applies to an instance when every
+      earlier formals substitute through). A template derived from another
+      template composes the concrete base's substituted members and matching
+      extensions before synthesizing its own when views. Identical actuals
+      share one instance, and template-typed fields generate and dispatch
+      under it. Each template extension applies to an instance when every
       actual complies with the extension's parameter specifications
       (8.7's NOTE 3): the prose-named `scalar` and `enumerated`
       categories check the actual's shape (8.2.2's full category table
@@ -184,9 +185,9 @@ not imply full language support or IEEE conformance.
       CLI resolves `import a.b` to `a/b.e` or `a.b.e` beside the source
       and checks the merged declarations. The parser accepts a
       when-qualified template instance, including chained qualifiers.
-      Remaining gaps include propagation of applied template extensions
-      through parameterized inheritance, actual-category validation for
-      original templates (8.7, NOTE 2), the full match-expression grammar
+      Remaining gaps include parameterized bases of ordinary non-template
+      declarations, actual-category validation for original templates
+      (8.7, NOTE 2), the full match-expression grammar
       (clause 15.4), and the remaining clause 14
       coverage model —
       general real predicates and general constant/type resolution,
