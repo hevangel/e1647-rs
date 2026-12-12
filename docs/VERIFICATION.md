@@ -6465,22 +6465,23 @@ finds a changed key immediately after the stored item's field changes.
 The interpreter regressions check diagnostics for an unkeyed list,
 wrong arity, and a list argument used as a key.
 
-`key_index` returns the first matching zero-based position in current list
+`key_index` returns the highest matching zero-based position in current list
 order. The fixture checks repeated whole-item keys after insert and delete,
 and repeated field keys after a field edit. A typed integer receives
 `UNDEF` (`-1`) after the last matching item is removed. Field-key lookup
 also returns `UNDEF` after the last matching field changes.
 
-The [public keyed-list example](https://stackoverflow.com/questions/26860233/scoreboard-data-check-use-of-associative-arrays-as-storage-structure)
-corroborates the missing-key value and selecting a matching duplicate.
-The first-in-current-order rule is the deterministic policy of this
-implementation. The fixture uses the native runtime without Specman.
+The public e language reference specifies the item with the highest index
+for duplicate keys and illustrates the same rule for the position query.
+The native fixtures check that `key` and `key_index` agree after inserting a
+duplicate at the front and then deleting the item with the highest index.
+[Specman e Language Reference](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf)
 
 The same fixture checks non-null struct references as whole-item and
 field keys. An alias matches the stored instance, while a different
 instance with the same fields yields false and `UNDEF`. Insertions,
 deletions, and field reassignment update the matching positions. Repeated
-references select the first matching item in current list order.
+references select the matching item with the highest current index.
 
 ## Coverage configuration and per-unit options
 
@@ -6641,3 +6642,243 @@ candidate programs are pending.
   passed all 15 tests.
 - `python3 scripts/qualify.py --native-only` passed all three candidate cases.
 - `python3 scripts/check_recorded_reference.py` matched both recorded cases.
+
+## Predefined list routines
+
+The `predefined-list-routines` fixture verifies that `key()` follows
+current list order and returns the original struct reference or a typed
+default on a miss. It tests `apply()` with a changed result type, snapshot
+indices, an empty receiver, and independent result storage. It verifies
+that `split()` groups equal scalar keys only when consecutive, preserves
+item references, and creates independent lists in each holder. The empty
+`average()` regression checks the numeric `UNDEF` result in both forms.
+
+CRC routines remain open. The available references do not establish
+the initialization, bit reflection, and final XOR for all three routines.
+
+
+## List flattening and empty integer extrema
+
+The `flatten-and-empty-extrema` fixture checks typed nested list literals,
+an alias with keyed rows, empty rows, three dimensions, and independent
+result storage. Its empty extrema cover signed and unsigned lists and
+typed item expressions, including a struct field and a cast. It also
+checks that ordinary extrema over a populated list still use the values.
+
+The integer defaults follow the public
+[e Language Reference listing](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf).
+Signed results use the opposite int bound and unsigned results use zero.
+Empty real extrema still report E0402. The fixtures run without Specman.
+
+
+## CRC-8 list windows
+
+The native `crc8-list` fixture checks the published CRC-8/SMBUS check
+value for ASCII 123456789, byte offsets and counts, an empty window,
+and equivalent full-byte input from a bit list. The bit-list fixture
+packs complete groups most-significant bit first. Separate tests cover
+invalid types, argument counts, and out-of-range byte windows.
+The public e Language Reference example corroborates the raw polynomial
+remainder without the ATM wire-format XOR. The 32-bit initial and final
+register settings remain unverified.
+
+The `crc32-signatures` fixture covers both 32-bit entry points in
+elaboration. It checks that offsets and counts require two integer
+arguments and that each method has an integer result type. The 32-bit
+runtime calculation is pending the [Part 2 Specman checks](../qualification/PART2_SPECMAN_CHECKS.md).
+
+
+## Fixed Boolean guards around generated list reads
+
+The `dynamic-when-conditional-index` fixture starts with a false guard
+and an empty list. Branch constraints still generate the shared value.
+Enabling the guard with a one-element list makes both value and
+predicate ternaries read the generated slot. Enabling the guard while
+keeping the required slot out of bounds reports E0407 and preserves the
+previous index, shared value and both lists.
+
+
+## Constant range aliases in method signatures
+
+The ranged-alias fixtures verify equivalent ranges through multiple aliases,
+a range spanning its full representation, and definite differences in
+list element ranges and result types. They exercise E0311 for interface
+implementations and E0225 for static and template-substituted extensions.
+The unresolved fixtures retain symbolic bounds to cover conservative
+comparison.
+
+
+## Native elaboration, temporal and list follow-ups
+
+- `dynamic-when-short-circuit-index` starts with an empty list in one
+  active branch and a populated list in its sibling. The fixed guards skip
+  the empty list, then generation solves for the selected element and
+  shared value together when the guards permit the read.
+- `template-temporal-wait` checks substituted values in a repeat bound
+  and a sync proposition. `template-temporal-rules` checks a template
+  assumption and verifies that a matching extension's failing expectation
+  uses the actual argument in its failure action.
+- `real-temporal-edges` checks fractional rises and falls below zero,
+  changes, and the absence of a change for a stable value. The unsupported
+  edge fixture checks a string expression. A temporal unit test checks
+  that repeated event emissions are counted within a cycle.
+- `nested-list-mutations` checks inserting a typed row and splicing a
+  typed list of rows, then flattening the result. It also checks a
+  contextual constructor argument passed to a method on a list item.
+- A type-checking regression checks constant Boolean defines, integer
+  aggregate results, item-expression scope, and CRC-8 window arguments.
+
+The temporal checks use the native cycle log and finite real values.
+Matching evaluates one state per cycle. Differential verification against
+Specman remains pending for real-valued edges.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 642 tests.
+- `cargo test --locked --all-targets --all-features` passed all 662 tests.
+
+
+
+## Predefined list routine type contracts
+
+The `value-contract-errors` fixture checks the result kinds of
+`top`, `top0`, `pop`, `pop0`, `copy`, `reverse`, `exists`,
+`is_a_permutation` and `clear`. It checks diagnostics for incompatible
+mutation items, invalid integer indexes, a non-list permutation argument
+and malformed `sort_by_field` selectors. The native `list-value-contracts`
+fixture exercises valid mutations on scalar and nested lists and passes
+contextual constructor arguments through `copy` and `get_indices` chains.
+Bounds and list contents are evaluated at runtime.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 642 tests.
+- `cargo test --locked --all-targets --all-features` passed all 662 tests.
+
+
+
+## Multiple fixed offsets in jointly generated list indexes
+
+The `dynamic-when-index-multiple-offsets` fixtures constrain two active
+siblings with nested differences and fixed offsets on both sides of a
+subtraction. The success case changes the fixed offsets between calls and
+solves for the generated fields, selected item and shared value. The
+failure case places the available indexes beyond the list and verifies
+E0407 and restoration of both lists and previous scalar values. The test
+records joint-solver calls so the success can be distinguished from
+staged generation. Nested differences whose domains permit intermediate
+underflow still use the fallback path.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 643 tests.
+- `cargo test --locked --all-targets --all-features` passed all 663 tests.
+
+
+
+## Materialized template when views
+
+The `template-when-views` fixture checks substituted types, initialized
+values, constraints and method bodies in concrete template branches.
+It exercises both a live base instance and an explicitly qualified
+three-level subtype, as well as event handlers from the template and a
+matching extension that contributes to the same branch. Distinct actuals
+keep distinct field values and event state. An elaboration test checks
+template-level and branch-level event port paths after substitution.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 644 tests.
+- `cargo test --locked --all-targets --all-features` passed all 664 tests.
+
+
+
+## Parameterized base composition
+
+The `template-parameterized-base` fixture materializes a three-level
+template chain with two derived actuals. The base receives an arithmetic
+value actual. Native execution checks its inherited constraint, nested
+member visibility, inherited event handlers, and an extension that
+applies to just one of the concrete bases. Elaboration tests check
+E0301 for a concrete inheritance cycle and E0302/E0303 when a derived
+template redeclares inherited fields or unmodified methods.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 646 tests.
+- `cargo test --locked --all-targets --all-features` passed all 666 tests.
+
+
+
+## Ordinary parameterized bases and compound joint guards
+
+The `ordinary-parameterized-base` fixture covers ordinary structs and
+units inheriting concrete template members, including through another
+ordinary type. It checks inherited constraints and event handlers, a
+matching branch extension, trailing defaults and the inherited unit hook.
+
+The `dynamic-when-compound-guard` fixtures use a Boolean definition,
+fixed scalar arithmetic and comparisons to control generated list reads.
+The success case toggles the guard across calls and checks the resulting
+lists. The failure case enables a read with no valid slot and checks
+E0407 and restoration of the previous lists and scalar values.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 647 tests.
+- `cargo test --locked --all-targets --all-features` passed all 667 tests.
+
+
+
+## Generated Boolean guards in joint subtype generation
+
+The `dynamic-when-generated-guard` fixtures exercise a generated Boolean
+in an implication, a lazy OR and a ternary. An empty list forces a disabled
+read during the first generation. Later calls require an enabled read,
+then verify that a soft constraint prefers the enabled branch even when
+both values are feasible. The failure fixture makes both branches
+impossible and checks E0407 and restoration of both lists and the prior
+scalars with both seed-dependent branch orders.
+
+The native elaboration checkpoint covers direct named Boolean guards
+within the bounded joint solver. Compound generated guards and solver
+shapes outside the supported domains still use the staged fallback.
+
+
+
+## Empty long integer extrema
+
+The native tests check both extrema for empty `longint` and `longuint`
+lists with and without an item expression. These calls report E0402.
+The public e language reference documents an error for empty long
+integer extrema. The tests also pin the current error for an empty real
+list. The public reference does not establish real empty results or
+the initial CRC-32 register, so the Specman checklist still tracks them.
+
+[Public e Language Reference](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf)
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- Default and all-feature Clippy passed with warnings denied.
+- `cargo test --locked --all-targets` passed all 648 tests.
+- `cargo test --locked --all-targets --all-features` passed all 668 tests.
+- The native CLI parsed the Part 2 CRC reference probe.
+
+
+## Shared CRC engine
+
+The CRC-8 list routines exercise the shared byte-window decoder and
+register engine through the native interpreter. Internal tests check
+CRC-32/BZIP2 (`fc891918`) and CRC-32/ISO-HDLC (`cbf43926`) over the ASCII
+check string through equivalent bit and byte windows with nonzero
+offsets. They also cover signed conversion after reflection and the
+existing window rules for complete bytes, overflow and invalid bits.
+These profiles are published check vectors. The Part 2 Specman probes
+remain the source of the settings and edge-case observations needed for
+the e runtime's 32-bit methods.
+[CRC RevEng catalogue](https://reveng.sourceforge.io/crc-catalogue/17plus.htm)

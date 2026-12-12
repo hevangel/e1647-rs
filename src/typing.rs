@@ -295,8 +295,7 @@ struct TypeChecker<'a> {
     /// The enclosing composed type (the `me`/`self` receiver).
     me_type: Option<&'a str>,
     diagnostics: Vec<Diagnostic>,
-    /// Runtime lookup resolves defines before locals and fields. Their
-    /// value kinds stay unknown until constant typing is complete.
+    /// Runtime lookup resolves defines before locals and fields.
     defines: &'a BTreeMap<String, Expr>,
 }
 
@@ -597,7 +596,15 @@ impl<'a> TypeChecker<'a> {
                     _ => Ty::Unknown,
                 }
             }
-            TypeExpr::WhenQualified { base, .. } => self.type_of_at_depth(base, depth + 1),
+            TypeExpr::WhenQualified { value, base, .. } => {
+                if let Some(name) = crate::interp::when_view_name(value, base)
+                    && self.find_type(&name).is_some()
+                {
+                    Ty::Object(name)
+                } else {
+                    self.type_of_at_depth(base, depth + 1)
+                }
+            }
             TypeExpr::InlineEnum { .. } => Ty::Enum("<inline enumeral list>".to_owned()),
             // Template/formal/typeof spellings stay unchecked (v1).
             _ => Ty::Unknown,
@@ -922,6 +929,15 @@ impl<'a> TypeChecker<'a> {
                 result
             }
             Expr::ListConcat { items, .. } => {
+                if let Some(Ty::List(element)) = self.expected_kind.clone()
+                    && matches!(*element, Ty::List(_))
+                {
+                    for item in items {
+                        let kind = self.infer_with_hint(Some(element.as_ref().clone()), item);
+                        self.check_assignable(&kind, &element, item.span(), "nested list element");
+                    }
+                    return Ty::List(element);
+                }
                 let mut element = None;
                 for item in items {
                     let kind = match self.infer(item) {
@@ -1189,8 +1205,17 @@ impl<'a> TypeChecker<'a> {
                 None => Ty::Unknown,
             };
         }
-        if name.ends_with('$') || self.defines.contains_key(name) {
+        if name.ends_with('$') {
             return Ty::Unknown;
+        }
+        if let Some(expr) = self.defines.get(name) {
+            return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
+                Some(crate::elab::Const::Int(_)) => Ty::Int,
+                Some(crate::elab::Const::Real(_)) => Ty::Real,
+                Some(crate::elab::Const::Bool(_)) => Ty::Bool,
+                Some(crate::elab::Const::Str(_)) => Ty::Str,
+                _ => Ty::Unknown,
+            };
         }
         if name == "TEST_DONE" || crate::interp::predefined_constant(name).is_some() {
             return Ty::Int;
@@ -1311,7 +1336,74 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], _span: crate::ast::Span) -> Ty {
+    /// Clause 27 routines that use an index consume an integer value
+    /// directly, without the numeric conversions allowed by assignment.
+    fn check_list_routine_index(&mut self, kind: &Ty, span: crate::ast::Span, routine: &str) {
+        if !matches!(kind, Ty::Unknown | Ty::Int) {
+            self.diagnostics.push(self.error(
+                "E0223",
+                format!(
+                    "{routine}() requires an integer index, got '{}'",
+                    kind.name()
+                ),
+                span,
+            ));
+        }
+    }
+
+    fn check_list_mutation_item(&mut self, item: &Ty, element: &Ty, span: crate::ast::Span) {
+        if let Ty::List(inner) = item
+            && compatible(inner, element, self.types)
+        {
+            return;
+        }
+        self.check_assignable(item, element, span, "list mutation item");
+    }
+
+    fn infer_list_value_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        kinds: &[Ty],
+        element: &Ty,
+    ) -> Ty {
+        match (name, args, kinds) {
+            ("key", _, _) | ("top" | "top0" | "pop" | "pop0", [], []) => element.clone(),
+            ("copy" | "reverse", [], []) => Ty::List(Box::new(element.clone())),
+            ("exists" | "delete" | "fast_delete", [index], [kind]) => {
+                self.check_list_routine_index(kind, index.span(), name);
+                if name == "exists" { Ty::Bool } else { Ty::Void }
+            }
+            ("add" | "add0" | "push" | "push0", [item], [kind]) => {
+                self.check_list_mutation_item(kind, element, item.span());
+                Ty::Void
+            }
+            ("insert", [index, item], [index_kind, item_kind]) => {
+                self.check_list_routine_index(index_kind, index.span(), name);
+                self.check_list_mutation_item(item_kind, element, item.span());
+                Ty::Void
+            }
+            ("is_a_permutation", [other], [kind]) => {
+                // Dissimilar element kinds can be compared and return false.
+                let list = Ty::List(Box::new(Ty::Unknown));
+                self.check_assignable(kind, &list, other.span(), "permutation argument");
+                Ty::Bool
+            }
+            ("clear", [], []) => Ty::Void,
+            ("flatten", _, _) => {
+                let mut leaf = element;
+                while let Ty::List(inner) = leaf {
+                    leaf = inner;
+                }
+                Ty::List(Box::new(leaf.clone()))
+            }
+            ("size" | "max_index" | "key_index", _, _) => Ty::Int,
+            ("is_empty" | "has" | "all_equal" | "key_exists", _, _) => Ty::Bool,
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {
         // Builtin routines: `out`, `append`, `pack`, ... — the runtime
         // dispatches by name; the checker stays out of their argument
         // shapes (E0402 at run time is the authority there).
@@ -1395,24 +1487,106 @@ impl<'a> TypeChecker<'a> {
                     let index_list = Ty::List(Box::new(Ty::Int));
                     for arg in args {
                         let actual = self.infer_with_hint(Some(index_list.clone()), arg);
-                        self.check_assignable(
-                            &actual,
-                            &index_list,
-                            arg.span(),
-                            "get_indices argument",
-                        );
+                        if let Ty::List(element) = &actual
+                            && matches!(element.as_ref(), Ty::Real | Ty::Enum(_))
+                        {
+                            self.check_list_routine_index(element, arg.span(), name);
+                        } else {
+                            self.check_assignable(
+                                &actual,
+                                &index_list,
+                                arg.span(),
+                                "get_indices argument",
+                            );
+                        }
                     }
                     return object_ty;
                 }
                 if name == "sort_by_field"
                     && let Ty::List(element) = &object_ty
                 {
-                    if let [arg] = args
-                        && let Some(field) = crate::builtins::sort_field_name(arg)
-                    {
-                        self.infer_member(element, field, arg.span());
+                    if let [arg] = args {
+                        if let Some(field) = crate::builtins::sort_field_name(arg) {
+                            self.infer_member(element, field, arg.span());
+                        } else {
+                            self.infer(arg);
+                            self.diagnostics.push(self.error(
+                                "E0223",
+                                "sort_by_field() requires a field name".to_owned(),
+                                arg.span(),
+                            ));
+                        }
+                    } else {
+                        for arg in args {
+                            self.infer(arg);
+                        }
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            "sort_by_field() requires one field name".to_owned(),
+                            span,
+                        ));
                     }
                     return object_ty;
+                }
+                if matches!(name.as_str(), "apply" | "split")
+                    && let Ty::List(element) = &object_ty
+                {
+                    self.push_scope();
+                    self.bind_local("it", element.as_ref().clone());
+                    self.bind_local("index", Ty::Int);
+                    let mut mapped = Ty::Unknown;
+                    for arg in args {
+                        mapped = self.infer(arg);
+                        if name == "apply" && matches!(mapped, Ty::Void | Ty::List(_)) {
+                            self.diagnostics.push(self.error(
+                                "E0223",
+                                "apply() requires a single value per item".to_owned(),
+                                arg.span(),
+                            ));
+                        }
+                    }
+                    self.pop_scope();
+                    return Ty::List(Box::new(if name == "apply" { mapped } else { Ty::Unknown }));
+                }
+                if matches!(name.as_str(), "crc_8" | "crc_32" | "crc_32_flip")
+                    && let Ty::List(_) = &object_ty
+                {
+                    for argument in args {
+                        let kind = self.infer(argument);
+                        self.check_list_routine_index(&kind, argument.span(), name);
+                    }
+                    if args.len() != 2 {
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            format!("{name}() expects a byte offset and count"),
+                            span,
+                        ));
+                    }
+                    return Ty::Int;
+                }
+                if matches!(
+                    name.as_str(),
+                    "sum" | "product" | "average" | "min_value" | "max_value"
+                ) && let Ty::List(element) = &object_ty
+                    && args.len() <= 1
+                {
+                    let item_kind = if let [argument] = args {
+                        self.push_scope();
+                        self.bind_local("it", element.as_ref().clone());
+                        self.bind_local("index", Ty::Int);
+                        let kind = self.infer(argument);
+                        self.pop_scope();
+                        kind
+                    } else {
+                        element.as_ref().clone()
+                    };
+                    // Numeric aliases and custom types are resolved by
+                    // the normal kind checker before this point.
+                    return match item_kind {
+                        Ty::Int => Ty::Int,
+                        Ty::Real => Ty::Real,
+                        _ => Ty::Unknown,
+                    };
                 }
                 let predicate = crate::builtins::is_list_predicate(name);
                 if let Ty::List(element) = &object_ty
@@ -1473,11 +1647,9 @@ impl<'a> TypeChecker<'a> {
                             self.infer_member(&object_ty, name, *member_span)
                         }
                     }
-                    Ty::List(_) => match name.as_str() {
-                        "size" | "max_index" | "key_index" => Ty::Int,
-                        "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
-                        _ => Ty::Unknown,
-                    },
+                    Ty::List(element) => {
+                        self.infer_list_value_call(name, args, &argument_types, element)
+                    }
                     Ty::Sync => match name.as_str() {
                         "get_value" | "get_max_value" => Ty::Int,
                         "try_up" | "try_down" => Ty::Bool,

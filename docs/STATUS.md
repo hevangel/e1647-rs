@@ -14,8 +14,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   effective implemented interfaces, including inherited/extended contributors.
   Definite parameter/result/arity/static mismatches report E0311. Plain aliases
   use the current representation model; constant widths and short unsigned
-  bases normalize. Missing methods remain runtime E0414. Symbolic/ranged types,
-  template/conditional-only implementations and full extension/signature
+  bases normalize. Constant ranges compare through aliases in interface and
+  extension signatures. Missing methods remain runtime E0414. Symbolic
+  bounds, template/conditional-only implementations and full signature
   equivalence remain incomplete.
   Composed method extensions report E0225 for definite contract changes,
   including when views and substituted templates; omitted annotations inherit.
@@ -55,12 +56,15 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   across the base and a selected `when` branch. Range-generated fields in
   active views produce their own reduced sets. Dynamic event declarations,
   `on` actions, HDL event ports, coverage groups, and temporal rules follow
-  live determinants. Independent active branches retain separate generation
-  passes.
+  live determinants. Independent active branches share a bounded joint
+  solve where supported and retain separate storage. Joint list reads can
+  be gated by generated Boolean fields.
   Type positions such as `typeof()` and `typeof_item()` resolve. Template
   instances monomorphize (actuals substitute for formals, method bodies included)
   and `template extend` blocks apply to the instances whose actuals
-  match; static members register per type. After composition, the
+  match. Ordinary and template-extended `when` blocks compose into concrete
+  template subtype views, including nested qualifiers. Static members
+  register per type. After composition, the
   conservative type check ([`typing`]) walks every method body, field
   init value, `keep` constraint, `on` body, coverage item/Boolean option and synthesized
   `when` view, and reports definite mismatches only: a value that cannot be
@@ -148,11 +152,15 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   handles overlapping mixed numeric comparisons; operands are evaluated once
   and comparisons use snapshots. Set membership tests each left item without
   consuming set entries. Real-valued set membership remains unsupported.
-  Declared keyed lists support `key_exists` and `key_index` for scalar
+  Declared keyed lists support `key`, `key_exists`, and `key_index` for scalar
   keys and non-null struct references (27.7), taken from the item itself
   or a key field. Struct references compare by identity. `key_index`
-  returns the first matching position in current list order or `UNDEF`
-  (`-1`) when the key is missing.
+  returns the highest matching position in current list order or `UNDEF`
+  (`-1`) when the key is missing. `key` returns the matching item or the
+  element's default. `apply` maps item expressions into a fresh list.
+  `split` groups consecutive struct items by scalar keys. `flatten`
+  copies nested list leaves in order. Empty extrema support signed and
+  unsigned integer defaults.
 - **Randomization.** `gen` is a seeded rejection sampler by default;
   for translatable `keep` constraints it solves instead: linear
   problems through the backend conjunction solver (the
@@ -334,11 +342,12 @@ reading, nothing else.
   inference or full name-resolution pass. Supported coverage option
   syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
-  sampled-source and selected-unit bindings. Define kinds, composite
-  operands and full option type checking remain unfinished).
+  sampled-source and selected-unit bindings. Constant scalar defines,
+  numeric list aggregates and CRC-8 windows participate in definite-kind
+  checks. Composite operands and full option type checking remain unfinished).
 - General temporal sampling remains incomplete. Temporal
-  `change/rise/fall` now retain Boolean/integer/enumeral samples (numeric
-  rise/fall compare magnitude; the first value establishes a baseline).
+  `change/rise/fall` retain Boolean, integer, enumeral and finite real
+  samples. Numeric rise/fall compare magnitude after a baseline sample.
   Explicit event clocks gate edge sampling; active waits retain edges
   arriving after their turn. Propositions and repeat bounds retain their
   sampled values: rules sample before each global cycle closes and at quit;
@@ -346,9 +355,10 @@ reading, nothing else.
   wait. Rescans use those recorded values, including through mutable
   list references. This is expression-result history, not an arbitrary
   snapshot of every variable or a general event-specific timeline. Physical
-  event/rule ownership is per instance, but all use one global cycle log. Real/MVL/custom-numeric edges and static edge-width checks
-  remain unsupported. Multiple occurrences in one virtual cycle collapse
-  to the cycle's sample.
+  event and rule ownership is per instance, with one global cycle log.
+  The log retains occurrence counts and matching evaluates one state per
+  cycle. MVL and custom-numeric edges and static edge-width checks remain
+  unsupported.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear

@@ -153,3 +153,8 @@ Record actual authorized runs and conclusions in
 [docs/VERIFICATION.md](../docs/VERIFICATION.md), linking the exact source/case
 revision and configured simulator. A report comparing one corpus cannot
 support broader IEEE or commercial-tool compatibility claims.
+
+## Pending Part 2 reference run
+
+The [Part 2 checklist](PART2_SPECMAN_CHECKS.md) groups the remaining CRC,
+empty extrema and keyed-list observations into one authorized session.

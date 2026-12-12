@@ -43,12 +43,15 @@ constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound
 values, so later state matching uses the recorded values. Temporal
-`change`/`rise`/`fall` also sample Boolean, integer and enumeral
-expressions; general event-specific timelines remain incomplete.
+`change`/`rise`/`fall` also sample Boolean, integer, enumeral and finite real
+expressions. The event log retains occurrence counts within a cycle, and
+matching evaluates one state per cycle.
 
 Type checking traverses nested value operands, `evaluate` and `new ... with`
 bodies, statement values, and temporal rule/wait values. Explicit evaluate,
-bit-slice and table-test results retain known kinds. Registered `Type::field`
+bit-slice and table-test results retain known kinds. Selected list routines
+retain item and list kinds and diagnose definite argument mismatches.
+Registered `Type::field`
 accesses and `Type::method(...)` signatures also retain kinds, and static
 bodies use their declaring namespace without an instance. Bare static method
 calls remain unsupported; use the qualified form.

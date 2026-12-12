@@ -1,4 +1,4 @@
-type ranged_t: uint [0..7];
+type ranged_t: uint [0..UNKNOWN_LIMIT];
 interface flexible_i {
     width(x: uint(bits: UNKNOWN_WIDTH));
     ranged(x: ranged_t);

@@ -50,7 +50,13 @@ fn method_extension_contract_errors_are_rejected_and_omissions_execute() {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/method-extension-contracts");
     for command in ["elab", "run"] {
-        for name in ["mismatch", "conditional", "template", "template-reversed"] {
+        for name in [
+            "mismatch",
+            "conditional",
+            "template",
+            "template-reversed",
+            "ranges",
+        ] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
                 .arg(command)
                 .arg(root.join(format!("{name}.e")))
@@ -91,7 +97,7 @@ fn interface_implementation_signature_fixtures_match_expected() {
 fn interface_contract_errors_are_static_but_missing_methods_remain_runtime() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/interface-signatures");
     for command in ["parse", "elab", "run"] {
-        for name in ["mismatch", "composition", "widths"] {
+        for name in ["mismatch", "composition", "widths", "ranges"] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
                 .arg(command)
                 .arg(root.join(format!("{name}.e")))
@@ -667,5 +673,40 @@ extend sys {\n    ev_reset: event;\n    run() is also {\n        // Enumerals co
             .iter()
             .map(|d| d.render())
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn list_aggregate_crc_arguments_and_defines_report_definite_type_mismatches() {
+    let parsed = e1647::parser::parse(
+        r#"
+        define ENABLED TRUE;
+        define FLAG_ALIAS ENABLED;
+        extend sys {
+            run() is also {
+                var numbers: list of int = {1; 2};
+                var octets: list of byte = {1; 2};
+                var bad_aggregate: bool = numbers.average(it + index);
+                var bad_define: int = FLAG_ALIAS;
+                out(octets.crc_8(FALSE, "length"));
+            };
+        };
+    "#,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let diagnostics = e1647::typing::check_types(&elaborated);
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>(),
+        ["E0220", "E0220", "E0223", "E0223"]
     );
 }

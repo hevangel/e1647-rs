@@ -991,3 +991,79 @@ fn parameterised_implementing_substitutes_on_instantiation() {
         Some("int".to_owned())
     );
 }
+
+#[test]
+fn template_subtypes_register_substituted_port_paths() {
+    let result = elaborated(
+        r#"
+        type mode_t: [alpha, beta];
+        template unit probe_u of (<path'exp>: string) {
+            !mode: mode_t = alpha;
+            input$: in event_port is instance;
+            keep input$.hdl_path() == <path'exp>;
+            when alpha'mode {
+                edge$: in event_port is instance;
+                keep edge$.hdl_path() == <path'exp>;
+            };
+        };
+        extend sys { probe: probe_u of ("top.clk") is instance; };
+        "#,
+    );
+    let view = result
+        .types
+        .iter()
+        .find(|view| view.name.starts_with("alpha probe_u of "))
+        .expect("materialized template subtype");
+    assert_eq!(
+        view.ports
+            .iter()
+            .map(|port| (port.name.as_str(), port.hdl_path.as_deref(), port.is_event))
+            .collect::<Vec<_>>(),
+        [
+            ("input$", Some("top.clk"), true),
+            ("edge$", Some("top.clk"), true),
+        ]
+    );
+}
+
+#[test]
+fn cycles_in_concrete_parameterized_bases_are_diagnosed_once() {
+    let parsed = parse(
+        r#"
+        template struct first_s of (<n'exp>: uint) like second_s of (<n'exp>) {};
+        template struct second_s of (<n'exp>: uint) like first_s of (<n'exp>) {};
+        extend sys { data: first_s of (2); };
+        "#,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let result = elaborate(&parsed.declarations);
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0301");
+}
+
+#[test]
+fn parameterized_base_members_participate_in_duplicate_checks() {
+    let parsed = parse(
+        r#"
+        template struct parent_s of (<t'type>) {
+            !count: <t'type>;
+            read_count(): <t'type> is { return count; };
+        };
+        template struct child_s of (<t'type>) like parent_s of (<t'type>) {
+            !count: <t'type>;
+            read_count(): <t'type> is { return count; };
+        };
+        extend sys { data: child_s of (uint); };
+        "#,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let result = elaborate(&parsed.declarations);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .map(|diag| diag.code)
+            .collect::<Vec<_>>(),
+        ["E0302", "E0303"]
+    );
+}

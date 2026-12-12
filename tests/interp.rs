@@ -989,20 +989,33 @@ fn keyed_list_queries_check_receiver_and_arguments() {
 }
 
 #[test]
-fn unsupported_list_methods_report_e0405() {
-    // The documented apply gap and unknown names stay E0405.
-    for call in ["xs.apply(1);", "xs.foo();"] {
-        let source = format!(
-            "extend sys {{\n    run() is also {{\n        var xs: list of int;\n        \
-             xs.push(1);\n        {call}\n    }};\n}};\n"
-        );
-        let diagnostics = run_error(&source);
-        assert_eq!(diagnostics.len(), 1, "{call}: {diagnostics:?}");
-        assert!(
-            diagnostics[0].contains("E0405") && diagnostics[0].contains("not supported"),
-            "{call}: {diagnostics:?}"
-        );
+fn crc8_rejects_bad_types_and_byte_windows() {
+    for (source, code) in [
+        ("var xs: list of byte = {8}; out(xs.crc_8(-1, 1));", "E0404"),
+        ("var xs: list of bit = {1}; out(xs.crc_8(0, 1));", "E0404"),
+        ("var xs: list of byte = {8}; out(xs.crc_8(0, -1));", "E0404"),
+        ("var xs: list of int = {8}; out(xs.crc_8(0, 1));", "E0402"),
+        ("var xs: list of byte = {8}; out(xs.crc_8(1));", "E0402"),
+    ] {
+        let diagnostics = run_error(&format!("extend sys {{ run() is also {{ {source} }}; }};"));
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].contains(code), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn unsupported_list_methods_report_e0405() {
+    let call = "xs.foo();";
+    let source = format!(
+        "extend sys {{\n    run() is also {{\n        var xs: list of int;\n        \
+         xs.push(1);\n        {call}\n    }};\n}};\n"
+    );
+    let diagnostics = run_error(&source);
+    assert_eq!(diagnostics.len(), 1, "{call}: {diagnostics:?}");
+    assert!(
+        diagnostics[0].contains("E0405") && diagnostics[0].contains("not supported"),
+        "{call}: {diagnostics:?}"
+    );
 }
 
 #[test]
@@ -5347,21 +5360,33 @@ fn numeric_list_aggregates_accept_real_and_exp_forms() {
 }
 
 #[test]
-fn average_of_empty_list_is_an_honest_error() {
-    // T8.6: the standard's empty-list average is UNDEF, which the value
-    // model has no representation for — the run reports E0402 instead
-    // of inventing a value.
-    let result = run_source(
-        "extend sys {\n    run() is also { out({}.average(it)); };\n};\n",
+fn average_of_empty_list_returns_undef() {
+    let output = clean_output(
+        "extend sys { run() is also { out({}.average(it), \" \", {}.average() == UNDEF); }; };",
         1,
     );
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0402");
-    assert!(
-        diagnostic.render().contains("average of an empty list"),
-        "rendered: {}",
-        diagnostic.render()
-    );
+    assert_eq!(output, "-1 TRUE");
+}
+
+#[test]
+fn empty_list_extrema_preserve_errors_for_unsupported_result_types() {
+    for kind in ["longint", "longuint", "real"] {
+        for method in ["min_value", "max_value"] {
+            for arg in ["", "it"] {
+                let diagnostics = run_error(&format!(
+                    "extend sys {{ run() is also {{ var xs: list of {kind}; out(xs.{method}({arg})); }}; }}",
+                ));
+                assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+                assert!(diagnostics[0].contains("E0402"), "{diagnostics:?}");
+                let expected = if kind == "real" {
+                    "requires a supported integer result type"
+                } else {
+                    "has no long integer result"
+                };
+                assert!(diagnostics[0].contains(expected), "{diagnostics:?}");
+            }
+        }
+    }
 }
 
 #[test]

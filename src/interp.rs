@@ -151,9 +151,10 @@
 //!
 //! Pseudo-methods are macros, not struct methods (27.1). The ones whose
 //! semantics take a per-item expression argument cannot pass through the
-//! v1 dispatch (it evaluates arguments to values only), so they report
-//! `E0405` "list method ... is not supported": `apply` (27.4.2)
-//! and `split` (27.4.25). `all_different` checks raw or expression keys
+//! value-only dispatch. `apply` (27.4.2) maps an item expression to a
+//! fresh list. `split` (27.4.25) groups consecutive struct items with equal
+//! scalar keys into holders with independent `value` lists.
+//! `all_different` checks raw or expression keys
 //! for duplicates. `unique` (27.4.28) keeps the first original item
 //! for each raw value or expression key.
 //! `sort` (27.4.23) and `sort_by_field` (27.4.24) return stable sorted
@@ -161,9 +162,9 @@
 //! The 27.4.17/27.4.20/27.5.4-27.5.6 aggregates
 //! (`max_value`, `min_value`, `product`, `sum`, `average`) DO take a
 //! per-item expression — they intercept before the argument evaluation
-//! ([`Interp::call_list_aggregate`]); their empty-list `average` and
-//! `max_value`/`min_value` results are the honest `E0402` (UNDEF and
-//! Table 54 are not in the value model). `min`/`max`/`min_index`/
+//! ([`Interp::call_list_aggregate`]). Empty `average` returns `UNDEF`.
+//! Empty signed and unsigned integer extrema use their type-family
+//! defaults. `min`/`max`/`min_index`/
 //! `max_index` (27.4.15–27.4.19) accept an optional key expression
 //! evaluated with `it` bound to each item. They select the original
 //! item/index, with the latest tie winning; numeric and string keys
@@ -177,18 +178,15 @@
 //! and reduce all of its Boolean results.
 //! `first`/`last` and their index forms stop at the first matching
 //! predicate in the requested direction and report E0402 with no match.
-//! Implicit index bindings are not modeled. `resize(size)` preserves
+//! `resize(size)` preserves
 //! the existing prefix and fills new slots with element defaults
 //! (27.3.16). An optional filler supplies new values and an optional
 //! keep-old flag selects whether to retain the prefix.
-//! `flatten` (27.4.8 — no language surface of
-//! this subset can produce a nested list: a list argument to a modifying
-//! pseudo-method is the 27.3.2/27.3.4/27.3.14/27.3.15 list form, because e
-//! declares no lists of lists), the CRC family (27.6.1-27.6.3 — the prose
-//! notes the polynomials but not the full algorithm parameters). Declared
-//! keyed lists support `key_exists` and `key_index` for scalar and struct
-//! reference keys over whole items and fields (27.7). Other keyed-list
-//! routines remain open.
+//! `flatten` (27.4.8) copies leaves in list order into a fresh regular
+//! list. `crc_8` (27.6.1) computes an 8-bit remainder over a byte
+//! window. The 32-bit variants remain open. Declared
+//! keyed lists support `key`, `key_exists`, and `key_index` for scalar and
+//! non-null struct reference keys over whole items and fields (27.7).
 //!
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
@@ -593,13 +591,19 @@ struct InstanceRule {
     retired: bool,
 }
 
+#[derive(Clone, Copy)]
+enum TemporalEdgeValue {
+    Integer(i128),
+    Real(f64),
+}
+
 struct TemporalEdgeHistory {
     context: u64,
     routine: crate::ast::EdgeRoutine,
     expr: Expr,
     cycle: u64,
-    previous: Option<i128>,
-    current: i128,
+    previous: Option<TemporalEdgeValue>,
+    current: TemporalEdgeValue,
 }
 
 struct TemporalWaitSampling {
@@ -932,6 +936,7 @@ const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
 const MAX_JOINT_INDEX_CHOICES: i128 = 8;
 const MAX_JOINT_INDEX_FIELDS: usize = 3;
+const MAX_JOINT_GUARDS: usize = 4;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -4679,7 +4684,31 @@ impl<'a> Interp<'a> {
                 .iter()
                 .flatten()
                 .any(|keep| keep.is_soft && !keep.is_bind);
-        for with_soft in std::iter::once(include_soft).chain(has_soft.then_some(false)) {
+        // Split only when a guard blocks the ordinary translation.
+        // Prove every supported choice before relaxing soft constraints.
+        let mut with_soft = include_soft;
+        let mut pending = vec![BTreeMap::new()];
+        let mut declined = false;
+        'attempt: loop {
+            let Some(guards) = pending.pop() else {
+                if declined {
+                    return Ok(None);
+                }
+                if with_soft && has_soft {
+                    with_soft = false;
+                    pending.push(BTreeMap::new());
+                    continue;
+                }
+                return Err(self.error(
+                    "E0407",
+                    format!(
+                        "the constraints of active when subtypes of '{}' are unsatisfiable",
+                        parent.name
+                    ),
+                    parent.span,
+                ));
+            };
+            let mut next_guard = None;
             let mut bounds = BTreeMap::new();
             let mut explicit_lengths = BTreeSet::new();
             let mut dynamic_lengths = BTreeMap::new();
@@ -4712,10 +4741,95 @@ impl<'a> Interp<'a> {
                             && fixed.iter().any(|held| held.name == field.name))
                 };
                 for mut expr in constraints {
-                    let mut bind = |target: GenerationTarget<'_>,
-                                    item: Option<&Expr>,
+                    let mut bind = |operand: JointOperand<'_>,
                                     required: bool,
                                     span: crate::ast::Span| {
+                        let (target, item) = match operand {
+                            JointOperand::Field(target, item) => (target, item),
+                            JointOperand::Guard(guard) => {
+                                if let Some((name, negated)) = named_generation_guard(guard)
+                                    && !self.defines.contains_key(name)
+                                    && let Some((position, field)) = view
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, field)| field.name == name)
+                                    && !field.is_static
+                                    && !field.range_gen
+                                    && !field_is_fixed(position, field)
+                                    && matches!(
+                                        self.resolved_hint_type(&field.ty, 0),
+                                        Some(TypeExpr::Scalar {
+                                            base: ScalarBase::Bool,
+                                            ..
+                                        })
+                                    )
+                                {
+                                    let owner = if position < parent.fields.len() {
+                                        0
+                                    } else {
+                                        scope
+                                    };
+                                    let key = (owner, name.to_owned());
+                                    if let Some(&value) = guards.get(&key) {
+                                        let binding = format!("{owner}:{name}");
+                                        let assigned = i64::from(value);
+                                        bounds.insert(binding.clone(), (assigned, assigned));
+                                        fields.insert(
+                                            binding,
+                                            (owner, field, JointFieldKind::Boolean),
+                                        );
+                                        return Some((
+                                            Expr::BoolLiteral {
+                                                value: value != negated,
+                                                span,
+                                            },
+                                            true,
+                                        ));
+                                    }
+                                    next_guard.get_or_insert(key);
+                                    return None;
+                                }
+                                let fixed_scalar = |name: &str| {
+                                    if let Some((position, field)) = view
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, field)| field.name == name)
+                                    {
+                                        !field.is_static
+                                            && field_is_fixed(position, field)
+                                            && matches!(
+                                                self.resolved_hint_type(&field.ty, 0),
+                                                Some(TypeExpr::Scalar { .. })
+                                            )
+                                    } else {
+                                        matches!(
+                                            self.defines.get(name),
+                                            Some(
+                                                Value::Bool(_)
+                                                    | Value::Int(_)
+                                                    | Value::Real(_)
+                                                    | Value::Str(_)
+                                            )
+                                        ) || predefined_constant(name).is_some()
+                                    }
+                                };
+                                if !fixed_generation_guard(guard, &fixed_scalar) {
+                                    return None;
+                                }
+                                let mut frame = Frame {
+                                    method_owner: Some(view.name.clone()),
+                                    ..Frame::default()
+                                };
+                                let Ok(Value::Bool(value)) =
+                                    self.eval(guard, &mut frame, Some(index))
+                                else {
+                                    return None;
+                                };
+                                return Some((Expr::BoolLiteral { value, span }, true));
+                            }
+                        };
                         let (name, length) = match target {
                             GenerationTarget::Integer(name) => (name, false),
                             GenerationTarget::ListLength(name) => (name, true),
@@ -4766,20 +4880,30 @@ impl<'a> Interp<'a> {
                                     return None;
                                 }
                                 let index_expr = generated_index(item, &is_fixed_name)?;
-                                let offset =
-                                    if let Some((offset_expr, sign)) = index_expr.fixed_offset {
-                                        let Ok(Value::Int(offset)) =
-                                            self.eval(offset_expr, &mut frame, Some(index))
-                                        else {
-                                            return None;
-                                        };
-                                        if !(0..MAX_GENERATED_LIST_LENGTH).contains(&offset) {
-                                            return None;
-                                        }
-                                        offset * i128::from(sign)
-                                    } else {
-                                        0
+                                // Bound each side before combining them. A small
+                                // net offset alone does not rule out intermediate
+                                // wraparound in the original typed expression.
+                                let nonnegative_terms = index_expr.fixed_offsets.len() > 1
+                                    || !index_expr.nested_differences.is_empty();
+                                let mut offsets = [0, 0];
+                                let mut fixed_terms = Vec::new();
+                                for (expr, sign) in index_expr.fixed_offsets {
+                                    let Ok(Value::Int(value)) =
+                                        self.eval(expr, &mut frame, Some(index))
+                                    else {
+                                        return None;
                                     };
+                                    if !(0..MAX_GENERATED_LIST_LENGTH).contains(&value) {
+                                        return None;
+                                    }
+                                    fixed_terms.push(value * i128::from(sign));
+                                    let side = &mut offsets[usize::from(sign < 0)];
+                                    *side += value;
+                                    if *side >= MAX_GENERATED_LIST_LENGTH {
+                                        return None;
+                                    }
+                                }
+                                let offset = offsets[0] - offsets[1];
                                 let Some(TypeExpr::List { element, .. }) =
                                     self.resolved_hint_type(&field.ty, 0)
                                 else {
@@ -4798,6 +4922,7 @@ impl<'a> Interp<'a> {
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
+                                let mut field_bounds = Vec::new();
                                 for term in index_expr.fields {
                                     let index_name = term.name;
                                     let index_position = view
@@ -4817,7 +4942,9 @@ impl<'a> Interp<'a> {
                                         .flatten()?;
                                     if high >= MAX_GENERATED_LIST_LENGTH
                                         || (low < 0
-                                            && (!signed_index || low < -MAX_GENERATED_LIST_LENGTH))
+                                            && (!signed_index
+                                                || nonnegative_terms
+                                                || low < -MAX_GENERATED_LIST_LENGTH))
                                     {
                                         return None;
                                     }
@@ -4844,6 +4971,7 @@ impl<'a> Interp<'a> {
                                     let coefficient = term.sign * stride;
                                     let a = low * i128::from(coefficient);
                                     let b = high * i128::from(coefficient);
+                                    field_bounds.push((a.min(b), a.max(b)));
                                     first_slot = first_slot.checked_add(a.min(b))?;
                                     last_slot = last_slot.checked_add(a.max(b))?;
                                     let index_scope = if index_position < parent.fields.len() {
@@ -4864,6 +4992,23 @@ impl<'a> Interp<'a> {
                                         JointFieldKind::Integer,
                                     ));
                                     *index_terms.entry(binding).or_insert(0) += coefficient;
+                                }
+                                // A nested unsigned subtraction can wrap before
+                                // a wider or untyped outer operator sees it.
+                                // Use affine lowering only when every interior
+                                // difference stays nonnegative over the domains.
+                                for difference in index_expr.nested_differences {
+                                    let fixed: i128 =
+                                        fixed_terms[difference.fixed_terms].iter().sum();
+                                    let fields = &field_bounds[difference.fields];
+                                    let lower = if difference.sign > 0 {
+                                        fixed + fields.iter().map(|(low, _)| low).sum::<i128>()
+                                    } else {
+                                        -fixed - fields.iter().map(|(_, high)| high).sum::<i128>()
+                                    };
+                                    if lower < 0 {
+                                        return None;
+                                    }
                                 }
                                 // Small negative differences are either negative at
                                 // runtime or wrap above the maximum list length.
@@ -5165,8 +5310,21 @@ impl<'a> Interp<'a> {
                         ))
                     };
                     if !scope_generation_expr(&mut expr, true, true, &mut bind) {
-                        return Ok(None);
+                        match next_guard.take() {
+                            Some(key) if guards.len() < MAX_JOINT_GUARDS => {
+                                let mut alternate = guards.clone();
+                                let preferred = (self.seed >> guards.len()) & 1 != 0;
+                                alternate.insert(key.clone(), !preferred);
+                                pending.push(alternate);
+                                let mut first = guards;
+                                first.insert(key, preferred);
+                                pending.push(first);
+                            }
+                            _ => declined = true,
+                        }
+                        continue 'attempt;
                     }
+                    next_guard = None;
                     expressions.push(expr);
                 }
             }
@@ -5176,7 +5334,8 @@ impl<'a> Interp<'a> {
                     .any(|(name, _)| ranges.contains_key(name))
             });
             if !inherited_used && fields.values().all(|(scope, _, _)| *scope == 0) {
-                return Ok(None);
+                declined = true;
+                continue 'attempt;
             }
             // Index-only lists need no elements beyond the largest
             // referenced slot. Fixed indexes already impose that length.
@@ -5195,7 +5354,8 @@ impl<'a> Interp<'a> {
                 }
             }
             let Ok(mut problem) = crate::solve::translate(&expressions, &bounds) else {
-                return Ok(None);
+                declined = true;
+                continue 'attempt;
             };
             problem.constraints.extend(indexed_choices.into_values());
             let assignment = match self.solver.solve(&problem, self.seed) {
@@ -5213,18 +5373,11 @@ impl<'a> Interp<'a> {
                 {
                     values
                 }
-                crate::solve::SolveOutcome::Unsat if with_soft && has_soft => continue,
-                crate::solve::SolveOutcome::Unsat => {
-                    return Err(self.error(
-                        "E0407",
-                        format!(
-                            "the constraints of active when subtypes of '{}' are unsatisfiable",
-                            parent.name
-                        ),
-                        parent.span,
-                    ));
+                crate::solve::SolveOutcome::Unsat => continue 'attempt,
+                _ => {
+                    declined = true;
+                    continue 'attempt;
                 }
-                _ => return Ok(None),
             };
             let checkpoint = (self.instances.len(), self.instances[index].clone());
             let mut held = vec![BTreeSet::new(); views.len()];
@@ -5322,7 +5475,8 @@ impl<'a> Interp<'a> {
                 Ok(true) => {}
                 Ok(false) | Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {
                     self.restore_generation_candidate(index, &checkpoint);
-                    return Ok(None);
+                    declined = true;
+                    continue 'attempt;
                 }
                 Err(error) => {
                     self.restore_generation_candidate(index, &checkpoint);
@@ -5331,7 +5485,6 @@ impl<'a> Interp<'a> {
             }
             return Ok(Some(held));
         }
-        unreachable!("at least one constraint pass is required")
     }
 
     fn gen_selected_view(
@@ -11084,6 +11237,111 @@ impl<'a> Interp<'a> {
         result
     }
 
+    /// Clause 27.4.2: map an expression over a snapshot into a fresh list.
+    fn call_list_apply(
+        &mut self,
+        list: &ListValue,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [expr] = args else {
+            return Err(self.error("E0402", "apply() expects one item expression", span));
+        };
+        let element = self.list_item_expression_type(
+            expr,
+            list.element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text),
+            frame,
+            me,
+        );
+        let items = list.items.borrow().clone();
+        let mut mapped = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let value = self.eval_list_item(expr, item, index, frame, me)?;
+            if matches!(value, Value::List(_))
+                || (matches!(value, Value::Void) && element.is_none())
+            {
+                return Err(self.error(
+                    "E0402",
+                    "apply() requires a single value per item",
+                    expr.span(),
+                ));
+            }
+            mapped.push(value);
+        }
+        Ok(Value::List(ListValue {
+            items: Rc::new(RefCell::new(mapped)),
+            element: element.map(|ty| ty.render()),
+        }))
+    }
+
+    /// Clause 27.4.25: group consecutive struct items with the same key.
+    fn call_list_split(
+        &mut self,
+        list: &ListValue,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [expr] = args else {
+            return Err(self.error("E0402", "split() expects one item expression", span));
+        };
+        let items = list.items.borrow().clone();
+        let mut groups: Vec<Vec<Value>> = Vec::new();
+        let mut previous_key = None;
+        for (index, item) in items.into_iter().enumerate() {
+            if !matches!(item, Value::Object(_)) {
+                return Err(self.error("E0402", "split() requires a list of structs", span));
+            }
+            let key = self.eval_list_item(expr, &item, index, frame, me)?;
+            if compare_values(&key, &key).is_none()
+                && !matches!(key, Value::Bool(_) | Value::Enum { .. })
+            {
+                return Err(self.error("E0402", "split() requires a scalar key", expr.span()));
+            }
+            if previous_key
+                .as_ref()
+                .is_none_or(|previous| !values_equal(previous, &key))
+            {
+                groups.push(Vec::new());
+            }
+            groups
+                .last_mut()
+                .expect("each item belongs to a group")
+                .push(item);
+            previous_key = Some(key);
+        }
+        let holders = groups
+            .into_iter()
+            .map(|items| {
+                let holder = self.instances.len();
+                self.instances.push(ObjectInstance {
+                    type_name: "struct-list-holder".to_owned(),
+                    fields: vec![(
+                        "value".to_owned(),
+                        Value::List(ListValue {
+                            items: Rc::new(RefCell::new(items)),
+                            element: list.element.clone(),
+                        }),
+                    )],
+                    subtype_fields: BTreeMap::new(),
+                    ports: Vec::new(),
+                    rgf: BTreeMap::new(),
+                    subtype_rgf: BTreeMap::new(),
+                });
+                Value::Object(holder)
+            })
+            .collect();
+        Ok(Value::List(ListValue {
+            items: Rc::new(RefCell::new(holders)),
+            element: None,
+        }))
+    }
+
     /// Keyed list extrema (27.4.15/16/18/19). Keys choose an item;
     /// unlike max_value/min_value the result is not the key itself.
     fn call_list_extreme(
@@ -11428,6 +11686,96 @@ impl<'a> Interp<'a> {
         }))
     }
 
+    /// Resolve an item expression's type without running it or its callbacks.
+    fn list_item_expression_type(
+        &self,
+        expr: &Expr,
+        element: Option<TypeExpr>,
+        frame: &Frame,
+        me: Option<usize>,
+    ) -> Option<TypeExpr> {
+        let mut scope = frame.clone();
+        scope.locals.remove("it");
+        scope.locals.remove("index");
+        scope.local_types.remove("it");
+        if let Some(ty) = element {
+            scope.local_types.insert("it".to_owned(), ty);
+        }
+        scope.local_types.insert(
+            "index".to_owned(),
+            TypeExpr::Scalar {
+                base: ScalarBase::Int,
+                width: None,
+                span: expr.span(),
+            },
+        );
+        self.aggregate_item_type(expr, &scope, me, 0)
+    }
+
+    fn aggregate_item_type(
+        &self,
+        expr: &Expr,
+        scope: &Frame,
+        me: Option<usize>,
+        depth: usize,
+    ) -> Option<TypeExpr> {
+        if depth > MAX_VALUE_DEPTH {
+            return None;
+        }
+        let base = match expr {
+            Expr::IntLiteral { .. } => ScalarBase::Int,
+            Expr::BitLiteral { .. } => ScalarBase::Uint,
+            Expr::RealLiteral { .. } => ScalarBase::Real,
+            Expr::CastAs { ty, .. } => return Some(ty.clone()),
+            Expr::Paren { expr, .. }
+            | Expr::Unary {
+                op: UnaryOp::Plus | UnaryOp::Negate | UnaryOp::BitNot,
+                expr,
+                ..
+            } => return self.aggregate_item_type(expr, scope, me, depth + 1),
+            Expr::Binary {
+                op:
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let lhs = self
+                    .resolved_hint_type(&self.aggregate_item_type(lhs, scope, me, depth + 1)?, 0)?;
+                let rhs = self
+                    .resolved_hint_type(&self.aggregate_item_type(rhs, scope, me, depth + 1)?, 0)?;
+                if matches!(operand_class(Some(&lhs)), OperandClass::Unknown)
+                    || matches!(operand_class(Some(&rhs)), OperandClass::Unknown)
+                {
+                    return None;
+                }
+                match precision_context(Some(&lhs), Some(&rhs)) {
+                    Precision::Bits32 { unsigned: false } => ScalarBase::Int,
+                    Precision::Bits32 { unsigned: true } => ScalarBase::Uint,
+                    Precision::Bits64 { unsigned: false } => ScalarBase::Longint,
+                    Precision::Bits64 { unsigned: true } => ScalarBase::Longuint,
+                    Precision::Real => ScalarBase::Real,
+                    Precision::Unbounded => return None,
+                }
+            }
+            _ => return self.contextual_type_of(expr, scope, me),
+        };
+        Some(TypeExpr::Scalar {
+            base,
+            width: None,
+            span: expr.span(),
+        })
+    }
+
     /// The 27.4.17/27.4.20/27.5.4-27.5.6 aggregate pseudo-methods with
     /// a per-item expression: `l.sum(it)`, `l.product(it * it)`,
     /// `l.average(it)`, `l.max_value(it)`, `l.min_value(it)` — and
@@ -11437,13 +11785,12 @@ impl<'a> Interp<'a> {
     /// integers, Real over reals; `average` of integers truncates —
     /// integer division keeps the int type). Empty list: `sum` is 0
     /// and `product` is 1 (the prose's stated empty results);
-    /// `average` reports `E0402` — the standard's UNDEF result has no
-    /// value-model representation here; `max_value`/`min_value`
-    /// likewise report `E0402` (Table 54's element-type-keyed empty
-    /// results are not modeled).
+    /// `average` is UNDEF. Signed integer extrema use the opposite int
+    /// bound; unsigned integer extrema use zero. Other empty result
+    /// kinds report E0402.
     fn call_list_aggregate(
         &mut self,
-        items: &[Value],
+        list: &ListValue,
         name: &str,
         args: &[Expr],
         frame: &mut Frame,
@@ -11456,6 +11803,63 @@ impl<'a> Interp<'a> {
                 format!("'{name}' expects at most one item expression"),
                 span,
             ));
+        }
+        let items = list.items.borrow().clone();
+        if items.is_empty() && matches!(name, "max_value" | "min_value") {
+            let element = list
+                .element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text);
+            let kind = match args.first() {
+                Some(expr) => self.list_item_expression_type(expr, element, frame, me),
+                None => element,
+            };
+            match kind.and_then(|ty| self.resolved_hint_type(&ty, 0)) {
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Int,
+                    width,
+                    ..
+                }) if !is_star_width(&width) && width_bits(&width, 32) <= 32 => {
+                    let bound = if name == "min_value" {
+                        i32::MAX
+                    } else {
+                        i32::MIN
+                    };
+                    return Ok(Value::Int(i128::from(bound)));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Uint,
+                    width,
+                    ..
+                }) if !is_star_width(&width) && width_bits(&width, 32) <= 32 => {
+                    return Ok(Value::Int(0));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Bit | ScalarBase::Byte | ScalarBase::Nibble,
+                    ..
+                }) => {
+                    return Ok(Value::Int(0));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Longint | ScalarBase::Longuint,
+                    ..
+                }) => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("{name}() on an empty list has no long integer result"),
+                        span,
+                    ));
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "{name}() on an empty list requires a supported integer result type"
+                        ),
+                        span,
+                    ));
+                }
+            }
         }
         let mut int_result: i128 = match name {
             "product" => 1,
@@ -11552,11 +11956,7 @@ impl<'a> Interp<'a> {
             }),
             "average" => {
                 if count == 0 {
-                    return Err(self.error(
-                        "E0402",
-                        "average of an empty list (the standard's UNDEF result is not modeled)",
-                        span,
-                    ));
+                    return Ok(Value::Int(UNDEF));
                 }
                 Ok(if is_real {
                     Value::Real(real_result / count as f64)
@@ -11564,14 +11964,9 @@ impl<'a> Interp<'a> {
                     Value::Int(int_result / count as i128)
                 })
             }
-            "max_value" | "min_value" => match extreme {
-                Some(extreme) => Ok(extreme),
-                None => Err(self.error(
-                    "E0402",
-                    format!("{name} of an empty list (the Table 54 empty results are not modeled)"),
-                    span,
-                )),
-            },
+            "max_value" | "min_value" => {
+                Ok(extreme.expect("empty extrema return before traversal"))
+            }
             _ => Err(self.error("E0402", format!("unknown aggregate '{name}'"), span)),
         }
     }
@@ -12251,14 +12646,14 @@ impl<'a> Interp<'a> {
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Option<bool> {
-        // The executed subset samples Boolean/integer/enumeral values.
-        // It uses the existing i128 value model; static edge-width
-        // legality and MVL/custom-numeric transitions are not checked.
         let value = self.eval(expr, frame, me).ok()?;
         let current = match value {
-            Value::Int(value) => value,
-            Value::Bool(value) => i128::from(value),
-            Value::Enum { type_name, name } => self.enumeral_index(&type_name, &name)?,
+            Value::Int(value) => TemporalEdgeValue::Integer(value),
+            Value::Bool(value) => TemporalEdgeValue::Integer(i128::from(value)),
+            Value::Enum { type_name, name } => {
+                TemporalEdgeValue::Integer(self.enumeral_index(&type_name, &name)?)
+            }
+            Value::Real(value) if value.is_finite() => TemporalEdgeValue::Real(value),
             _ => return None,
         };
         let previous = if let Some(history) = self.temporal_edges.iter_mut().find(|history| {
@@ -12283,7 +12678,16 @@ impl<'a> Interp<'a> {
             });
             None
         };
-        Some(crate::temporal::sampled_edge(routine, previous, current))
+        let ordering = match (previous, current) {
+            (Some(TemporalEdgeValue::Integer(previous)), TemporalEdgeValue::Integer(current)) => {
+                Some(current.cmp(&previous))
+            }
+            (Some(TemporalEdgeValue::Real(previous)), TemporalEdgeValue::Real(current)) => {
+                current.partial_cmp(&previous)
+            }
+            _ => None,
+        };
+        Some(crate::temporal::edge_from_ordering(routine, ordering))
     }
 
     /// Fire one event occurrence — the shared path of `emit` (11.2) and
@@ -13966,7 +14370,7 @@ impl<'a> Interp<'a> {
 
     /// Clause 27.7 queries for scalar keys and non-null struct references.
     fn query_keyed_list(
-        &self,
+        &mut self,
         name: &str,
         receiver_type: Option<TypeExpr>,
         items: &[Value],
@@ -13976,8 +14380,11 @@ impl<'a> Interp<'a> {
         let [searched] = args else {
             return Err(self.error("E0402", format!("{name}() expects one key"), span));
         };
-        let Some(TypeExpr::List { key: Some(key), .. }) =
-            receiver_type.and_then(|ty| self.resolved_hint_type(&ty, 0))
+        let Some(TypeExpr::List {
+            element,
+            key: Some(key),
+            ..
+        }) = receiver_type.and_then(|ty| self.resolved_hint_type(&ty, 0))
         else {
             return Err(self.error(
                 "E0402",
@@ -14029,8 +14436,8 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let check_membership = name == "key_exists";
-        for (position, item) in items.iter().enumerate() {
+        // Duplicate keys resolve to the item with the highest current index.
+        for (position, item) in items.iter().enumerate().rev() {
             let mut candidate = item;
             for field in fields.iter().rev() {
                 let Value::Object(index) = candidate else {
@@ -14052,18 +14459,109 @@ impl<'a> Interp<'a> {
                 ));
             }
             if values_equal(candidate, searched) {
-                return Ok(if check_membership {
-                    Value::Bool(true)
-                } else {
-                    Value::Int(position as i128)
+                return Ok(match name {
+                    "key_exists" => Value::Bool(true),
+                    "key_index" => Value::Int(position as i128),
+                    _ => item.clone(),
                 });
             }
         }
-        Ok(if check_membership {
-            Value::Bool(false)
-        } else {
-            Value::Int(UNDEF)
+        Ok(match name {
+            "key_exists" => Value::Bool(false),
+            "key_index" => Value::Int(UNDEF),
+            _ => self.method_result_default(Some(&element)),
         })
+    }
+
+    /// Clause 27.6.1: compute the raw CRC-8 over a window measured in bytes.
+    fn list_crc8(
+        &self,
+        list: &ListValue,
+        receiver_type: Option<TypeExpr>,
+        args: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [Value::Int(from), Value::Int(count)] = args else {
+            return Err(self.error("E0402", "crc_8() expects a byte offset and count", span));
+        };
+        let element = receiver_type
+            .and_then(|ty| match self.resolved_hint_type(&ty, 0)? {
+                TypeExpr::List { element, .. } => Some(*element),
+                _ => None,
+            })
+            .or_else(|| {
+                list.element
+                    .as_deref()
+                    .and_then(crate::parser::parse_type_text)
+            })
+            .and_then(|ty| self.resolved_hint_type(&ty, 0));
+        let encoding = match element {
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Bit,
+                ..
+            }) => Some(crate::crc::Encoding::Bits),
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Byte,
+                ..
+            }) => Some(crate::crc::Encoding::Bytes),
+            Some(TypeExpr::Scalar {
+                base: ScalarBase::Uint,
+                width,
+                ..
+            }) => match width_bits(&width, 32) {
+                1 => Some(crate::crc::Encoding::Bits),
+                8 => Some(crate::crc::Encoding::Bytes),
+                _ => None,
+            },
+            _ => None,
+        }
+        .ok_or_else(|| self.error("E0402", "crc_8() requires a list of bits or bytes", span))?;
+
+        crate::crc::checksum_window(
+            &list.items.borrow(),
+            encoding,
+            *from,
+            *count,
+            |item| match item {
+                Value::Int(value) => u8::try_from(*value).ok(),
+                _ => None,
+            },
+            crate::crc::CRC8,
+        )
+        .map(Value::Int)
+        .map_err(|error| match error {
+            crate::crc::WindowError::OutOfRange { byte_len } => self.error(
+                "E0404",
+                format!("crc_8() byte window is out of range (size {byte_len})"),
+                span,
+            ),
+            crate::crc::WindowError::InvalidItem => {
+                self.error("E0402", "crc_8() encountered an invalid bit or byte", span)
+            }
+        })
+    }
+
+    fn list_argument_is_row(&self, receiver: &ListValue, argument: &ListValue) -> bool {
+        let depth = |list: &ListValue| {
+            let mut element = list
+                .element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text);
+            let mut depth = 0;
+            for _ in 0..MAX_VALUE_DEPTH {
+                let Some(TypeExpr::List { element: inner, .. }) = element
+                    .as_ref()
+                    .and_then(|ty| self.resolved_hint_type(ty, 0))
+                else {
+                    break;
+                };
+                depth += 1;
+                element = Some(*inner);
+            }
+            depth
+        };
+        let outer_rows = depth(receiver);
+        outer_rows != 0 && (depth(argument) + 1 == outer_rows || argument.element.is_none())
     }
 
     /// The clause 27 list pseudo-methods, dispatched on a `Value::List`
@@ -14131,6 +14629,49 @@ impl<'a> Interp<'a> {
                 items: Rc::new(RefCell::new(items.to_vec())),
                 element: list.element.clone(),
             })),
+            ("flatten", []) => {
+                fn append_leaves(items: &[Value], output: &mut Vec<Value>, depth: usize) -> bool {
+                    if depth > MAX_VALUE_DEPTH {
+                        return false;
+                    }
+                    for item in items {
+                        if let Value::List(inner) = item {
+                            if !append_leaves(&inner.items.borrow(), output, depth + 1) {
+                                return false;
+                            }
+                        } else {
+                            output.push(item.clone());
+                        }
+                    }
+                    true
+                }
+                let mut values = Vec::new();
+                if !append_leaves(items, &mut values, 0) {
+                    return Some(Err(self.error(
+                        "E0402",
+                        "flatten() exceeded the list nesting limit",
+                        span,
+                    )));
+                }
+                let mut element = list
+                    .element
+                    .as_deref()
+                    .and_then(crate::parser::parse_type_text);
+                for _ in 0..MAX_VALUE_DEPTH {
+                    let Some(TypeExpr::List { element: inner, .. }) = element
+                        .as_ref()
+                        .and_then(|ty| self.resolved_hint_type(ty, 0))
+                    else {
+                        break;
+                    };
+                    element = Some(*inner);
+                }
+                Ok(Value::List(ListValue {
+                    items: Rc::new(RefCell::new(values)),
+                    element: element.map(|ty| ty.render()),
+                }))
+            }
+            ("flatten", _) => Err(self.error("E0402", "flatten() takes no arguments", span)),
             // 27.4.21 reverse(): a new list of all the items in reverse
             // order (the receiver is unchanged).
             ("reverse", []) => {
@@ -14173,10 +14714,9 @@ impl<'a> Interp<'a> {
             },
             // 27.3.1 add(item) / 27.3.12 push(item): the same function —
             // the item goes to the end of the list.
-            // 27.3.2 add(list) / 27.3.14 push(list): the argument list's
-            // items are appended. e declares no lists of lists (27.4.25),
-            // so a list-valued argument is unambiguously the list form.
-            ("push" | "add", [Value::List(added)]) => {
+            // Same-level lists splice their elements. A row for a
+            // typed nested list takes the single-item form instead.
+            ("push" | "add", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 // Read the argument's items before the mutating borrow:
                 // the argument may be the receiver itself, and a
                 // simultaneous mutable borrow of the same cell would
@@ -14193,7 +14733,7 @@ impl<'a> Interp<'a> {
             // the first position (index 0); later items reindex by +1.
             // 27.3.4 add0(list) / 27.3.15 push0(list): the argument list
             // is placed at the head (same list-form reading as above).
-            ("push0" | "add0", [Value::List(added)]) => {
+            ("push0" | "add0", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 let added_items = added.items.borrow().clone();
                 let mut grown = added_items;
                 grown.extend(items.iter().cloned());
@@ -14216,7 +14756,9 @@ impl<'a> Interp<'a> {
             // go in starting at index (a list-valued second argument is
             // the list form; the prose's "positive integer" index is read
             // with the 0-based numbering of 27.3.6).
-            ("insert", [Value::Int(index), Value::List(inserted)]) => {
+            ("insert", [Value::Int(index), Value::List(inserted)])
+                if !self.list_argument_is_row(list, inserted) =>
+            {
                 let at = match self.list_insert_position(items, *index, span) {
                     Ok(at) => at,
                     Err(diagnostic) => return Some(Err(diagnostic)),
@@ -15286,6 +15828,21 @@ impl<'a> Interp<'a> {
                 // non-list receiver for same-named struct methods.
                 let mut extreme_receiver = None;
                 if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
+                    && matches!(name.as_str(), "apply" | "split")
+                {
+                    let receiver = self.eval(object, frame, me)?;
+                    if let Value::List(list) = receiver {
+                        return self.atomic_value(|this| {
+                            if name == "apply" {
+                                this.call_list_apply(&list, args, frame, me, *span)
+                            } else {
+                                this.call_list_split(&list, args, frame, me, *span)
+                            }
+                        });
+                    }
+                    extreme_receiver = Some(receiver);
+                }
+                if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
                     && name == "resize"
                 {
                     let receiver = self.eval(object, frame, me)?;
@@ -15329,8 +15886,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        let items = list.items.borrow().clone();
-                        return self.atomic_value(|this| this.call_list_aggregate(&items, name, args, frame, me, *span));
+                        return self.atomic_value(|this| this.call_list_aggregate(&list, name, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15469,12 +16025,15 @@ impl<'a> Interp<'a> {
                                 name: port_name,
                             } => self.call_port_method(owner, &port_name, name, values, *span),
                             Value::List(list) => {
-                                if matches!(name.as_str(), "key_exists" | "key_index") {
-                                    return self.query_keyed_list(
-                                        name,
-                                        self.contextual_type_of(object, frame, me),
-                                        &list.items.borrow(), &values, *span,
+                                if name == "crc_8" {
+                                    return self.list_crc8(
+                                        &list, self.contextual_type_of(object, frame, me), &values, *span,
                                     );
+                                }
+                                if matches!(name.as_str(), "key" | "key_exists" | "key_index") {
+                                    let receiver_type = self.contextual_type_of(object, frame, me);
+                                    let items = list.items.borrow().clone();
+                                    return self.query_keyed_list(name, receiver_type, &items, &values, *span);
                                 }
                                 // The modifying pseudo-methods mutate the
                                 // shared storage through the handle; the
@@ -15604,24 +16163,30 @@ impl<'a> Interp<'a> {
                 }
                 Ok(items[*i as usize].clone())
             }
-            Expr::ListConcat { items, .. } => {
-                // `{ e1; e2; ... }` (clause 4.6, Table 12): a fresh list;
-                // a list element contributes its items, any other element
-                // contributes itself. The creation site cannot know the
-                // element type — a variable's declared type records it at
-                // the `var` initialization.
+            Expr::ListConcat { items, span } => {
+                let element = match self.expected_type.as_ref().and_then(|ty| self.resolved_hint_type(ty, 0)) {
+                    Some(TypeExpr::List { element, .. }) => Some(*element),
+                    _ => None,
+                };
+                let nested = element.as_ref().and_then(|ty| self.resolved_hint_type(ty, 0))
+                    .is_some_and(|ty| matches!(ty, TypeExpr::List { .. }));
                 let mut values = Vec::new();
                 for item in items {
-                    match self.eval(item, frame, me)? {
-                        Value::List(list) => {
-                            values.extend(list.items.borrow().iter().cloned());
-                        }
-                        value => values.push(value),
+                    let value = if nested {
+                        self.eval_with_hint(element.clone(), item, frame, me)?
+                    } else {
+                        self.eval(item, frame, me)?
+                    };
+                    match (nested, value) {
+                        (true, value @ Value::List(_)) => values.push(value),
+                        (true, _) => return Err(self.error("E0402", "a nested list requires list elements", *span)),
+                        (false, Value::List(list)) => values.extend(list.items.borrow().iter().cloned()),
+                        (false, value) => values.push(value),
                     }
                 }
                 Ok(Value::List(ListValue {
                     items: Rc::new(RefCell::new(values)),
-                    element: None,
+                    element: element.map(|ty| ty.render()),
                 }))
             }
             Expr::Binary { op, lhs, rhs, span } => match op {
@@ -16746,10 +17311,25 @@ impl<'a> Interp<'a> {
             Expr::New { ty: Some(ty), .. } | Expr::Evaluate { ty: Some(ty), .. } => {
                 Some(ty.clone())
             }
-            Expr::Call { callee, .. } => self
-                .context_method(callee, frame, me, depth + 1)?
-                .return_type
-                .clone(),
+            Expr::Call { callee, .. } => {
+                let method = if let Expr::MemberAccess { object, name, .. } = callee.as_ref() {
+                    let receiver = self.context_type_of(object, frame, me, depth + 2)?;
+                    if let Some(TypeExpr::List { element, .. }) =
+                        self.resolved_hint_type(&receiver, 0)
+                    {
+                        match name.as_str() {
+                            "key" | "top" | "top0" | "pop" | "pop0" | "first" | "last" | "min"
+                            | "max" => return Some(*element),
+                            "copy" | "reverse" | "get_indices" => return Some(receiver),
+                            _ => {}
+                        }
+                    }
+                    self.context_named_method(&self.creation_type_name(&receiver)?, name, false)
+                } else {
+                    self.context_method(callee, frame, me, depth + 1)
+                };
+                method?.return_type.clone()
+            }
             _ => None,
         }
     }
@@ -16795,15 +17375,24 @@ impl<'a> Interp<'a> {
             } => (type_name.clone(), member, true),
             _ => return None,
         };
+        self.context_named_method(&owner, name, is_static)
+    }
+
+    fn context_named_method(
+        &self,
+        owner: &str,
+        name: &str,
+        is_static: bool,
+    ) -> Option<&'a MethodDecl> {
         let methods = if is_static {
-            self.static_methods.get(&owner)?
+            self.static_methods.get(owner)?
         } else {
             &self.types.iter().find(|ty| ty.name == owner)?.methods
         };
         methods
             .iter()
-            .find(|method| method.name == *name && method.modifier.is_none())
-            .or_else(|| methods.iter().find(|method| method.name == *name))
+            .find(|method| method.name == name && method.modifier.is_none())
+            .or_else(|| methods.iter().find(|method| method.name == name))
     }
 
     /// The parameter types of a called method, one per argument position
@@ -17405,6 +17994,7 @@ impl<'a> Interp<'a> {
         qualifiers: &[WhenQualifier],
         field: &str,
     ) -> Option<&'a crate::elab::ElaboratedType> {
+        let nominal = &self.instances[index].type_name;
         let mut best = None;
         let mut best_rank = None;
         for view in self.types {
@@ -17422,6 +18012,9 @@ impl<'a> Interp<'a> {
             }
             let rank = (
                 self.instance_matches_view(index, view, true),
+                // The concrete receiver's view owns the live slot.
+                // Ancestor copies can still resolve missing spellings.
+                self.type_is_a(&view.name, nominal),
                 view.when_of.len(),
             );
             if best_rank.is_none_or(|best| rank > best) {
@@ -18328,6 +18921,15 @@ pub(crate) fn when_view_name(value: &str, base: &TypeExpr) -> Option<String> {
                 name.push_str(base_name);
                 return Some(name);
             }
+            TypeExpr::TemplateRef {
+                name: template,
+                args,
+                ..
+            } => {
+                name.push(' ');
+                name.push_str(&crate::ast::template_instance_name(template, args));
+                return Some(name);
+            }
             _ => return None,
         }
     }
@@ -18354,6 +18956,9 @@ pub(crate) fn when_spelling_words(value: &str, base: &TypeExpr) -> Vec<String> {
 fn when_view_base(base: &TypeExpr) -> Option<String> {
     match base {
         TypeExpr::Named { name, .. } => Some(name.clone()),
+        TypeExpr::TemplateRef { name, args, .. } => {
+            Some(crate::ast::template_instance_name(name, args))
+        }
         TypeExpr::WhenQualified { base, .. } => when_view_base(base),
         _ => None,
     }
@@ -19489,33 +20094,85 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
     predicates
 }
 
+enum JointOperand<'a> {
+    Field(GenerationTarget<'a>, Option<&'a Expr>),
+    Guard(&'a Expr),
+}
+
+fn named_generation_guard(mut expr: &Expr) -> Option<(&str, bool)> {
+    let mut negated = false;
+    loop {
+        match expr {
+            Expr::Paren { expr: inner, .. } => expr = inner,
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+                ..
+            } => {
+                negated = !negated;
+                expr = inner;
+            }
+            _ => return scoped_field_name(expr).map(|name| (name, negated)),
+        }
+    }
+}
+
+fn fixed_generation_guard(expr: &Expr, is_fixed: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        Expr::BoolLiteral { .. } | Expr::RealLiteral { .. } | Expr::StringLiteral { .. } => true,
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => fixed_generation_guard(expr, is_fixed),
+        Expr::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::LogicalAnd
+                | BinaryOp::LogicalOr
+                | BinaryOp::Imply,
+            lhs,
+            rhs,
+            ..
+        } => fixed_generation_guard(lhs, is_fixed) && fixed_generation_guard(rhs, is_fixed),
+        _ => fixed_generation_index(expr, is_fixed),
+    }
+}
+
 /// Lower Boolean values to 0/1 in solver expressions. A Boolean used
 /// as a predicate becomes a comparison, so the integer IR stays unchanged.
 fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
     required: bool,
-    bind: &mut impl FnMut(
-        GenerationTarget<'_>,
-        Option<&Expr>,
-        bool,
-        crate::ast::Span,
-    ) -> Option<(Expr, bool)>,
+    bind: &mut impl FnMut(JointOperand<'_>, bool, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
-        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, required, *span),
+        Expr::Ident { name, span } => bind(
+            JointOperand::Field(GenerationTarget::Integer(name), None),
+            required,
+            *span,
+        ),
         Expr::MemberAccess {
             object, name, span, ..
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            bind(GenerationTarget::Integer(name), None, required, *span)
+            bind(
+                JointOperand::Field(GenerationTarget::Integer(name), None),
+                required,
+                *span,
+            )
         }
-        Expr::Call { .. } => {
-            generation_target(expr).and_then(|target| bind(target, None, required, expr.span()))
-        }
+        Expr::Call { .. } => generation_target(expr)
+            .and_then(|target| bind(JointOperand::Field(target, None), required, expr.span())),
         Expr::Index { base, index, span } => scoped_field_name(base).and_then(|name| {
             bind(
-                GenerationTarget::ListLength(name),
-                Some(index),
+                JointOperand::Field(GenerationTarget::ListLength(name), Some(index)),
                 required,
                 *span,
             )
@@ -19529,6 +20186,27 @@ fn scope_generation_expr(
         )),
         Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => return !predicate,
         Expr::Paren { expr, .. } => return scope_generation_expr(expr, predicate, required, bind),
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            // A fixed condition selects the only evaluated arm. Lowering the
+            // other arm could impose bounds for an index that is never read.
+            let Some((
+                Expr::BoolLiteral {
+                    value: selected, ..
+                },
+                _,
+            )) = bind(JointOperand::Guard(cond), required, cond.span())
+            else {
+                return false;
+            };
+            let arm = if selected { then_expr } else { else_expr };
+            *expr = *arm.clone();
+            return scope_generation_expr(expr, predicate, required, bind);
+        }
         Expr::Unary { op, expr, .. } => {
             return (*op == UnaryOp::Not) == predicate
                 && scope_generation_expr(expr, predicate, required && *op != UnaryOp::Not, bind);
@@ -19538,6 +20216,24 @@ fn scope_generation_expr(
                 op,
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Imply
             ) {
+                if predicate
+                    && let Some((Expr::BoolLiteral { value: left, .. }, _)) =
+                        bind(JointOperand::Guard(lhs), required, lhs.span())
+                {
+                    let skip_rhs = match op {
+                        BinaryOp::LogicalAnd | BinaryOp::Imply => !left,
+                        _ => left,
+                    };
+                    *expr = if skip_rhs {
+                        Expr::BoolLiteral {
+                            value: *op != BinaryOp::LogicalAnd,
+                            span: *span,
+                        }
+                    } else {
+                        *rhs.clone()
+                    };
+                    return scope_generation_expr(expr, predicate, required, bind);
+                }
                 if !predicate
                     || !scope_generation_expr(
                         lhs,
@@ -19633,13 +20329,20 @@ struct GeneratedIndexField<'a> {
     stride: Option<&'a Expr>,
 }
 
+struct GeneratedIndexDifference {
+    fields: std::ops::Range<usize>,
+    fixed_terms: std::ops::Range<usize>,
+    sign: i64,
+}
+
 #[derive(Default)]
 struct GeneratedIndex<'a> {
     fields: Vec<GeneratedIndexField<'a>>,
-    fixed_offset: Option<(&'a Expr, i64)>,
+    fixed_offsets: Vec<(&'a Expr, i64)>,
+    nested_differences: Vec<GeneratedIndexDifference>,
 }
 
-/// Collect the bounded generated fields and optional fixed term in an index.
+/// Collect the bounded generated fields and fixed terms in an index.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
@@ -19651,7 +20354,8 @@ fn generated_index<'a>(
         index: &mut GeneratedIndex<'a>,
     ) -> bool {
         if fixed_generation_index(expr, is_fixed) {
-            return index.fixed_offset.replace((expr, sign)).is_none();
+            index.fixed_offsets.push((expr, sign));
+            return true;
         }
         let (name, stride) = match expr {
             Expr::Paren { expr, .. } => return collect(expr, sign, is_fixed, index),
@@ -19662,6 +20366,24 @@ fn generated_index<'a>(
                 ..
             } => {
                 return collect(lhs, sign, is_fixed, index) && collect(rhs, sign, is_fixed, index);
+            }
+            Expr::Binary {
+                op: BinaryOp::Sub,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let first_field = index.fields.len();
+                let first_fixed = index.fixed_offsets.len();
+                if !collect(lhs, sign, is_fixed, index) || !collect(rhs, -sign, is_fixed, index) {
+                    return false;
+                }
+                index.nested_differences.push(GeneratedIndexDifference {
+                    fields: first_field..index.fields.len(),
+                    fixed_terms: first_fixed..index.fixed_offsets.len(),
+                    sign,
+                });
+                return true;
             }
             Expr::Binary {
                 op: BinaryOp::Mul,

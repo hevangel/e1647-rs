@@ -19,6 +19,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-list-elements",
         "dynamic-when-computed-index",
         "dynamic-when-generated-index",
+        "dynamic-when-conditional-index",
         "dynamic-when-generated-signed-index",
         "dynamic-when-generated-index-offset",
         "dynamic-when-generated-index-fixed-offset",
@@ -28,6 +29,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-generated-index-fixed-difference",
         "dynamic-when-generated-index-fixed-list",
         "dynamic-when-generated-index-shifted-difference",
+        "dynamic-when-index-multiple-offsets",
         "dynamic-when-three-generated-index-operands",
         "dynamic-when-generated-index-stride",
         "nested-edges",
@@ -36,11 +38,25 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "root-events",
         "list-aggregates",
         "keyed-list-membership",
+        "predefined-list-routines",
+        "flatten-and-empty-extrema",
+        "crc8-list",
         "list-index-bindings",
         "signed-index-arithmetic",
         "bare-static-calls",
         "indexed-temporal-waits",
         "sequence-item-keeping",
+        "template-temporal-wait",
+        "template-temporal-rules",
+        "template-when-views",
+        "template-parameterized-base",
+        "ordinary-parameterized-base",
+        "real-temporal-edges",
+        "nested-list-mutations",
+        "list-value-contracts",
+        "dynamic-when-short-circuit-index",
+        "dynamic-when-compound-guard",
+        "dynamic-when-generated-guard",
         "constraint-fallback",
     ] {
         let path = directory.join(format!("{name}.e"));
@@ -400,6 +416,29 @@ fn negative_generated_index_preserves_previous_values() {
 }
 
 #[test]
+fn enabled_conditional_index_conflict_preserves_previous_values() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-conditional-index-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "9 0 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
 fn generated_index_offset_conflict_preserves_previous_values() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/execution-integration/dynamic-when-generated-index-offset-unsat.e");
@@ -556,6 +595,65 @@ fn generated_index_shifted_difference_conflict_preserves_previous_values() {
     );
     let result = e1647::interp::run(&elaborated, 1);
     assert_eq!(result.output, "9 0 1 3 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
+fn multiple_fixed_offsets_use_the_joint_solver_and_preserve_state_on_failure() {
+    use e1647::solve::{Problem, SolveOutcome, Solver, SolverBackend};
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    struct TrackedSolver {
+        joint_index_calls: Cell<usize>,
+    }
+
+    impl SolverBackend for TrackedSolver {
+        fn solve(&self, problem: &Problem, seed: u64) -> SolveOutcome {
+            if problem.vars.iter().any(|var| {
+                var.name.contains("items[")
+                    && var.name.contains("pick")
+                    && var.name.contains("offset")
+            }) {
+                self.joint_index_calls.update(|count| count + 1);
+            }
+            Solver::Auto.solve(problem, seed)
+        }
+    }
+
+    let run = |source| {
+        let parsed = e1647::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let solver = TrackedSolver::default();
+        let result = e1647::interp::run_with_solver(&elaborated, 1, &solver);
+        assert_eq!(solver.joint_index_calls.get(), 2);
+        result
+    };
+    let result = run(include_str!(
+        "fixtures/execution-integration/dynamic-when-index-multiple-offsets.e"
+    ));
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.output,
+        include_str!("fixtures/execution-integration/dynamic-when-index-multiple-offsets.out")
+    );
+
+    let result = run(include_str!(
+        "fixtures/execution-integration/dynamic-when-index-multiple-offsets-unsat.e"
+    ));
+    assert_eq!(result.output, "9 0 1 5 1 [3, 4, 6] [6]\n");
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     assert_eq!(result.diagnostics[0].code, "E0407");
     assert!(
@@ -899,4 +997,54 @@ fn bare_static_calls_check_inherited_argument_and_result_types() {
             .iter()
             .all(|diagnostic| diagnostic.code == "E0220")
     );
+}
+
+#[test]
+fn compound_fixed_guards_require_list_bounds_only_when_enabled() {
+    let parsed = e1647::parser::parse(include_str!(
+        "fixtures/execution-integration/dynamic-when-compound-guard-unsat.e"
+    ));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "5 1 [] [7]\n9 1 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
+    );
+}
+
+#[test]
+fn generated_guard_conflict_preserves_both_lists_and_scalar_values() {
+    let parsed = e1647::parser::parse(include_str!(
+        "fixtures/execution-integration/dynamic-when-generated-guard-unsat.e"
+    ));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+
+    // Both branch orders need to prove the disabled and enabled cases.
+    for seed in [0, 1] {
+        let result = e1647::interp::run(&elaborated, seed);
+        assert_eq!(result.output, "9 FALSE 0 [3, 4] [2]\n");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0407");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes")
+        );
+    }
 }

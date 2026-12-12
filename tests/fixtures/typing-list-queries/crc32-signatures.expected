@@ -1,0 +1,5 @@
+7:27: error[E0223]: crc_32() requires an integer index, got 'bool'
+8:41: error[E0223]: crc_32_flip() requires an integer index, got 'string'
+9:13: error[E0223]: crc_32() expects a byte offset and count
+10:41: error[E0223]: crc_32_flip() requires an integer index, got 'real'
+11:27: error[E0220]: variable initialization: a value of kind 'int' cannot be stored into 'bool'
