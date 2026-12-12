@@ -25,6 +25,7 @@ pub mod ast;
 pub mod builtins;
 pub mod check;
 pub mod coverage;
+mod crc;
 pub mod diagnostic;
 pub mod elab;
 pub mod hdl;
