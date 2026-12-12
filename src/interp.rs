@@ -3392,48 +3392,16 @@ impl<'a> Interp<'a> {
                         me,
                     )?);
                 }
-                let (instance, name) = match callee.as_ref() {
-                    Expr::Ident { name, .. } => {
-                        let Some(index) = me else {
-                            return Err(self.error(
-                                "E0402",
-                                format!("start of '{name}' without an enclosing instance"),
-                                *span,
-                            ));
-                        };
-                        (index, name.clone())
-                    }
-                    Expr::MemberAccess { object, name, .. } => {
-                        let object_value = self.eval(object, frame, me)?;
-                        let Value::Object(index) = object_value else {
-                            return Err(self.error("E0402", "start requires an object", *span));
-                        };
-                        (index, name.clone())
-                    }
-                    // A static method is not a TCM (clause 17.2.2): it
-                    // has no instance to schedule and no sampling event.
-                    Expr::StaticAccess {
-                        type_name, member, ..
-                    } => {
-                        return Err(self.error(
-                            "E0402",
-                            format!(
-                                "'{type_name}::{member}' is a static method; static methods are not TCMs and cannot be started"
-                            ),
-                            *span,
-                        ));
-                    }
-                    _ => return Err(self.error("E0402", "start target not supported", *span)),
-                };
+                let (instance, name) = self.tcm_call_target(callee, frame, me, "start", *span)?;
                 let method_owner = self
-                    .explicit_method_owner(instance, &name, *span)?
+                    .explicit_method_owner(instance, name, *span)?
                     .to_owned();
-                resolve_method_blocks(self.types, &method_owner, &name, *span)?;
+                resolve_method_blocks(self.types, &method_owner, name, *span)?;
                 let program = crate::methods::Program::instance(
                     self.types,
                     self.method_layers,
                     &method_owner,
-                    &name,
+                    name,
                 );
                 if values.len() != program.prototype.params.len() {
                     return Err(self.error(
@@ -3474,7 +3442,7 @@ impl<'a> Interp<'a> {
                 self.coroutines.push(Coroutine {
                     kind: CoroutineKind::Tcm {
                         method_owner,
-                        method: name,
+                        method: name.to_owned(),
                         progress: crate::methods::Progress::new(values),
                     },
                     id: self.next_coroutine_id,
@@ -3515,44 +3483,14 @@ impl<'a> Interp<'a> {
                         me,
                     )?);
                 }
-                match callee.as_ref() {
-                    Expr::Ident { name, .. } => {
-                        let Some(index) = me else {
-                            return Err(self.error(
-                                "E0402",
-                                format!("compute of '{name}' without an enclosing instance"),
-                                *span,
-                            ));
-                        };
-                        if self.suspend_eligible() {
-                            return self.begin_statement_call(index, name, values, *span, frame);
-                        }
-                        self.call_method(index, name, values, *span)?;
-                    }
-                    Expr::MemberAccess { object, name, .. } => {
-                        let object_value = self.eval(object, frame, me)?;
-                        let Value::Object(index) = object_value else {
-                            return Err(self.error("E0402", "compute requires an object", *span));
-                        };
-                        if self.suspend_eligible() {
-                            return self.begin_statement_call(index, name, values, *span, frame);
-                        }
-                        self.call_method(index, name, values, *span)?;
-                    }
-                    // See `start`: a static method is not a TCM.
-                    Expr::StaticAccess {
-                        type_name, member, ..
-                    } => {
-                        return Err(self.error(
-                            "E0402",
-                            format!(
-                                "'{type_name}::{member}' is a static method; static methods are not TCMs and cannot be computed"
-                            ),
-                            *span,
-                        ));
-                    }
-                    _ => return Err(self.error("E0402", "compute target not supported", *span)),
+                let (instance, name) = self.tcm_call_target(callee, frame, me, "compute", *span)?;
+                if self.suspend_eligible() {
+                    return self.begin_statement_call(instance, name, values, *span, frame);
                 }
+                let owner = self
+                    .explicit_method_owner(instance, name, *span)?
+                    .to_owned();
+                self.call_method_on_type(instance, &owner, name, values, *span)?;
                 Ok(Flow::Normal)
             }
             Stmt::Case {
@@ -7420,6 +7358,53 @@ impl<'a> Interp<'a> {
             Self::complete_method_body(&mut progress, method, kind, on_return, &frame, flow);
         }
         Ok(progress.result)
+    }
+
+    /// Time-consuming calls use the same receiver forms as instance
+    /// method expressions. Arguments have already been evaluated.
+    fn tcm_call_target<'c>(
+        &mut self,
+        callee: &'c Expr,
+        frame: &mut Frame,
+        me: Option<usize>,
+        action: &str,
+        span: crate::ast::Span,
+    ) -> Result<(usize, &'c str), ExecError> {
+        match callee {
+            Expr::Ident { name, .. } => me.map(|index| (index, name.as_str())).ok_or_else(|| {
+                self.error(
+                    "E0402",
+                    format!("{action} of '{name}' without an enclosing instance"),
+                    span,
+                )
+            }),
+            Expr::MemberAccess { object, name, .. }
+            | Expr::QualifiedField {
+                base: object,
+                field: name,
+                ..
+            } => {
+                let Value::Object(index) = self.eval(object, frame, me)? else {
+                    return Err(self.error("E0402", format!("{action} requires an object"), span));
+                };
+                Ok((index, name))
+            }
+            Expr::StaticAccess {
+                type_name, member, ..
+            } => {
+                let past = if action == "start" {
+                    "started"
+                } else {
+                    "computed"
+                };
+                Err(self.error(
+                    "E0402",
+                    format!("'{type_name}::{member}' is a static method; static methods are not TCMs and cannot be {past}"),
+                    span,
+                ))
+            }
+            _ => Err(self.error("E0402", format!("{action} target not supported"), span)),
+        }
     }
 
     fn begin_statement_call(

@@ -446,14 +446,16 @@ not imply full language support or IEEE conformance.
       and a larger lower-only bound sets the generated length.
 
 ## M3 — Behavioral execution
-- [~] Interpreter and method calling conventions — partial. Shared execution
+- [x] Interpreter and method calling conventions for the supported execution subset.
+      Shared execution
       plans implement `is first`/`is also`/`is only` ordering, replacement,
       wrapper-local return, scalar parameter handoff and implicit result slots.
       Ancestor wrappers surround subtype replacements, including tested when
       views and templates. Atomic/static calls, suspended inline/started TCMs,
-      lifecycle hooks and inline sequence MAIN use the same policies; full
-      language execution and reference-simulator qualification remain gaps. The
-      statement subset in `src/interp.rs` executes expressions, `var`,
+      lifecycle hooks and inline sequence MAIN use the same policies.
+      Subtype-qualified receivers work in value calls, `start` and `compute`.
+      Known calls report E0226 for an incorrect number of arguments.
+      The statement subset in `src/interp.rs` executes expressions, `var`,
       assignment, calls, `if`/`while`/`for`/`case`, `repeat until`
       (clause 20.2.3 — the body at least once), `break`/`continue`,
       `return`, `print`/`out`/`outf`/`message`, `check that` with a
@@ -481,8 +483,8 @@ not imply full language support or IEEE conformance.
       Integers are stored unbounded `i128`; the 5.6.3 precision rules
       (the 2019 migration's Phase 7) truncate binary results to the
       32/64-bit modes where the operand static types pin them (untyped
-      operand pairs stay unbounded). No
-      event-driven scheduling
+      operand pairs stay unbounded). Full language execution and broader
+      reference qualification remain open.
 - [~] Events, temporal expressions and time-consuming methods — started:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause
