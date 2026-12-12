@@ -5370,15 +5370,22 @@ fn average_of_empty_list_returns_undef() {
 
 #[test]
 fn empty_list_extrema_preserve_errors_for_unsupported_result_types() {
-    for (declaration, call) in [
-        ("var xs: list of longint;", "xs.max_value()"),
-        ("var xs: list of real;", "xs.min_value(it)"),
-    ] {
-        let diagnostics = run_error(&format!(
-            "extend sys {{ run() is also {{ {declaration} out({call}); }}; }};"
-        ));
-        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-        assert!(diagnostics[0].contains("E0402"), "{diagnostics:?}");
+    for kind in ["longint", "longuint", "real"] {
+        for method in ["min_value", "max_value"] {
+            for arg in ["", "it"] {
+                let diagnostics = run_error(&format!(
+                    "extend sys {{ run() is also {{ var xs: list of {kind}; out(xs.{method}({arg})); }}; }}",
+                ));
+                assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+                assert!(diagnostics[0].contains("E0402"), "{diagnostics:?}");
+                let expected = if kind == "real" {
+                    "requires a supported integer result type"
+                } else {
+                    "has no long integer result"
+                };
+                assert!(diagnostics[0].contains(expected), "{diagnostics:?}");
+            }
+        }
     }
 }
 

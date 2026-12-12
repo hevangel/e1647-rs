@@ -936,6 +936,7 @@ const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
 const MAX_JOINT_INDEX_CHOICES: i128 = 8;
 const MAX_JOINT_INDEX_FIELDS: usize = 3;
+const MAX_JOINT_GUARDS: usize = 4;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -4683,7 +4684,31 @@ impl<'a> Interp<'a> {
                 .iter()
                 .flatten()
                 .any(|keep| keep.is_soft && !keep.is_bind);
-        for with_soft in std::iter::once(include_soft).chain(has_soft.then_some(false)) {
+        // Split only when a guard blocks the ordinary translation.
+        // Prove every supported choice before relaxing soft constraints.
+        let mut with_soft = include_soft;
+        let mut pending = vec![BTreeMap::new()];
+        let mut declined = false;
+        'attempt: loop {
+            let Some(guards) = pending.pop() else {
+                if declined {
+                    return Ok(None);
+                }
+                if with_soft && has_soft {
+                    with_soft = false;
+                    pending.push(BTreeMap::new());
+                    continue;
+                }
+                return Err(self.error(
+                    "E0407",
+                    format!(
+                        "the constraints of active when subtypes of '{}' are unsatisfiable",
+                        parent.name
+                    ),
+                    parent.span,
+                ));
+            };
+            let mut next_guard = None;
             let mut bounds = BTreeMap::new();
             let mut explicit_lengths = BTreeSet::new();
             let mut dynamic_lengths = BTreeMap::new();
@@ -4722,6 +4747,49 @@ impl<'a> Interp<'a> {
                         let (target, item) = match operand {
                             JointOperand::Field(target, item) => (target, item),
                             JointOperand::Guard(guard) => {
+                                if let Some((name, negated)) = named_generation_guard(guard)
+                                    && !self.defines.contains_key(name)
+                                    && let Some((position, field)) = view
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, field)| field.name == name)
+                                    && !field.is_static
+                                    && !field.range_gen
+                                    && !field_is_fixed(position, field)
+                                    && matches!(
+                                        self.resolved_hint_type(&field.ty, 0),
+                                        Some(TypeExpr::Scalar {
+                                            base: ScalarBase::Bool,
+                                            ..
+                                        })
+                                    )
+                                {
+                                    let owner = if position < parent.fields.len() {
+                                        0
+                                    } else {
+                                        scope
+                                    };
+                                    let key = (owner, name.to_owned());
+                                    if let Some(&value) = guards.get(&key) {
+                                        let binding = format!("{owner}:{name}");
+                                        let assigned = i64::from(value);
+                                        bounds.insert(binding.clone(), (assigned, assigned));
+                                        fields.insert(
+                                            binding,
+                                            (owner, field, JointFieldKind::Boolean),
+                                        );
+                                        return Some((
+                                            Expr::BoolLiteral {
+                                                value: value != negated,
+                                                span,
+                                            },
+                                            true,
+                                        ));
+                                    }
+                                    next_guard.get_or_insert(key);
+                                    return None;
+                                }
                                 let fixed_scalar = |name: &str| {
                                     if let Some((position, field)) = view
                                         .fields
@@ -5242,8 +5310,21 @@ impl<'a> Interp<'a> {
                         ))
                     };
                     if !scope_generation_expr(&mut expr, true, true, &mut bind) {
-                        return Ok(None);
+                        match next_guard.take() {
+                            Some(key) if guards.len() < MAX_JOINT_GUARDS => {
+                                let mut alternate = guards.clone();
+                                let preferred = (self.seed >> guards.len()) & 1 != 0;
+                                alternate.insert(key.clone(), !preferred);
+                                pending.push(alternate);
+                                let mut first = guards;
+                                first.insert(key, preferred);
+                                pending.push(first);
+                            }
+                            _ => declined = true,
+                        }
+                        continue 'attempt;
                     }
+                    next_guard = None;
                     expressions.push(expr);
                 }
             }
@@ -5253,7 +5334,8 @@ impl<'a> Interp<'a> {
                     .any(|(name, _)| ranges.contains_key(name))
             });
             if !inherited_used && fields.values().all(|(scope, _, _)| *scope == 0) {
-                return Ok(None);
+                declined = true;
+                continue 'attempt;
             }
             // Index-only lists need no elements beyond the largest
             // referenced slot. Fixed indexes already impose that length.
@@ -5272,7 +5354,8 @@ impl<'a> Interp<'a> {
                 }
             }
             let Ok(mut problem) = crate::solve::translate(&expressions, &bounds) else {
-                return Ok(None);
+                declined = true;
+                continue 'attempt;
             };
             problem.constraints.extend(indexed_choices.into_values());
             let assignment = match self.solver.solve(&problem, self.seed) {
@@ -5290,18 +5373,11 @@ impl<'a> Interp<'a> {
                 {
                     values
                 }
-                crate::solve::SolveOutcome::Unsat if with_soft && has_soft => continue,
-                crate::solve::SolveOutcome::Unsat => {
-                    return Err(self.error(
-                        "E0407",
-                        format!(
-                            "the constraints of active when subtypes of '{}' are unsatisfiable",
-                            parent.name
-                        ),
-                        parent.span,
-                    ));
+                crate::solve::SolveOutcome::Unsat => continue 'attempt,
+                _ => {
+                    declined = true;
+                    continue 'attempt;
                 }
-                _ => return Ok(None),
             };
             let checkpoint = (self.instances.len(), self.instances[index].clone());
             let mut held = vec![BTreeSet::new(); views.len()];
@@ -5399,7 +5475,8 @@ impl<'a> Interp<'a> {
                 Ok(true) => {}
                 Ok(false) | Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {
                     self.restore_generation_candidate(index, &checkpoint);
-                    return Ok(None);
+                    declined = true;
+                    continue 'attempt;
                 }
                 Err(error) => {
                     self.restore_generation_candidate(index, &checkpoint);
@@ -5408,7 +5485,6 @@ impl<'a> Interp<'a> {
             }
             return Ok(Some(held));
         }
-        unreachable!("at least one constraint pass is required")
     }
 
     fn gen_selected_view(
@@ -11763,6 +11839,16 @@ impl<'a> Interp<'a> {
                     ..
                 }) => {
                     return Ok(Value::Int(0));
+                }
+                Some(TypeExpr::Scalar {
+                    base: ScalarBase::Longint | ScalarBase::Longuint,
+                    ..
+                }) => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("{name}() on an empty list has no long integer result"),
+                        span,
+                    ));
                 }
                 _ => {
                     return Err(self.error(
@@ -20029,6 +20115,24 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
 enum JointOperand<'a> {
     Field(GenerationTarget<'a>, Option<&'a Expr>),
     Guard(&'a Expr),
+}
+
+fn named_generation_guard(mut expr: &Expr) -> Option<(&str, bool)> {
+    let mut negated = false;
+    loop {
+        match expr {
+            Expr::Paren { expr: inner, .. } => expr = inner,
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr: inner,
+                ..
+            } => {
+                negated = !negated;
+                expr = inner;
+            }
+            _ => return scoped_field_name(expr).map(|name| (name, negated)),
+        }
+    }
 }
 
 fn fixed_generation_guard(expr: &Expr, is_fixed: &impl Fn(&str) -> bool) -> bool {

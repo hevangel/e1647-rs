@@ -302,8 +302,8 @@ not imply full language support or IEEE conformance.
       qualification/README.md
 
 ## M2 — Elaboration and randomization
-- [~] `extend`, `when`, units, structs and inheritance — elaboration
-      started: `like` chains and `extend` blocks fold into one composed
+- [x] `extend`, `when`, units, structs and inheritance — native elaboration
+      for the supported execution subset: `like` chains and `extend` blocks fold into one composed
       member list per type (`src/elab.rs`, `e1647 elab`), with
       inheritance-cycle, cross-declaration duplicate-field and
       unmodified-method-redefinition diagnostics. Qualified `when` field
@@ -358,8 +358,12 @@ not imply full language support or IEEE conformance.
       when a fixed Boolean left operand determines the result. Guards
       can combine scalar comparisons, integer arithmetic and Boolean
       operators over definitions and fields held fixed for the solve.
-      Skipped reads impose no index or list-length bounds. Guards depending
-      on generated values remain outside this subset.
+      Skipped reads impose no index or list-length bounds. When a read needs
+      a generated Boolean field as a guard, the solver tries both values
+      with separate bounds and retains the first valid assignment. It can
+      split on up to four named guards, including a negated field. Soft
+      constraints are relaxed only after testing all supported guard choices
+      with those constraints enabled.
       A direct index can use a bounded signed generated field. Negative
       values are excluded from the slot choices. An unscaled signed
       field can also be combined with a bounded fixed operand using
@@ -727,8 +731,9 @@ not imply full language support or IEEE conformance.
       index kinds in exists, delete, fast_delete, insert and get_indices,
       verifies item or list arguments for add, push and insert, and checks
       the argument forms of is_a_permutation and sort_by_field.
-      The 32-bit CRC routines and unsupported empty extrema result kinds
-      remain open.
+      Empty list extrema with a long integer result report E0402.
+      The 32-bit CRC routines and empty real extrema remain open for
+      reference qualification.
       `resize(size)` preserves the prefix and
       applies the declared element default to newly allocated slots.
       `resize(size, filler[, keep_old])` evaluates the filler per slot,

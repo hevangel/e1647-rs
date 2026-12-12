@@ -56,8 +56,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   across the base and a selected `when` branch. Range-generated fields in
   active views produce their own reduced sets. Dynamic event declarations,
   `on` actions, HDL event ports, coverage groups, and temporal rules follow
-  live determinants. Independent active branches retain separate generation
-  passes.
+  live determinants. Independent active branches share a bounded joint
+  solve where supported and retain separate storage. Joint list reads can
+  be gated by generated Boolean fields.
   Type positions such as `typeof()` and `typeof_item()` resolve. Template
   instances monomorphize (actuals substitute for formals, method bodies included)
   and `template extend` blocks apply to the instances whose actuals
