@@ -283,7 +283,8 @@ not imply full language support or IEEE conformance.
       interface contract mismatches (arity, annotation presence, scalar/list/
       nominal kinds, known widths, return types and static implementations).
       Lookup follows effective interfaces, like bases and extend blocks;
-      missing implementations remain runtime E0414. Symbolic/ranged types,
+      missing implementations remain runtime E0414. Constant integer ranges
+      compare through aliases and normalized scalar widths. Symbolic bounds,
       template/conditional-only implementations and general equivalence
       remain conservative. Composed extension blocks now report E0225 for
       definite arity, explicit parameter/result type or static-prefix changes;

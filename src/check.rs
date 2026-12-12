@@ -1169,9 +1169,105 @@ fn check_implement_conflicts(
     }
 }
 
+fn signature_type_alias<'a>(
+    ty: &TypeExpr,
+    declarations: &'a [Declaration],
+) -> Option<&'a Declaration> {
+    let TypeExpr::Named { name, .. } = ty else {
+        return None;
+    };
+    declarations.iter().find(|declaration| {
+        declaration.name == *name
+            && declaration.kind == DeclarationKind::Type
+            && declaration.underlying.is_some()
+    })
+}
+
+fn signature_scalar_shape(
+    base: crate::ast::ScalarBase,
+    width: Option<&Expr>,
+    constant: &impl Fn(&Expr) -> Option<crate::elab::Const>,
+) -> (crate::ast::ScalarBase, Option<i128>) {
+    use crate::ast::ScalarBase;
+    match base {
+        ScalarBase::Bit => (ScalarBase::Uint, Some(1)),
+        ScalarBase::Nibble => (ScalarBase::Uint, Some(4)),
+        ScalarBase::Byte => (ScalarBase::Uint, Some(8)),
+        ScalarBase::Int | ScalarBase::Uint => (
+            base,
+            match width {
+                None => Some(32),
+                Some(expr) => match constant(expr) {
+                    Some(crate::elab::Const::Int(n)) => Some(n),
+                    _ => None,
+                },
+            },
+        ),
+        _ => (base, None),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct IntegerSignature {
+    base: crate::ast::ScalarBase,
+    width: i128,
+    low: i128,
+    high: i128,
+}
+
+fn signature_integer_domain(
+    ty: &TypeExpr,
+    declarations: &[Declaration],
+    constant: &impl Fn(&Expr) -> Option<crate::elab::Const>,
+    depth: usize,
+) -> Option<IntegerSignature> {
+    use crate::ast::ScalarBase;
+    if depth >= 64 {
+        return None;
+    }
+    if let Some(alias) = signature_type_alias(ty, declarations) {
+        let mut domain = signature_integer_domain(
+            alias.underlying.as_ref()?,
+            declarations,
+            constant,
+            depth + 1,
+        )?;
+        if let Some((low, high)) = &alias.subtype_range {
+            let (crate::elab::Const::Int(low), crate::elab::Const::Int(high)) =
+                (constant(low)?, constant(high)?)
+            else {
+                return None;
+            };
+            if domain.low > low || low > high || high > domain.high {
+                return None;
+            }
+            domain.low = low;
+            domain.high = high;
+        }
+        return Some(domain);
+    }
+
+    let TypeExpr::Scalar { base, width, .. } = ty else {
+        return None;
+    };
+    let (base, width) = signature_scalar_shape(*base, width.as_deref(), constant);
+    let width = width.filter(|width| (1..=64).contains(width))?;
+    let (low, high) = match base {
+        ScalarBase::Int => (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1),
+        ScalarBase::Uint => (0, (1i128 << width) - 1),
+        _ => return None,
+    };
+    Some(IntegerSignature {
+        base,
+        width,
+        low,
+        high,
+    })
+}
+
 /// A type difference that can be proved without general type equivalence.
-/// Plain aliases expand with a bound; ranges, unresolved types and symbolic
-/// widths deliberately stay conservative.
+/// Plain aliases expand with a bound. Integer ranges compare when both
+/// representations and all bounds are known and valid.
 pub(crate) fn signature_type_differs(
     left: &TypeExpr,
     right: &TypeExpr,
@@ -1182,22 +1278,30 @@ pub(crate) fn signature_type_differs(
     if depth >= 64 {
         return false;
     }
-    let alias = |ty: &TypeExpr| match ty {
-        TypeExpr::Named { name, .. } => declarations
-            .iter()
-            .find(|d| {
-                d.name == *name && d.kind == DeclarationKind::Type && d.subtype_range.is_none()
-            })
-            .and_then(|d| d.underlying.as_ref()),
-        _ => None,
-    };
-    if let Some(underlying) = alias(left) {
+    let left_alias = signature_type_alias(left, declarations);
+    let right_alias = signature_type_alias(right, declarations);
+    if let Some(underlying) = left_alias
+        .filter(|alias| alias.subtype_range.is_none())
+        .and_then(|alias| alias.underlying.as_ref())
+    {
         return signature_type_differs(underlying, right, declarations, defines, depth + 1);
     }
-    if let Some(underlying) = alias(right) {
+    if let Some(underlying) = right_alias
+        .filter(|alias| alias.subtype_range.is_none())
+        .and_then(|alias| alias.underlying.as_ref())
+    {
         return signature_type_differs(left, underlying, declarations, defines, depth + 1);
     }
     let constant = |expr: &Expr| crate::elab::eval_const_expr(expr, &BTreeMap::new(), defines, 0);
+    if left_alias.is_some() || right_alias.is_some() {
+        return matches!(
+            (
+                signature_integer_domain(left, declarations, &constant, depth),
+                signature_integer_domain(right, declarations, &constant, depth),
+            ),
+            (Some(a), Some(b)) if a != b
+        );
+    }
     match (left, right) {
         (
             TypeExpr::Scalar {
@@ -1210,27 +1314,8 @@ pub(crate) fn signature_type_differs(
             // The short unsigned bases denote the corresponding uint width.
             // Long bases keep their identities (their arithmetic mode differs
             // from int/uint(bits:64)); symbolic widths remain unknown.
-            let scalar = |base: crate::ast::ScalarBase, width: &Option<Box<Expr>>| {
-                use crate::ast::ScalarBase;
-                match base {
-                    ScalarBase::Bit => (ScalarBase::Uint, Some(1)),
-                    ScalarBase::Nibble => (ScalarBase::Uint, Some(4)),
-                    ScalarBase::Byte => (ScalarBase::Uint, Some(8)),
-                    ScalarBase::Int | ScalarBase::Uint => (
-                        base,
-                        match width.as_deref() {
-                            None => Some(32),
-                            Some(expr) => match constant(expr) {
-                                Some(crate::elab::Const::Int(n)) => Some(n),
-                                _ => None,
-                            },
-                        },
-                    ),
-                    _ => (base, None),
-                }
-            };
-            let (a, aw) = scalar(*a, aw);
-            let (b, bw) = scalar(*b, bw);
+            let (a, aw) = signature_scalar_shape(*a, aw.as_deref(), &constant);
+            let (b, bw) = signature_scalar_shape(*b, bw.as_deref(), &constant);
             a != b || matches!((aw, bw), (Some(a), Some(b)) if a != b)
         }
         (TypeExpr::List { element: a, .. }, TypeExpr::List { element: b, .. }) => {

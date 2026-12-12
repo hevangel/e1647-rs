@@ -14,8 +14,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   effective implemented interfaces, including inherited/extended contributors.
   Definite parameter/result/arity/static mismatches report E0311. Plain aliases
   use the current representation model; constant widths and short unsigned
-  bases normalize. Missing methods remain runtime E0414. Symbolic/ranged types,
-  template/conditional-only implementations and full extension/signature
+  bases normalize. Constant ranges compare through aliases in interface and
+  extension signatures. Missing methods remain runtime E0414. Symbolic
+  bounds, template/conditional-only implementations and full signature
   equivalence remain incomplete.
   Composed method extensions report E0225 for definite contract changes,
   including when views and substituted templates; omitted annotations inherit.

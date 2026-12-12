@@ -1,0 +1,2 @@
+18:12: error[E0225]: extension of method 'change_range' has a different signature from its declaration (clause 17.2.4)
+10:5: error[E0225]: extension of method 'update' has a different signature from its declaration (clause 17.2.4)
