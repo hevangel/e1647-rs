@@ -295,8 +295,7 @@ struct TypeChecker<'a> {
     /// The enclosing composed type (the `me`/`self` receiver).
     me_type: Option<&'a str>,
     diagnostics: Vec<Diagnostic>,
-    /// Runtime lookup resolves defines before locals and fields. Their
-    /// value kinds stay unknown until constant typing is complete.
+    /// Runtime lookup resolves defines before locals and fields.
     defines: &'a BTreeMap<String, Expr>,
 }
 
@@ -1198,8 +1197,17 @@ impl<'a> TypeChecker<'a> {
                 None => Ty::Unknown,
             };
         }
-        if name.ends_with('$') || self.defines.contains_key(name) {
+        if name.ends_with('$') {
             return Ty::Unknown;
+        }
+        if let Some(expr) = self.defines.get(name) {
+            return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
+                Some(crate::elab::Const::Int(_)) => Ty::Int,
+                Some(crate::elab::Const::Real(_)) => Ty::Real,
+                Some(crate::elab::Const::Bool(_)) => Ty::Bool,
+                Some(crate::elab::Const::Str(_)) => Ty::Str,
+                _ => Ty::Unknown,
+            };
         }
         if name == "TEST_DONE" || crate::interp::predefined_constant(name).is_some() {
             return Ty::Int;
@@ -1443,6 +1451,39 @@ impl<'a> TypeChecker<'a> {
                     self.pop_scope();
                     return Ty::List(Box::new(if name == "apply" { mapped } else { Ty::Unknown }));
                 }
+                if name == "crc_8"
+                    && let Ty::List(_) = &object_ty
+                {
+                    for argument in args {
+                        let kind = self.infer(argument);
+                        self.check_assignable(&kind, &Ty::Int, argument.span(), "CRC byte window");
+                    }
+                    return Ty::Int;
+                }
+                if matches!(
+                    name.as_str(),
+                    "sum" | "product" | "average" | "min_value" | "max_value"
+                ) && let Ty::List(element) = &object_ty
+                    && args.len() <= 1
+                {
+                    let item_kind = if let [argument] = args {
+                        self.push_scope();
+                        self.bind_local("it", element.as_ref().clone());
+                        self.bind_local("index", Ty::Int);
+                        let kind = self.infer(argument);
+                        self.pop_scope();
+                        kind
+                    } else {
+                        element.as_ref().clone()
+                    };
+                    // Numeric aliases and custom types are resolved by
+                    // the normal kind checker before this point.
+                    return match item_kind {
+                        Ty::Int => Ty::Int,
+                        Ty::Real => Ty::Real,
+                        _ => Ty::Unknown,
+                    };
+                }
                 let predicate = crate::builtins::is_list_predicate(name);
                 if let Ty::List(element) = &object_ty
                     && (predicate
@@ -1511,7 +1552,7 @@ impl<'a> TypeChecker<'a> {
                             Ty::List(Box::new(leaf.clone()))
                         }
                         "key" => element.as_ref().clone(),
-                        "size" | "max_index" | "key_index" | "crc_8" => Ty::Int,
+                        "size" | "max_index" | "key_index" => Ty::Int,
                         "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
                         _ => Ty::Unknown,
                     },

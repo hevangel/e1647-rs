@@ -675,3 +675,36 @@ extend sys {\n    ev_reset: event;\n    run() is also {\n        // Enumerals co
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn list_aggregate_crc_arguments_and_defines_report_definite_type_mismatches() {
+    let parsed = e1647::parser::parse(
+        r#"
+        define ENABLED TRUE;
+        define FLAG_ALIAS ENABLED;
+        extend sys {
+            run() is also {
+                var numbers: list of int = {1; 2};
+                var octets: list of byte = {1; 2};
+                var bad_aggregate: bool = numbers.average(it + index);
+                var bad_define: int = FLAG_ALIAS;
+                out(octets.crc_8(FALSE, "length"));
+            };
+        };
+    "#,
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let diagnostics = e1647::typing::check_types(&elaborated);
+    assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.code == "E0220")
+    );
+}

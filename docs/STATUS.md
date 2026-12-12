@@ -334,11 +334,12 @@ reading, nothing else.
   inference or full name-resolution pass. Supported coverage option
   syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
-  sampled-source and selected-unit bindings. Define kinds, composite
-  operands and full option type checking remain unfinished).
+  sampled-source and selected-unit bindings. Constant scalar defines,
+  numeric list aggregates and CRC-8 windows participate in definite-kind
+  checks. Composite operands and full option type checking remain unfinished).
 - General temporal sampling remains incomplete. Temporal
-  `change/rise/fall` now retain Boolean/integer/enumeral samples (numeric
-  rise/fall compare magnitude; the first value establishes a baseline).
+  `change/rise/fall` retain Boolean, integer, enumeral and finite real
+  samples. Numeric rise/fall compare magnitude after a baseline sample.
   Explicit event clocks gate edge sampling; active waits retain edges
   arriving after their turn. Propositions and repeat bounds retain their
   sampled values: rules sample before each global cycle closes and at quit;
@@ -346,9 +347,10 @@ reading, nothing else.
   wait. Rescans use those recorded values, including through mutable
   list references. This is expression-result history, not an arbitrary
   snapshot of every variable or a general event-specific timeline. Physical
-  event/rule ownership is per instance, but all use one global cycle log. Real/MVL/custom-numeric edges and static edge-width checks
-  remain unsupported. Multiple occurrences in one virtual cycle collapse
-  to the cycle's sample.
+  event and rule ownership is per instance, with one global cycle log.
+  The log retains occurrence counts and matching evaluates one state per
+  cycle. MVL and custom-numeric edges and static edge-width checks remain
+  unsupported.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear

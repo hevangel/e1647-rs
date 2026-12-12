@@ -591,13 +591,19 @@ struct InstanceRule {
     retired: bool,
 }
 
+#[derive(Clone, Copy)]
+enum TemporalEdgeValue {
+    Integer(i128),
+    Real(f64),
+}
+
 struct TemporalEdgeHistory {
     context: u64,
     routine: crate::ast::EdgeRoutine,
     expr: Expr,
     cycle: u64,
-    previous: Option<i128>,
-    current: i128,
+    previous: Option<TemporalEdgeValue>,
+    current: TemporalEdgeValue,
 }
 
 struct TemporalWaitSampling {
@@ -12481,14 +12487,14 @@ impl<'a> Interp<'a> {
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Option<bool> {
-        // The executed subset samples Boolean/integer/enumeral values.
-        // It uses the existing i128 value model; static edge-width
-        // legality and MVL/custom-numeric transitions are not checked.
         let value = self.eval(expr, frame, me).ok()?;
         let current = match value {
-            Value::Int(value) => value,
-            Value::Bool(value) => i128::from(value),
-            Value::Enum { type_name, name } => self.enumeral_index(&type_name, &name)?,
+            Value::Int(value) => TemporalEdgeValue::Integer(value),
+            Value::Bool(value) => TemporalEdgeValue::Integer(i128::from(value)),
+            Value::Enum { type_name, name } => {
+                TemporalEdgeValue::Integer(self.enumeral_index(&type_name, &name)?)
+            }
+            Value::Real(value) if value.is_finite() => TemporalEdgeValue::Real(value),
             _ => return None,
         };
         let previous = if let Some(history) = self.temporal_edges.iter_mut().find(|history| {
@@ -12513,7 +12519,16 @@ impl<'a> Interp<'a> {
             });
             None
         };
-        Some(crate::temporal::sampled_edge(routine, previous, current))
+        let ordering = match (previous, current) {
+            (Some(TemporalEdgeValue::Integer(previous)), TemporalEdgeValue::Integer(current)) => {
+                Some(current.cmp(&previous))
+            }
+            (Some(TemporalEdgeValue::Real(previous)), TemporalEdgeValue::Real(current)) => {
+                current.partial_cmp(&previous)
+            }
+            _ => None,
+        };
+        Some(crate::temporal::edge_from_ordering(routine, ordering))
     }
 
     /// Fire one event occurrence — the shared path of `emit` (11.2) and
@@ -14385,6 +14400,29 @@ impl<'a> Interp<'a> {
         Ok(Value::Int(i128::from(crc)))
     }
 
+    fn list_argument_is_row(&self, receiver: &ListValue, argument: &ListValue) -> bool {
+        let depth = |list: &ListValue| {
+            let mut element = list
+                .element
+                .as_deref()
+                .and_then(crate::parser::parse_type_text);
+            let mut depth = 0;
+            for _ in 0..MAX_VALUE_DEPTH {
+                let Some(TypeExpr::List { element: inner, .. }) = element
+                    .as_ref()
+                    .and_then(|ty| self.resolved_hint_type(ty, 0))
+                else {
+                    break;
+                };
+                depth += 1;
+                element = Some(*inner);
+            }
+            depth
+        };
+        let outer_rows = depth(receiver);
+        outer_rows != 0 && (depth(argument) + 1 == outer_rows || argument.element.is_none())
+    }
+
     /// The clause 27 list pseudo-methods, dispatched on a `Value::List`
     /// receiver. Pseudo-methods are macros, not struct methods (27.1) —
     /// they attach to any list expression. A modifying one mutates the
@@ -14535,10 +14573,9 @@ impl<'a> Interp<'a> {
             },
             // 27.3.1 add(item) / 27.3.12 push(item): the same function —
             // the item goes to the end of the list.
-            // 27.3.2 add(list) / 27.3.14 push(list): the argument list's
-            // items are appended. e declares no lists of lists (27.4.25),
-            // so a list-valued argument is unambiguously the list form.
-            ("push" | "add", [Value::List(added)]) => {
+            // Same-level lists splice their elements. A row for a
+            // typed nested list takes the single-item form instead.
+            ("push" | "add", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 // Read the argument's items before the mutating borrow:
                 // the argument may be the receiver itself, and a
                 // simultaneous mutable borrow of the same cell would
@@ -14555,7 +14592,7 @@ impl<'a> Interp<'a> {
             // the first position (index 0); later items reindex by +1.
             // 27.3.4 add0(list) / 27.3.15 push0(list): the argument list
             // is placed at the head (same list-form reading as above).
-            ("push0" | "add0", [Value::List(added)]) => {
+            ("push0" | "add0", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 let added_items = added.items.borrow().clone();
                 let mut grown = added_items;
                 grown.extend(items.iter().cloned());
@@ -14578,7 +14615,9 @@ impl<'a> Interp<'a> {
             // go in starting at index (a list-valued second argument is
             // the list form; the prose's "positive integer" index is read
             // with the 0-based numbering of 27.3.6).
-            ("insert", [Value::Int(index), Value::List(inserted)]) => {
+            ("insert", [Value::Int(index), Value::List(inserted)])
+                if !self.list_argument_is_row(list, inserted) =>
+            {
                 let at = match self.list_insert_position(items, *index, span) {
                     Ok(at) => at,
                     Err(diagnostic) => return Some(Err(diagnostic)),
@@ -17131,10 +17170,23 @@ impl<'a> Interp<'a> {
             Expr::New { ty: Some(ty), .. } | Expr::Evaluate { ty: Some(ty), .. } => {
                 Some(ty.clone())
             }
-            Expr::Call { callee, .. } => self
-                .context_method(callee, frame, me, depth + 1)?
-                .return_type
-                .clone(),
+            Expr::Call { callee, .. } => {
+                let method = if let Expr::MemberAccess { object, name, .. } = callee.as_ref() {
+                    let receiver = self.context_type_of(object, frame, me, depth + 2)?;
+                    if matches!(
+                        name.as_str(),
+                        "key" | "top" | "top0" | "pop" | "pop0" | "first" | "last" | "min" | "max"
+                    ) && let Some(TypeExpr::List { element, .. }) =
+                        self.resolved_hint_type(&receiver, 0)
+                    {
+                        return Some(*element);
+                    }
+                    self.context_named_method(&self.creation_type_name(&receiver)?, name, false)
+                } else {
+                    self.context_method(callee, frame, me, depth + 1)
+                };
+                method?.return_type.clone()
+            }
             _ => None,
         }
     }
@@ -17180,15 +17232,24 @@ impl<'a> Interp<'a> {
             } => (type_name.clone(), member, true),
             _ => return None,
         };
+        self.context_named_method(&owner, name, is_static)
+    }
+
+    fn context_named_method(
+        &self,
+        owner: &str,
+        name: &str,
+        is_static: bool,
+    ) -> Option<&'a MethodDecl> {
         let methods = if is_static {
-            self.static_methods.get(&owner)?
+            self.static_methods.get(owner)?
         } else {
             &self.types.iter().find(|ty| ty.name == owner)?.methods
         };
         methods
             .iter()
-            .find(|method| method.name == *name && method.modifier.is_none())
-            .or_else(|| methods.iter().find(|method| method.name == *name))
+            .find(|method| method.name == name && method.modifier.is_none())
+            .or_else(|| methods.iter().find(|method| method.name == name))
     }
 
     /// The parameter types of a called method, one per argument position
@@ -19874,6 +19935,40 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
     predicates
 }
 
+fn fixed_generation_bool(
+    condition: &Expr,
+    required: bool,
+    bind: &mut impl FnMut(
+        GenerationTarget<'_>,
+        Option<&Expr>,
+        bool,
+        crate::ast::Span,
+    ) -> Option<(Expr, bool)>,
+) -> Option<bool> {
+    match condition {
+        Expr::Paren { expr, .. } => fixed_generation_bool(expr, required, bind),
+        Expr::BoolLiteral { value, .. } => Some(*value),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => fixed_generation_bool(expr, required, bind).map(|value| !value),
+        _ => {
+            let name = scoped_field_name(condition)?;
+            let (Expr::IntLiteral { text, .. }, true) = bind(
+                GenerationTarget::Integer(name),
+                None,
+                required,
+                condition.span(),
+            )?
+            else {
+                return None;
+            };
+            Some(text == "1")
+        }
+    }
+}
+
 /// Lower Boolean values to 0/1 in solver expressions. A Boolean used
 /// as a predicate becomes a comparison, so the integer IR stays unchanged.
 fn scope_generation_expr(
@@ -19922,26 +20017,8 @@ fn scope_generation_expr(
         } => {
             // A fixed condition selects the only evaluated arm. Lowering the
             // other arm could impose bounds for an index that is never read.
-            let mut condition = cond.as_ref();
-            while let Expr::Paren { expr, .. } = condition {
-                condition = expr;
-            }
-            let selected = match condition {
-                Expr::BoolLiteral { value, .. } => *value,
-                _ => {
-                    let Some(name) = scoped_field_name(condition) else {
-                        return false;
-                    };
-                    let Some((Expr::IntLiteral { text, .. }, true)) = bind(
-                        GenerationTarget::Integer(name),
-                        None,
-                        required,
-                        condition.span(),
-                    ) else {
-                        return false;
-                    };
-                    text == "1"
-                }
+            let Some(selected) = fixed_generation_bool(cond, required, bind) else {
+                return false;
             };
             let arm = if selected { then_expr } else { else_expr };
             *expr = *arm.clone();
@@ -19956,6 +20033,21 @@ fn scope_generation_expr(
                 op,
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Imply
             ) {
+                if predicate && let Some(left) = fixed_generation_bool(lhs, required, bind) {
+                    let skip_rhs = match op {
+                        BinaryOp::LogicalAnd | BinaryOp::Imply => !left,
+                        _ => left,
+                    };
+                    *expr = if skip_rhs {
+                        Expr::BoolLiteral {
+                            value: *op != BinaryOp::LogicalAnd,
+                            span: *span,
+                        }
+                    } else {
+                        *rhs.clone()
+                    };
+                    return scope_generation_expr(expr, predicate, required, bind);
+                }
                 if !predicate
                     || !scope_generation_expr(
                         lhs,
