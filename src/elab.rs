@@ -794,6 +794,7 @@ struct Elaborator<'a> {
     reported_fields: BTreeSet<&'a str>,
     reported_methods: BTreeSet<&'a str>,
     reported_cycles: BTreeSet<&'a str>,
+    deferred_bases: BTreeSet<&'a str>,
 }
 
 /// Fold `like` chains and `extend` blocks into per-type member lists.
@@ -839,6 +840,34 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             }
         }
     }
+    // Compose the part of each chain above a parameterized edge
+    // after the concrete base has been instantiated. Mark ordinary
+    // descendants too, so none copy an incomplete nominal base.
+    let mut deferred_bases: BTreeSet<&str> = base_by_name
+        .iter()
+        .filter_map(|(&name, &index)| {
+            matches!(
+                declarations[index].like_type,
+                Some(TypeExpr::TemplateRef { .. })
+            )
+            .then_some(name)
+        })
+        .collect();
+    loop {
+        let previous = deferred_bases.len();
+        for (&name, &index) in &base_by_name {
+            if declarations[index]
+                .like
+                .as_deref()
+                .is_some_and(|base| deferred_bases.contains(base))
+            {
+                deferred_bases.insert(name);
+            }
+        }
+        if deferred_bases.len() == previous {
+            break;
+        }
+    }
     let mut elaborator = Elaborator {
         declarations,
         base_by_name,
@@ -847,6 +876,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         reported_fields: BTreeSet::new(),
         reported_methods: BTreeSet::new(),
         reported_cycles: BTreeSet::new(),
+        deferred_bases,
     };
     let mut types = Vec::new();
     // The `define` constants (literal values only): the name space a
@@ -871,6 +901,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     // declarations' `implementing` entries and grown by the
     // substitution passes.
     let mut queue: Vec<(String, Vec<crate::ast::TypeExpr>)> = Vec::new();
+    let mut parameterized_bases = BTreeMap::new();
     // `extend any_unit { ... }` members (24.9.2.14's extendable message
     // hooks): composed once and injected into every unit type, base-first.
     let any_unit = elaborator.compose_any_unit();
@@ -879,7 +910,12 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             DeclarationKind::Struct | DeclarationKind::Unit => {
                 let mut stack = Vec::new();
                 let mut composed = elaborator.compose(declaration.name.as_str(), &mut stack);
-                if declaration.kind == DeclarationKind::Unit {
+                let deferred = elaborator
+                    .deferred_bases
+                    .contains(declaration.name.as_str());
+                if declaration.kind == DeclarationKind::Unit
+                    && !(deferred && elaborator.inherits_deferred_unit_hooks(declaration))
+                {
                     composed.prepend(any_unit.clone());
                     // Field duplicates between the injected any_unit
                     // members and the type's own are cross-set pairs the
@@ -894,10 +930,24 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                 // a parameterised entry's instance joins the worklist.
                 let implements =
                     render_implements(&composed.implements, declarations, &defines, &mut queue);
+                let mut base = declaration.like.clone();
+                if deferred && declaration.template_params.is_empty() {
+                    if let Some(like @ TypeExpr::TemplateRef { .. }) = &declaration.like_type {
+                        let mut ctx = Subst::new(declarations, &defines, &mut queue);
+                        let actual = substitute_type(like, &mut ctx);
+                        if let TypeExpr::TemplateRef { name, args, .. } = actual {
+                            base = Some(crate::ast::template_instance_name(&name, &args));
+                        }
+                    }
+                    parameterized_bases.insert(
+                        types.len(),
+                        declaration.like_span.unwrap_or(declaration.name_span),
+                    );
+                }
                 types.push(ElaboratedType {
                     kind: declaration.kind,
                     name: declaration.name.clone(),
-                    base: declaration.like.clone(),
+                    base,
                     fields: composed
                         .fields
                         .into_iter()
@@ -1081,7 +1131,6 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     // views — against pathological nesting).
     let mut when_budget = 200;
     let initial_views = (0..types.len()).collect();
-    elaborator.synthesize_when_views(&mut types, initial_views, &mut when_budget);
     // 8.3: monomorphize the template instances the code uses. "A
     // template instance creates a new struct, by substituting an
     // actual parameter for the corresponding template parameter within
@@ -1100,7 +1149,6 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     let mut done: BTreeSet<String> = types.iter().map(|t| t.name.clone()).collect();
     let mut reported_extension_arity: BTreeSet<usize> = BTreeSet::new();
     let mut concrete_instances = Vec::new();
-    let mut parameterized_bases = BTreeMap::new();
     let mut budget = 500;
     while let Some((template_name, args)) = queue.pop() {
         budget -= 1;
@@ -1459,10 +1507,12 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             queue: &mut queue,
         };
         let instance = types.len();
+        if elaborator.deferred_bases.contains(template.name.as_str()) {
+            parameterized_bases.insert(instance, template.like_span.unwrap_or(template.name_span));
+        }
         let base = template.like_type.as_ref().map(|like_type| {
             match substitute_type(like_type, &mut base_ctx) {
-                crate::ast::TypeExpr::TemplateRef { name, args, span } => {
-                    parameterized_bases.insert(instance, span);
+                crate::ast::TypeExpr::TemplateRef { name, args, .. } => {
                     crate::ast::template_instance_name(&name, &args)
                 }
                 crate::ast::TypeExpr::Named { name, .. } => name,
@@ -1499,6 +1549,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         concrete_instances.push(instance);
     }
     elaborator.compose_parameterized_bases(&mut types, &parameterized_bases);
+    elaborator.synthesize_when_views(&mut types, initial_views, &mut when_budget);
     elaborator.synthesize_when_views(&mut types, concrete_instances, &mut when_budget);
     // 6.7 with 5.9: two final passes over the composed types.
     // (a) every when-qualified type spelling used in a type position
@@ -2268,8 +2319,23 @@ impl<'a> Elaborator<'a> {
         composed
     }
 
-    /// Resolve `keep <port>.hdl_path() == "path"` constraints of one
-    /// declaration into a port-name → HDL-location map.
+    /// Ordinary units inject the common hooks. A deferred descendant
+    /// will receive them with the already-composed concrete base chain.
+    fn inherits_deferred_unit_hooks(&self, declaration: &Declaration) -> bool {
+        let mut next = declaration.like.as_deref();
+        for _ in 0..self.deferred_bases.len() {
+            let Some(name) = next.filter(|name| self.deferred_bases.contains(name)) else {
+                break;
+            };
+            let base = &self.declarations[self.base_by_name[name]];
+            if base.kind == DeclarationKind::Unit && base.template_params.is_empty() {
+                return true;
+            }
+            next = base.like.as_deref();
+        }
+        false
+    }
+
     fn compose_parameterized_bases(
         &mut self,
         types: &mut [ElaboratedType],
@@ -2448,6 +2514,8 @@ impl<'a> Elaborator<'a> {
         }
     }
 
+    /// Resolve `keep <port>.hdl_path() == "path"` constraints of one
+    /// declaration into a port-name → HDL-location map.
     fn extract_port_paths(&self, members: &[Member]) -> BTreeMap<String, String> {
         let port_names = members
             .iter()
@@ -2608,12 +2676,7 @@ impl<'a> Elaborator<'a> {
         }
         stack.push(name);
         let mut composed = match &declaration.like {
-            Some(base)
-                if !matches!(declaration.like_type, Some(TypeExpr::TemplateRef { .. }))
-                    || declaration.template_params.is_empty() =>
-            {
-                self.compose(base.as_str(), stack)
-            }
+            Some(base) if !self.deferred_bases.contains(name) => self.compose(base.as_str(), stack),
             _ => Composed::default(),
         };
         Self::push_members(declaration, index, &mut composed);
@@ -3574,6 +3637,9 @@ fn substitute_entry(
     }
     for on in &mut entry.ons {
         substitute_statements(&mut on.body, &mut ctx);
+    }
+    for when in &mut entry.whens {
+        substitute_when(when, &mut ctx);
     }
 }
 

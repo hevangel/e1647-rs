@@ -6776,3 +6776,24 @@ template redeclares inherited fields or unmodified methods.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 646 tests.
 - `cargo test --locked --all-targets --all-features` passed all 666 tests.
+
+
+
+## Ordinary parameterized bases and compound joint guards
+
+The `ordinary-parameterized-base` fixture covers ordinary structs and
+units inheriting concrete template members, including through another
+ordinary type. It checks inherited constraints and event handlers, a
+matching branch extension, trailing defaults and the inherited unit hook.
+
+The `dynamic-when-compound-guard` fixtures use a Boolean definition,
+fixed scalar arithmetic and comparisons to control generated list reads.
+The success case toggles the guard across calls and checks the resulting
+lists. The failure case enables a read with no valid slot and checks
+E0407 and restoration of the previous lists and scalar values.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 647 tests.
+- `cargo test --locked --all-targets --all-features` passed all 667 tests.

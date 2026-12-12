@@ -4716,10 +4716,52 @@ impl<'a> Interp<'a> {
                             && fixed.iter().any(|held| held.name == field.name))
                 };
                 for mut expr in constraints {
-                    let mut bind = |target: GenerationTarget<'_>,
-                                    item: Option<&Expr>,
+                    let mut bind = |operand: JointOperand<'_>,
                                     required: bool,
                                     span: crate::ast::Span| {
+                        let (target, item) = match operand {
+                            JointOperand::Field(target, item) => (target, item),
+                            JointOperand::Guard(guard) => {
+                                let fixed_scalar = |name: &str| {
+                                    if let Some((position, field)) = view
+                                        .fields
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, field)| field.name == name)
+                                    {
+                                        !field.is_static
+                                            && field_is_fixed(position, field)
+                                            && matches!(
+                                                self.resolved_hint_type(&field.ty, 0),
+                                                Some(TypeExpr::Scalar { .. })
+                                            )
+                                    } else {
+                                        matches!(
+                                            self.defines.get(name),
+                                            Some(
+                                                Value::Bool(_)
+                                                    | Value::Int(_)
+                                                    | Value::Real(_)
+                                                    | Value::Str(_)
+                                            )
+                                        ) || predefined_constant(name).is_some()
+                                    }
+                                };
+                                if !fixed_generation_guard(guard, &fixed_scalar) {
+                                    return None;
+                                }
+                                let mut frame = Frame {
+                                    method_owner: Some(view.name.clone()),
+                                    ..Frame::default()
+                                };
+                                let Ok(Value::Bool(value)) =
+                                    self.eval(guard, &mut frame, Some(index))
+                                else {
+                                    return None;
+                                };
+                                return Some((Expr::BoolLiteral { value, span }, true));
+                            }
+                        };
                         let (name, length) = match target {
                             GenerationTarget::Integer(name) => (name, false),
                             GenerationTarget::ListLength(name) => (name, true),
@@ -19984,37 +20026,36 @@ fn generation_predicates(constraints: &[Expr]) -> Vec<&Expr> {
     predicates
 }
 
-fn fixed_generation_bool(
-    condition: &Expr,
-    required: bool,
-    bind: &mut impl FnMut(
-        GenerationTarget<'_>,
-        Option<&Expr>,
-        bool,
-        crate::ast::Span,
-    ) -> Option<(Expr, bool)>,
-) -> Option<bool> {
-    match condition {
-        Expr::Paren { expr, .. } => fixed_generation_bool(expr, required, bind),
-        Expr::BoolLiteral { value, .. } => Some(*value),
-        Expr::Unary {
+enum JointOperand<'a> {
+    Field(GenerationTarget<'a>, Option<&'a Expr>),
+    Guard(&'a Expr),
+}
+
+fn fixed_generation_guard(expr: &Expr, is_fixed: &impl Fn(&str) -> bool) -> bool {
+    match expr {
+        Expr::BoolLiteral { .. } | Expr::RealLiteral { .. } | Expr::StringLiteral { .. } => true,
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
             op: UnaryOp::Not,
             expr,
             ..
-        } => fixed_generation_bool(expr, required, bind).map(|value| !value),
-        _ => {
-            let name = scoped_field_name(condition)?;
-            let (Expr::IntLiteral { text, .. }, true) = bind(
-                GenerationTarget::Integer(name),
-                None,
-                required,
-                condition.span(),
-            )?
-            else {
-                return None;
-            };
-            Some(text == "1")
-        }
+        } => fixed_generation_guard(expr, is_fixed),
+        Expr::Binary {
+            op:
+                BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::LogicalAnd
+                | BinaryOp::LogicalOr
+                | BinaryOp::Imply,
+            lhs,
+            rhs,
+            ..
+        } => fixed_generation_guard(lhs, is_fixed) && fixed_generation_guard(rhs, is_fixed),
+        _ => fixed_generation_index(expr, is_fixed),
     }
 }
 
@@ -20024,27 +20065,28 @@ fn scope_generation_expr(
     expr: &mut Expr,
     predicate: bool,
     required: bool,
-    bind: &mut impl FnMut(
-        GenerationTarget<'_>,
-        Option<&Expr>,
-        bool,
-        crate::ast::Span,
-    ) -> Option<(Expr, bool)>,
+    bind: &mut impl FnMut(JointOperand<'_>, bool, crate::ast::Span) -> Option<(Expr, bool)>,
 ) -> bool {
     let binding = match expr {
-        Expr::Ident { name, span } => bind(GenerationTarget::Integer(name), None, required, *span),
+        Expr::Ident { name, span } => bind(
+            JointOperand::Field(GenerationTarget::Integer(name), None),
+            required,
+            *span,
+        ),
         Expr::MemberAccess {
             object, name, span, ..
         } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            bind(GenerationTarget::Integer(name), None, required, *span)
+            bind(
+                JointOperand::Field(GenerationTarget::Integer(name), None),
+                required,
+                *span,
+            )
         }
-        Expr::Call { .. } => {
-            generation_target(expr).and_then(|target| bind(target, None, required, expr.span()))
-        }
+        Expr::Call { .. } => generation_target(expr)
+            .and_then(|target| bind(JointOperand::Field(target, None), required, expr.span())),
         Expr::Index { base, index, span } => scoped_field_name(base).and_then(|name| {
             bind(
-                GenerationTarget::ListLength(name),
-                Some(index),
+                JointOperand::Field(GenerationTarget::ListLength(name), Some(index)),
                 required,
                 *span,
             )
@@ -20066,7 +20108,13 @@ fn scope_generation_expr(
         } => {
             // A fixed condition selects the only evaluated arm. Lowering the
             // other arm could impose bounds for an index that is never read.
-            let Some(selected) = fixed_generation_bool(cond, required, bind) else {
+            let Some((
+                Expr::BoolLiteral {
+                    value: selected, ..
+                },
+                _,
+            )) = bind(JointOperand::Guard(cond), required, cond.span())
+            else {
                 return false;
             };
             let arm = if selected { then_expr } else { else_expr };
@@ -20082,7 +20130,10 @@ fn scope_generation_expr(
                 op,
                 BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Imply
             ) {
-                if predicate && let Some(left) = fixed_generation_bool(lhs, required, bind) {
+                if predicate
+                    && let Some((Expr::BoolLiteral { value: left, .. }, _)) =
+                        bind(JointOperand::Guard(lhs), required, lhs.span())
+                {
                     let skip_rhs = match op {
                         BinaryOp::LogicalAnd | BinaryOp::Imply => !left,
                         _ => left,

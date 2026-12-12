@@ -50,10 +50,12 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "template-temporal-rules",
         "template-when-views",
         "template-parameterized-base",
+        "ordinary-parameterized-base",
         "real-temporal-edges",
         "nested-list-mutations",
         "list-value-contracts",
         "dynamic-when-short-circuit-index",
+        "dynamic-when-compound-guard",
         "constraint-fallback",
     ] {
         let path = directory.join(format!("{name}.e"));
@@ -993,5 +995,28 @@ fn bare_static_calls_check_inherited_argument_and_result_types() {
         diagnostics
             .iter()
             .all(|diagnostic| diagnostic.code == "E0220")
+    );
+}
+
+#[test]
+fn compound_fixed_guards_require_list_bounds_only_when_enabled() {
+    let parsed = e1647::parser::parse(include_str!(
+        "fixtures/execution-integration/dynamic-when-compound-guard-unsat.e"
+    ));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "5 1 [] [7]\n9 1 [3, 4] [6]\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("active when subtypes")
     );
 }
