@@ -342,10 +342,10 @@ not imply full language support or IEEE conformance.
       branch-local fields together. List indexes can use literals or
       arithmetic on inputs held fixed during generation. In a mandatory
       joint constraint, a list index can use up to three generated nonnegative
-      integers added to an optional nonnegative offset from one fixed
-      expression. A generated field can be multiplied by a fixed stride
-      from one to eight. An outer subtraction can combine the same terms,
-      including a generated sum on either side. The joint model
+      integers and multiple nonnegative fixed offsets. A generated field
+      can be multiplied by a fixed stride from one to eight. Addition and
+      subtraction combine these terms, including nested differences whose
+      lower bounds rule out unsigned wraparound. The joint model
       considers at most eight valid slots. Generated indexes can select from
       lists held fixed during generation using their current contents.
       A ternary with a fixed Boolean condition lowers only the selected

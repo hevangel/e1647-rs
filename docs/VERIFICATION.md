@@ -6720,3 +6720,23 @@ Bounds and list contents are evaluated at runtime.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 642 tests.
 - `cargo test --locked --all-targets --all-features` passed all 662 tests.
+
+
+
+## Multiple fixed offsets in jointly generated list indexes
+
+The `dynamic-when-index-multiple-offsets` fixtures constrain two active
+siblings with nested differences and fixed offsets on both sides of a
+subtraction. The success case changes the fixed offsets between calls and
+solves for the generated fields, selected item and shared value. The
+failure case places the available indexes beyond the list and verifies
+E0407 and restoration of both lists and previous scalar values. The test
+records joint-solver calls so the success can be distinguished from
+staged generation. Nested differences whose domains permit intermediate
+underflow still use the fallback path.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 643 tests.
+- `cargo test --locked --all-targets --all-features` passed all 663 tests.

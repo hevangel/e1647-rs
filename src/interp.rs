@@ -4770,20 +4770,30 @@ impl<'a> Interp<'a> {
                                     return None;
                                 }
                                 let index_expr = generated_index(item, &is_fixed_name)?;
-                                let offset =
-                                    if let Some((offset_expr, sign)) = index_expr.fixed_offset {
-                                        let Ok(Value::Int(offset)) =
-                                            self.eval(offset_expr, &mut frame, Some(index))
-                                        else {
-                                            return None;
-                                        };
-                                        if !(0..MAX_GENERATED_LIST_LENGTH).contains(&offset) {
-                                            return None;
-                                        }
-                                        offset * i128::from(sign)
-                                    } else {
-                                        0
+                                // Bound each side before combining them. A small
+                                // net offset alone does not rule out intermediate
+                                // wraparound in the original typed expression.
+                                let nonnegative_terms = index_expr.fixed_offsets.len() > 1
+                                    || !index_expr.nested_differences.is_empty();
+                                let mut offsets = [0, 0];
+                                let mut fixed_terms = Vec::new();
+                                for (expr, sign) in index_expr.fixed_offsets {
+                                    let Ok(Value::Int(value)) =
+                                        self.eval(expr, &mut frame, Some(index))
+                                    else {
+                                        return None;
                                     };
+                                    if !(0..MAX_GENERATED_LIST_LENGTH).contains(&value) {
+                                        return None;
+                                    }
+                                    fixed_terms.push(value * i128::from(sign));
+                                    let side = &mut offsets[usize::from(sign < 0)];
+                                    *side += value;
+                                    if *side >= MAX_GENERATED_LIST_LENGTH {
+                                        return None;
+                                    }
+                                }
+                                let offset = offsets[0] - offsets[1];
                                 let Some(TypeExpr::List { element, .. }) =
                                     self.resolved_hint_type(&field.ty, 0)
                                 else {
@@ -4802,6 +4812,7 @@ impl<'a> Interp<'a> {
                                 let mut first_slot = offset;
                                 let mut last_slot = offset;
                                 let mut index_terms = BTreeMap::new();
+                                let mut field_bounds = Vec::new();
                                 for term in index_expr.fields {
                                     let index_name = term.name;
                                     let index_position = view
@@ -4821,7 +4832,9 @@ impl<'a> Interp<'a> {
                                         .flatten()?;
                                     if high >= MAX_GENERATED_LIST_LENGTH
                                         || (low < 0
-                                            && (!signed_index || low < -MAX_GENERATED_LIST_LENGTH))
+                                            && (!signed_index
+                                                || nonnegative_terms
+                                                || low < -MAX_GENERATED_LIST_LENGTH))
                                     {
                                         return None;
                                     }
@@ -4848,6 +4861,7 @@ impl<'a> Interp<'a> {
                                     let coefficient = term.sign * stride;
                                     let a = low * i128::from(coefficient);
                                     let b = high * i128::from(coefficient);
+                                    field_bounds.push((a.min(b), a.max(b)));
                                     first_slot = first_slot.checked_add(a.min(b))?;
                                     last_slot = last_slot.checked_add(a.max(b))?;
                                     let index_scope = if index_position < parent.fields.len() {
@@ -4868,6 +4882,23 @@ impl<'a> Interp<'a> {
                                         JointFieldKind::Integer,
                                     ));
                                     *index_terms.entry(binding).or_insert(0) += coefficient;
+                                }
+                                // A nested unsigned subtraction can wrap before
+                                // a wider or untyped outer operator sees it.
+                                // Use affine lowering only when every interior
+                                // difference stays nonnegative over the domains.
+                                for difference in index_expr.nested_differences {
+                                    let fixed: i128 =
+                                        fixed_terms[difference.fixed_terms].iter().sum();
+                                    let fields = &field_bounds[difference.fields];
+                                    let lower = if difference.sign > 0 {
+                                        fixed + fields.iter().map(|(low, _)| low).sum::<i128>()
+                                    } else {
+                                        -fixed - fields.iter().map(|(_, high)| high).sum::<i128>()
+                                    };
+                                    if lower < 0 {
+                                        return None;
+                                    }
                                 }
                                 // Small negative differences are either negative at
                                 // runtime or wrap above the maximum list length.
@@ -20145,13 +20176,20 @@ struct GeneratedIndexField<'a> {
     stride: Option<&'a Expr>,
 }
 
+struct GeneratedIndexDifference {
+    fields: std::ops::Range<usize>,
+    fixed_terms: std::ops::Range<usize>,
+    sign: i64,
+}
+
 #[derive(Default)]
 struct GeneratedIndex<'a> {
     fields: Vec<GeneratedIndexField<'a>>,
-    fixed_offset: Option<(&'a Expr, i64)>,
+    fixed_offsets: Vec<(&'a Expr, i64)>,
+    nested_differences: Vec<GeneratedIndexDifference>,
 }
 
-/// Collect the bounded generated fields and optional fixed term in an index.
+/// Collect the bounded generated fields and fixed terms in an index.
 fn generated_index<'a>(
     expr: &'a Expr,
     is_fixed: &impl Fn(&str) -> bool,
@@ -20163,7 +20201,8 @@ fn generated_index<'a>(
         index: &mut GeneratedIndex<'a>,
     ) -> bool {
         if fixed_generation_index(expr, is_fixed) {
-            return index.fixed_offset.replace((expr, sign)).is_none();
+            index.fixed_offsets.push((expr, sign));
+            return true;
         }
         let (name, stride) = match expr {
             Expr::Paren { expr, .. } => return collect(expr, sign, is_fixed, index),
@@ -20174,6 +20213,24 @@ fn generated_index<'a>(
                 ..
             } => {
                 return collect(lhs, sign, is_fixed, index) && collect(rhs, sign, is_fixed, index);
+            }
+            Expr::Binary {
+                op: BinaryOp::Sub,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let first_field = index.fields.len();
+                let first_fixed = index.fixed_offsets.len();
+                if !collect(lhs, sign, is_fixed, index) || !collect(rhs, -sign, is_fixed, index) {
+                    return false;
+                }
+                index.nested_differences.push(GeneratedIndexDifference {
+                    fields: first_field..index.fields.len(),
+                    fixed_terms: first_fixed..index.fixed_offsets.len(),
+                    sign,
+                });
+                return true;
             }
             Expr::Binary {
                 op: BinaryOp::Mul,
