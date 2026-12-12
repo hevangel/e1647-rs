@@ -4,3 +4,7 @@
 *.expected text eol=lf
 *.out text eol=lf
 *.coverage text eol=lf
+
+# Archived reference source fingerprints use exact LF-terminated bytes.
+examples/reference_check.e text eol=lf
+examples/reference_subset.e text eol=lf

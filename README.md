@@ -239,11 +239,11 @@ every claim matched by its tests, and one day, when enough tokens have been
 burned, Slopman will quietly become Rustman. Same letter; less slime. Until
 then, no conformance is claimed, and no cleanliness either.
 
-A [differential case runner](qualification/README.md) checks selected native
-outputs and can compare an explicitly configured authorized reference
-adapter. Its initial corpus is verified natively; it has no qualified Specman
-adapter or new reference results yet. CI native-only success is not simulator
-compatibility evidence.
+CI checks the native interpreter against recorded observations from two
+source-pinned Specman 2025.03 runs. A separate case runner checks newer
+candidates against their expected values and accepts a configured
+authorized reference adapter for live comparison.
+[Qualification corpus](qualification/README.md)
 
 ## Goals
 

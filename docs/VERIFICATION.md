@@ -6610,3 +6610,34 @@ tests and 622 all-feature tests. `git diff --check` passed.
   event wakes a temporal wait.
 - `sequence-item-keeping` checks that successive item predicates combine
   with declared constraints. The incompatible case reports E0407.
+
+
+## Recorded Specman differential baseline
+
+The two owned examples from 2026-10-27 now run as automated differential
+regressions. The replay manifest records the source revision and SHA-256,
+seed, simulator version, Playground URL, and deterministic observations.
+Both working-tree hashes matched the original Git revisions used to record
+the results.
+
+The native CLI reproduced all 16 observations from
+`examples/reference_check.e`. It also reproduced the based-literal and
+completion observations from `examples/reference_subset.e`. The two
+implementations may sample different objects in the generation example,
+so these observations omit the generated-object dump. The runner's
+negative test checks that a changed observation fails and that a changed
+source hash prevents execution.
+
+The replay compares against the observations from the authorized Specman
+2025.03 / Xcelium 25.03 sessions. Live comparisons of the three newer
+candidate programs are pending.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 635 tests.
+- `cargo test --locked --all-targets --all-features` passed all 655 tests.
+- `python3 -m unittest discover -s tests -p qualification_runner_test.py`
+  passed all 15 tests.
+- `python3 scripts/qualify.py --native-only` passed all three candidate cases.
+- `python3 scripts/check_recorded_reference.py` matched both recorded cases.
