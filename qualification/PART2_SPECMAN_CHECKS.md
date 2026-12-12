@@ -8,7 +8,19 @@ values or diagnostic categories in the verification log.
 ## CRC checks
 
 Run [part2-crc32.e](probes/part2-crc32.e) first. It prints labeled
-results for both 32-bit routines, alongside CRC-8 controls.
+results for both 32-bit routines, alongside CRC-8 controls. Once the run
+completes, save its log under `local/` and analyze the markers from the
+repository root.
+
+```sh
+python3 scripts/analyze_part2_crc.py local/part2-crc32.log
+```
+
+The JSON reports the initial register and the final XOR applied before
+output reflection. It validates the inferred parameters against the
+independent digit sequence and byte and bit windows. It reports whether
+the two routines agree after applying the expected bit reversals. A
+mismatch requires review before adopting a runtime profile.
 
 | Check | Observe |
 | --- | --- |
@@ -16,8 +28,8 @@ results for both 32-bit routines, alongside CRC-8 controls.
 | Independent payload | Capture both `digits` results for ASCII 123456789. Use them to check the register settings inferred from zero input. |
 | Byte offset and bit order | Compare `window` with `bits` for each routine. The byte window is the second and third byte of a four-byte list. The bit list independently encodes those two bytes with the most-significant bit first. |
 | Meaning of `flip` | Compare `flip_window` with the 32-bit bit reversal of `crc32_reversed_bytes`. This tests reversing bits within each input byte and reversing the final word. |
-| Return value | Capture both `window_is_negative` results. If the corresponding word has bit 31 set, this distinguishes a signed result from an unsigned result. If neither word has bit 31 set, apply the same check to one of the other vectors whose result does. |
-| CRC-8 controls | Capture `crc8_digits`, `crc8_window`, and `crc8_bits`. The native expectations are `f4` for the check string and equality between the two encodings of the byte window. |
+| Return value | Capture `digits_is_negative` and `window_is_negative` for each routine. If both corresponding words for a routine have bit 31 clear, apply the same check to a different vector with bit 31 set. |
+| CRC-8 controls | Capture `crc8_digits`, `crc8_window`, and `crc8_bits`. The native expectations are `f4` for the check string and `5c` for both window encodings. |
 
 For the non-reflected MSB-first polynomial calculation, the following
 are independently calculated candidate fingerprints. They are aids for
@@ -50,8 +62,10 @@ run. Use both routines on the same input for each probe.
 
 ## Other Part 2 checks for the same session
 
-- **Empty extrema.** Run `min_value()` and `max_value()` separately
-  on empty `int`, `uint`, `real`, `longint`, and `longuint` lists.
+- **Empty extrema.** Run [part2-real-min.e](probes/part2-real-min.e)
+  and [part2-real-max.e](probes/part2-real-max.e) separately. Run
+  `min_value()` and `max_value()` separately on empty `int`, `uint`,
+  `longint`, and `longuint` lists as controls.
   Repeat for a narrow signed integer and an empty struct list with a
   typed numeric field as the item expression. Record the returned value
   or diagnostic for each call. Test real and long types in separate
