@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "reference-arithmetic-and-methods",
+      "source": "examples/reference_check.e",
+      "source_commit": "71dfe3354bf2498c44991648f29f48d5d7e56233",
+      "source_sha256": "d0dff20b442d6e12324a67798f823e3cec19919e15989465ae5dd3d8ec0f81bf",
+      "seed": 1,
+      "playground": "https://www.edaplayground.com/x/8Fjd",
+      "tool": "Specman 2025.03 / Xcelium 25.03",
+      "recorded_date": "2026-10-27",
+      "match": "exact",
+      "lines": [
+        "arith=7",
+        "paren=9",
+        "shift=16 32",
+        "bits=8 14 6",
+        "lits=255 171 10 15 170",
+        "cmp=TRUE TRUE FALSE",
+        "logic=TRUE TRUE",
+        "unary=3",
+        "mod=2",
+        "int_div=3",
+        "bitnot=-1",
+        "call=42 21",
+        "loop=1 3 4",
+        "list=2 42",
+        "enum=TRUE",
+        "end=str-check-complete"
+      ]
+    },
+    {
+      "id": "reference-literals-and-completion",
+      "source": "examples/reference_subset.e",
+      "source_commit": "1ad08cfc352902170f54b93d49a804c8f3ea6b34",
+      "source_sha256": "84eb399b90682ecb11f7f6b5bc9413719955357ebd06707f381cbd5a277ba2ae",
+      "seed": 1,
+      "playground": "https://www.edaplayground.com/x/kvcS",
+      "tool": "Specman 2025.03 / Xcelium 25.03",
+      "recorded_date": "2026-10-27",
+      "match": "joined_suffix",
+      "lines": [
+        "based literals: 8'hFF=255 0b1010=10 0o17=15",
+        "e1647-rs subset constructs accepted by Specman"
+      ]
+    }
+  ]
+}

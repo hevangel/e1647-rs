@@ -4,9 +4,11 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("qualification_runner", ROOT / "scripts/qualify.py")
@@ -170,6 +172,40 @@ class QualificationRunnerTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             runner.main([])
         self.assertEqual(error.exception.code, 2)
+
+
+class RecordedReferenceTests(unittest.TestCase):
+    def test_pinned_source_and_observations_are_checked(self):
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            from check_recorded_reference import check_case
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "original.e"
+            source.write_bytes(b"<'\n'>\n")
+            staging = root / "staging"
+            staging.mkdir()
+            launcher = root / "emit.py"
+            launcher.write_text('print("value=7 ")\n', encoding="utf-8")
+            case = {
+                "source": source.name,
+                "source_sha256": runner.digest(source.read_bytes()),
+                "seed": 1,
+                "match": "exact",
+                "lines": ["value=7"],
+            }
+            command = [sys.executable, str(launcher)]
+            self.assertIsNone(check_case(case, command, staging, root))
+            self.assertEqual(
+                check_case({**case, "lines": ["value=8"]}, command, staging, root),
+                "recorded observation mismatch",
+            )
+            source.write_bytes(b"changed source\n")
+            with patch.object(subprocess, "run", side_effect=AssertionError("must not run")):
+                self.assertEqual(
+                    check_case(case, command, staging, root),
+                    "recorded source hash mismatch",
+                )
 
 
 if __name__ == "__main__":
