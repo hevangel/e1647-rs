@@ -1548,12 +1548,19 @@ impl<'a> TypeChecker<'a> {
                     self.pop_scope();
                     return Ty::List(Box::new(if name == "apply" { mapped } else { Ty::Unknown }));
                 }
-                if name == "crc_8"
+                if matches!(name.as_str(), "crc_8" | "crc_32" | "crc_32_flip")
                     && let Ty::List(_) = &object_ty
                 {
                     for argument in args {
                         let kind = self.infer(argument);
-                        self.check_assignable(&kind, &Ty::Int, argument.span(), "CRC byte window");
+                        self.check_list_routine_index(&kind, argument.span(), name);
+                    }
+                    if args.len() != 2 {
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            format!("{name}() expects a byte offset and count"),
+                            span,
+                        ));
                     }
                     return Ty::Int;
                 }

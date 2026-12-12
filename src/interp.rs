@@ -14436,7 +14436,8 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        for (position, item) in items.iter().enumerate() {
+        // Duplicate keys resolve to the item with the highest current index.
+        for (position, item) in items.iter().enumerate().rev() {
             let mut candidate = item;
             for field in fields.iter().rev() {
                 let Value::Object(index) = candidate else {

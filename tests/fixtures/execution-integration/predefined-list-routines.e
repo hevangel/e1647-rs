@@ -12,9 +12,11 @@ extend sys {
         var later: item_s = new item_s with { code = 3; data = "later"; };
         items.add(original);
         items.insert(0, later);
-        out(items.key(3).data, " ");
-        items.delete(0);
-        out(items.key(3).data, " ", items.key(8) == NULL, " ", codes.key(8), "\n");
+        out(items.key(3).data, " ", items.key_index(3), " ");
+        items.delete(1);
+        out(items.key(3).data, " ", items.key_index(3), " ",
+            items.key(8) == NULL, " ", codes.key(8), "\n");
+        items[0] = original;
         var xs: list of int = {3; 8; 4};
         var ys := xs.apply(it * 2 + index);
         ys[0] = 25;

@@ -6465,22 +6465,23 @@ finds a changed key immediately after the stored item's field changes.
 The interpreter regressions check diagnostics for an unkeyed list,
 wrong arity, and a list argument used as a key.
 
-`key_index` returns the first matching zero-based position in current list
+`key_index` returns the highest matching zero-based position in current list
 order. The fixture checks repeated whole-item keys after insert and delete,
 and repeated field keys after a field edit. A typed integer receives
 `UNDEF` (`-1`) after the last matching item is removed. Field-key lookup
 also returns `UNDEF` after the last matching field changes.
 
-The [public keyed-list example](https://stackoverflow.com/questions/26860233/scoreboard-data-check-use-of-associative-arrays-as-storage-structure)
-corroborates the missing-key value and selecting a matching duplicate.
-The first-in-current-order rule is the deterministic policy of this
-implementation. The fixture uses the native runtime without Specman.
+The public e language reference specifies the item with the highest index
+for duplicate keys and illustrates the same rule for the position query.
+The native fixtures check that `key` and `key_index` agree after inserting a
+duplicate at the front and then deleting the item with the highest index.
+[Specman e Language Reference](https://www.scribd.com/document/243109228/Specman-E-Reference-pdf)
 
 The same fixture checks non-null struct references as whole-item and
 field keys. An alias matches the stored instance, while a different
 instance with the same fields yields false and `UNDEF`. Insertions,
 deletions, and field reassignment update the matching positions. Repeated
-references select the first matching item in current list order.
+references select the matching item with the highest current index.
 
 ## Coverage configuration and per-unit options
 
@@ -6650,6 +6651,11 @@ invalid types, argument counts, and out-of-range byte windows.
 The public e Language Reference example corroborates the raw polynomial
 remainder without the ATM wire-format XOR. The 32-bit initial and final
 register settings remain unverified.
+
+The `crc32-signatures` fixture covers both 32-bit entry points in
+elaboration. It checks that offsets and counts require two integer
+arguments and that each method has an integer result type. The 32-bit
+runtime calculation is pending the [Part 2 Specman checks](../qualification/PART2_SPECMAN_CHECKS.md).
 
 
 ## Fixed Boolean guards around generated list reads
