@@ -6740,3 +6740,21 @@ underflow still use the fallback path.
   `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
 - `cargo test --locked --all-targets` passed all 643 tests.
 - `cargo test --locked --all-targets --all-features` passed all 663 tests.
+
+
+
+## Materialized template when views
+
+The `template-when-views` fixture checks substituted types, initialized
+values, constraints and method bodies in concrete template branches.
+It exercises both a live base instance and an explicitly qualified
+three-level subtype, as well as event handlers from the template and a
+matching extension that contributes to the same branch. Distinct actuals
+keep distinct field values and event state. An elaboration test checks
+template-level and branch-level event port paths after substitution.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- `cargo clippy --locked --all-targets -- -D warnings` and
+  `cargo clippy --locked --all-targets --all-features -- -D warnings` passed.
+- `cargo test --locked --all-targets` passed all 644 tests.
+- `cargo test --locked --all-targets --all-features` passed all 664 tests.

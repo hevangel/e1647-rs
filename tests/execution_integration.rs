@@ -48,6 +48,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "sequence-item-keeping",
         "template-temporal-wait",
         "template-temporal-rules",
+        "template-when-views",
         "real-temporal-edges",
         "nested-list-mutations",
         "list-value-contracts",

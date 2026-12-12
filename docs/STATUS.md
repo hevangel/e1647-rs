@@ -61,7 +61,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   Type positions such as `typeof()` and `typeof_item()` resolve. Template
   instances monomorphize (actuals substitute for formals, method bodies included)
   and `template extend` blocks apply to the instances whose actuals
-  match; static members register per type. After composition, the
+  match. Ordinary and template-extended `when` blocks compose into concrete
+  template subtype views, including nested qualifiers. Static members
+  register per type. After composition, the
   conservative type check ([`typing`]) walks every method body, field
   init value, `keep` constraint, `on` body, coverage item/Boolean option and synthesized
   `when` view, and reports definite mismatches only: a value that cannot be
