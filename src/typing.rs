@@ -1328,7 +1328,74 @@ impl<'a> TypeChecker<'a> {
             .collect()
     }
 
-    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], _span: crate::ast::Span) -> Ty {
+    /// Clause 27 routines that use an index consume an integer value
+    /// directly, without the numeric conversions allowed by assignment.
+    fn check_list_routine_index(&mut self, kind: &Ty, span: crate::ast::Span, routine: &str) {
+        if !matches!(kind, Ty::Unknown | Ty::Int) {
+            self.diagnostics.push(self.error(
+                "E0223",
+                format!(
+                    "{routine}() requires an integer index, got '{}'",
+                    kind.name()
+                ),
+                span,
+            ));
+        }
+    }
+
+    fn check_list_mutation_item(&mut self, item: &Ty, element: &Ty, span: crate::ast::Span) {
+        if let Ty::List(inner) = item
+            && compatible(inner, element, self.types)
+        {
+            return;
+        }
+        self.check_assignable(item, element, span, "list mutation item");
+    }
+
+    fn infer_list_value_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        kinds: &[Ty],
+        element: &Ty,
+    ) -> Ty {
+        match (name, args, kinds) {
+            ("key", _, _) | ("top" | "top0" | "pop" | "pop0", [], []) => element.clone(),
+            ("copy" | "reverse", [], []) => Ty::List(Box::new(element.clone())),
+            ("exists" | "delete" | "fast_delete", [index], [kind]) => {
+                self.check_list_routine_index(kind, index.span(), name);
+                if name == "exists" { Ty::Bool } else { Ty::Void }
+            }
+            ("add" | "add0" | "push" | "push0", [item], [kind]) => {
+                self.check_list_mutation_item(kind, element, item.span());
+                Ty::Void
+            }
+            ("insert", [index, item], [index_kind, item_kind]) => {
+                self.check_list_routine_index(index_kind, index.span(), name);
+                self.check_list_mutation_item(item_kind, element, item.span());
+                Ty::Void
+            }
+            ("is_a_permutation", [other], [kind]) => {
+                // Dissimilar element kinds can be compared and return false.
+                let list = Ty::List(Box::new(Ty::Unknown));
+                self.check_assignable(kind, &list, other.span(), "permutation argument");
+                Ty::Bool
+            }
+            ("clear", [], []) => Ty::Void,
+            ("flatten", _, _) => {
+                let mut leaf = element;
+                while let Ty::List(inner) = leaf {
+                    leaf = inner;
+                }
+                Ty::List(Box::new(leaf.clone()))
+            }
+            ("size" | "max_index" | "key_index", _, _) => Ty::Int,
+            ("is_empty" | "has" | "all_equal" | "key_exists", _, _) => Ty::Bool,
+            _ => Ty::Unknown,
+        }
+    }
+
+    fn infer_call_inner(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {
         // Builtin routines: `out`, `append`, `pack`, ... — the runtime
         // dispatches by name; the checker stays out of their argument
         // shapes (E0402 at run time is the authority there).
@@ -1412,22 +1479,44 @@ impl<'a> TypeChecker<'a> {
                     let index_list = Ty::List(Box::new(Ty::Int));
                     for arg in args {
                         let actual = self.infer_with_hint(Some(index_list.clone()), arg);
-                        self.check_assignable(
-                            &actual,
-                            &index_list,
-                            arg.span(),
-                            "get_indices argument",
-                        );
+                        if let Ty::List(element) = &actual
+                            && matches!(element.as_ref(), Ty::Real | Ty::Enum(_))
+                        {
+                            self.check_list_routine_index(element, arg.span(), name);
+                        } else {
+                            self.check_assignable(
+                                &actual,
+                                &index_list,
+                                arg.span(),
+                                "get_indices argument",
+                            );
+                        }
                     }
                     return object_ty;
                 }
                 if name == "sort_by_field"
                     && let Ty::List(element) = &object_ty
                 {
-                    if let [arg] = args
-                        && let Some(field) = crate::builtins::sort_field_name(arg)
-                    {
-                        self.infer_member(element, field, arg.span());
+                    if let [arg] = args {
+                        if let Some(field) = crate::builtins::sort_field_name(arg) {
+                            self.infer_member(element, field, arg.span());
+                        } else {
+                            self.infer(arg);
+                            self.diagnostics.push(self.error(
+                                "E0223",
+                                "sort_by_field() requires a field name".to_owned(),
+                                arg.span(),
+                            ));
+                        }
+                    } else {
+                        for arg in args {
+                            self.infer(arg);
+                        }
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            "sort_by_field() requires one field name".to_owned(),
+                            span,
+                        ));
                     }
                     return object_ty;
                 }
@@ -1543,19 +1632,9 @@ impl<'a> TypeChecker<'a> {
                             self.infer_member(&object_ty, name, *member_span)
                         }
                     }
-                    Ty::List(element) => match name.as_str() {
-                        "flatten" => {
-                            let mut leaf = element.as_ref();
-                            while let Ty::List(inner) = leaf {
-                                leaf = inner.as_ref();
-                            }
-                            Ty::List(Box::new(leaf.clone()))
-                        }
-                        "key" => element.as_ref().clone(),
-                        "size" | "max_index" | "key_index" => Ty::Int,
-                        "is_empty" | "has" | "all_equal" | "key_exists" => Ty::Bool,
-                        _ => Ty::Unknown,
-                    },
+                    Ty::List(element) => {
+                        self.infer_list_value_call(name, args, &argument_types, element)
+                    }
                     Ty::Sync => match name.as_str() {
                         "get_value" | "get_max_value" => Ty::Int,
                         "try_up" | "try_down" => Ty::Bool,
