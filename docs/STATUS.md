@@ -74,7 +74,8 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   and temporal rule/wait proposition and repeat-bound expressions. Explicit
   `evaluate`, bit-slice and `in_table` results retain known kinds. Known
   list indexes require integer/enum kinds; membership checks known container
-  and scalar/list element compatibility. A set kind represents declared sets,
+  and scalar/list element compatibility. Temporal values and set routines also receive definite operand checks.
+  A set kind represents declared sets,
   literals and set_of_values results, without tracking scalar domains. Unknown
   receivers/operands stay conservative. General bidirectional inference,
   pre-elaboration type-expression checking and full set-domain typing remain

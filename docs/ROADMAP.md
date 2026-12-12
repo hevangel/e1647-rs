@@ -228,7 +228,7 @@ not imply full language support or IEEE conformance.
       an identifier. Simple closed quoted HDL path tokens retain their quotes.
       Whitespace-separated complete radix forms retain numeral interpretation;
       escaped/indexed HDL path grammar is outside this lexical milestone
-- [~] Add symbol resolution, types, diagnostics — well-formedness
+- [x] Symbol resolution, types and diagnostics for the conservative frontend — well-formedness
       checks (duplicate declaration/field names, duplicate
       parameters/local variables/enumerals, unknown named/`like`/`extend`
       types including method signatures and `list of` elements, unknown
@@ -261,7 +261,11 @@ not imply full language support or IEEE conformance.
       expression bodies and calls isolate outer hints. Template-instance
       kinds propagate and concatenation inference flattens list operands.
       Known list indexes and membership containers/element kinds now receive
-      definite-kind checks; sets retain a kind without scalar-domain metadata.
+      definite-kind checks. Set literals, reflected types, range bounds and
+      set-algebra calls reject definite operand mismatches. Set queries
+      and algebra retain result kinds. Wait counts, temporal bounds,
+      propositions and edge samples check the supported operand kinds.
+      Sets retain a kind without scalar-domain metadata.
       General bidirectional inference, full set-domain/numeric checks,
       pre-elaboration type-expression checking and general flow-sensitive narrowing
       remain incomplete. Retained type annotations now traverse widths, keyed-list

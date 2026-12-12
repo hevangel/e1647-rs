@@ -255,6 +255,7 @@ fn membership_errors_are_rejected_and_valid_containment_executes() {
             "containers.e",
             "sets.e",
             "known-results.e",
+            "set-temporal-operands.e",
         ] {
             let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
                 .arg(command)
@@ -265,20 +266,22 @@ fn membership_errors_are_rejected_and_valid_containment_executes() {
             assert!(String::from_utf8_lossy(&result.stderr).contains("error[E0223]"));
         }
     }
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
-        .arg("run")
-        .arg(directory.join("runtime.e"))
-        .output()
-        .expect("CLI starts");
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert_eq!(
-        String::from_utf8(result.stdout).unwrap(),
-        "membership checks passed"
-    );
+    for (fixture, expected) in [
+        ("runtime.e", "membership checks passed"),
+        ("set-temporal-valid.e", "[0..1]\n"),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_e1647"))
+            .arg("run")
+            .arg(directory.join(fixture))
+            .output()
+            .expect("CLI starts");
+        assert!(
+            result.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
+    }
 }
 
 #[test]

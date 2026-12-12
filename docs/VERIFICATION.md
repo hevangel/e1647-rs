@@ -6686,3 +6686,24 @@ clock samples remain outside this checkpoint.
 - Default and all-feature Clippy passed with warnings denied.
 - `cargo test --locked --all-targets` passed all 638 tests.
 - `cargo test --locked --all-targets --all-features` passed all 658 tests.
+
+
+
+## Definite type checks for sets and temporal operands
+
+The `set-temporal-operands` fixture checks the exact diagnostics for
+unsupported set literal bounds, reflected types, membership values,
+wrong set method arguments or result contexts, and invalid temporal
+propositions, edge values and repeat bounds. Both CLI entry points
+reject the inputs during type checking. The valid fixture runs a chain
+of reflected sets, set algebra and queries and verifies the represented
+interval and its members.
+
+This completes the roadmap checkpoint for the conservative checker.
+Unknown types, full name and signature resolution, set-domain metadata
+and general type inference remain outside this checkpoint.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- Default and all-feature Clippy passed with warnings denied.
+- `cargo test --locked --all-targets` passed all 638 tests.
+- `cargo test --locked --all-targets --all-features` passed all 658 tests.
