@@ -346,6 +346,8 @@ not imply full language support or IEEE conformance.
       including a generated sum on either side. The joint model
       considers at most eight valid slots. Generated indexes can select from
       lists held fixed during generation using their current contents.
+      A ternary with a fixed Boolean condition lowers only the selected
+      arm, so inactive reads impose no index or list-length bounds.
       A direct index can use a bounded signed generated field. Negative
       values are excluded from the slot choices. An unscaled signed
       field can also be combined with a bounded fixed operand using
