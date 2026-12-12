@@ -485,7 +485,8 @@ not imply full language support or IEEE conformance.
       32/64-bit modes where the operand static types pin them (untyped
       operand pairs stay unbounded). Full language execution and broader
       reference qualification remain open.
-- [~] Events, temporal expressions and time-consuming methods — started:
+- [x] Events, temporal expressions and time-consuming methods for the
+      native virtual-cycle execution model:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause
       11.2; each block with a fresh locals frame on the owning
@@ -511,7 +512,10 @@ not imply full language support or IEEE conformance.
       timeline. Proposition and repeat-bound values are retained per
       state and evaluation context: rules sample before a global cycle
       closes and at quit, and waits sample at each check, preserving
-      their local context. Later matching uses recorded values. Raw
+      their local context. Later matching uses recorded values. Explicit
+      event clocks project the cycle log onto matching cycles. Clocked
+      waits, syncs, sequences and repeats advance on those samples.
+      Sampled invariants and obligations retain their rule behavior. Raw
       `change`/`rise`/`fall` expressions now sample Boolean, integer and
       enumeral values (12.2.18), including explicit event-clock gating
       and late-arriving clock samples for suspended waits. Numeric
@@ -536,8 +540,9 @@ not imply full language support or IEEE conformance.
       rule monitors and failure/sample contexts; new instances join monitoring.
       Static temporal event paths parse. Rechecked waits preserve age and new
       waits reset it. Indexed temporal paths bind to the selected receiver
-      at wait or rule activation. Active reference rebinding and complete
-      event-specific timelines remain gaps.
+      at wait or rule activation. Precise per-occurrence ordering within
+      a cycle, independently nested clock histories and active reference
+      rebinding remain open.
 - [x] Coverage data model and reports — `src/coverage.rs`
       builds buckets and grades from the recorded groups (14.3's
       ranges/defaults, 14.6 merging), the interpreter samples on the

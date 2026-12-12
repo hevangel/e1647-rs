@@ -6665,3 +6665,24 @@ suspending value calls. This verifies the supported execution subset.
 - `cargo test --locked --all-targets --all-features` passed all 657 tests.
 - Both recorded comparisons matched, and all three native candidate
   cases passed with temporary staging.
+
+
+
+## Explicit clocks in native temporal matching
+
+The `temporal-clocks` fixtures verify that unrelated cycles do not
+advance a clocked repeat or a clocked `sync`. A sampled sequence uses
+two clock occurrences separated by idle cycles. A sampled invariant
+ignores idle cycles and runs its failure action once for a bad sample
+following a good one. The parser preserves explicit clocks on cycle
+waits, repeat waits and cycle synchronization. Existing edge fixtures
+continue to pass.
+
+The native model projects virtual-cycle states onto the selected clock.
+Independent per-occurrence histories and clock overrides between outer
+clock samples remain outside this checkpoint.
+
+- `cargo fmt --all -- --check` and `git diff --check` passed.
+- Default and all-feature Clippy passed with warnings denied.
+- `cargo test --locked --all-targets` passed all 638 tests.
+- `cargo test --locked --all-targets --all-features` passed all 658 tests.

@@ -211,6 +211,7 @@ use crate::elab::Elaborated;
 use crate::lexer::Position;
 use crate::lexer::Token;
 use crate::lexer::TokenKind;
+use crate::temporal::is_every_cycle_event;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -19920,21 +19921,6 @@ fn edge_fires(edge: &str, previous: Option<i128>, value: i128) -> bool {
         // `change` and (without MVL values) `any_change`.
         _ => previous != value,
     }
-}
-
-/// The sampling events that occur every virtual cycle in this model:
-/// `sys.any` — in stand-alone operation the only event that occurs
-/// automatically, the stand-alone clock (11.1.4.1.1); `sys.new_time` —
-/// emitted on every sys.any in stand-alone operation (11.1.4.1.7); and
-/// `sim` — the simulation tick the virtual cycles stand in for
-/// (11.1.4.2). A TCM sampled by one of these keeps the every-cycle
-/// implicit sync; any other declared sampling event gates the entry on
-/// the event's occurrence.
-fn is_every_cycle_event(path: &str) -> bool {
-    matches!(
-        path,
-        "sys.any" | "any" | "sys.new_time" | "new_time" | "sim"
-    )
 }
 
 fn temporal_sampling_is_global(sampling: Option<&crate::ast::TemporalExpr>) -> bool {
