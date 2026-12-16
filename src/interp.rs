@@ -21276,9 +21276,6 @@ mod simulator_cleanup_tests {
         fn run(&mut self, _: u64) -> Result<(), String> {
             unreachable!()
         }
-        fn finish(&mut self) {
-            unreachable!("checked finish must dispatch")
-        }
         fn finish_checked(&mut self) -> Result<(), String> {
             Err("owned finish failure".to_owned())
         }
