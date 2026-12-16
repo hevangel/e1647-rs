@@ -7142,3 +7142,81 @@ fn precision_rules_wrap_signed_32_bit_results() {
     // literal), so it computes unbounded and prints the full value.
     assert_eq!(output, "TRUE2147483648");
 }
+
+#[test]
+fn indexed_and_escaped_hdl_paths_round_trip_injected_signals() {
+    // LANG-02: the quoted path text is the simulator-side key, so the
+    // injected history can exercise indexes and escaped identifiers
+    // without the container-only xezim binary.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals
+        .at("top.bus[3]", 0, 41)
+        .at("top.dut.\\g_core[0]", 0, 7);
+    let result = run_source_with_signals(
+        "extend sys {\n    run() is also {\n        \
+         var a: uint = 'top.bus[3]';\n        \
+         var b: uint = 'top.dut.\\g_core[0]';\n        \
+         'top.bus[3]' = a + 1;\n        \
+         var c: uint = 'top.bus[3]';\n        \
+         out(a, \" \", b, \" \", c, \"\\n\");\n    \
+         };\n};\n",
+        1,
+        signals,
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.output, "41 7 42\n");
+}
+
+#[test]
+fn sim_events_sample_indexed_and_escaped_hdl_paths() {
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals
+        .at("top.bus[3]", 0, 0)
+        .at("top.bus[3]", 1, 1)
+        .at("top.dut.\\g_core[0]", 0, 0)
+        .at("top.dut.\\g_core[0]", 1, 1)
+        .at("top.dut.\\g_core[0]", 2, 0);
+    let result = run_source_with_signals(
+        "extend sys {\n    \
+         event indexed is rise('top.bus[3]') @sim;\n    \
+         event escaped is rise('top.dut.\\g_core[0]') @sim;\n    \
+         on indexed { out(\"INDEXED\\n\"); };\n    \
+         on escaped { out(\"ESCAPED\\n\"); };\n    \
+         run() is also {\n        \
+         wait [3]*cycle;\n        \
+         out(\"END\\n\");\n    \
+         };\n};\n",
+        1,
+        signals,
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        result.output.matches("INDEXED\n").count(),
+        1,
+        "{}",
+        result.output
+    );
+    assert_eq!(
+        result.output.matches("ESCAPED\n").count(),
+        1,
+        "{}",
+        result.output
+    );
+    assert!(result.output.ends_with("END\n"), "{}", result.output);
+}

@@ -7,7 +7,8 @@
 //! identifier is the subtype modifier quote (`read'kind`), tokenized
 //! separately even when its suffix looks numeric. Separated complete radix
 //! spellings retain numeric tokens; partial identifier prefixes do not.
-//! Simple quoted HDL paths keep both quotes, including numeric-looking names.
+//! Quoted HDL paths keep both quotes, including numeric-looking names,
+//! backslash-escaped HDL identifiers and bracketed indexes.
 //! Code-segment markers `<'` and `'>` (clause 4.2.3) count only when they
 //! occupy the first column and the rest of that line is whitespace. A file
 //! that contains such a begin marker is a comment until the first one, and
@@ -304,6 +305,11 @@ struct Cursor<'a> {
     /// Only an adjacent identifier can glue a subtype tick to its suffix.
     /// Separated macro arguments must still be able to start with a numeral.
     identifier_end: Option<usize>,
+    /// Whether the cursor is inside a quoted HDL path. The opening quote
+    /// is recognized by [`Self::quoted_path_ahead`]; while this is set the
+    /// next quote closes the path, so a numeric segment immediately before
+    /// it (`'top.bus[3]'`) does not start a sized based literal.
+    in_quoted_path: bool,
 }
 
 impl<'a> Cursor<'a> {
@@ -317,6 +323,7 @@ impl<'a> Cursor<'a> {
             segments,
             in_code: !segments,
             identifier_end: None,
+            in_quoted_path: false,
         }
     }
 
@@ -603,7 +610,12 @@ impl<'a> Cursor<'a> {
         }
         self.read_decimal_digits();
         // Sized based literal: digits ' base digits. No K/M multiplier.
+        // Inside a quoted HDL path the quote is the closing delimiter, so
+        // a numeric segment immediately before it stays a plain number.
         if self.peek() == Some('\'') {
+            if self.in_quoted_path {
+                return Ok(self.finish_number(start));
+            }
             self.bump();
             let Some(base) = self.peek() else {
                 return Err(LexError {
@@ -745,8 +757,20 @@ impl<'a> Cursor<'a> {
             // start of a hex literal. Non-literal quotes become
             // standalone punctuation tokens (like the reference grammar's
             // `SNG_QUOTE`); the parser decides what they delimit.
-            if self.identifier_end == Some(start.byte) || self.quoted_path_ahead() {
+            if self.in_quoted_path {
+                // The next quote closes the path recognized at its
+                // opening quote, even after a numeric or `]` token.
                 self.bump();
+                self.in_quoted_path = false;
+                TokenKind::Punctuation("'".to_owned())
+            } else if self.identifier_end == Some(start.byte) {
+                // A tick glued to a preceding identifier is the subtype
+                // modifier quote, including numeric-looking suffixes.
+                self.bump();
+                TokenKind::Punctuation("'".to_owned())
+            } else if self.quoted_path_ahead() {
+                self.bump();
+                self.in_quoted_path = true;
                 TokenKind::Punctuation("'".to_owned())
             } else {
                 match self.peek_second() {
@@ -789,24 +813,59 @@ impl<'a> Cursor<'a> {
         }))
     }
 
-    /// A closing quote after a simple HDL path wins over a numeric-looking
-    /// prefix. Arithmetic/separator characters end the probe, so a later
-    /// literal cannot accidentally close this one. Escaped HDL names remain
-    /// outside this lightweight path recognition.
+    /// A closing quote after a quoted HDL path wins over a numeric-looking
+    /// prefix. The probe follows the reference grammar's path shape:
+    /// dotted identifier segments, optional `[...]` indexes, and
+    /// backslash-escaped HDL names. Index bodies and escaped names may
+    /// contain any non-whitespace, non-quote character; the closing quote
+    /// ends them. Arithmetic/separator characters end the probe outside
+    /// those forms, so a later literal cannot accidentally close this one.
     fn quoted_path_ahead(&self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Scan {
+            Segment,
+            Index(usize),
+            Escaped,
+        }
         let mut chars = self.source[self.byte + 1..].chars();
-        if !chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        {
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_' || first == '\\') {
             return false;
         }
+        let mut scan = if first == '\\' {
+            Scan::Escaped
+        } else {
+            Scan::Segment
+        };
         for c in chars {
             if c == '\'' {
                 return true;
             }
-            if !(identifier_continue(c) || matches!(c, '.' | '[' | ']' | ':')) {
-                return false;
+            match scan {
+                Scan::Escaped => {
+                    if c.is_whitespace() {
+                        return false;
+                    }
+                }
+                Scan::Index(depth) => {
+                    if c.is_whitespace() {
+                        return false;
+                    }
+                    match c {
+                        '[' => scan = Scan::Index(depth + 1),
+                        ']' if depth == 1 => scan = Scan::Segment,
+                        ']' => scan = Scan::Index(depth - 1),
+                        _ => {}
+                    }
+                }
+                Scan::Segment => match c {
+                    '\\' => scan = Scan::Escaped,
+                    '[' => scan = Scan::Index(1),
+                    _ if identifier_continue(c) || matches!(c, '.' | ':') => {}
+                    _ => return false,
+                },
             }
         }
         false
