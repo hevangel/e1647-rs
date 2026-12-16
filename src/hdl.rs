@@ -8,16 +8,20 @@
 //!   started with: it spawns `xezim`, the external SystemVerilog
 //!   simulator, with the VPI control bridge (`c/xezim_bridge.c`, see the
 //!   compose `mixed` service) and drives it over stdin/stdout with a
-//!   one-response-per-command line protocol:
+//!   one-response-per-command line protocol. The session first negotiates a
+//!   random reply tag over stdin; every bridge response is then framed as
+//!   `E1647/1 <tag> <payload>`:
 //!
 //!   ```text
-//!   SET <path> <value>   -> OK
-//!   GET <path>           -> VAL <value>
-//!   RUN <delay>          -> OK, READY
-//!   FINISH               -> BYE
+//!   SESSION <tag>        -> E1647/1 <tag> READY
+//!   SET <path> <value>   -> E1647/1 <tag> OK
+//!   GET <path>           -> E1647/1 <tag> VAL <value>
+//!   RUN <delay>          -> E1647/1 <tag> OK, E1647/1 <tag> READY
+//!   FINISH               -> E1647/1 <tag> BYE
 //!   ```
 //!
-//!   Ordinary log lines are ignored; reserved reply tokens match exactly.
+//!   Design output shares stdout, so ordinary untagged log lines — including
+//!   text that looks exactly like an old reserved reply — are ignored.
 //!   Startup and complete commands have bounded deadlines. See
 //!   `docs/HDL_QUALIFICATION.md` for the concrete profile and limits.
 //!
@@ -51,13 +55,17 @@
 
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
+use std::hash::{BuildHasher, Hasher};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, ChildStdin, Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{self, Receiver};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// One HDL simulator backend: how a loaded session drives signal reads
 /// and writes, advances time and ends the run.
@@ -87,15 +95,13 @@ pub trait Simulator {
     /// Advance simulation time by the design's time units.
     fn run(&mut self, delay: u64) -> Result<(), String>;
 
-    /// End the simulation. A backend with nothing to end does nothing.
-    fn finish(&mut self);
-
-    /// Checked cleanup when a backend can report a failed handshake/exit.
-    /// Existing backends retain their cleanup behavior by default.
-    fn finish_checked(&mut self) -> Result<(), String> {
-        self.finish();
-        Ok(())
-    }
+    /// End the simulation and report any failed handshake/exit. A backend with
+    /// nothing to end returns `Ok(())`.
+    ///
+    /// This is the only shutdown entry point: there is deliberately no
+    /// error-ignoring `finish()` for callers to invoke accidentally. The
+    /// interpreter surfaces an `Err` from `hdl_finish` as `E0408`.
+    fn finish_checked(&mut self) -> Result<(), String>;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -121,12 +127,30 @@ fn valid_location(value: &str, what: &str) -> Result<(), String> {
 const MAX_RESPONSE_LINE: usize = 16 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const BRIDGE_FRAME_PROTOCOL: &str = "E1647/1";
+#[cfg(not(target_arch = "wasm32"))]
+const SESSION_TOKEN_BYTES: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(0);
+
+// Unix signal constants and entry points used for process-group ownership.
+// Declared directly to keep the runtime dependency surface unchanged.
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+const SIGKILL: i32 = 9;
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+const ESRCH: i32 = 3;
+#[cfg(all(not(target_arch = "wasm32"), unix))]
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct HdlSession {
     child: Child,
     stdin: Option<ChildStdin>,
     responses: Option<Receiver<Result<String, String>>>,
+    token: String,
     timeout: Duration,
     failed: Option<String>,
     finished: bool,
@@ -154,6 +178,29 @@ fn wave_enabled(setting: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// A per-session bridge reply tag. This is framing, not a cryptographic
+/// authenticator: it is sent over the simulator's stdin, so ordinary design
+/// output cannot guess it, but a design deliberately reading stdin could.
+#[cfg(not(target_arch = "wasm32"))]
+fn new_session_token() -> String {
+    let sequence = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+    first.write_u128(now);
+    first.write_u64(u64::from(std::process::id()));
+    first.write_u64(sequence);
+    let first_value = first.finish();
+    let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+    second.write_u64(first_value);
+    second.write_u64(sequence.rotate_left(32));
+    let token = format!("{first_value:016x}{:016x}", second.finish());
+    debug_assert_eq!(token.len(), SESSION_TOKEN_BYTES * 2);
+    token
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn valid_signal_path(path: &str) -> Result<(), String> {
     if path.is_empty() || path.len() > 511 || !path.bytes().all(|c| c.is_ascii_graphic()) {
@@ -162,6 +209,57 @@ fn valid_signal_path(path: &str) -> Result<(), String> {
                 .to_owned(),
         )
     } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_owned_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A fresh process group per session makes the child the group
+        // leader, so cleanup can signal the whole owned simulator tree
+        // without ever targeting the caller's group.
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        // Non-Unix targets retain the safe direct-child fallback below.
+        let _ = command;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn signal_owned_process_group(pid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return Ok(());
+        };
+        if pid <= 0 {
+            return Ok(());
+        }
+        // The child was placed in a process group whose id is its pid.
+        // Negative pid addresses only that group, never our own group.
+        let result = unsafe { kill(-pid, SIGKILL) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ESRCH) {
+            Ok(())
+        } else {
+            Err(format!(
+                "could not kill the simulator process group: {error}"
+            ))
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No portable descendant-tree operation is available; terminate()
+        // still kills and reaps the direct child exactly as before.
+        let _ = pid;
         Ok(())
     }
 }
@@ -200,6 +298,8 @@ impl HdlSession {
     }
 
     fn spawn(mut command: Command, timeout: Duration) -> Result<Self, String> {
+        let token = new_session_token();
+        configure_owned_process_group(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -214,6 +314,7 @@ impl HdlSession {
             child,
             stdin,
             responses: None,
+            token,
             timeout,
             failed: None,
             finished: false,
@@ -225,9 +326,8 @@ impl HdlSession {
             return Err("no stdin for the simulator".to_owned());
         }
         // A bounded queue prevents an eager simulator from retaining unbounded
-        // log output. Dropping the receiver releases a blocked sender; killing
-        // the owned child closes its output. Descendant process trees are not
-        // managed by this session.
+        // log output. Dropping the receiver releases a blocked sender; the
+        // session's process-group cleanup closes the owned tree's output.
         let (sender, receiver) = mpsc::sync_channel(8);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -255,7 +355,10 @@ impl HdlSession {
         });
         session.responses = Some(receiver);
         let deadline = Instant::now() + timeout;
-        let result = session.expect(&["READY"], deadline, &mut 0).map(|_| ());
+        let handshake = format!("SESSION {}", session.token);
+        let result = session
+            .send(&handshake)
+            .and_then(|()| session.expect(&["READY"], deadline, &mut 0).map(|_| ()));
         session.complete_exchange(result)?;
         Ok(session)
     }
@@ -273,6 +376,10 @@ impl HdlSession {
     fn terminate(&mut self) {
         self.stdin.take();
         self.responses.take();
+        // Best-effort cleanup for Drop and error paths. `finish_checked`
+        // calls the same group operation directly when it needs to report
+        // a cleanup failure.
+        let _ = signal_owned_process_group(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -320,24 +427,45 @@ impl HdlSession {
             if *bytes > MAX_RESPONSE_BYTES {
                 return Err("simulator response exceeds 1048576 bytes".to_owned());
             }
-            let token = line
-                .split_once(' ')
-                .map_or(line.as_str(), |(token, _)| token);
-            if !matches!(token, "READY" | "OK" | "VAL" | "ERR" | "BYE") {
+            // Only frames carrying this session's negotiated tag are bridge
+            // replies. Untagged reserved-looking text is design output and
+            // is deliberately ignored.
+            let Some(payload) = self.framed_payload(&line)? else {
                 continue;
+            };
+            let token = payload.split_once(' ').map_or(payload, |(token, _)| token);
+            if !matches!(token, "READY" | "OK" | "VAL" | "ERR" | "BYE") {
+                return Err(format!("malformed simulator response '{payload}'"));
             }
             if token == "ERR" {
-                return Err(line);
+                return Err(payload.to_owned());
             }
             if !expected.contains(&token)
-                || (matches!(token, "READY" | "OK" | "BYE") && line != token)
+                || (matches!(token, "READY" | "OK" | "BYE") && payload != token)
             {
                 return Err(format!(
-                    "unexpected simulator response '{line}', expected {}",
+                    "unexpected simulator response '{payload}', expected {}",
                     expected.join(" or ")
                 ));
             }
-            return Ok(line);
+            return Ok(payload.to_owned());
+        }
+    }
+
+    /// Extract a bridge reply payload only when the frame carries this
+    /// session's negotiated tag. A frame with our tag but no payload is a
+    /// malformed bridge response, not design output.
+    fn framed_payload<'a>(&self, line: &'a str) -> Result<Option<&'a str>, String> {
+        let mut parts = line.splitn(3, ' ');
+        if parts.next() != Some(BRIDGE_FRAME_PROTOCOL) {
+            return Ok(None);
+        }
+        if parts.next() != Some(self.token.as_str()) {
+            return Ok(None);
+        }
+        match parts.next() {
+            Some(payload) if !payload.is_empty() => Ok(Some(payload)),
+            _ => Err(format!("malformed simulator bridge frame '{line}'")),
         }
     }
 
@@ -405,7 +533,9 @@ impl HdlSession {
                     .map_err(|e| format!("could not reap the simulator: {e}"))?
                 {
                     return if status.success() {
-                        Ok(())
+                        // The direct child is reaped; any surviving owned
+                        // descendants still belong to its process group.
+                        signal_owned_process_group(self.child.id())
                     } else {
                         Err(format!("simulator exited with {status}"))
                     };
@@ -422,11 +552,6 @@ impl HdlSession {
             self.responses.take();
         }
         result
-    }
-
-    /// Compatibility cleanup entry point. Use finish_checked to observe errors.
-    pub fn finish(&mut self) {
-        let _ = self.finish_checked();
     }
 }
 
@@ -477,10 +602,6 @@ impl Simulator for XezimSimulator {
         self.session.run(delay)
     }
 
-    fn finish(&mut self) {
-        self.session.finish();
-    }
-
     fn finish_checked(&mut self) -> Result<(), String> {
         self.session.finish_checked()
     }
@@ -494,7 +615,8 @@ impl Simulator for XezimSimulator {
 /// Every operation reports the honest "no simulator" error — the
 /// interpreter surfaces backend errors as `E0408` — and [`Simulator::load`]
 /// fails up front, so an `hdl_load` resolved to this backend never
-/// pretends to succeed. `finish` has nothing to end and does nothing.
+/// pretends to succeed. `finish_checked` has nothing to end and returns
+/// `Ok(())`.
 pub struct NullSimulator;
 
 impl NullSimulator {
@@ -529,7 +651,9 @@ impl Simulator for NullSimulator {
         Err(Self::unavailable("simulation to advance"))
     }
 
-    fn finish(&mut self) {}
+    fn finish_checked(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The backends registered for `hdl_load` to resolve through, in
@@ -641,18 +765,12 @@ impl SignalSource {
         }
     }
 
-    /// End the session and observe backend handshake/exit errors.
+    /// End the session and observe backend handshake/exit errors. An injected
+    /// source has nothing to end.
     pub fn finish_checked(&mut self) -> Result<(), String> {
         match self {
             SignalSource::Real(session) => session.finish_checked(),
             SignalSource::Injected(_) => Ok(()),
-        }
-    }
-
-    /// End the session. An injected source has nothing to end.
-    pub fn finish(&mut self) {
-        if let SignalSource::Real(session) = self {
-            session.finish();
         }
     }
 }
@@ -727,6 +845,143 @@ mod tests {
         HdlSession::spawn(fixture_command(mode), Duration::from_secs(3)).unwrap()
     }
 
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    const LOCK_EX: i32 = 2;
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    const LOCK_NB: i32 = 4;
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn tree_lock_path(kind: &str) -> std::path::PathBuf {
+        static NEXT_TREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "e1647-hdl-{kind}-{}-{}",
+            std::process::id(),
+            NEXT_TREE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // Do not let a stale file from a crashed earlier run (with a reused
+        // pid) interfere with this attempt.
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.ready", path.display()));
+        path
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn fixture_tree_session(mode: &str, lock: &std::path::Path) -> HdlSession {
+        let mut command = fixture_command(mode);
+        command.env("E1647_OWNED_HDL_TREE_LOCK", lock);
+        HdlSession::spawn(command, Duration::from_secs(3)).unwrap()
+    }
+
+    /// A helper process that holds an exclusive flock for as long as it
+    /// lives. The parent fixture spawns this as its descendant; the test can
+    /// observe its death without relying on process-table or zombie timing.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn owned_descendant_fixture() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let Ok(path) = std::env::var("E1647_OWNED_HDL_DESCENDANT") else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return;
+        }
+        let mut ready = std::fs::File::create(format!("{path}.ready")).unwrap();
+        ready.write_all(b"ready\n").unwrap();
+        ready.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn spawn_descendant(lock: &std::path::Path) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--quiet",
+                "--exact",
+                "hdl::tests::owned_descendant_fixture",
+                "--nocapture",
+            ])
+            .env("E1647_OWNED_HDL_DESCENDANT", lock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Deliberate: the parent fixture owns this descendant until the
+        // session's process-group cleanup kills and reaps its direct child.
+        // The descendant is observed through its held file lock.
+        #[allow(clippy::zombie_processes)]
+        command.spawn().unwrap();
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn wait_for_descendant_lock(lock: &std::path::Path) {
+        let ready = std::path::PathBuf::from(format!("{}.ready", lock.display()));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "descendant did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    fn assert_descendant_lock_released(lock: &std::path::Path) {
+        use std::os::unix::io::AsRawFd;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(lock)
+                .unwrap();
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "owned descendant still holds its lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(lock);
+        let _ = std::fs::remove_file(format!("{}.ready", lock.display()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn design_reserved_noise() {
+        // Deliberately mimic every legacy reserved reply, plus a frame with
+        // the wrong tag. None of this is a bridge response.
+        for line in [
+            "READYING is ordinary simulator output",
+            "READY",
+            "OK",
+            "VAL -1",
+            "ERR design-produced error",
+            "BYE",
+            "E1647/1 forged-tag OK",
+        ] {
+            println!("{line}");
+        }
+        // No trailing newline: the bridge's leading frame newline keeps
+        // the following response on its own line.
+        print!("BYE-without-newline");
+        std::io::stdout().flush().unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn owned_protocol_fixture() {
@@ -740,44 +995,76 @@ mod tests {
         if mode == "startup-eof" {
             return;
         }
+        let mut input = std::io::stdin().lock().lines();
+        let handshake = match input.next() {
+            Some(Ok(line)) => line,
+            _ => return,
+        };
+        let Some(token) = handshake.strip_prefix("SESSION ") else {
+            return;
+        };
+        let token = token.to_owned();
+        let reply = |payload: &str| {
+            println!("\n{BRIDGE_FRAME_PROTOCOL} {token} {payload}");
+            std::io::stdout().flush().unwrap();
+        };
+        if mode.starts_with("tree-") {
+            let lock =
+                std::path::PathBuf::from(std::env::var("E1647_OWNED_HDL_TREE_LOCK").unwrap());
+            spawn_descendant(&lock);
+            wait_for_descendant_lock(&lock);
+        }
         if mode == "startup-error" {
-            println!("ERR owned startup failure");
+            reply("ERR owned startup failure");
             return;
         }
         if mode == "startup-malformed" {
-            println!("READY extra");
+            reply("READY extra");
             return;
         }
+        if mode == "design-reserved" {
+            design_reserved_noise();
+        }
         println!("READYING is ordinary simulator output");
-        println!("READY");
-        std::io::stdout().flush().unwrap();
-        for line in std::io::stdin().lock().lines() {
+        reply("READY");
+        for line in input {
             let line = line.unwrap();
             if line.starts_with("RUN ") {
                 match mode.as_str() {
-                    "run-error" => println!("ERR owned callback failure"),
-                    "run-timeout" => println!("OK"),
-                    "run-order" => println!("READY"),
-                    "run-malformed" => println!("OK extra"),
+                    "run-error" => reply("ERR owned callback failure"),
+                    "run-timeout" | "tree-timeout" => reply("OK"),
+                    "run-order" => reply("READY"),
+                    "run-malformed" => reply("OK extra"),
                     "run-deadline" => {
                         std::thread::sleep(Duration::from_millis(80));
-                        println!("OK");
-                        std::io::stdout().flush().unwrap();
+                        reply("OK");
                         std::thread::sleep(Duration::from_millis(80));
-                        println!("READY");
+                        reply("READY");
                     }
-                    _ => println!("OK\nREADY"),
+                    _ => {
+                        if mode == "design-reserved" {
+                            design_reserved_noise();
+                        }
+                        reply("OK");
+                        if mode == "design-reserved" {
+                            design_reserved_noise();
+                        }
+                        reply("READY");
+                    }
                 }
             } else if line.starts_with("SET ") {
-                println!("OK");
+                if mode == "design-reserved" {
+                    design_reserved_noise();
+                }
+                reply("OK");
             } else if line.starts_with("GET ") {
                 match mode.as_str() {
-                    "get-error" => println!("ERR owned missing signal"),
-                    "get-value" => println!("VAL not-an-integer"),
-                    "get-overflow" => println!("VAL 2147483648"),
-                    "get-order" => println!("READY"),
+                    "get-error" | "tree-error" => reply("ERR owned missing signal"),
+                    "get-value" => reply("VAL not-an-integer"),
+                    "get-overflow" => reply("VAL 2147483648"),
+                    "get-order" => reply("READY"),
                     "get-eof" => return,
-                    "get-long" => println!("{}", "x".repeat(MAX_RESPONSE_LINE + 1)),
+                    "get-long" => reply(&"x".repeat(MAX_RESPONSE_LINE + 1)),
                     "get-noise" => {
                         for _ in 0..140 {
                             println!("{}", "x".repeat(8192));
@@ -786,7 +1073,13 @@ mod tests {
                     "get-utf8" => {
                         std::io::stdout().write_all(&[255, b'\n']).unwrap();
                     }
-                    _ => println!("VALUE is ordinary simulator output\nVAL -123"),
+                    _ => {
+                        if mode == "design-reserved" {
+                            design_reserved_noise();
+                        }
+                        println!("VALUE is ordinary simulator output");
+                        reply("VAL -123");
+                    }
                 }
             } else if line == "FINISH" {
                 match mode.as_str() {
@@ -795,22 +1088,23 @@ mod tests {
                         return;
                     }
                     "finish-exit-timeout" => {
-                        println!("BYE");
-                        std::io::stdout().flush().unwrap();
+                        reply("BYE");
                         std::thread::sleep(Duration::from_secs(3));
                         return;
                     }
                     "finish-failed" => {
-                        println!("BYE");
-                        std::io::stdout().flush().unwrap();
+                        reply("BYE");
                         std::process::exit(7);
                     }
                     "finish-error" => {
-                        println!("ERR owned finish failure");
+                        reply("ERR owned finish failure");
                         return;
                     }
                     _ => {
-                        println!("BYE");
+                        if mode == "design-reserved" {
+                            design_reserved_noise();
+                        }
+                        reply("BYE");
                         return;
                     }
                 }
@@ -844,6 +1138,39 @@ mod tests {
         session.finish_checked().unwrap();
         assert!(session.child.try_wait().unwrap().unwrap().success());
         assert!(session.get("top.x").unwrap_err().contains("finished"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_design_reserved_output_cannot_corrupt_protocol() {
+        let mut session = fixture_session("design-reserved");
+        session.set("top.values[0]", i64::from(i32::MIN)).unwrap();
+        assert_eq!(session.get("top.values[0]").unwrap(), -123);
+        session.run(u64::MAX).unwrap();
+        session.finish_checked().unwrap();
+        assert!(session.child.try_wait().unwrap().unwrap().success());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_frame_parser_is_tag_scoped_and_strict() {
+        let session = fixture_session("normal");
+        assert_eq!(session.framed_payload("OK").unwrap(), None);
+        assert_eq!(
+            session.framed_payload("E1647/1 forged-token OK").unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .framed_payload(&format!("{BRIDGE_FRAME_PROTOCOL} {} OK", session.token))
+                .unwrap(),
+            Some("OK")
+        );
+        assert!(
+            session
+                .framed_payload(&format!("{BRIDGE_FRAME_PROTOCOL} {}", session.token))
+                .is_err()
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -904,6 +1231,47 @@ mod tests {
             assert!(session.child.try_wait().unwrap().is_some(), "{mode}");
             assert!(start.elapsed() < Duration::from_secs(5), "{mode}");
         }
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn owned_process_tree_is_cleaned_on_timeout() {
+        let lock = tree_lock_path("timeout");
+        let mut session = fixture_tree_session("tree-timeout", &lock);
+        session.timeout = Duration::from_millis(120);
+        let error = session.run(1).unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(session.child.try_wait().unwrap().is_some());
+        assert_descendant_lock_released(&lock);
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn owned_process_tree_is_cleaned_on_error() {
+        let lock = tree_lock_path("error");
+        let mut session = fixture_tree_session("tree-error", &lock);
+        let error = session.get("top.missing").unwrap_err();
+        assert!(error.contains("owned missing signal"), "{error}");
+        assert!(session.child.try_wait().unwrap().is_some());
+        assert_descendant_lock_released(&lock);
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn owned_process_tree_is_cleaned_on_drop() {
+        let lock = tree_lock_path("drop");
+        let session = fixture_tree_session("tree-normal", &lock);
+        drop(session);
+        assert_descendant_lock_released(&lock);
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn owned_process_tree_is_cleaned_on_checked_finish() {
+        let lock = tree_lock_path("finish");
+        let mut session = fixture_tree_session("tree-normal", &lock);
+        session.finish_checked().unwrap();
+        assert_descendant_lock_released(&lock);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -967,7 +1335,7 @@ mod tests {
             run_error.starts_with("no simulator available"),
             "error: {run_error}"
         );
-        simulator.finish();
+        simulator.finish_checked().unwrap();
     }
 
     /// "Loading" the null backend fails up front: there is no simulator
@@ -1039,7 +1407,7 @@ mod tests {
             run_error.starts_with("no simulator available"),
             "error: {run_error}"
         );
-        source.finish();
+        source.finish_checked().unwrap();
     }
 
     /// The default backend is one of the registered ones: the xezim
