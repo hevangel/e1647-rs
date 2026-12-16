@@ -31,7 +31,7 @@ Read the documents that cover your task before changing anything:
 | Task | Read |
 | --- | --- |
 | Any change: scope, workflow, verification, lawful-reference rules | this file, [CONTRIBUTING.md](CONTRIBUTING.md) |
-| What is implemented and what is deliberately not | [docs/STATUS.md](docs/STATUS.md), [README.md](README.md), [docs/ROADMAP.md](docs/ROADMAP.md) |
+| What is implemented and what is deliberately not | [docs/STATUS.md](docs/STATUS.md), [spec/STATUS.md](spec/STATUS.md), [README.md](README.md), [docs/ROADMAP.md](docs/ROADMAP.md) |
 | Design and stage boundaries | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | IEEE 1647 access, Specman reference runs, external references | [docs/REFERENCES.md](docs/REFERENCES.md), [external/README.md](external/README.md) |
 | Driving EDA Playground (login, run setup, reading logs, saving) | [skills/edaplayground/SKILL.md](skills/edaplayground/SKILL.md) |
@@ -43,7 +43,8 @@ Read the documents that cover your task before changing anything:
 - **Honest staged claims.** Never state or imply support that does not exist.
   Tokenizing is not parsing; parsing is not type checking; type checking is
   not elaboration; none of these are simulation. Keep the README status line,
-  roadmap checkboxes and CLI help accurate in the same change that moves them.
+  the detailed inventory in [spec/STATUS.md](spec/STATUS.md), roadmap
+  checkboxes and CLI help accurate in the same change that moves them.
 - **Lawful references only.** Do not commit, paste or redistribute any part of
   the copyrighted IEEE 1647 standard text, Specman/proprietary output dumps,
   or proprietary library sources. Reference the standard by clause, cite it,
@@ -76,3 +77,36 @@ Read the documents that cover your task before changing anything:
 - This repository may itself be pinned as a submodule of `hevangel/ai_engineer`.
   Changes are merged here first; the parent repository updates its pin in a
   separate reviewed pull request.
+
+## Documentation layout
+
+The project README is human-facing and deliberately short. Keep it that way.
+Agent-oriented detail belongs here or in the
+[spec folder](spec/README.md):
+
+- [spec/STATUS.md](spec/STATUS.md) — the detailed claim-by-claim inventory
+  (execution, temporal/event semantics, type checking, list queries,
+  coverage, browser sandbox, HDL bridge, qualification).
+- [docs/STATUS.md](docs/STATUS.md) — pipeline-level summary.
+- [docs/VERIFICATION.md](docs/VERIFICATION.md) — reference-run evidence.
+
+This file was named `AGENTS.md` before the documentation cleanup; historical
+entries in `docs/VERIFICATION.md` may still use the old name.
+
+## From Slopman to Rustman
+
+In keeping with this repository's policy of honest staged claims, the mascot
+is a status report. Everything here is authored by AI coding agents under
+human review, and until the qualification corpus is complete the honest word
+for that output is *slop*. Slopman wears his without embarrassment: he is what
+this repository currently is — plausible, usefully wrong in documented ways,
+and improving with every token.
+
+He is not a permanent appointment. Every reviewed pull request, every
+diagnostic fixture that earns its expected output, and every reference run
+recorded in [docs/VERIFICATION.md](docs/VERIFICATION.md) burns more tokens and
+drains a little more green from the *e*. No date is promised — only the
+mechanism: work the staged plan in [docs/ROADMAP.md](docs/ROADMAP.md), keep
+every claim matched by its tests, and one day, when enough tokens have been
+burned, Slopman will quietly become Rustman. Same letter; less slime. Until
+then, no conformance is claimed, and no cleanliness either.

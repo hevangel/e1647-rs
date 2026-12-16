@@ -45,7 +45,7 @@ Branch naming:
 
 ### 3. Instruct Your AI Agent
 
-Tell your agent what you want. The agent reads [AGENTS.md](AGENTS.md),
+Tell your agent what you want. The agent reads [AGENT.md](AGENT.md),
 [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REFERENCES.md](docs/REFERENCES.md)
 for conventions, scope boundaries and lawful-reference rules.
 

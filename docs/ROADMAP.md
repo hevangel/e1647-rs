@@ -801,7 +801,7 @@ the work.
       `conditions`, `implementing`, `in_table`, `interface`,
       `numeric_type`, `repeatable` are keywords; the remaining Table 8
       words stay contextual, each documented in `src/lexer.rs`), and the
-      2019 designation in `README.md`, `AGENTS.md`, `docs/REFERENCES.md`
+      2019 designation in `README.md`, `AGENT.md`, `docs/REFERENCES.md`
       and the verification-log header
 - [x] Phase 1 — Lexical/syntactic foundation (T1.1–T1.13): standard
       multi-line comments (span lines and code segments, non-nesting —
