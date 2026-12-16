@@ -552,6 +552,96 @@ fn unsized_numeric_prefixes_do_not_split_identifiers_or_quoted_paths() {
 }
 
 #[test]
+fn escaped_and_indexed_quoted_paths_keep_their_quotes() {
+    for name in [
+        "top.bus[3].data",
+        "top.bus[7:0]",
+        "top.bus[3][4]",
+        "hFF[3]",
+        "hFF[i+1]",
+        "top.123",
+        r"top.\escaped.name",
+        r"\escaped",
+        r"hFF\suffix",
+        r"top.dut.\g_core[0]",
+        r"\hFF",
+        r"\123",
+        r"top.\123",
+    ] {
+        let tokens = kinds(&format!("'{name}'"));
+        assert_eq!(
+            tokens.first(),
+            Some(&TokenKind::Punctuation("'".into())),
+            "{name}"
+        );
+        assert_eq!(
+            tokens.last(),
+            Some(&TokenKind::Punctuation("'".into())),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        kinds("'hFF[3]'"),
+        vec![
+            TokenKind::Punctuation("'".into()),
+            TokenKind::Identifier("hFF".into()),
+            TokenKind::Punctuation("[".into()),
+            TokenKind::Number("3".into()),
+            TokenKind::Punctuation("]".into()),
+            TokenKind::Punctuation("'".into()),
+        ]
+    );
+    // A numeric segment immediately before the closing quote is a number
+    // token, not the start of a sized based literal.
+    assert_eq!(
+        kinds("'top.123'"),
+        vec![
+            TokenKind::Punctuation("'".into()),
+            TokenKind::Identifier("top".into()),
+            TokenKind::Punctuation(".".into()),
+            TokenKind::Number("123".into()),
+            TokenKind::Punctuation("'".into()),
+        ]
+    );
+}
+
+#[test]
+fn escaped_and_indexed_paths_do_not_change_tick_or_numeral_lexing() {
+    assert_eq!(
+        kinds("active_state'hFF"),
+        vec![
+            TokenKind::Identifier("active_state".into()),
+            TokenKind::Punctuation("'".into()),
+            TokenKind::Identifier("hFF".into()),
+        ]
+    );
+    assert_eq!(
+        kinds("macro 'hFF"),
+        vec![
+            TokenKind::Identifier("macro".into()),
+            TokenKind::Number("'hFF".into()),
+        ]
+    );
+    assert_eq!(
+        kinds("'hFF + 'hAA"),
+        vec![
+            TokenKind::Number("'hFF".into()),
+            TokenKind::Punctuation("+".into()),
+            TokenKind::Number("'hAA".into()),
+        ]
+    );
+    assert_eq!(kinds("'hFF"), vec![TokenKind::Number("'hFF".into())]);
+    assert_eq!(
+        kinds("8'hFF 'bX 0xFF"),
+        vec![
+            TokenKind::Number("8'hFF".into()),
+            TokenKind::Number("'bX".into()),
+            TokenKind::Number("0xFF".into()),
+        ]
+    );
+}
+
+#[test]
 fn code_segment_markers_must_own_their_line() {
     // Clause 4.2.3: the marker is the whole line, at the first column.
     assert_eq!(

@@ -644,6 +644,111 @@ fn quoted_hdl_paths_parse() {
 }
 
 #[test]
+fn escaped_and_indexed_quoted_hdl_paths_parse() {
+    let source = "struct s {\n    run() is {\n        \
+         var a := 'top.bus[3].data';\n        \
+         var b := 'top.bus[7:0]';\n        \
+         var c := 'top.dut.\\g_core[0]';\n        \
+         var d := 'top.\\escaped.name';\n        \
+         var e := 'hFF\\suffix';\n        \
+         var f := 'hFF[3]';\n        \
+         var g := 'top.123';\n    };\n};\n";
+    let declarations = expect_clean(source);
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let expected = [
+        "top.bus[3].data",
+        "top.bus[7:0]",
+        "top.dut.\\g_core[0]",
+        "top.\\escaped.name",
+        "hFF\\suffix",
+        "hFF[3]",
+        "top.123",
+    ];
+    assert_eq!(run.body.len(), expected.len());
+    for (statement, expected_path) in run.body.iter().zip(expected) {
+        let Stmt::VarDecl {
+            init: Some(Expr::HdlPath { path, span }),
+            ..
+        } = statement
+        else {
+            panic!("expected a quoted HDL path initializer");
+        };
+        assert_eq!(path, expected_path);
+        // The span covers both quotes and preserves the exact source text.
+        assert_eq!(
+            source[span.0.byte..span.1.byte].to_owned(),
+            format!("'{expected_path}'")
+        );
+    }
+}
+
+#[test]
+fn malformed_quoted_hdl_paths_have_precise_diagnostics() {
+    for (case, message, span_text) in [
+        (
+            "var a := '';",
+            "expected a path segment after the opening quote",
+            "'",
+        ),
+        (
+            "var a := 'top..sig';",
+            "expected '.' or a closing quote in the quoted path",
+            "..",
+        ),
+        (
+            "var a := 'top.sig.';",
+            "expected a path segment after '.'",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[]';",
+            "expected an index expression inside '[...]'",
+            "]",
+        ),
+        (
+            "var a := 'top.sig[3';",
+            "expected ']' before the closing quote in the indexed HDL path",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[3;",
+            "expected ']' before ';' in the indexed HDL path",
+            ";",
+        ),
+        (
+            "var a := 'top.\\';",
+            "expected an escaped HDL identifier after '\\'",
+            "'",
+        ),
+        (
+            "var a := 'top. sig';",
+            "whitespace is not allowed inside a quoted HDL path",
+            "sig",
+        ),
+        (
+            "var a := 'top.sig[3]junk';",
+            "expected '.' or a closing quote in the quoted path",
+            "junk",
+        ),
+    ] {
+        let source = format!("struct s {{ run() is {{ {case} }}; }};\n");
+        let result = parse(&source);
+        let diagnostic = result.diagnostics.first().unwrap_or_else(|| {
+            panic!("expected a diagnostic for {case}");
+        });
+        assert_eq!(diagnostic.code, "E0102", "{case}");
+        assert_eq!(diagnostic.message, message, "{case}");
+        assert_eq!(
+            &source[diagnostic.start.byte..diagnostic.end.byte],
+            span_text,
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn recovery_reports_each_bad_declaration() {
     let result = parse("foo bar;\nstruct ok_s { a: uint; };\nunit also_bad;\n");
     let codes: Vec<&str> = result.diagnostics.iter().map(|d| d.code).collect();

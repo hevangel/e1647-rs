@@ -28,6 +28,10 @@
 //! segments (clause 4.2.3): the lexer skips prose between `'> and `<'`,
 //! so the parser sees one continuous token stream.
 //!
+//! Quoted hierarchical HDL paths are primary expressions: simple dotted
+//! names, `[...]` indexes and backslash-escaped HDL identifiers preserve
+//! their exact text and source span for the simulator bridge.
+//!
 //! The 2019 annotations (clause 35) parse here: the `[package]
 //! [repeatable] annotation @name { member; ... }` declaration (35.2)
 //! and the `@name` / `@name(attr = const-exp, ...)` attachments
@@ -5347,6 +5351,254 @@ impl Parser {
         self.parse_primary()
     }
 
+    /// A quoted hierarchical HDL path: `'top.bus[3]'`, `'top.\escaped'`.
+    /// The lexer has already recognized the opening quote. The path text is
+    /// preserved byte-for-byte for simulator lookup, while the span covers
+    /// both quotes.
+    fn parse_quoted_hdl_path(&mut self, start: Position) -> Option<Expr> {
+        let open = self.bump();
+        debug_assert!(matches!(open.kind, TokenKind::Punctuation(ref p) if p == "'"));
+        let mut path = String::new();
+        let mut previous_end = open.end;
+        let mut after_dot = false;
+        loop {
+            let (next_start, _) = self.current_span();
+            if next_start.byte != previous_end.byte {
+                self.error_here(
+                    "E0102",
+                    "whitespace is not allowed inside a quoted HDL path",
+                );
+                return None;
+            }
+            if self.at_punct("'") {
+                self.error_here(
+                    "E0102",
+                    if after_dot {
+                        "expected a path segment after '.'"
+                    } else {
+                        "expected a path segment after the opening quote"
+                    },
+                );
+                return None;
+            }
+            if !self.parse_hdl_path_segment(&mut path, previous_end) {
+                return None;
+            }
+            previous_end = self.last_end();
+            loop {
+                while self.at_punct("[") {
+                    if !self.parse_hdl_path_index(&mut path, previous_end) {
+                        return None;
+                    }
+                    previous_end = self.last_end();
+                }
+                if self.at_punct("\\") {
+                    // An escaped identifier may directly follow a name
+                    // (`name\escaped`), with no hierarchy dot.
+                    if !self.parse_hdl_path_segment(&mut path, previous_end) {
+                        return None;
+                    }
+                    previous_end = self.last_end();
+                    continue;
+                }
+                break;
+            }
+            if self.at_punct(".") {
+                let dot = self.bump();
+                path.push('.');
+                previous_end = dot.end;
+                after_dot = true;
+                continue;
+            }
+            if self.at_punct("'") {
+                let quote = self.bump();
+                if quote.start.byte != previous_end.byte {
+                    self.error_here(
+                        "E0102",
+                        "whitespace is not allowed inside a quoted HDL path",
+                    );
+                    return None;
+                }
+                break;
+            }
+            if self.at_punct("]") {
+                self.error_here("E0102", "unexpected ']' in the quoted HDL path");
+                return None;
+            }
+            self.error_here(
+                "E0102",
+                "expected '.' or a closing quote in the quoted path",
+            );
+            return None;
+        }
+        let end = self.last_end();
+        Some(Expr::HdlPath {
+            path,
+            span: (start, end),
+        })
+    }
+
+    /// One segment of a quoted HDL path. A leading `\` starts an escaped
+    /// HDL identifier; its spelling is copied verbatim until the next `.`,
+    /// `[`, or closing quote. Ordinary segments accept identifier, keyword
+    /// and numeric spellings because HDL names may coincide with e words.
+    /// Returns false after recording a diagnostic.
+    fn parse_hdl_path_segment(&mut self, path: &mut String, previous_end: Position) -> bool {
+        let Some(token) = self.peek().cloned() else {
+            self.error_here(
+                "E0102",
+                "expected a path segment before the end of the source",
+            );
+            return false;
+        };
+        if token.start.byte != previous_end.byte {
+            self.error_here(
+                "E0102",
+                "whitespace is not allowed inside a quoted HDL path",
+            );
+            return false;
+        }
+        if self.at_punct("\\") {
+            let backslash = self.bump();
+            path.push('\\');
+            let mut previous_end = backslash.end;
+            let mut any = false;
+            loop {
+                let Some(token) = self.peek().cloned() else {
+                    break;
+                };
+                if self.at_punct(".")
+                    || self.at_punct("[")
+                    || self.at_punct("'")
+                    || self.at_punct(";")
+                {
+                    break;
+                }
+                if token.start.byte != previous_end.byte {
+                    self.error_here(
+                        "E0102",
+                        "whitespace is not allowed inside a quoted HDL path",
+                    );
+                    return false;
+                }
+                path.push_str(&Self::token_text(&token));
+                previous_end = token.end;
+                self.bump();
+                any = true;
+            }
+            if !any {
+                self.error_here("E0102", "expected an escaped HDL identifier after '\\'");
+                return false;
+            }
+            return true;
+        }
+        match token.kind {
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) | TokenKind::Number(_) => {
+                path.push_str(&Self::token_text(&token));
+                self.bump();
+                true
+            }
+            _ => {
+                self.error_here(
+                    "E0102",
+                    if path.is_empty() {
+                        "expected a path segment after the opening quote"
+                    } else {
+                        "expected a path segment after '.'"
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// One `[...]` index of a quoted HDL path. Index text is copied
+    /// verbatim; brackets may nest, but the path's closing quote may not
+    /// appear before the matching `]`. Returns false after recording a
+    /// diagnostic.
+    fn parse_hdl_path_index(&mut self, path: &mut String, previous_end: Position) -> bool {
+        let open = self.bump();
+        if open.start.byte != previous_end.byte {
+            self.error_here(
+                "E0102",
+                "whitespace is not allowed inside a quoted HDL path",
+            );
+            return false;
+        }
+        path.push('[');
+        let mut previous_end = open.end;
+        let mut depth = 1usize;
+        let mut any = false;
+        loop {
+            let Some(token) = self.peek().cloned() else {
+                self.error_here("E0102", "expected ']' to close the indexed HDL path");
+                return false;
+            };
+            if token.start.byte != previous_end.byte {
+                self.error_here(
+                    "E0102",
+                    "whitespace is not allowed inside a quoted HDL path",
+                );
+                return false;
+            }
+            if self.at_punct("[") {
+                depth += 1;
+                path.push('[');
+                self.bump();
+                previous_end = token.end;
+                any = true;
+                continue;
+            }
+            if self.at_punct("]") {
+                if !any {
+                    self.error_here("E0102", "expected an index expression inside '[...]'");
+                    return false;
+                }
+                depth -= 1;
+                path.push(']');
+                self.bump();
+                previous_end = token.end;
+                if depth == 0 {
+                    return true;
+                }
+                continue;
+            }
+            if self.at_punct("'") {
+                self.error_here(
+                    "E0102",
+                    "expected ']' before the closing quote in the indexed HDL path",
+                );
+                return false;
+            }
+            if self.at_punct(";") {
+                self.error_here("E0102", "expected ']' before ';' in the indexed HDL path");
+                return false;
+            }
+            path.push_str(&Self::token_text(&token));
+            self.bump();
+            previous_end = token.end;
+            any = true;
+        }
+    }
+
+    /// The exact source spelling of one token. String literals are
+    /// re-quoted because their token value excludes the delimiters.
+    fn token_text(token: &Token) -> String {
+        match &token.kind {
+            TokenKind::Keyword(text)
+            | TokenKind::Identifier(text)
+            | TokenKind::Number(text)
+            | TokenKind::Punctuation(text) => text.clone(),
+            TokenKind::StringLiteral(value) => {
+                let mut text = String::with_capacity(value.len() + 2);
+                text.push('"');
+                text.push_str(value);
+                text.push('"');
+                text
+            }
+        }
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         let (start, end) = self.current_span();
         // A template's value parameter in an expression position
@@ -5656,36 +5908,9 @@ impl Parser {
                 self.parse_postfix_chain(expr, start)
             }
             Some(TokenKind::Punctuation(p)) if p == "'" => {
-                // Quoted hierarchical HDL path: 'path.to.signal'.
-                self.bump();
-                let (first, _) = self.expect_identifier(
-                    "E0102",
-                    "expected a path segment after the opening quote",
-                )?;
-                let mut path = first;
-                loop {
-                    if self.at_punct(".") {
-                        self.bump();
-                        let (segment, _) =
-                            self.expect_identifier("E0102", "expected a path segment after '.'")?;
-                        path.push('.');
-                        path.push_str(&segment);
-                    } else if self.at_punct("'") {
-                        self.bump();
-                        break;
-                    } else {
-                        self.error_here(
-                            "E0102",
-                            "expected '.' or a closing quote in the quoted path",
-                        );
-                        return None;
-                    }
-                }
-                let end = self.last_end();
-                Some(Expr::HdlPath {
-                    path,
-                    span: (start, end),
-                })
+                // Quoted hierarchical HDL path: 'path.to.signal',
+                // 'memory[3].data' or an escaped HDL identifier.
+                self.parse_quoted_hdl_path(start)
             }
             Some(TokenKind::Punctuation(p)) if p == "(" => {
                 // `(exp1, ..., expN) [not] in_table { row; row; ... }`

@@ -1255,7 +1255,8 @@ pub enum Expr {
         else_expr: Box<Expr>,
         span: Span,
     },
-    /// A quoted hierarchical HDL path (`'memory_tb.address'`) — read or
+    /// A quoted hierarchical HDL path (`'memory_tb.address'`,
+    /// `'top.bus[3]'`, or an escaped HDL identifier) — read or
     /// assigned through the simulator bridge ([`crate::hdl`]).
     HdlPath {
         path: String,
