@@ -48,8 +48,10 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   fixture-tested output (`tests/fixtures/`).
   Glued tick suffixes remain identifiers even when numeric-looking; separate
   complete apostrophe numerals remain numbers. Partial prefixes no longer split
-  names, and simple numeric-looking quoted HDL paths keep their quotes. This
-  does not extend escaped/indexed HDL path parsing or execute MVL numerals.
+  names, and simple numeric-looking quoted HDL paths keep their quotes.
+  Escaped and indexed HDL paths retain their exact path text through parsing
+  and runtime lookup; full Verilog escape-termination semantics remain
+  outside the declared subset. MVL numerals are tokenized, not executed.
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
@@ -307,10 +309,13 @@ The [explicit xezim 0.11.3 profile](HDL_QUALIFICATION.md) runs real VPI
 simulation, checking named and default backend selection, signed 32-bit
 transfers, both mixed counter examples, error diagnostics, VCD transitions
 and HDL code coverage. The native session
-has bounded startup/command/finish handshakes and reaps its owned child on
-failure. Wider/MVL transfers are rejected; E1647_XEZIM_WAVE enables optional
-wave instrumentation. Explicit `hdl_run` resumes at the target tick's
-writable post-NBA checkpoint. Default cargo tests cover transport and
+has bounded startup/command/finish handshakes, per-session tagged reply
+framing and, on Unix, owned process-group cleanup for descendant processes.
+Reserved design output cannot forge a bridge reply without the session tag.
+Checked shutdown reports transport/process failures; the older error-ignoring
+public finish path is gone. Wider/MVL transfers are rejected;
+E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
+resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
 the real profile, retaining owned evidence and image identity. The Dockerfile
 image and both qualify-hdl/verify Compose services have also passed locally,

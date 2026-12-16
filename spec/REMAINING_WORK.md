@@ -132,10 +132,13 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   rather than tokenization-only support. **Done when:** arithmetic,
   diagnostics and HDL transport either preserve MVL semantics or reject them
   explicitly at a documented boundary.
-- [ ] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
+- [x] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
   current simple quoted-path handling without changing adjacent tick/numeral
   disambiguation. **Done when:** escaped/indexed forms round-trip through
-  parser, runtime lookup and fixtures.
+  parser, runtime lookup and fixtures. Wave 1 preserves escaped/indexed path
+  text through parsing, injected signal history and fixtures. Escaped names
+  remain verbatim; full Verilog escape-termination semantics stay outside the
+  declared subset.
 - [ ] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
   full match-expression grammar, `$1`–`$27` captures, repetition and category
   validation. **Done when:** whitespace, literals, non-terminals and
@@ -443,17 +446,23 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   0/1-step profile, including simulator maximum-time behavior and 64-bit
   boundaries. **Done when:** supported delay ranges and failures are
   explicit in the profile.
-- [ ] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
+- [x] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
   from bridge replies so reserved-looking design text cannot corrupt a
   session. **Done when:** adversarial output fixtures preserve framing.
-- [ ] **HDL-07 (M) — Manage standalone process trees.** Extend owned-child
+  Wave 1 adds per-session `SESSION <tag>` negotiation and
+  `E1647/1 <tag> <payload>` reply framing with adversarial output tests. The
+  tag is framing, not authentication against a design that can read simulator
+  stdin.
+- [x] **HDL-07 (M) — Manage standalone process trees.** Extend owned-child
   cleanup to descendants for ordinary sessions, not only the qualification
   runner. **Done when:** timeout/abort tests leave no owned simulator or
-  child process behind.
-- [ ] **HDL-08 (S) — Make every finish path checked.** Remove or wrap the
+  child process behind. Wave 1 uses Unix process groups for ordinary
+  sessions; non-Unix retains the documented direct-child-only fallback.
+- [x] **HDL-08 (S) — Make every finish path checked.** Remove or wrap the
   legacy error-ignoring `finish()` entry so cleanup failures surface through
   the checked E0408 path. **Done when:** no public native path silently
-  discards simulator shutdown errors.
+  discards simulator shutdown errors. Wave 1 removes the error-ignoring
+  public finish path; checked shutdown reports process/status failures.
 
 ## 8. Browser sandbox
 
@@ -515,10 +524,12 @@ corpus item and Part 2 notes).
   qualified adapter and record observations. **Depends:** QUAL-01. **Done
   when:** reports no longer say `reference-not-run` for these cases and any
   semantic differences have follow-up task IDs.
-- [ ] **QUAL-03 (M) — Stage imported dependencies for qualification.** Add
+- [x] **QUAL-03 (M) — Stage imported dependencies for qualification.** Add
   deterministic source-bundle staging and hashing so cases need not be
   self-contained. **Done when:** native/reference runs receive identical
-  bundles and mutation/escape attempts fail.
+  bundles and mutation/escape attempts fail. Wave 1 adds explicit manifest
+  dependency lists, complete-bundle hashes and identical staged bundles for
+  both backends; import inference remains a separate follow-up.
 - [ ] **QUAL-04 (M) — Complete the Part 2 reference session.** Record CRC-32
   settings and empty-real-extrema behavior listed in
   `qualification/PART2_SPECMAN_CHECKS.md`. **Depends:** QUAL-01. **Done

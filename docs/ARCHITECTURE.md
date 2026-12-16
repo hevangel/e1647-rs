@@ -679,10 +679,16 @@ single-source browser sandbox API runs in disposable workers (see
   read through `SignalSource`, which holds whichever backend loaded (or
   the injected per-cycle history).
   Native sessions use a bounded reader queue, 16-KiB lines and one deadline
-  for a complete exchange (including RUN's OK/READY). Reserved response
-  tokens match exactly; ERR/malformed/out-of-order replies close and reap
-  the child. Checked finish observes BYE and process status; the CLI reports
-  failure as E0408. Signal transfers are explicitly signed 32-bit with
+  for a complete exchange (including RUN's OK/READY). A per-session
+  `SESSION <tag>` negotiation frames replies as `E1647/1 <tag> <payload>`, so
+  untagged/wrong-tag design output cannot be mistaken for a bridge reply; the
+  tag is framing, not authentication against a design that can read simulator
+  stdin. ERR/malformed/out-of-order replies close and reap the child. Unix
+  sessions own a process group and clean descendants on timeout, transport or
+  bridge errors, drop and checked finish; non-Unix retains the
+  direct-child-only fallback. Checked finish observes BYE and process status;
+  the CLI reports failure as E0408, and the legacy error-ignoring public
+  finish path is removed. Signal transfers are explicitly signed 32-bit with
   wider/MVL values rejected. E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
@@ -861,10 +867,13 @@ Reports contain owned case values, fingerprints and status categories, not
 raw process output or command arguments. Native-only mode explicitly records
 reference-not-run and has a separate scope. Protocol fixture processes in the
 Python unit tests exercise failure handling; CI separately builds the real
-native executable and checks the three candidate programs. No qualified
-Specman adapter, imported dependency bundle or actual differential result for
-this new corpus is provided yet. See qualification/README.md for the adapter
-contract, timeout/cleanup boundaries and qualification limits.
+native executable and checks the three candidate programs. Qualification
+cases may list explicit dependency bundles: both backends receive identical
+staged files, complete-bundle hashes are checked before/after execution, and
+path escapes, symlinks, mutation, deletion and extra files fail. No qualified
+Specman adapter or actual differential result for this new corpus is provided
+yet. See qualification/README.md for the adapter contract, bundle staging,
+timeout/cleanup boundaries and qualification limits.
 
 ## The 2019 migration stages (PRs #40–#49)
 

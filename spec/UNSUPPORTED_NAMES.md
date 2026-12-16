@@ -12,13 +12,13 @@ conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
 
-- Last commit that changed any scanned source file: `49ba960f90560ea780f1c9e8d0decb24c858bcba`.
+- Last commit that changed any scanned source file: `2b15ec6a146079854a1c2429be4e98efb518c5b0`.
   Documentation-only commits after this basis do not change the
   inventory; a source change requires a deliberate regeneration.
 - The generator verifies that the working tree copies of the scanned
   files still match that basis; otherwise it stops and asks for an
   updated inventory rather than silently mixing revisions.
-- `src/interp.rs` blob at this basis: `243033f84b9e7627a1c2cdc74ff4c6eee34385c8`.
+- `src/interp.rs` blob at this basis: `4bf49cd579dbab75fc1a5f4c1486eacd15e0e64f`.
 - `src/builtins.rs` blob at this basis: `c3821b7efa7ddd066ee6262f80e726050562757e`.
 - `src/tables.rs` blob at this basis: `df6f2f80070f56acb1661650877bb033c61cbc2e`.
 - Regenerate exactly with: `python3 scripts/unsupported_names.py --write`.

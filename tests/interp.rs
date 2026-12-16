@@ -1527,7 +1527,7 @@ fn blocked_consumers_are_serviced_fifo() {
         "the first blocked consumer is serviced first: {output}"
     );
     assert!(
-        output.find("PRODUCED").is_some(),
+        output.contains("PRODUCED"),
         "the producer completes: {output}"
     );
 }
