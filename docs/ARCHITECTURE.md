@@ -554,10 +554,12 @@ single-source browser sandbox API runs in disposable workers (see
   public diagnostics; statement boundaries translate control into `Flow`.
   Scoped evaluate/constructor actions, list callbacks, generation/coverage
   observation, static methods, `on` blocks and check failure bodies remain
-  atomic. Any additional legal suspension in scoped callbacks requires
-  separate handling for their locals and partially committed effects.
-  Static methods are not TCMs (17.2.2); on actions prohibit time-consuming
-  actions (11.3), and evaluate actions exclude wait/sync/return (4.17.7).
+  atomic. The [suspension legality matrix](#suspension-legality-matrix)
+  classifies each boundary and its follow-up. Any additional legal
+  suspension in scoped callbacks requires separate handling for their
+  locals and partially committed effects. Static methods are not TCMs
+  (17.2.2); on actions prohibit time-consuming actions (11.3), and
+  evaluate actions exclude wait/sync/return (4.17.7).
   Remaining callback work must preserve those restrictions. Temporal waits
   (`@event`, sequences, propositions, event
   repeats, with 13.2.4's readability-only `until`) re-evaluate at
@@ -571,9 +573,9 @@ single-source browser sandbox API runs in disposable workers (see
   age survives repeated checks, while the next span/start gets a fresh budget. The pure core reads these historical values,
   and numeric repeats read their bound at the path's starting state;
   callbacks remain available for external caller-supplied paths. Missing
-  history does not fall back to present-day values. This is expression
-  result history, not arbitrary variable snapshots or event-specific
-  sampling timelines. Scalar edges retain their previous sampled value
+  history does not fall back to present-day values. This is
+  expression-result history, not arbitrary variable snapshots or
+  event-specific sampling timelines. Scalar edges retain their previous sampled value
   per evaluation context and expression. Boolean/integer/enumeral values
   are supported; numeric rise/fall compare magnitude, and the first
   sample establishes a baseline. Explicit event clocks gate sampling;
@@ -581,9 +583,13 @@ single-source browser sandbox API runs in disposable workers (see
   matches since their previous check, so a clock after the waiter's turn
   is retained. No repeated whole-prefix scan is needed: only the prior
   in-progress state and newly appended states can gain matches. Finished
-  or expired wait contexts retire their sampling state. Real/MVL/custom
-  numeric edges and static edge-width legality remain gaps, and multiple
-  occurrences in one virtual cycle collapse to that cycle's sample.
+  or expired wait contexts retire their sampling state. Finite real samples
+  are retained; non-finite reals, MVL and custom-numeric edges are not
+  sampled, and static edge-width legality remains a gap (TMP-05). Multiple
+  occurrences in one virtual cycle still collapse to that cycle's sample
+  (TMP-03). Event-specific and per-instance compound timelines (TMP-01),
+  arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
+  rebinding (TMP-04) are the other remaining temporal boundaries.
   A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
   (unsupported edge values/clocks, unresolvable bounds) report `E0402` honestly.
@@ -724,7 +730,39 @@ run, lifecycle hooks, creation-time init and inline sequence MAIN share the
 plan. Existing atomic regions and constructor timing approximations remain;
 this does not qualify full execution semantics against a reference simulator.
 
-Remaining boundaries (the detailed behavior inventory is in STATUS.md):
+## Suspension legality matrix
+
+This is a design classification, not an implementation of continuations.
+"Legal" means permitted by the repository's documented reading of the
+cited rule; it is not reference-simulator qualification. Outside the
+ordinary scheduled TCM statement/value-call path, every boundary below
+is still atomic in the code today.
+
+| Context | Suspension form | Existing rule and current enforcement | Classification | Follow-up |
+| --- | --- | --- | --- | --- |
+| Ordinary scheduled TCM body (baseline) | `wait`, `sync`, statement calls, and the documented value-call shapes | Clause 13.2.2 synchronization actions delimit coroutine turns; saved statement/evaluation state resumes without replaying completed values. | **legal-and-implemented** (scoped to the documented shapes) | EX-07 qualifies the behavior against a reference simulator. |
+| Scoped `evaluate { ... }` | Direct `wait`, `sync` or `return` | Clause 4.17.7 excludes all three; the parser rejects them with `E0123`. No continuation may make the direct forms legal. | **forbidden-by-rule** | Keep the parser rejection; no continuation task. |
+| Scoped `evaluate { ... }` | A called method that reaches a blocking clause 33 call or another suspension | The rule above bans the direct actions, not every method call. The evaluate body currently runs at `atomic_depth > 0`, so a blocking call reports `E0421` instead of resuming in the caller's TCM. | **legal-but-missing-continuation** | EX-02 preserves the scoped result local, caller context and already-evaluated parts. |
+| `new T with { ... }` constructor actions | `wait`/`sync` or a called method that suspends | No repository rule forbids time-consuming constructor actions. The constructor currently runs atomically; a direct wait advances the inline cycle counter and a blocking resource call reports `E0421`. | **legal-but-missing-continuation** | EX-02 preserves locals and partially committed initialization exactly once. |
+| Expression-taking list routines (`apply`, `has`, `all`, `sort`, extrema, aggregates, etc.) | A callback/per-item expression that reaches a suspension | Clause 27 pseudo-methods are expression-based; a method call inside the expression can suspend in the enclosing TCM. The callback currently runs atomically (`E0421` for a blocking call), with no traversal-position continuation. | **legal-but-missing-continuation** | EX-03 preserves traversal position, `it`/index bindings and mutation semantics without replay. |
+| Generation constraints and coverage observation (sampling, `when`, `ignore`/`illegal`, derived-item evaluation) | Any time-consuming observation expression | Observation is deliberately a single-state action: it must not advance the scheduler while a generation/coverage sample is being taken. Clause 33 blocking calls report `E0421`; non-pure derived coverage predicates report `E0224`; unsupported shapes report `E0402`. | **deliberately-atomic** | EX-04 makes the remaining rejection paths precise; observation is not a continuation target unless a rule proves a legal case. |
+| Ordinary `Type::method()` static call from a scheduled TCM | `wait`/`sync` or a called method that suspends | Clause 17.2.2 makes a static method non-TCM: it has no instance or sampling event and cannot be `start`ed/`compute`d. That rule does not itself forbid time-consuming actions in an ordinary call; the caller's coroutine is the only scheduler context. The static call currently runs atomically. | **legal-but-missing-continuation** | EX-02 includes static-context/locals preservation for ordinary calls. |
+| `start Type::method()` or `compute Type::method()` | Any static-method scheduling | Clause 17.2.2: static methods are not TCMs; the interpreter rejects both forms with `E0402`. | **forbidden-by-rule** | Keep `E0402`; no continuation task. |
+| `on` / `on port$` / static `on` action blocks | `wait`, temporal `wait`, `sync`, `start` or `compute` | Clause 11.3 prohibits time-consuming actions and TCMs in the action block. The checker rejects them recursively with `E0210`. | **forbidden-by-rule** | Keep `E0210`; no continuation task. |
+| `check that ... else` and `expect`/`assume` failure actions | Time-consuming actions in the failure body | No repository rule yet gives these bodies a continuation or a permanent prohibition. They currently run atomically; a direct wait advances the inline cycle counter instead of yielding. | **deliberately-atomic** (provisional) | EX-04 must either document the rule that makes atomic behavior permanent and add a precise diagnostic, or reclassify this as **legal-but-missing-continuation** and preserve the failure-action frame. |
+
+Two diagnostics explain most of the current boundary behavior:
+
+- `E0421` reports a clause 33 blocking call that needs a scheduler
+  context. A direct `wait`/`sync` in an atomic region instead advances the
+  shared cycle counter inline. That inline spin is an approximation, not
+  evidence that the enclosing action is legal.
+- `E0123`, `E0210` and the `E0402` static-scheduling rejection are
+  enforced rules. They must stay even when the legal rows above gain
+  continuations. A continuation must not replay completed operands,
+  callback items, observations or failure-action effects.
+
+## Remaining boundaries (the detailed behavior inventory is in STATUS.md):
 
 - Full name resolution, signatures, flow-sensitive/bidirectional inference,
   operand narrowing and pre-elaboration type-expression checking. Explicit
@@ -740,12 +778,14 @@ Remaining boundaries (the detailed behavior inventory is in STATUS.md):
   field sets and select soft-order interactions remain incomplete.
 - Further scoped callback handling, preserving static/on/evaluate restrictions.
   Scheduled instance value calls now retain expression/callee continuations,
-  including runtime-resolved receivers. Temporal histories still share one global
-  timeline; per-instance/event-specific compound timelines, edge-width
-  legality, real/MVL/custom-numeric edges and distinct same-cycle samples
-  remain gaps. Dotted physical event identity is resolved; indexed temporal
-  paths and rebinding event references during active attempts remain gaps.
-  Precise e/HDL event ordering remains unfinished.
+  including runtime-resolved receivers. Temporal histories still share one
+  global timeline. Finite real edge samples are retained; non-finite real
+  samples are not. Per-instance/event-specific compound timelines (TMP-01),
+  arbitrary variable snapshots rather than expression-result history
+  (TMP-02), distinct same-cycle samples (TMP-03), indexed temporal paths and
+  active rebinding (TMP-04), and MVL/custom-numeric edges plus static
+  edge-width legality (TMP-05) remain gaps. Dotted physical event identity
+  is resolved. Precise e/HDL event ordering remains unfinished.
 - The remaining coverage semantics: composite-valued predicates, mixed
   composite classification, general real predicates, full option/domain typing,
   general constant/type resolution and never behavior.
@@ -893,8 +933,11 @@ limits live in the PR bodies and the module headers.
   registry `@T.get_all_annotations()` reads; the same-module rule is
   enforced per file (every file is one module here).
 - **Reflection (32.1–32.2)** — the catalogue (`docs/REFLECTION_2019.md`)
-  registers 50 method names + 43 type names under E0419; a user method
-  of the same name always wins; `instance_iterator` is a
+  registers the clause 32.1/32.2 names under E0419: 61 clause 32.1
+  `UNIMPLEMENTED_2019` entries, three direct iterator-hook stubs and 43
+  reflection-type construction stubs (see
+  [../spec/UNSUPPORTED_NAMES.md](../spec/UNSUPPORTED_NAMES.md)); a user
+  method of the same name always wins; `instance_iterator` is a
   `Value::InstanceIterator` shared handle whose `start` computes the
   full walk once (pre-order DFS, lists flattened, visited-set, depth
   cap 64).

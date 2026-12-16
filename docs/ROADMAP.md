@@ -163,8 +163,9 @@ in the same pull request that lands the work.
       normal form (12.1.4) and evaluates tight satisfaction (12.1.1.2)
       and last-point success (12.1.1.12) over explicit finite paths
       (12.3) through caller-supplied expression callbacks — the
-      interpreter drives it over the run's event log (see M3); a
-      simulation clock with TCM suspension is a later milestone.
+      interpreter drives it over the run's event log under the clause
+      13.2.2 scheduler (see M3); the remaining timeline boundaries are
+      TMP-01–TMP-09.
       `select { weight : choice; .. }`
       distribution
       expressions (clause 10) parse — weights structurally, choices
@@ -203,7 +204,9 @@ in the same pull request that lands the work.
       beyond coverage mode, `max_int_buckets`, `at_least` and
       `check_illegal_immediately` —
       the clause 12/13 temporal
-      engine's remaining simulation integration — the scheduler runs
+      engine's remaining simulation integration (the scheduler itself
+      has landed; see [STATUS.md](STATUS.md) and the next M3 item) —
+      the scheduler runs
       started TCMs concurrently and waits/sync suspend, `@`-triggered
       TCM invocation gates the entry on the declared sampling event's
       occurrence (17.1.2), and `@sim`/event-port edge sampling
@@ -217,7 +220,9 @@ in the same pull request that lands the work.
       recursive helpers and blocking resource calls. Scheduled instance
       calls in value expressions retain completed operands, receivers,
       arguments and results across suspension, including runtime-resolved
-      receivers. Scoped action/list callbacks and observation remain atomic —
+      receivers. Scoped action/list callbacks and observation remain atomic
+      (classified in the
+      [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)) —
       `detach`/`delay`/`exec` TEs, select
       choice policies beyond the constant-expression subset (the
       full choice-expression grammar and soft-order interactions),
@@ -490,8 +495,9 @@ in the same pull request that lands the work.
       no-argument `sum`/`product`/`and_all`/`or_all` aggregates with
       their stated empty-list results, and `is_a_permutation`; the
       numeric expression aggregates and the predicate queries `has`,
-      `count`, `all` and `all_indices`; other expression-taking forms
-      remain documented gaps reporting `E0405`),
+      `count`, `all` and `all_indices`; the complete current list-query
+      subset is in [../spec/STATUS.md](../spec/STATUS.md#list-queries),
+      and remaining `E0405` fallbacks belong to EX-06/LANG-11),
       list containment with duplicate counts (4.11.6), scalar/list membership
       in integer/Boolean/enumeral sets, and
       struct instances, sequence `do` (generates the struct item in place
@@ -504,8 +510,9 @@ in the same pull request that lands the work.
       Integers are stored unbounded `i128`; the 5.6.3 precision rules
       (the 2019 migration's Phase 7) truncate binary results to the
       32/64-bit modes where the operand static types pin them (untyped
-      operand pairs stay unbounded). No
-      event-driven scheduling
+      operand pairs stay unbounded). The clause 13.2.2 event-driven
+      scheduler runs started TCMs concurrently (see the next item and
+      [STATUS.md](STATUS.md)); general testbench execution remains EX-05
 - [~] Events, temporal expressions and time-consuming methods — started:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause
@@ -534,15 +541,18 @@ in the same pull request that lands the work.
       closes and at quit, and waits sample at each check, preserving
       their local context. Later matching uses recorded values. Raw
       `change`/`rise`/`fall` expressions sample Boolean, integer, enumeral
-      and finite real values, including explicit event-clock gating and
-      late-arriving clock samples for suspended waits. Numeric rise/fall
-      compare magnitude. The first observation establishes a baseline.
+      and finite real values; non-finite real samples are not retained.
+      Explicit event-clock gating and
+      late-arriving clock samples for suspended waits are supported.
+      Numeric rise/fall compare magnitude. The first observation establishes
+      a baseline.
       Template value arguments substitute into temporal waits, syncs and
       rules, including failure actions and rules on matching template
       extensions. The log retains event occurrence counts per virtual
-      cycle. Matching still evaluates one state per cycle. MVL/custom-numeric
-      edges, static edge-width checks and general event-specific and
-      per-instance histories remain gaps.
+      cycle. Matching still evaluates one state per cycle. This is
+      expression-result history, not arbitrary variable snapshots
+      (TMP-02). MVL/custom-numeric edges, static edge-width checks and
+      general event-specific and per-instance histories remain gaps.
       Suspension re-enters compound
       statements, including `if`/`case`/`for`/`for each`/`repeat until`;
       statement-position calls and `compute` carry call-stack
@@ -551,7 +561,8 @@ in the same pull request that lands the work.
       arguments, receivers, returns, print parts and loop headers. Completed
       operator/formatting results do not replay. Scoped evaluate/constructor
       actions, list callbacks, generation/coverage observation, static methods,
-      `on` blocks and check failure actions remain atomic. Combined execution/typing fixtures verify saved parameter
+      `on` blocks and check failure actions remain atomic; see the
+      [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix). Combined execution/typing fixtures verify saved parameter
       and return metadata through nested waits, resource calls, entry events
       and composed bodies. Compute arguments receive parameter hints. Physical
       event identities isolate owners across waits/entry clocks/edge sampling;
