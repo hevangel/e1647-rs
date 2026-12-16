@@ -134,7 +134,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   replay. Runtime-resolved instance receivers use the same call engine.
   Scoped evaluate/constructor actions, list callbacks, generation/coverage
   observation, static methods, on blocks and check failure actions remain
-  atomic. Compute arguments receive declared parameter hints,
+  atomic; the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
+  classifies each boundary and its follow-up. Compute arguments receive
+  declared parameter hints,
   including contextual constructors and evaluate expressions. Physical event
   keys distinguish owners and unify bare/dotted/alias references. Emission
   receivers evaluate once, including calls/indexes; on actions and coverage
@@ -357,7 +359,11 @@ reading, nothing else.
   snapshot of every variable or a general event-specific timeline. Physical
   event and rule ownership is per instance, with one global cycle log.
   The log retains occurrence counts and matching evaluates one state per
-  cycle. MVL and custom-numeric edges and static edge-width checks remain
+  cycle. Finite real samples are retained; non-finite real samples are
+  not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
+  multiple distinct same-cycle samples (TMP-03), event-specific and
+  per-instance compound timelines (TMP-01), arbitrary variable snapshots
+  (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
   unsupported.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.

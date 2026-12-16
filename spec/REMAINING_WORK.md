@@ -269,17 +269,22 @@ limits.
 Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
 `docs/ARCHITECTURE.md` (suspension/continuation boundaries).
 
-- [ ] **EX-01 (S) — Specify the legal suspension matrix.** For scoped
+- [x] **EX-01 (S) — Specify the legal suspension matrix.** For scoped
   `evaluate`/constructors, list callbacks, generation/coverage observation,
   static methods, `on` blocks and check-failure actions, record which
   suspensions are legal and which are forbidden. **Done when:** every atomic
   boundary is classified as standard semantics or a missing continuation,
   with E-codes for forbidden time-consuming actions.
+  Matrix: [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#suspension-legality-matrix).
 - [ ] **EX-02 (L) — Add continuations for scoped actions/constructors.**
   Preserve locals and partially committed effects for legal suspension in
-  `evaluate` and `new ... with`. **Depends:** EX-01, TS-02. **Done when:**
-  waits/resource calls in those bodies resume exactly once with their scoped
-  state intact.
+  `evaluate` and `new ... with`, and preserve static context/locals for
+  ordinary `Type::method()` calls reached from a scheduled TCM. Static
+  methods are not TCMs and still cannot be started or computed. **Depends:**
+  EX-01, TS-02. **Done when:** legal blocking/resource calls in those
+  bodies (never direct `wait`/`sync`/`return` in `evaluate`, which is
+  E0123), legal constructor waits/resource calls, and ordinary static-call
+  suspensions resume exactly once with their scoped state intact.
 - [ ] **EX-03 (L) — Add continuations for list callbacks.** Preserve
   traversal position, bindings and mutation semantics across legal
   suspensions in expression-taking list routines. **Depends:** EX-01.
@@ -347,11 +352,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   triggers, `cycle`, grouped guards and simulator-sampling-point
   `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
   **Done when:** each trigger form has injected-history and live-HDL tests.
-- [ ] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
+- [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
   everywhere. **Done when:** STATUS, ARCHITECTURE, ROADMAP and
-  [STATUS.md](STATUS.md) agree.
+  [STATUS.md](STATUS.md) agree. Finite real samples are retained and
+  non-finite samples are not; the remaining edge gaps are MVL/custom-numeric
+  edges and static edge-width checks.
 
 ## 6. Coverage
 
@@ -571,11 +578,13 @@ structs already landed.
 
 ## 11. Documentation and inventory hygiene
 
-- [ ] **DOC-01 (S) — Generate a current unsupported-name inventory.**
+- [x] **DOC-01 (S) — Generate a current unsupported-name inventory.**
   Produce a checked list of E0405/E0419 names from source and map each to a
   task ID or candidate exclusion. **Done when:** the list is reproducible and
   LANG-11/EX-06 can use it as their completion checklist.
-- [ ] **DOC-02 (S) — Remove stale roadmap wording.** Update old statements
+  Inventory: [UNSUPPORTED_NAMES.md](UNSUPPORTED_NAMES.md); generator:
+  [../scripts/unsupported_names.py](../scripts/unsupported_names.py).
+- [x] **DOC-02 (S) — Remove stale roadmap wording.** Update old statements
   such as “No event-driven scheduling” and superseded expression-form gaps
   so they match the detailed current status. **Done when:** ROADMAP no
   longer contradicts STATUS/ARCHITECTURE.

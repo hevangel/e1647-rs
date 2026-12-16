@@ -47,15 +47,20 @@ enums and dynamic constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound values,
 so later state matching uses the recorded values. Temporal `change`/`rise`/`fall`
-also sample Boolean, integer, enumeral and finite real expressions. The event
-log retains occurrence counts within a cycle, and matching evaluates one state
-per cycle.
+also sample Boolean, integer, enumeral and finite real expressions;
+non-finite real samples are not retained. The event log retains occurrence
+counts within a cycle, and matching evaluates one state per cycle (TMP-03
+tracks distinct same-cycle samples). This is expression-result history,
+not arbitrary variable snapshots (TMP-02) or event-specific timelines
+(TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
+edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
 and declarations without instances create no monitors. Event paths bind when
-waits/rules begin; rebinding during an active attempt, full event-specific
-timelines and multiple distinct samples within one cycle remain gaps.
+waits/rules begin; rebinding during an active attempt and indexed temporal
+paths (TMP-04), full event-specific and per-instance compound timelines
+(TMP-01), and multiple distinct samples within one cycle (TMP-03) remain gaps.
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
@@ -63,8 +68,10 @@ arguments, receivers and return expressions. Completed expression values,
 operator results and formatted print parts survive resumption without replay.
 Scoped `evaluate`/constructor actions, list callbacks, generation/coverage
 observation, static methods, `on` blocks and check failure actions remain
-atomic and are outside this scheduled value-call support. Static methods are
-not TCMs, and on actions prohibit time-consuming actions. Compute arguments
+atomic and are outside this scheduled value-call support. The
+[suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
+classifies each boundary. Static methods are not TCMs, and on actions
+prohibit time-consuming actions. Compute arguments
 now receive the same declared parameter contexts as ordinary/started calls.
 Instance events use physical owner identities: bare, dotted and object-alias
 references resolve to the same event, while same-named events on different
