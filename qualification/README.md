@@ -109,10 +109,58 @@ does not automate its login, CAPTCHA, licensing or UI.
 
 `cases.json` supplies unique IDs, repository-relative `.e` paths, unsigned
 64-bit seeds, 2019 clause references and exact expected string values. The
-source files are independently authored, self-contained candidates under
+source files are independently authored candidates under
 `tests/fixtures/qualification/`. Their code-segment delimiters work both in
 the native CLI and a reference loader. No preprocessing changes their bytes.
-Imported dependency staging is not implemented; keep these cases self-contained.
+
+The current corpus is self-contained, which keeps the single-source protocol
+unchanged. A case may additionally declare an optional `dependencies` array
+of repository-relative paths for imported modules:
+
+```json
+{
+  "id": "example-case",
+  "source": "tests/fixtures/qualification/example-case.e",
+  "dependencies": [
+    "tests/fixtures/qualification/helper.e",
+    "tests/fixtures/qualification/util.e"
+  ],
+  "seed": 1,
+  "clauses": ["11.1"],
+  "expected": {"owned_result_key": "7"}
+}
+```
+
+Dependencies are explicit: the runner does not infer imports. List every
+transitive file. Entries are sorted and deduplicated, so declaration order
+does not affect staging or hashes. Each path must be a normalized
+repository-relative POSIX path: absolute paths, drive/UNC spellings,
+backslashes, empty/`.`/`..` components, missing files and symlinks resolving
+outside the repository are rejected.
+
+## Bundle staging and identity
+
+A self-contained case keeps the historical staging path
+`<staging>/<case-id>.e`. A case with dependencies is staged below
+`<staging>/bundle/`, preserving each file's repository-relative path, so the
+native loader and an adapter resolve sibling and nested imports exactly as in
+the repository. The staging root and every staged path are checked against
+escape; only regular files are written.
+
+`source_sha256` keeps its original meaning: SHA-256 of the exact entry-source
+bytes, and it remains the adapter response identity field. The report adds
+`bundle_sha256`, a tagged SHA-256 over the sorted repository-relative paths and
+length-prefixed bytes of the complete bundle, plus `bundle_files` with each
+path and its own SHA-256. Thus dependency changes change bundle identity even
+when the entry source is unchanged.
+
+Both backends receive the same staged bundle. The runner verifies every
+staged file after the native process, restores the complete bundle, and
+verifies it again after the reference process. A modified, deleted, added or
+symlinked bundle file sets that backend's status to `source_changed` and
+fails the case. The adapter request remains schema version 1 with the same
+`case_id`, `source`, `source_sha256`, `seed` and `work_dir` fields; for a
+dependency case `source` is the entry file below `<staging>/bundle/`.
 
 Native programs emit one line per owned result and then one completion line:
 
@@ -126,17 +174,17 @@ extra or missing result keys, and disagreement with the manifest fail. Native
 and reference values must **both** match the independent expected values;
 two backends agreeing on an unexpected answer do not pass.
 
-Both backends receive the same staged source snapshot. Its hash is verified
-after execution, and any mutation/deletion fails that backend. Reference input
-is restored from the original snapshot before launch. Request identity fields
+Both backends receive the same staged bundle (one source file for a
+self-contained case). The runner verifies the complete bundle after each
+backend and restores it before the reference launch. Request identity fields
 must match the adapter's response, including seed, source hash and case ID.
 
-The JSON report records case IDs, source fingerprints, seeds, clause references,
-expected/observed owned values, exit/status categories, command fingerprints,
-native launcher fingerprint and adapter-reported tool metadata. It contains
-no command arguments or raw subprocess stdout/stderr. Temporary staging lives
-under gitignored `local/qualification-work/`; the runner requests cleanup after
-each case.
+The JSON report records case IDs, source and bundle fingerprints, seeds,
+clause references, expected/observed owned values, exit/status categories,
+command fingerprints, native launcher fingerprint and adapter-reported tool
+metadata. It contains no command arguments or raw subprocess stdout/stderr.
+Temporary staging lives under gitignored `local/qualification-work/`; the
+runner requests cleanup after each case.
 Do not commit generated reports or proprietary output dumps.
 
 Exit codes: 0 means all requested checks passed within the report's stated

@@ -8,7 +8,8 @@ import argparse
 import hashlib
 import json
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_.-]+\Z")
 RESULT = re.compile(r"E1647_RESULT ([a-zA-Z0-9_.-]+)=(.*)\Z")
 OUTPUT_LIMIT = 1_048_576
+BUNDLE_TAG = b"e1647-qualification-bundle-v1\0"
 
 
 class ConfigurationError(ValueError):
@@ -31,6 +33,242 @@ class AdapterFailure(ValueError):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def repository_relative_path(value, label):
+    """Return one canonical repository-relative path, or reject unsafe input.
+
+    Manifest paths are POSIX-style and normalized so the same logical bundle
+    always produces the same staging layout and identity. Absolute paths,
+    drive/UNC spellings, backslashes, empty/dot components and ``..`` traversal
+    are rejected rather than resolved.
+    """
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ConfigurationError(f"{label} must be a nonempty path")
+    if "\\" in value:
+        raise ConfigurationError(f"{label} must use forward slashes")
+    windows = PureWindowsPath(value)
+    if (value.startswith("/") or PurePosixPath(value).is_absolute()
+            or windows.is_absolute() or windows.drive or windows.root):
+        raise ConfigurationError(f"{label} must be repository-relative")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise ConfigurationError(f"{label} must not contain empty, dot or parent components")
+    relative = PurePosixPath(value)
+    if not relative.parts:
+        raise ConfigurationError(f"{label} must be repository-relative")
+    return relative
+
+
+def resolve_repository_file(root, relative, label):
+    """Resolve a validated repository file, rejecting symlink escapes."""
+    candidate = root.joinpath(*relative.parts)
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ConfigurationError(f"{label} is not accessible") from error
+    if not resolved.is_relative_to(root):
+        raise ConfigurationError(f"{label} escapes the repository")
+    if not resolved.is_file():
+        raise ConfigurationError(f"{label} is missing")
+    return resolved
+
+
+def case_bundle(case, root=ROOT):
+    """Read the entry source and declared dependencies as one sorted snapshot.
+
+    Dependency order in the manifest does not affect bundle identity. Loaded
+    cases carry resolved paths; hand-built cases are resolved from ``root``.
+    """
+    root = Path(root).resolve()
+    if isinstance(case.get("source_relative"), str) and "dependency_paths" in case:
+        source_relative = case["source_relative"]
+        source_path = Path(case["source_path"])
+        dependencies = list(zip(case["dependencies"], case["dependency_paths"]))
+    else:
+        source_rel = repository_relative_path(case.get("source"), "case source")
+        source_relative = source_rel.as_posix()
+        source_path = resolve_repository_file(root, source_rel, "case source")
+        dependencies = []
+        seen = {source_relative}
+        declared = case.get("dependencies", [])
+        if not isinstance(declared, list):
+            raise ConfigurationError("case dependencies must be a list")
+        for value in declared:
+            relative = repository_relative_path(value, "case dependency")
+            key = relative.as_posix()
+            if key in seen:
+                continue
+            seen.add(key)
+            dependencies.append((key, resolve_repository_file(root, relative, "case dependency")))
+    entries = [{"path": source_relative, "data": Path(source_path).read_bytes(), "source": True}]
+    entries.extend(
+        {"path": relative, "data": Path(path).read_bytes(), "source": False}
+        for relative, path in dependencies
+    )
+    entries.sort(key=lambda entry: entry["path"])
+    return entries
+
+
+def bundle_digest(entries):
+    """Hash every bundle path and byte, independent of manifest ordering."""
+    digest = hashlib.sha256()
+    digest.update(BUNDLE_TAG)
+    validated = []
+    seen = set()
+    for entry in entries:
+        relative = repository_relative_path(entry.get("path"), "bundle entry path")
+        if relative.as_posix() != entry["path"] or relative.as_posix() in seen:
+            raise ConfigurationError("bundle entry paths must be unique normalized paths")
+        seen.add(relative.as_posix())
+        data = entry.get("data")
+        if not isinstance(data, bytes):
+            raise ConfigurationError("bundle entry data must be bytes")
+        validated.append((relative.as_posix(), data))
+    for path, data in sorted(validated):
+        path_bytes = path.encode("utf-8")
+        digest.update(len(path_bytes).to_bytes(8, "big"))
+        digest.update(path_bytes)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def bundle_file_records(entries):
+    return [
+        {"path": path, "sha256": digest(data)}
+        for path, data in sorted((entry["path"], entry["data"]) for entry in entries)
+    ]
+
+
+def staging_parent_is_safe(root, root_real, parent):
+    """Check the nearest existing ancestor before creating staging directories."""
+    ancestor = parent
+    while not ancestor.exists() and not ancestor.is_symlink():
+        if ancestor == root:
+            break
+        ancestor = ancestor.parent
+    try:
+        resolved = ancestor.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ConfigurationError("bundle staging path is not accessible") from error
+    if not resolved.is_relative_to(root_real):
+        raise ConfigurationError("bundle file escapes the staging root")
+
+
+def stage_bundle(entries, root):
+    """Stage regular files below ``root`` and verify every resolved path."""
+    root = Path(root)
+    if root.is_symlink():
+        raise ConfigurationError("bundle staging root must not be a symlink")
+    root.mkdir(parents=True, exist_ok=True)
+    if not root.is_dir():
+        raise ConfigurationError("bundle staging root is not a directory")
+    root_real = root.resolve()
+    seen = set()
+    for entry in entries:
+        relative = repository_relative_path(entry.get("path"), "bundle entry path")
+        if relative.as_posix() != entry["path"] or relative.as_posix() in seen:
+            raise ConfigurationError("bundle entry paths must be unique normalized paths")
+        seen.add(relative.as_posix())
+        data = entry.get("data")
+        if not isinstance(data, bytes):
+            raise ConfigurationError("bundle entry data must be bytes")
+        target = root.joinpath(*relative.parts)
+        staging_parent_is_safe(root, root_real, target.parent)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.parent.resolve().is_relative_to(root_real):
+            raise ConfigurationError("bundle file escapes the staging root")
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ConfigurationError("bundle file collides with a non-regular file")
+        if target.exists():
+            target.unlink()
+        target.write_bytes(data)
+        if not target.resolve().is_relative_to(root_real) or not target.is_file():
+            raise ConfigurationError("bundle file escapes the staging root")
+    return root
+
+
+def bundle_state(root):
+    """Return exact regular-file/symlink state below a staging directory."""
+    root = Path(root)
+    state = {}
+    if root.is_symlink():
+        return {"": ("symlink", os.readlink(root))}
+    if not root.is_dir():
+        return state
+    for base, directories, files in os.walk(root, followlinks=False):
+        base_path = Path(base)
+        for name in list(directories):
+            path = base_path / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                state[relative] = ("symlink", os.readlink(path))
+                directories.remove(name)
+        for name in files:
+            path = base_path / name
+            relative = path.relative_to(root).as_posix()
+            if path.is_symlink():
+                state[relative] = ("symlink", os.readlink(path))
+            elif path.is_file():
+                state[relative] = ("file", path.read_bytes())
+            else:
+                state[relative] = ("other", "")
+    return state
+
+
+def stage_case_bundle(case, work, entries):
+    """Stage one case, preserving the historical one-file layout when possible."""
+    source_entry = next((entry for entry in entries if entry["source"]), None)
+    if source_entry is None:
+        raise ConfigurationError("bundle needs one entry source")
+    checksum = bundle_digest(entries)
+    if len(entries) == 1:
+        if not isinstance(case.get("id"), str) or not IDENTIFIER.fullmatch(case["id"]):
+            raise ConfigurationError("case ID must be a valid identifier")
+        source = work / f"{case['id']}.e"
+        if source.is_symlink():
+            raise ConfigurationError("staged source must not be a symlink")
+        source.write_bytes(source_entry["data"])
+        return {"entries": entries, "root": work, "source": source, "single": True,
+                "expected": {source.name: source_entry["data"]}, "bundle_sha256": checksum}
+    bundle_root = work / "bundle"
+    if bundle_root.is_symlink() or not bundle_root.resolve().is_relative_to(work.resolve()):
+        raise ConfigurationError("bundle staging root escaped its work directory")
+    stage_bundle(entries, bundle_root)
+    source = bundle_root.joinpath(*PurePosixPath(source_entry["path"]).parts)
+    return {"entries": entries, "root": bundle_root, "source": source, "single": False,
+            "expected": {entry["path"]: entry["data"] for entry in entries},
+            "bundle_sha256": checksum}
+
+
+def staged_bundle_matches(staged):
+    """Check the exact staged bundle; single-source keeps its historical scope."""
+    if staged["single"]:
+        source = staged["source"]
+        return (not source.is_symlink() and source.is_file()
+                and source.read_bytes() == staged["entries"][0]["data"])
+    expected = {path: ("file", data) for path, data in staged["expected"].items()}
+    return bundle_state(staged["root"]) == expected
+
+
+def restore_staged_bundle(staged, work):
+    """Restore the complete staged bundle before the reference backend runs."""
+    if staged["single"]:
+        source = staged["source"]
+        if source.is_symlink():
+            source.unlink()
+        source.write_bytes(staged["entries"][0]["data"])
+        return
+    root = staged["root"]
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        root.unlink()
+    elif root.exists():
+        shutil.rmtree(root)
+    if not root.resolve().is_relative_to(work.resolve()):
+        raise ConfigurationError("bundle staging root escaped its work directory")
+    stage_bundle(staged["entries"], root)
+    if not staged_bundle_matches(staged):
+        raise OSError("staged bundle could not be restored")
 
 
 def command_fingerprint(command):
@@ -84,6 +322,7 @@ def load_cases(path, root=ROOT):
     cases = document.get("cases")
     if not isinstance(cases, list) or not cases:
         raise ConfigurationError("manifest needs at least one case")
+    root = Path(root).resolve()
     seen = set()
     for case in cases:
         if not isinstance(case, dict):
@@ -96,14 +335,31 @@ def load_cases(path, root=ROOT):
             raise ConfigurationError("case seed must be an unsigned 64-bit integer")
         if not values_valid(case.get("expected")):
             raise ConfigurationError("case expected values must be nonempty string markers")
-        if not isinstance(case.get("source"), str):
-            raise ConfigurationError("case needs a source path")
-        source = (root / case["source"]).resolve()
-        if not source.is_relative_to(root.resolve()) or source.suffix != ".e" or not source.is_file():
+        source_rel = repository_relative_path(case.get("source"), "case source")
+        if source_rel.suffix != ".e":
             raise ConfigurationError("case source must be an e file inside the repository")
+        source = resolve_repository_file(root, source_rel, "case source")
+        declared = case.get("dependencies", [])
+        if not isinstance(declared, list):
+            raise ConfigurationError("case dependencies must be a list")
+        dependency_rels = []
+        dependency_seen = {source_rel.as_posix()}
+        for value in declared:
+            relative = repository_relative_path(value, "case dependency")
+            key = relative.as_posix()
+            if key in dependency_seen:
+                continue
+            dependency_seen.add(key)
+            dependency_rels.append(relative)
+        dependency_rels.sort(key=lambda item: item.as_posix())
+        case["source_path"] = source
+        case["source_relative"] = source_rel.as_posix()
+        case["dependencies"] = [relative.as_posix() for relative in dependency_rels]
+        case["dependency_paths"] = [
+            resolve_repository_file(root, relative, "case dependency") for relative in dependency_rels
+        ]
         if not isinstance(case.get("clauses"), list) or not case["clauses"] or any(not isinstance(clause, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", clause) for clause in case["clauses"]):
             raise ConfigurationError("case needs numeric clause references")
-        case["source_path"] = source
     return cases
 
 
@@ -164,24 +420,29 @@ def reference_values(output, request):
 
 
 def run_case(case, native_command, reference_command, timeout, work_root=None):
-    source_bytes = case["source_path"].read_bytes()
+    entries = case_bundle(case)
+    source_entry = next(entry for entry in entries if entry["source"])
+    source_bytes = source_entry["data"]
     checksum = digest(source_bytes)
+    bundle_checksum = bundle_digest(entries)
     result = {"id": case["id"], "source": case["source"], "source_sha256": checksum,
-              "seed": case["seed"], "clauses": case["clauses"], "expected": case["expected"], "comparison": "not_run"}
-    # The corpus is self-contained. Both backends receive one immutable copy;
-    # the checksum is checked again after each process to catch mutation.
+              "bundle_sha256": bundle_checksum, "bundle_files": bundle_file_records(entries),
+              "seed": case["seed"], "clauses": case["clauses"], "expected": case["expected"],
+              "comparison": "not_run"}
+    # Both backends receive the same staged bundle. The complete bundle is
+    # checked after each process; the reference input is restored first.
     work_root = ROOT / "local/qualification-work" if work_root is None else Path(work_root)
     work_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="case-", dir=work_root, ignore_cleanup_errors=True) as directory:
         work = Path(directory).resolve()
         if not work.is_relative_to(work_root.resolve()):
             raise ConfigurationError("staging directory escaped its work root")
-        source = work / f"{case['id']}.e"
-        source.write_bytes(source_bytes)
+        staged = stage_case_bundle(case, work, entries)
+        source = staged["source"]
         arguments = [arg.replace("{source}", str(source)).replace("{seed}", str(case["seed"])) for arg in native_command]
         native, output = execute(arguments, timeout)
         result["native"] = native
-        if not source.exists() or source.read_bytes() != source_bytes:
+        if not staged_bundle_matches(staged):
             native["status"] = "source_changed"
         if native["status"] == "ok":
             try:
@@ -193,12 +454,12 @@ def run_case(case, native_command, reference_command, timeout, work_root=None):
         if reference_command is None:
             result["reference"] = {"status": "not_requested"}
             return result
-        source.write_bytes(source_bytes)
+        restore_staged_bundle(staged, work)
         request = {"schema_version": 1, "case_id": case["id"], "source": str(source),
                    "source_sha256": checksum, "seed": case["seed"], "work_dir": str(work)}
         reference, output = execute(reference_command, timeout, request)
         result["reference"] = reference
-        if not source.exists() or source.read_bytes() != source_bytes:
+        if not staged_bundle_matches(staged):
             reference["status"] = "source_changed"
         if reference["status"] == "ok":
             try:

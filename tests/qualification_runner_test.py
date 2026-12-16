@@ -19,12 +19,56 @@ FIXTURE_PROCESS = r"""
 import hashlib, json, pathlib, sys, time
 backend, mode = sys.argv[1:3]
 if mode == "timeout": time.sleep(2)
+
+
+def bundle_root(source):
+    for parent in (source.parent, *source.parents):
+        if parent.name == "bundle":
+            return parent
+    return source.parent
+
+
+def tree_digest(root):
+    digest = hashlib.sha256()
+    digest.update(b"e1647-qualification-bundle-v1\0")
+    entries = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            entries.append((path.relative_to(root).as_posix(), path.read_bytes()))
+    for name, data in entries:
+        encoded = name.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def nested_ok(source):
+    return ((source.parent / "lib/a.e").read_text(encoding="utf-8") == "A\n"
+            and (source.parent / "lib/b.e").read_text(encoding="utf-8") == "B\n")
+
+
+def sibling_ok(source):
+    return ((source.parent / "a.e").read_text(encoding="utf-8") == "A\n"
+            and (source.parent / "b.e").read_text(encoding="utf-8") == "B\n")
+
+
 if backend == "native":
     source = pathlib.Path(sys.argv[3])
     if mode == "mutate": source.write_text("changed source", encoding="utf-8")
     if mode == "delete": source.unlink()
+    if mode == "mutate_dependency": (source.parent / "lib/a.e").write_text("mutated\n", encoding="utf-8")
+    if mode == "delete_dependency": (source.parent / "lib/a.e").unlink()
     if mode == "large": print("x" * 1100000)
-    value = "8" if mode == "wrong" else "7"
+    if mode == "bundle_digest":
+        value = tree_digest(bundle_root(source))
+    elif mode == "check_nested":
+        value = "7" if nested_ok(source) else "0"
+    elif mode == "check_siblings":
+        value = "7" if sibling_ok(source) else "0"
+    else:
+        value = "8" if mode == "wrong" else "7"
     print("PRIVATE_BACKEND_TEXT", file=sys.stderr)
     print("E1647_RESULT answer=" + value)
     if mode == "duplicate": print("E1647_RESULT answer=7")
@@ -33,10 +77,22 @@ else:
     request = json.load(sys.stdin)
     if mode == "malformed": print("PRIVATE_BACKEND_TEXT"); raise SystemExit(0)
     response = {key: request[key] for key in ("schema_version", "case_id", "source_sha256", "seed")}
-    response.update(status="passed", values={"answer": "8" if mode == "wrong" else "7"},
+    if mode == "bundle_digest":
+        values = {"answer": tree_digest(pathlib.Path(request["work_dir"]) / "bundle")}
+    elif mode == "check_nested":
+        values = {"answer": "7" if nested_ok(pathlib.Path(request["source"])) else "0"}
+    elif mode == "check_siblings":
+        values = {"answer": "7" if sibling_ok(pathlib.Path(request["source"])) else "0"}
+    else:
+        values = {"answer": "8" if mode == "wrong" else "7"}
+    response.update(status="passed", values=values,
                     tool={"name": "Owned protocol fixture", "version": "test-only", "profile": "protocol-only"})
     if hashlib.sha256(pathlib.Path(request["source"]).read_bytes()).hexdigest() != request["source_sha256"]:
         response["status"] = "failed"
+    if mode == "mutate_dependency":
+        (pathlib.Path(request["source"]).parent / "lib/a.e").write_text("mutated\n", encoding="utf-8")
+    if mode == "delete_dependency":
+        (pathlib.Path(request["source"]).parent / "lib/a.e").unlink()
     if mode == "wrong_hash": response["source_sha256"] = "0" * 64
     if mode == "wrong_seed": response["seed"] += 1
     if mode == "wrong_case": response["case_id"] = "different"
@@ -76,6 +132,29 @@ class QualificationRunnerTests(unittest.TestCase):
     def run_case(self, native="good", reference="good", timeout=5):
         return runner.run_case(self.case, self.native(native), None if reference is None else self.reference(reference),
                                timeout, self.root / "staging")
+
+    def write_bundle(self, files):
+        for relative, content in files.items():
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+
+    def load_case(self, source, dependencies, expected=None, case_id="sample"):
+        case = {
+            "id": case_id,
+            "source": (self.root / source).relative_to(ROOT).as_posix(),
+            "dependencies": [(self.root / item).relative_to(ROOT).as_posix() for item in dependencies],
+            "seed": 1,
+            "clauses": ["11.1"],
+            "expected": {"answer": "7"} if expected is None else expected,
+        }
+        manifest = self.root / "bundle-manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}), encoding="utf-8")
+        return runner.load_cases(manifest)[0]
+
+    def run_loaded(self, case, native="good", reference="good", timeout=5, name="loaded-staging"):
+        return runner.run_case(case, self.native(native), None if reference is None else self.reference(reference),
+                               timeout, self.root / name)
 
     def test_successful_adapter_comparison_is_scoped_to_case_values(self):
         result = self.run_case()
@@ -153,6 +232,129 @@ class QualificationRunnerTests(unittest.TestCase):
         with self.assertRaises(runner.ConfigurationError): runner.load_cases(manifest)
         manifest.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
         with self.assertRaises(runner.ConfigurationError): runner.load_cases(manifest)
+
+    def test_nested_dependency_bundles_preserve_import_relative_layout(self):
+        self.write_bundle({
+            "pkg/main.e": "import a;\n",
+            "pkg/a.e": "A\n",
+            "pkg/b.e": "B\n",
+        })
+        case = self.load_case("pkg/main.e", ["pkg/b.e", "pkg/a.e"])
+        result = self.run_loaded(case, native="check_siblings", reference="check_siblings")
+        self.assertEqual(result["native"]["status"], "ok")
+        self.assertEqual(result["reference"]["status"], "ok")
+        self.assertEqual(result["native"]["values"], {"answer": "7"})
+        self.assertEqual(result["source_sha256"], runner.digest(b"import a;\n"))
+        self.assertEqual(result["bundle_sha256"], runner.bundle_digest(runner.case_bundle(case)))
+        self.assertEqual([item["path"] for item in result["bundle_files"]],
+                         sorted([case["source_relative"], *case["dependencies"]]))
+
+    def test_bundle_hashes_are_order_independent_and_cover_dependencies(self):
+        self.write_bundle({"main.e": "main\n", "a.e": "A\n", "b.e": "B\n"})
+        first = self.load_case("main.e", ["a.e", "b.e"])
+        second = self.load_case("main.e", ["b.e", "a.e"])
+        entries = runner.case_bundle(first)
+        self.assertEqual(runner.bundle_digest(entries), runner.bundle_digest(list(reversed(entries))))
+        first_result = self.run_loaded(first, reference=None, name="staging-first")
+        second_result = self.run_loaded(second, reference=None, name="staging-second")
+        self.assertEqual(first_result["bundle_sha256"], second_result["bundle_sha256"])
+        self.assertEqual(first_result["bundle_files"], second_result["bundle_files"])
+        (self.root / "a.e").write_text("changed\n", encoding="utf-8")
+        changed = self.run_loaded(first, reference=None, name="staging-changed")
+        self.assertEqual(changed["source_sha256"], first_result["source_sha256"])
+        self.assertNotEqual(changed["bundle_sha256"], first_result["bundle_sha256"])
+
+    def test_native_and_reference_receive_identical_bundle_identity(self):
+        self.write_bundle({"main.e": "main\n", "lib/a.e": "A\n", "lib/b.e": "B\n"})
+        case = self.load_case("main.e", ["lib/a.e", "lib/b.e"])
+        expected = runner.bundle_digest(runner.case_bundle(case))
+        case["expected"] = {"answer": expected}
+        result = self.run_loaded(case, native="bundle_digest", reference="bundle_digest")
+        self.assertEqual(result["native"]["status"], "ok")
+        self.assertEqual(result["reference"]["status"], "ok")
+        self.assertEqual(result["native"]["values"], {"answer": expected})
+        self.assertEqual(result["reference"]["values"], {"answer": expected})
+        self.assertEqual(result["comparison"], "matched")
+
+    def test_dependency_mutation_or_deletion_fails_and_reference_is_restored(self):
+        for mode in ("mutate_dependency", "delete_dependency"):
+            with self.subTest(mode=mode):
+                self.write_bundle({"main.e": "main\n", "lib/a.e": "A\n", "lib/b.e": "B\n"})
+                case = self.load_case("main.e", ["lib/a.e", "lib/b.e"])
+                result = self.run_loaded(case, native=mode, reference="check_nested", name=f"staging-{mode}")
+                self.assertEqual(result["native"]["status"], "source_changed")
+                self.assertEqual(result["reference"]["status"], "ok")
+                self.assertEqual(result["reference"]["values"], {"answer": "7"})
+                self.assertEqual(result["comparison"], "failed")
+
+    def test_reference_dependency_mutation_or_deletion_is_detected(self):
+        for mode in ("mutate_dependency", "delete_dependency"):
+            with self.subTest(mode=mode):
+                self.write_bundle({"main.e": "main\n", "lib/a.e": "A\n", "lib/b.e": "B\n"})
+                case = self.load_case("main.e", ["lib/a.e", "lib/b.e"])
+                result = self.run_loaded(case, native="good", reference=mode, name=f"staging-ref-{mode}")
+                self.assertEqual(result["reference"]["status"], "source_changed")
+                self.assertEqual(result["comparison"], "failed")
+
+    def test_manifest_rejects_absolute_traversal_missing_and_symlink_dependencies(self):
+        self.write_bundle({"main.e": "main\n", "a.e": "A\n"})
+
+        def manifest_with(dependency):
+            case = {
+                "id": "sample",
+                "source": (self.root / "main.e").relative_to(ROOT).as_posix(),
+                "dependencies": [dependency],
+                "seed": 1,
+                "clauses": ["11.1"],
+                "expected": {"answer": "7"},
+            }
+            manifest = self.root / "escape-manifest.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}), encoding="utf-8")
+            return manifest
+
+        for dependency in (str((self.root / "a.e").resolve()), "../outside.e", "missing.e"):
+            with self.subTest(dependency=dependency):
+                with self.assertRaises(runner.ConfigurationError):
+                    runner.load_cases(manifest_with(dependency))
+        link = self.root / "link.e"
+        try:
+            link.symlink_to("/etc/passwd")
+        except OSError:
+            self.skipTest("symlink creation is not available")
+        with self.assertRaises(runner.ConfigurationError):
+            runner.load_cases(manifest_with("link.e"))
+        case = {
+            "id": "sample",
+            "source": str((self.root / "main.e").resolve()),
+            "seed": 1,
+            "clauses": ["11.1"],
+            "expected": {"answer": "7"},
+        }
+        manifest = self.root / "absolute-source.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}), encoding="utf-8")
+        with self.assertRaises(runner.ConfigurationError):
+            runner.load_cases(manifest)
+        for path in ("../escape.e", "/absolute.e"):
+            with self.subTest(staging=path):
+                with self.assertRaises(runner.ConfigurationError):
+                    runner.stage_bundle(
+                        [{"path": path, "data": b"escape\n", "source": False}],
+                        self.root / "staging-escape",
+                    )
+        staging = self.root / "staging-symlink"
+        staging.mkdir()
+        outside = self.root / "outside-staging"
+        outside.mkdir()
+        try:
+            (staging / "link").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symlink creation is not available")
+        with self.assertRaises(runner.ConfigurationError):
+            runner.stage_bundle(
+                [{"path": "link/newdir/file.e", "data": b"escape\n", "source": False}],
+                staging,
+            )
+        self.assertFalse((outside / "newdir").exists())
 
     def test_cli_report_has_no_raw_output_or_command_arguments(self):
         case = {key: value for key, value in self.case.items() if key != "source_path"}
