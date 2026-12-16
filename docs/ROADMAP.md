@@ -10,6 +10,11 @@ general constraint solving, differential qualification, HDL event
 ordering and broader browser qualification. Completed migration checkboxes do
 not imply full language support or IEEE conformance.
 
+The task-level breakdown for every documented remaining gap — stable IDs,
+dependencies, acceptance criteria and deliberate scope boundaries — lives in
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). Move its checkboxes
+in the same pull request that lands the work.
+
 ## M0 — Repository and infrastructure
 - [x] Rust package, README, license, tests, CI definition
 - [x] First tokenization smoke tests
@@ -801,7 +806,7 @@ the work.
       `conditions`, `implementing`, `in_table`, `interface`,
       `numeric_type`, `repeatable` are keywords; the remaining Table 8
       words stay contextual, each documented in `src/lexer.rs`), and the
-      2019 designation in `README.md`, `AGENTS.md`, `docs/REFERENCES.md`
+      2019 designation in `README.md`, `AGENT.md`, `docs/REFERENCES.md`
       and the verification-log header
 - [x] Phase 1 — Lexical/syntactic foundation (T1.1–T1.13): standard
       multi-line comments (span lines and code segments, non-nesting —

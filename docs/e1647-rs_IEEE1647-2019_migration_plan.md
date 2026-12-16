@@ -14,9 +14,9 @@
    - **[Opus]** — design-heavy or semantics-heavy work (new type-system concepts, generation, dispatch, preprocessor expansion). Needs judgement about staging and about what to claim.
    - **[Sonnet]** — well-specified, mechanical work (lexer tables, parser productions for a fully specified grammar, builtin stubs, docs/clause renumbering, fixtures).
    - A task may say **[Opus design → Sonnet implement]**: Opus writes the AST/IR shape and the diagnostic policy in a short design note in the PR description, Sonnet implements against it.
-3. Every task must obey the repository's rules (`AGENTS.md`, `CONTRIBUTING.md`):
+3. Every task must obey the repository's rules (`AGENT.md`, `CONTRIBUTING.md`):
    - Work on a feature branch; land through a reviewed PR; never push to `main`.
-   - **Honest staged claims**: parsing ≠ checking ≠ elaboration ≠ execution. Update `README.md` status line, `docs/ROADMAP.md` checkboxes, `docs/ARCHITECTURE.md` and CLI help *in the same PR* that moves them.
+   - **Honest staged claims**: parsing ≠ checking ≠ elaboration ≠ execution. Update `README.md` status line, `spec/STATUS.md`, `docs/ROADMAP.md` checkboxes, `docs/ARCHITECTURE.md` and CLI help *in the same PR* that moves them.
    - Every new language behaviour ships with fixtures under `tests/fixtures/` (`.e` + `.expected`) and/or integration tests in `tests/*.rs`.
    - Run and report exactly: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`.
    - Record Specman reference runs (EDA Playground) in `docs/VERIFICATION.md` when a construct is qualified there; never copy vendor output.
