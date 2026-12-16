@@ -12,13 +12,13 @@ conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
 
-- Last commit that changed any scanned source file: `2b15ec6a146079854a1c2429be4e98efb518c5b0`.
+- Last commit that changed any scanned source file: `f65d0be32f41515600ed6f39c6a009280a6ee4c3`.
   Documentation-only commits after this basis do not change the
   inventory; a source change requires a deliberate regeneration.
 - The generator verifies that the working tree copies of the scanned
   files still match that basis; otherwise it stops and asks for an
   updated inventory rather than silently mixing revisions.
-- `src/interp.rs` blob at this basis: `4bf49cd579dbab75fc1a5f4c1486eacd15e0e64f`.
+- `src/interp.rs` blob at this basis: `7fb72b5acb4969f96993677d7b5d359cc7021072`.
 - `src/builtins.rs` blob at this basis: `c3821b7efa7ddd066ee6262f80e726050562757e`.
 - `src/tables.rs` blob at this basis: `df6f2f80070f56acb1661650877bb033c61cbc2e`.
 - Regenerate exactly with: `python3 scripts/unsupported_names.py --write`.
@@ -76,10 +76,10 @@ treat every open fallback as reachable with an arbitrary name.
 | 10050 | E0405 | `call_table_manager_method` | Any table_manager method outside the implemented 32.3 subset | LANG-11; the two Excel readers are STD-02; non-goal for arbitrary unknown names. |
 | 10345 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
 | 10434 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 15407 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
-| 16047 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | EX-06 for expression-taking forms and implicit index bindings; LANG-11 for other standard list names; non-goal for arbitrary unknown names. |
-| 16058 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 16633 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
+| 15408 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
+| 16048 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | EX-06 for expression-taking forms and implicit index bindings; LANG-11 for other standard list names; non-goal for arbitrary unknown names. |
+| 16059 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 16634 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
 
 ### `src/tables.rs`
 
