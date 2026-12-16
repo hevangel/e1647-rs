@@ -373,6 +373,9 @@ reading, nothing else.
   tables, encryption, the full reflection model) — semaphores moved out
   of it when the clause 33 structs landed.
 
+The dependency-ordered task breakdown for these gaps is
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md).
+
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
 nearest code comment and the PR that introduced it.

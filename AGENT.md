@@ -32,6 +32,7 @@ Read the documents that cover your task before changing anything:
 | --- | --- |
 | Any change: scope, workflow, verification, lawful-reference rules | this file, [CONTRIBUTING.md](CONTRIBUTING.md) |
 | What is implemented and what is deliberately not | [docs/STATUS.md](docs/STATUS.md), [spec/STATUS.md](spec/STATUS.md), [README.md](README.md), [docs/ROADMAP.md](docs/ROADMAP.md) |
+| Remaining work and its task breakdown | [spec/REMAINING_WORK.md](spec/REMAINING_WORK.md), [docs/ROADMAP.md](docs/ROADMAP.md) |
 | Design and stage boundaries | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
 | IEEE 1647 access, Specman reference runs, external references | [docs/REFERENCES.md](docs/REFERENCES.md), [external/README.md](external/README.md) |
 | Driving EDA Playground (login, run setup, reading logs, saving) | [skills/edaplayground/SKILL.md](skills/edaplayground/SKILL.md) |
@@ -87,6 +88,8 @@ Agent-oriented detail belongs here or in the
 - [spec/STATUS.md](spec/STATUS.md) — the detailed claim-by-claim inventory
   (execution, temporal/event semantics, type checking, list queries,
   coverage, browser sandbox, HDL bridge, qualification).
+- [spec/REMAINING_WORK.md](spec/REMAINING_WORK.md) — task-level breakdown
+  of the documented gaps, dependencies and acceptance criteria.
 - [docs/STATUS.md](docs/STATUS.md) — pipeline-level summary.
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) — reference-run evidence.
 

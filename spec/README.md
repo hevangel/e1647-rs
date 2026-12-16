@@ -9,6 +9,9 @@ who need the exact scope of a claim.
   methods, temporal/event semantics, the type system, list queries, coverage,
   the browser sandbox and the HDL bridge. Every claim must stay matched by
   tests.
+- [REMAINING_WORK.md](REMAINING_WORK.md) — the dependency-ordered task
+  breakdown for every documented remaining gap, with acceptance criteria
+  and a separate list of deliberate scope boundaries.
 - [../docs/STATUS.md](../docs/STATUS.md) — the higher-level, pipeline-by-
   pipeline status summary.
 - [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md) — design and stage
@@ -26,7 +29,8 @@ Rules for this folder:
 
 - **Honest staged claims.** Tokenizing is not parsing; parsing is not type
   checking; type checking is not elaboration; none of these are simulation.
-  Keep [STATUS.md](STATUS.md), the README status line, the roadmap checkboxes
-  and the CLI help accurate in the same change that moves them.
+  Keep [STATUS.md](STATUS.md), [REMAINING_WORK.md](REMAINING_WORK.md), the
+  README status line, the roadmap checkboxes and the CLI help accurate in
+  the same change that moves them.
 - **Lawful references only.** Cite the IEEE standard by clause; never commit
   its text, proprietary Specman output, or proprietary library sources.

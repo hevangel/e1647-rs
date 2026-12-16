@@ -114,6 +114,8 @@ the available backends.
 
 - [spec/README.md](spec/README.md) — index of the specification and status
   material, including the detailed feature inventory.
+- [spec/REMAINING_WORK.md](spec/REMAINING_WORK.md) — task-level plan for the
+  documented remaining gaps, with dependencies and acceptance criteria.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — design and stage boundaries.
 - [docs/STATUS.md](docs/STATUS.md) — what runs today, pipeline by pipeline.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — staged plan and migration checkboxes.

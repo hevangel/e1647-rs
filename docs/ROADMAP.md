@@ -10,6 +10,11 @@ general constraint solving, differential qualification, HDL event
 ordering and broader browser qualification. Completed migration checkboxes do
 not imply full language support or IEEE conformance.
 
+The task-level breakdown for every documented remaining gap — stable IDs,
+dependencies, acceptance criteria and deliberate scope boundaries — lives in
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). Move its checkboxes
+in the same pull request that lands the work.
+
 ## M0 — Repository and infrastructure
 - [x] Rust package, README, license, tests, CI definition
 - [x] First tokenization smoke tests

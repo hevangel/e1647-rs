@@ -1,0 +1,635 @@
+# Remaining work: task breakdown
+
+This is the task-level plan for every gap explicitly documented in the
+repository's current status material. It complements
+[../docs/ROADMAP.md](../docs/ROADMAP.md), whose migration checkboxes are all
+complete, and [STATUS.md](STATUS.md), which records what runs today.
+
+**Scope honesty.** This is an inventory of documented gaps, not a proof that
+it is the complete delta to IEEE 1647 conformance. No conformance claim or
+completion date is made. Tasks labelled **candidate** are deliberately
+out-of-scope standard features, not committed near-term work. Deliberate
+profile and resource boundaries are collected separately at the end rather
+than disguised as defects.
+
+## How to use this plan
+
+- Task IDs are stable. Reference them in branches, pull requests and
+  verification-log entries. Do not renumber them when tasks split; add a
+  suffix or a new ID instead.
+- Sizes are relative implementation sizes, not time estimates:
+  **S** = localized, **M** = one subsystem, **L** = cross-subsystem or
+  semantics-heavy. Split an L task before starting it if it cannot land in
+  one reviewed pull request.
+- Every unchecked box is remaining work. Move a checkbox only in the pull
+  request that lands the implementation and its evidence.
+- Unless a task says otherwise, its tests must be independently authored
+  fixtures under `tests/fixtures/` and/or integration tests. Never copy
+  proprietary tests, source, standard text or vendor output.
+
+### Definition of done for every task
+
+A task is complete only when all of the following hold:
+
+1. The stated behavior is implemented, with fixture/integration coverage for
+   both supported behavior and honest diagnostics on unsupported cases.
+2. The exact verification commands in [../AGENT.md](../AGENT.md) pass and are
+   reported in the pull request.
+3. `README.md`, [STATUS.md](STATUS.md), `docs/STATUS.md`,
+   `docs/ROADMAP.md`, `docs/ARCHITECTURE.md` and CLI help are updated in the
+   same change wherever their claims move.
+4. New or changed diagnostic codes follow the repository's allocation
+   policy. Unsupported forms keep an honest diagnostic rather than silently
+   disappearing.
+5. Any behavior qualified against a reference simulator records the exact
+   source/case revision and observations in `docs/VERIFICATION.md`; native
+   expected-value tests are not described as reference qualification.
+6. No task completion implies IEEE conformance or commercial-tool
+   compatibility.
+
+### Dependency order
+
+The safest order is foundations first, then semantics, then integration and
+qualification:
+
+1. **Type/name foundations:** TS-01 → TS-02/TS-03; TS-04 through TS-10 can
+   then narrow their conservative fallbacks.
+2. **Generation:** GEN-01 before widening solver domains; GEN-04 and GEN-10
+   before claiming general connected generation.
+3. **Execution/temporal:** EX-01 defines which suspensions are legal; TMP-01
+   through TMP-04 define the timeline model before EX-02 through EX-04 extend
+   continuations.
+4. **Integration:** HDL-02 depends on TMP-01/TMP-03 and HDL-04. WEB tasks
+   depend only on the native behavior they expose.
+5. **Qualification:** QUAL tasks follow the features they compare. Candidate
+   standard-surface tasks (STD-*) are independent backlog items unless a
+   product requirement pulls them forward.
+
+## 1. Type system, name resolution and elaboration
+
+Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
+`docs/ARCHITECTURE.md` (“Remaining boundaries”),
+`docs/ROADMAP.md` (M1 symbol-resolution item).
+
+- [ ] **TS-01 (L) — Implement a full name-resolution pass.** Resolve type,
+  field, method, parameter, local, enumeral, static, imported and qualified
+  names once, with scopes, instead of relying on the current distributed
+  conservative lookups. **Done when:** ambiguous and unresolved names have
+  defined diagnostics and the checker/runtime share the same binding model.
+- [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
+  bidirectional and interprocedural inference for untyped parameters,
+  locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
+  **Done when:** inference is not limited to the currently supported context
+  shapes and unknown kinds are exceptional rather than routine.
+- [ ] **TS-03 (L) — Complete flow-sensitive and operand narrowing.** Cover
+  arbitrary joins, rebinding, loop-carried values, tested operands and
+  pre-elaboration type-expression checks. **Depends:** TS-01, TS-02.
+  **Done when:** guarded and unguarded paths agree with runtime binding
+  lifetimes and ambiguous joins remain conservative without false positives.
+- [ ] **TS-04 (M) — Implement full signature equivalence.** Compare interface
+  requirements and composed extensions across aliases, symbolic/ranged
+  bounds, substituted templates and conditional/template-only
+  implementations. **Depends:** TS-01, TS-02. **Done when:** definite
+  mismatches are diagnosed before execution and missing implementations no
+  longer depend solely on the runtime E0414 path.
+- [ ] **TS-05 (M) — Track set scalar domains and real membership.** Add
+  full domain qualification, numeric-conversion rules and real-valued set
+  membership. **Depends:** TS-02. **Done when:** set operations and
+  membership are typed by domain and evaluated consistently.
+- [ ] **TS-06 (L) — Complete numeric/custom-numeric type inference.** Bring
+  custom numeric dispatch, static width/precision contexts and numeric
+  conversions into the type lattice instead of leaving them conservative.
+  **Depends:** TS-02. **Done when:** operator results and diagnostics follow
+  the implemented precision rules for typed and inferred operands.
+- [ ] **TS-07 (M) — Revalidate dynamic subtype determinants.** Check every
+  synthesized `when` view's determinant pairs against base fields, including
+  base-typed instances matching live determinants. **Depends:** TS-01.
+  **Done when:** invalid or stale determinant combinations cannot select a
+  view silently.
+- [ ] **TS-08 (S) — Resolve bare static method-call policy.** Either
+  implement bare calls in static scopes with receiver/namespace rules, or
+  replace the current runtime/checker gap with a deliberate, documented
+  diagnostic. **Depends:** TS-01. **Done when:** only qualified calls are
+  accepted by explicit design, or bare calls work with equivalent tests.
+- [ ] **TS-09 (L) — Generalize width, storage and constant resolution.**
+  Support general storage narrowing, unresolved widths, enumerals in constant
+  expressions, dynamic initialization and item-domain width proofs.
+  **Depends:** TS-02, TS-06. **Done when:** schema/runtime resolution shares
+  one model and unsupported storage produces a bounded diagnostic.
+- [ ] **TS-10 (M) — Complete coverage option/domain typing.** Type every
+  supported option and reject composite predicate operands with a precise
+  diagnostic instead of an implementation-limit error. **Depends:** TS-02;
+  coordinate with COV-02/COV-03. **Done when:** option typing and runtime
+  domains agree for basic and derived items.
+
+## 2. Front end and language surface
+
+Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
+(“Remaining boundaries”), `docs/STATUS.md` (“Front end”).
+
+- [ ] **LANG-01 (L) — Evaluate MVL literals and finish numeral semantics.**
+  Implement MVL literal values and the standard default-width behavior
+  rather than tokenization-only support. **Done when:** arithmetic,
+  diagnostics and HDL transport either preserve MVL semantics or reject them
+  explicitly at a documented boundary.
+- [ ] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
+  current simple quoted-path handling without changing adjacent tick/numeral
+  disambiguation. **Done when:** escaped/indexed forms round-trip through
+  parser, runtime lookup and fixtures.
+- [ ] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
+  full match-expression grammar, `$1`–`$27` captures, repetition and category
+  validation. **Done when:** whitespace, literals, non-terminals and
+  categories follow one documented matcher rather than v1 approximations.
+- [ ] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
+  documented expression/statement forms or retain explicit decline
+  behavior per definition. **Depends:** LANG-03. **Done when:** unsupported
+  bodies decline deterministically and supported bodies have golden
+  expansion fixtures.
+- [ ] **LANG-05 (M) — Complete preprocessing composition.** Add rescanned /
+  repeated substitution, backtick preprocessor names and cross-import
+  include-order visibility while preserving deterministic per-file
+  behavior. **Done when:** repeated substitution and imported directives
+  have explicit ordering tests.
+- [ ] **LANG-06 (L) — Model the literal `global` struct.** Implement global
+  storage and path-less `global` name resolution, including the restrictions
+  on static members and extensions. **Depends:** TS-01. **Done when:**
+  `global` is a real object, not only a recorded name-resolution ordering.
+- [ ] **LANG-07 (L) — Complete template composition.** Validate actual
+  categories where required, support template `when` instances, allow the
+  full supported extension-member set and propagate applied extensions to
+  subtype views. **Depends:** TS-01, TS-04. **Done when:** substitution,
+  extension matching and `when` composition agree across nested templates.
+- [ ] **LANG-08 (M) — Implement full string-match patterns.** Support the
+  standard meta-character and `/.../` pattern forms currently rejected by
+  E0410. **Done when:** matching semantics and invalid patterns have
+  independently authored fixtures.
+- [ ] **LANG-09 (S) — Enforce `list_ptr==` type checks.** Remove the current
+  fallback that skips the same-type check when an element type is unknown.
+  **Depends:** TS-02. **Done when:** identity comparison is type-checked or
+  rejected, never silently accepted.
+- [ ] **LANG-10 (L) — Widen numeric storage and precision.** Support storage
+  beyond the i128 model and numeric widths beyond the implemented static
+  precision contexts without overflow panics. **Depends:** TS-06. **Done
+  when:** width/overflow/signedness behavior is explicit across interpreter,
+  solver and HDL boundaries.
+- [ ] **LANG-11 (L) — Complete the Part 2 predefined routine library.**
+  Replace the remaining E0405/E0419 fallbacks with implemented routines and
+  retain honest stubs only for separately listed candidate features. **Done
+  when:** a source-derived inventory of predefined names has no unclassified
+  stubs and each implemented routine has semantic fixtures.
+- [ ] **LANG-12 (M) — Implement declared-type range modifiers.** Support the
+  remaining range-modifier forms used by type and `set_of_values` paths.
+  **Depends:** TS-02. **Done when:** declared ranges affect typing,
+  generation and membership consistently.
+- [ ] **LANG-13 (M) — Complete inline sequence and event-port behavior.**
+  Enforce `keeping` blocks for inline `do`, and model event-port MVL edges
+  and bind connections beyond `hdl_path` sampling. **Done when:** sequence
+  constraints and event-port bindings have positive and negative fixtures.
+- [ ] **LANG-14 (M) — Implement unit/port binding routines.** Cover
+  `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
+  and error behavior. **Done when:** no listed name remains an unexplained
+  E0419 stub.
+- [ ] **LANG-15 (M) — Implement check, objection and recording routines.**
+  Replace no-op `raise_objection`/`drop_objection` and ignored `set_check`
+  behavior, then implement `set_check_by_name` and `flush_log_file`.
+  **Done when:** run control, check effects and log flushing have observable
+  tested semantics.
+- [ ] **LANG-16 (M) — Implement remaining coverage/configuration routines.**
+  Cover `set_per_inst_for_struct`, `set_unicov_hier`,
+  `set_cross_instance_collection` and `get_top_size_items`. **Depends:**
+  COV-07. **Done when:** hierarchy configuration is stored, queried and
+  reflected in reports.
+- [ ] **LANG-17 (S) — Implement `swap` and annotation element/definition
+  calls.** Cover `swap`, `get_attached_annotation`,
+  `get_attached_annotations_list`, `get_definition_element` and
+  `is_applicable`. **Done when:** these names return real values or precise
+  type/argument diagnostics rather than E0419.
+
+## 3. Constraints and generation
+
+Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
+`docs/ARCHITECTURE.md` (“Remaining boundaries”), `src/solve.rs` module
+limits.
+
+- [ ] **GEN-01 (M) — Align solver and interpreter integer semantics.** Match
+  precision, signedness, truncation and overflow behavior in the constraint
+  IR. **Done when:** exhaustive small-domain tests show identical solution
+  sets for supported shapes and deliberate fallback otherwise.
+- [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
+  current capped-domain/product restrictions for supported linear and
+  polynomial problems and add global constraint forms. **Depends:** GEN-01.
+  **Done when:** wide problems either solve within documented resource
+  bounds or fall back without changing semantics.
+- [ ] **GEN-03 (L) — Generalize division and modulo.** Extend beyond bounded
+  quotient/remainder shapes to general divisor expressions and negative
+  operands. **Depends:** GEN-01. **Done when:** truncating-division
+  semantics are preserved and zero divisors/unsupported shapes are honest.
+- [ ] **GEN-04 (L) — Implement full connected field sets.** Replace the
+  depth-two `gen <obj>` path rebasing with complete CFS construction and
+  enforcement. **Depends:** GEN-01. **Done when:** arbitrary supported paths,
+  sibling scopes and whole-object equalities participate in generation.
+- [ ] **GEN-05 (M) — Complete soft-constraint policy.** Honor individual
+  soft priorities and select compatible subsets instead of relaxing all soft
+  constraints together. **Done when:** priority ordering and conflicting
+  soft groups have deterministic seeded fixtures.
+- [ ] **GEN-06 (M) — Complete `select` generation semantics.** Parse and
+  evaluate the full choice-expression grammar, action-position `select`,
+  and soft-order interactions. **Depends:** GEN-05. **Done when:**
+  unevaluable choices no longer leave fields silently unwidened and action
+  `select` has defined runtime behavior.
+- [ ] **GEN-07 (M) — Make all constraint forms gate generation.** Enforce
+  `keep bind`, `hdl_path()` and `delayed()` constraints or explicitly
+  diagnose why a form cannot participate. **Done when:** no parsed `keep`
+  form is silently ignored by `gen`.
+- [ ] **GEN-08 (M) — Complete `chosen_from` participation.** Support target
+  constraints, including pointer-equality forms currently reporting E0402,
+  and integrate the target with the generation field set. **Depends:**
+  GEN-04. **Done when:** target and co-constraints are solved together
+  rather than by post-filtering only.
+- [ ] **GEN-09 (M) — Widen range-generated-field reduced sets.** Handle the
+  constraint shapes currently rejected with E0317. **Depends:** GEN-02.
+  **Done when:** supported reduced-set algebra and fallback behavior are
+  explicitly tested.
+- [ ] **GEN-10 (M) — Enforce enclosing `when`-block constraints.** Apply the
+  selected view's enclosing constraints in addition to determinant fields.
+  **Done when:** branch selection cannot bypass a constraint attached to the
+  enclosing type.
+- [ ] **GEN-11 (M) — Generalize joint generation.** Remove or raise the
+  current eight-slot/four-guard restrictions where semantics permit, keeping
+  resource limits explicit and deterministic. **Depends:** GEN-02,
+  GEN-04. **Done when:** larger joint problems solve or report a documented
+  resource bound rather than silently changing generation strategy.
+- [ ] **GEN-12 (L) — Support temporal constraints in generation.** Translate
+  and solve temporal `keep` obligations instead of leaving them outside the
+  solver. **Depends:** TMP-01, GEN-02. **Done when:** temporal obligations
+  participate in generation or produce a precise unsupported diagnostic.
+
+## 4. Execution and scheduler
+
+Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
+`docs/ARCHITECTURE.md` (suspension/continuation boundaries).
+
+- [ ] **EX-01 (S) — Specify the legal suspension matrix.** For scoped
+  `evaluate`/constructors, list callbacks, generation/coverage observation,
+  static methods, `on` blocks and check-failure actions, record which
+  suspensions are legal and which are forbidden. **Done when:** every atomic
+  boundary is classified as standard semantics or a missing continuation,
+  with E-codes for forbidden time-consuming actions.
+- [ ] **EX-02 (L) — Add continuations for scoped actions/constructors.**
+  Preserve locals and partially committed effects for legal suspension in
+  `evaluate` and `new ... with`. **Depends:** EX-01, TS-02. **Done when:**
+  waits/resource calls in those bodies resume exactly once with their scoped
+  state intact.
+- [ ] **EX-03 (L) — Add continuations for list callbacks.** Preserve
+  traversal position, bindings and mutation semantics across legal
+  suspensions in expression-taking list routines. **Depends:** EX-01.
+  **Done when:** callback suspension cannot replay completed items or corrupt
+  the list snapshot.
+- [ ] **EX-04 (M) — Handle observation and failure-action boundaries.**
+  Implement legal continuations, or permanent atomic behavior with precise
+  diagnostics, for generation/coverage observation and check-failure
+  actions. **Depends:** EX-01. **Done when:** effects are neither replayed
+  nor silently dropped and standard prohibitions are enforced.
+- [ ] **EX-05 (L) — Implement general testbench execution.** Add scheduled
+  sequences and the remaining execution-phase coordination needed for
+  general testbenches rather than the current built-in-`sys` subset.
+  **Depends:** EX-01, TMP-01. **Done when:** multi-sequence scheduling,
+  lifecycle and end-of-run behavior have integration coverage.
+- [ ] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
+  remaining unsupported expression-taking forms and implicit index bindings
+  currently diagnosed as E0405. **Depends:** TS-02, LANG-11. **Done when:**
+  the source-derived E0405 inventory is empty or explicitly classified as a
+  candidate standard feature.
+- [ ] **EX-07 (L) — Qualify full method/execution semantics.** Compare
+  composed methods, lifecycle hooks, inline sequence MAIN and suspension
+  behavior against a reference simulator. **Depends:** EX-02 through EX-05,
+  QUAL-01. **Done when:** reference evidence covers the claims currently
+  limited to native tests.
+
+## 5. Temporal and event semantics
+
+Sources: `docs/STATUS.md` (“What does not work yet”),
+`docs/ARCHITECTURE.md` (“Remaining boundaries”), `src/temporal.rs` and
+`src/interp.rs` module limits.
+
+- [ ] **TMP-01 (L) — Implement event-specific and per-instance compound
+  timelines.** Replace the single global cycle-log model where compound
+  temporal expressions require separate sampling clocks/histories. **Done
+  when:** compound events on different instances/clocks do not share false
+  matches.
+- [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
+  beyond expression-result snapshots toward the standard's required value
+  sampling for temporal operands, without taking unbounded snapshots by
+  default. **Depends:** TMP-01. **Done when:** mutable variables, lists and
+  aliases have defined historical read behavior and resource bounds.
+- [ ] **TMP-03 (M) — Preserve distinct same-cycle samples.** Represent
+  multiple occurrences/samples within one virtual cycle independently when
+  temporal semantics require it. **Depends:** TMP-01. **Done when:**
+  occurrence counts and matched states are not collapsed to one sample.
+- [ ] **TMP-04 (M) — Support active event-reference rebinding and indexed
+  temporal paths.** Rebind safely during active attempts and parse/execute
+  the remaining indexed path forms. **Depends:** TMP-01. **Done when:**
+  rebinding has defined old/new-attempt semantics and indexed paths agree
+  with the current event-receiver model.
+- [ ] **TMP-05 (M) — Complete edge types and static legality.** Support MVL
+  and custom-numeric edges and static edge-width checks. **Depends:** TS-06,
+  LANG-01. **Done when:** unsupported edge operands are diagnosed before
+  runtime and supported edges have baseline/transition fixtures.
+- [ ] **TMP-06 (M) — Implement `detach`, `delay` and `exec`.** Parse and
+  evaluate these temporal forms currently rejected with E0120. **Depends:**
+  TMP-01. **Done when:** their control/sampling semantics and failure cases
+  are tested.
+- [ ] **TMP-07 (M) — Implement first-match repeats outside sequences.**
+  Extend repeat handling beyond the current sequence-only support. **Done
+  when:** match selection and backtracking behavior are pinned by temporal
+  fixtures.
+- [ ] **TMP-08 (M) — Complete simulator trigger wiring.** Add multi-item
+  triggers, `cycle`, grouped guards and simulator-sampling-point
+  `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
+  **Done when:** each trigger form has injected-history and live-HDL tests.
+- [ ] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
+  ARCHITECTURE real-edge wording to match the implemented finite-real
+  sampling, and distinguish expression history from variable snapshots
+  everywhere. **Done when:** STATUS, ARCHITECTURE, ROADMAP and
+  [STATUS.md](STATUS.md) agree.
+
+## 6. Coverage
+
+Sources: `docs/STATUS.md` (“Observability”), `docs/ARCHITECTURE.md`
+(coverage boundaries), `docs/ROADMAP.md` (coverage milestones), migration
+plan deferred list.
+
+- [ ] **COV-01 (M) — Implement remaining option/filter semantics.** Cover
+  `never`, item `using also` overrides and the remaining derived-item filter
+  forms. **Done when:** each option has positive, invalid-placement and
+  interaction fixtures.
+- [ ] **COV-02 (M) — Finish coverage option typing.** Complete option/domain
+  type checking and replace E0224 composite-operand limitations with real
+  composite domains or a precise standard-based rejection. **Depends:**
+  TS-10. **Done when:** every supported option is checked in its owner,
+  sampled-source and unit contexts.
+- [ ] **COV-03 (L) — Support composite-valued and mixed-source predicates.**
+  Classify composite operands and source-dependent mixed composite inputs
+  without E0224/E0402 implementation-limit failures. **Depends:** COV-02.
+  **Done when:** bucket identity and exclusion semantics remain stable for
+  composite values.
+- [ ] **COV-04 (L) — Generalize real and wide-domain classification.** Extend
+  beyond direct real sources and bounded interval proofs to general
+  predicates and wide domains. **Depends:** COV-02, GEN-02. **Done when:**
+  unresolved regions either receive a sound classification or a documented
+  resource/unsupported diagnostic.
+- [ ] **COV-05 (L) — Complete coverage constant/type resolution.** Support
+  general storage narrowing, unresolved widths, enumeral constant
+  expressions, dynamic initialization and wider constant expressions.
+  **Depends:** TS-09. **Done when:** schema-time and runtime resolution
+  share the same values and diagnostics.
+- [ ] **COV-06 (M) — Complete real-range and item-domain proofs.** Implement
+  derived real range masks and item-domain width proofs. **Depends:**
+  COV-04, COV-05. **Done when:** bucket boundaries, widths and goals are
+  proven or rejected before sampling.
+- [ ] **COV-07 (M) — Implement the remaining runtime configuration surface.**
+  Add supported categories/options beyond coverage mode, bucket limits,
+  `at_least` and `check_illegal_immediately`; keep unknown options
+  diagnosed. **Done when:** accepted configuration is documented and
+  applied atomically with lifecycle rules.
+- [ ] **COV-08 (S) — Add `count_only` post-processing.** Provide the
+  interactive/report API needed to consume counts collected in that mode.
+  **Done when:** counts can be read without re-enabling full collection.
+- [ ] **COV-09 (M) — Grade finite real/string/enumeral domains where
+  required.** Replace the current observation-only behavior for unbucketed
+  sources with a defined domain/grade model, or document the standard-based
+  reason a source stays ungraded. **Depends:** COV-04. **Done when:**
+  reports distinguish ungradeable sources from unimplemented grading.
+- [ ] **COV-10 (M) — Qualify filter side effects and reporting order.**
+  Compare ignore/illegal precedence, mutable masks and deferred error-phase
+  placement with a reference simulator. **Depends:** QUAL-01. **Done when:**
+  observations and any semantic changes are recorded in
+  `docs/VERIFICATION.md`.
+- [ ] **COV-11 (L, candidate) — Implement coverage database (`ucd`) files.**
+  Replace the `get_ucd_path()` empty-string stub and define read/write
+  behavior. **Done when:** a database round-trip is tested without
+  committing proprietary artifacts.
+
+## 7. HDL bridge and simulator integration
+
+Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
+`docs/STATUS.md` (“Native HDL profile”).
+
+- [ ] **HDL-01 (L, candidate) — Add a VHDL/VHPI backend.** Implement the
+  `Simulator` trait/registry backend and its qualification profile. **Done
+  when:** an independently available VHPI simulator passes an explicit,
+  documented profile; xezim remains unaffected.
+- [ ] **HDL-02 (L) — Coordinate e and HDL schedulers automatically.** Define
+  the synchronization contract for events, time and run control instead of
+  requiring explicit `hdl_run` boundaries. **Depends:** TMP-01, TMP-03,
+  HDL-04. **Done when:** mixed e/SystemVerilog tests demonstrate the
+  documented ordering without manual scheduling assumptions.
+- [ ] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
+  and MVL values beyond the signed 32-bit profile, including X/Z read/write
+  semantics. **Depends:** LANG-01. **Done when:** widths, direction and
+  unknown values have transport and diagnostic fixtures.
+- [ ] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
+  read-after-drive/clock-step behavior and document the sampling point at
+  each scheduler boundary. **Done when:** event ordering is specified and
+  tested for immediate, NBA and multi-item cases.
+- [ ] **HDL-05 (M) — Qualify large delays.** Test delays beyond the current
+  0/1-step profile, including simulator maximum-time behavior and 64-bit
+  boundaries. **Done when:** supported delay ranges and failures are
+  explicit in the profile.
+- [ ] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
+  from bridge replies so reserved-looking design text cannot corrupt a
+  session. **Done when:** adversarial output fixtures preserve framing.
+- [ ] **HDL-07 (M) — Manage standalone process trees.** Extend owned-child
+  cleanup to descendants for ordinary sessions, not only the qualification
+  runner. **Done when:** timeout/abort tests leave no owned simulator or
+  child process behind.
+- [ ] **HDL-08 (S) — Make every finish path checked.** Remove or wrap the
+  legacy error-ignoring `finish()` entry so cleanup failures surface through
+  the checked E0408 path. **Done when:** no public native path silently
+  discards simulator shutdown errors.
+
+## 8. Browser sandbox
+
+Sources: `docs/BROWSER_SANDBOX.md`, `docs/ARCHITECTURE.md` (WASM/browser
+boundaries), `docs/ROADMAP.md` (M4).
+
+- [ ] **WEB-01 (L) — Support imports in the browser API.** Define source
+  bundle resolution, dependency identity and diagnostics, including imports
+  nested in `when` members. **Depends:** QUAL-03 for shared staging design.
+  **Done when:** multi-file browser runs are deterministic and cannot escape
+  the supplied bundle.
+- [ ] **WEB-02 (M) — Qualify additional browser engines.** Run the ABI,
+  worker, cancellation and demo tests on Firefox and WebKit in addition to
+  Chromium. **Done when:** CI records per-engine results and unsupported
+  engines are named precisely.
+- [ ] **WEB-03 (L) — Obtain an independent security review.** Audit worker
+  isolation, host-message validation, resource accounting and the trusted
+  wrapper boundary. **Done when:** findings are resolved or documented with
+  severity and residual risk; the page no longer needs the unqualified
+  “not a security audit” warning, or that warning links to the review.
+- [ ] **WEB-04 (M, candidate) — Decide host-capability expansion.** Either
+  retain the explicit no-simulator/no-filesystem/no-network/no-user-callback
+  diagnostics as permanent boundaries or design reviewed transports for
+  them. **Done when:** the decision and rationale are recorded; no task
+  implies silent support.
+- [ ] **WEB-05 (M) — Expose detailed coverage identities.** Serialize bucket
+  identities and unsampled combinations where the schema permits, keeping
+  null/overflow semantics explicit. **Depends:** COV-09. **Done when:**
+  browser and native reports agree for the exposed detail level.
+- [ ] **WEB-06 (M, candidate) — Build a solver-feature WASM variant.** Test
+  the optional solver feature in the browser rather than only the bounded
+  default build. **Depends:** GEN-01. **Done when:** feature parity and
+  resource behavior are measured and documented.
+- [ ] **WEB-07 (M) — Tighten resource accounting.** Account for source
+  compilation and result serialization before allocation where feasible,
+  and define streaming/abort behavior for oversized output. **Done when:**
+  quotas have adversarial tests and remaining browser-owned allocations are
+  documented.
+- [ ] **WEB-08 (M) — Define native `sandbox::evaluate` host limits.** Decide
+  whether native library calls receive worker-style isolation, cancellation
+  and deadlines or remain an explicitly non-isolated trusted-host API.
+  **Depends:** WEB-03. **Done when:** the native and browser execution
+  boundaries have equivalent documentation and tests for the chosen
+  behavior.
+
+## 9. Differential qualification and verification
+
+Sources: `qualification/README.md`, `docs/VERIFICATION.md`,
+`docs/STATUS.md` (“Differential qualification”), `docs/ROADMAP.md` (M1
+corpus item and Part 2 notes).
+
+- [ ] **QUAL-01 (M) — Qualify an authorized Specman reference adapter.**
+  Supply and validate an operator-managed adapter for a licensed simulator;
+  keep credentials and vendor output out of the repository. **Done when:**
+  adapter protocol, tool identity, source/seed identity and evidence
+  recording pass the documented contract.
+- [ ] **QUAL-02 (M) — Compare the three candidate cases live.** Run
+  `event-owners`, `list-multiplicity` and `contextual-values` through the
+  qualified adapter and record observations. **Depends:** QUAL-01. **Done
+  when:** reports no longer say `reference-not-run` for these cases and any
+  semantic differences have follow-up task IDs.
+- [ ] **QUAL-03 (M) — Stage imported dependencies for qualification.** Add
+  deterministic source-bundle staging and hashing so cases need not be
+  self-contained. **Done when:** native/reference runs receive identical
+  bundles and mutation/escape attempts fail.
+- [ ] **QUAL-04 (M) — Complete the Part 2 reference session.** Record CRC-32
+  settings and empty-real-extrema behavior listed in
+  `qualification/PART2_SPECMAN_CHECKS.md`. **Depends:** QUAL-01. **Done
+  when:** native CRC/extrema behavior matches or has documented fixes and
+  regression tests.
+- [ ] **QUAL-05 (M) — Qualify keyed-list duplicate/reference observations.**
+  Complete the remaining Part 2 keyed-list checks and pin the observed
+  duplicate/reference semantics. **Depends:** QUAL-01. **Done when:** keyed
+  lookup, identity and duplicate behavior have reference-backed fixtures.
+- [ ] **QUAL-06 (L) — Broaden the differential corpus.** Add independently
+  authored cases across clauses, elaboration, temporal behavior, coverage,
+  methods and generation rather than relying on two recorded examples.
+  **Depends:** QUAL-01. **Done when:** corpus coverage is reported by
+  feature/clause and limitations are explicit.
+- [ ] **QUAL-07 (M) — Make generation observations comparable.** Define
+  deterministic, owned generation summaries so randomized object dumps do
+  not remain outside comparison. **Depends:** GEN-01. **Done when:** the
+  same seed and case produce stable comparable summaries on both backends.
+- [ ] **QUAL-08 (M) — Validate adapter provenance.** Move beyond
+  adapter-reported tool metadata where the host permits: verify executable
+  identity/version/profile and record an owned fingerprint. **Depends:**
+  QUAL-01. **Done when:** reports distinguish attested identity from
+  operator assertions.
+
+## 10. Deferred standard surface (candidates)
+
+Sources: `docs/e1647-rs_IEEE1647-2019_migration_plan.md` section 3 and
+`docs/REFLECTION_2019.md`. These remain candidates until explicitly pulled
+into a milestone; semaphores are **not** in this list because clause 33
+structs already landed.
+
+- [ ] **STD-01 (L, candidate) — Model TLM.** Support
+  `interface_port ... using context, prefix=` and TLM socket changes.
+  **Done when:** a scoped TLM model and independently authored examples are
+  documented, or the exclusion remains explicit.
+- [ ] **STD-02 (M, candidate) — Implement Excel table readers.** Replace
+  `excel_to_table()` / `read_table_from_excel()` stubs with a reviewed,
+  dependency-conscious reader. **Done when:** supported formats/errors are
+  tested and no proprietary reader is required.
+- [ ] **STD-03 (M, candidate) — Implement messages/recording configuration.**
+  Complete the clause 24.9 API beyond the three message hooks and
+  message-manager tables. **Done when:** configuration affects recording in
+  a tested, documented way.
+- [ ] **STD-04 (L, candidate) — Implement the full reflection model.** Add
+  `rf_*` values, definition elements and the `rf_manager` singleton behind a
+  coherent API. **Depends:** TS-01. **Done when:** reflection queries work
+  over the elaborated model rather than returning E0419 stubs.
+- [ ] **STD-05 (M, candidate) — Complete the reflection iterator surface.**
+  Implement unit/port iterator constructors, port traversal,
+  `skip_field`, `skip_instance` and `with_ports`. **Depends:** STD-04.
+  **Done when:** iterator filtering/traversal has independently authored
+  fixtures and built-in-type extension rules are explicit.
+- [ ] **STD-06 (L, candidate) — Implement encryption (clause 34).** Define
+  the supported encryption/decryption workflow and its lawful test assets.
+  **Done when:** standard-referenced behavior is implemented without
+  committing keys, proprietary examples or standard text.
+
+## 11. Documentation and inventory hygiene
+
+- [ ] **DOC-01 (S) — Generate a current unsupported-name inventory.**
+  Produce a checked list of E0405/E0419 names from source and map each to a
+  task ID or candidate exclusion. **Done when:** the list is reproducible and
+  LANG-11/EX-06 can use it as their completion checklist.
+- [ ] **DOC-02 (S) — Remove stale roadmap wording.** Update old statements
+  such as “No event-driven scheduling” and superseded expression-form gaps
+  so they match the detailed current status. **Done when:** ROADMAP no
+  longer contradicts STATUS/ARCHITECTURE.
+- [ ] **DOC-03 (S) — Keep this plan synchronized.** Add the task-ID update
+  rule to the pull-request checklist and link every newly discovered gap to
+  a task or the scope-boundary appendix. **Done when:** no new documented
+  limitation lacks an owner task or an explicit non-goal.
+
+## Deliberate scope boundaries, not scheduled defects
+
+The following are documented choices or external limits. They should not be
+reported as implementation failures, and changing them requires an explicit
+product decision rather than routine cleanup:
+
+- **IEEE 1647-2019 only.** There is no 2016 mode or per-revision test split.
+  Legacy material is shared-subset/differential evidence only.
+- **No conformance or commercial-compatibility claim.** A green corpus is
+  evidence about that corpus, not about the whole standard.
+- **Resource bounds are not standard restrictions.** Coverage's 65536-based
+  caps, bounded solver domains, scheduler budgets, browser quotas and HDL
+  exchange limits must be surfaced as implementation limits. Raising them
+  is worthwhile only with a concrete use case and tests.
+- **Unbounded obligation windows ending at run end** are clause 12.3.3
+  semantics, not a temporal bug.
+- **Semaphores are implemented.** They must not be reintroduced into the
+  deferred clause 33 list.
+- **Built-in base extension is restricted.** `any_unit` is the extendable
+  predefined base; `any_struct` and sequence bases are rejected rather than
+  silently dropped because they have no composition path.
+- **Browser trust model.** The demo is local, the ABI assumes a trusted host
+  wrapper, background-tab timers are not hard real-time, and worker isolation
+  is not a whole-browser memory/security guarantee. WEB-03 and WEB-07 cover
+  the corresponding assurance/accounting work.
+- **HDL qualification profile.** Signed 32-bit transport, the pinned xezim
+  version, explicit step boundaries and image fingerprints describe one
+  concrete profile, not general simulator conformance or build attestation.
+- **Qualification trust boundary.** Adapter tool metadata is operator
+  supplied, the runner does not automate EDA Playground login/CAPTCHA/
+  licensing, and terminating an adapter does not prove remote descendant
+  cleanup. QUAL-01/QUAL-08 and HDL-07 address the actionable parts.
+- **Historical documentation is evidence.** Older verification-log entries
+  cite 2016 and earlier approximations; do not rewrite them to make current
+  claims look cleaner.
+
+## Source map
+
+| Document | What it contributes to this plan |
+| --- | --- |
+| `docs/STATUS.md` | Pipeline status, explicit “What does not work yet”, profile and qualification scope |
+| `docs/ARCHITECTURE.md` | Consolidated remaining boundaries and module-level approximations |
+| `docs/ROADMAP.md` | Milestones, detailed historical limits and migration completion state |
+| `docs/e1647-rs_IEEE1647-2019_migration_plan.md` | Deferred/out-of-scope 2019 standard features and task conventions |
+| `docs/BROWSER_SANDBOX.md` | Browser API, engine, resource and security boundaries |
+| `docs/HDL_QUALIFICATION.md` | xezim profile limits, protocol, lifecycle and provenance |
+| `docs/REFLECTION_2019.md` | Reflection and iterator stubs |
+| `qualification/README.md` | Adapter, corpus, differential evidence and Part 2 gaps |
+| `src/*.rs` module headers | Concrete unsupported forms, approximation boundaries and E0405/E0419 stubs |
