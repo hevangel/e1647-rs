@@ -221,6 +221,9 @@ pub struct RunResult {
     pub output: String,
     pub diagnostics: Vec<Diagnostic>,
     pub coverage: Vec<crate::coverage::TypeCoverage>,
+    /// Shadow occurrence/sample timelines. These are diagnostic evidence
+    /// for TMP-01 and do not affect execution.
+    pub shadow_timelines: crate::timeline::TimelineSet,
     /// Failed DUT checks, independent of fatal interpreter diagnostics.
     pub dut_errors: usize,
 }
@@ -1018,6 +1021,12 @@ struct Interp<'a> {
     /// temporal waits and per-instance rules read it. Physical instance
     /// event keys isolate owners; events still share one global cycle log.
     temporal_log: Vec<crate::temporal::State>,
+    /// Shadow occurrence/sample timelines (TMP-01 slice 2). The
+    /// interpreter still executes from `temporal_log`; this model records
+    /// the finer identity information for cross-checking.
+    shadow_timelines: crate::timeline::TimelineSet,
+    shadow_event_timelines: BTreeMap<String, crate::timeline::TimelineId>,
+    shadow_occurrences: u64,
     instance_rules: Vec<InstanceRule>,
     next_rule_instance: usize,
     active_subtype_rules: BTreeMap<(usize, usize, usize), usize>,
@@ -1491,6 +1500,13 @@ fn run_inner(
         sim_trigger_prev: BTreeMap::new(),
         port_edges: collect_port_edge_attributes(elaborated),
         temporal_log: Vec::new(),
+        shadow_timelines: {
+            let mut timelines = crate::timeline::TimelineSet::new();
+            timelines.create(crate::timeline::TimelineKind::GlobalCycle);
+            timelines
+        },
+        shadow_event_timelines: BTreeMap::new(),
+        shadow_occurrences: 0,
         instance_rules: Vec::new(),
         next_rule_instance: 0,
         active_subtype_rules: BTreeMap::new(),
@@ -1596,6 +1612,7 @@ fn run_inner(
             } else {
                 Vec::new()
             },
+            shadow_timelines: interp.shadow_timelines,
         };
     };
     let sys_index = interp.instantiate("sys");
@@ -1849,6 +1866,7 @@ fn run_inner(
         } else {
             Vec::new()
         },
+        shadow_timelines: interp.shadow_timelines,
     }
 }
 
@@ -12723,6 +12741,37 @@ impl<'a> Interp<'a> {
         self.emitted.insert(key.clone());
         self.pad_log();
         self.temporal_log[self.cycle as usize].record(&key);
+        let occurrence = crate::timeline::OccurrenceId(self.shadow_occurrences);
+        self.shadow_occurrences += 1;
+        let shadow_values = || {
+            vec![
+                (
+                    "event".to_owned(),
+                    crate::timeline::SampleValue::Text(key.clone()),
+                ),
+                (
+                    "occurrence".to_owned(),
+                    crate::timeline::SampleValue::Int(i128::from(occurrence.0)),
+                ),
+            ]
+        };
+        self.shadow_timelines
+            .append(crate::timeline::TimelineId(0), self.cycle, shadow_values());
+        let event_timeline = match self.shadow_event_timelines.get(&key) {
+            Some(id) => *id,
+            None => {
+                let id =
+                    self.shadow_timelines
+                        .create(crate::timeline::TimelineKind::InstanceEvent {
+                            instance: owner.unwrap_or(usize::MAX) as u64,
+                            event: occurrence,
+                        });
+                self.shadow_event_timelines.insert(key.clone(), id);
+                id
+            }
+        };
+        self.shadow_timelines
+            .append(event_timeline, self.cycle, shadow_values());
         if !self.active_subtype_rules.is_empty() {
             self.sample_active_rules(true);
         }
@@ -21329,5 +21378,42 @@ mod simulator_cleanup_tests {
             include_str!("../tests/fixtures/hdl-session/finish-error.run.expected")
         );
         assert!(dropped.get());
+    }
+
+    #[test]
+    fn shadow_timelines_preserve_same_cycle_emissions() {
+        let parsed =
+            crate::parser::parse("extend sys { e: event; run() is also { emit e; emit e; } };");
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let result = run_inner(&elaborated, 1, &crate::solve::Solver::Auto, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let global = result
+            .shadow_timelines
+            .get(crate::timeline::TimelineId(0))
+            .expect("global shadow timeline");
+        assert_eq!(global.samples().len(), 2);
+        assert_eq!(global.samples()[0].id.sequence, 0);
+        assert_eq!(global.samples()[1].id.sequence, 1);
+        let event_timeline = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    &timeline.kind,
+                    crate::timeline::TimelineKind::InstanceEvent { .. }
+                )
+            })
+            .expect("event timeline");
+        assert_eq!(event_timeline.samples().len(), 2);
+        assert_ne!(
+            event_timeline.samples()[0].id,
+            event_timeline.samples()[1].id
+        );
     }
 }

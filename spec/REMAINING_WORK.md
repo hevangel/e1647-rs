@@ -340,7 +340,9 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   matches. Design: [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Wave 4
   lands the shadow occurrence/sample/timeline model in `src/timeline.rs`
   with same-cycle identity, per-instance timelines and monitor-cursor
-  tests; it is not wired into execution.
+  tests; it is not wired into execution. Wave 6 instruments `emit` to
+  record shadow timelines in `RunResult` (including distinct same-cycle
+  emissions) while execution continues to use the global cycle log.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by

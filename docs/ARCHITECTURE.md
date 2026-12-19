@@ -11,7 +11,8 @@
 Still ahead of the code: a typed IR, and simulator bindings beyond the
 xezim bridge (VHPI among them). Shadow models for name resolution
 (`src/resolve.rs`) and event timelines (`src/timeline.rs`) exist with unit
-tests but are not wired into the parser, checker or interpreter. The library compiles for wasm32; a
+tests. The timeline model now records shadow emissions in `RunResult`, but
+neither model drives checking or execution. The library compiles for wasm32; a
 single-source browser sandbox API runs in disposable workers (see
 [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md)).
 

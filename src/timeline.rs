@@ -50,7 +50,7 @@ pub struct Sample {
 }
 
 /// One independent sampling timeline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Timeline {
     pub id: TimelineId,
     pub kind: TimelineKind,
@@ -110,7 +110,7 @@ impl MonitorCursor {
 }
 
 /// Collection of independent timelines for one run.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TimelineSet {
     timelines: Vec<Timeline>,
 }
@@ -132,6 +132,10 @@ impl TimelineSet {
 
     pub fn get_mut(&mut self, id: TimelineId) -> Option<&mut Timeline> {
         self.timelines.get_mut(id.0 as usize)
+    }
+
+    pub fn timelines(&self) -> impl Iterator<Item = &Timeline> {
+        self.timelines.iter()
     }
 
     /// Append a sample to one timeline.

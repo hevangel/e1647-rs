@@ -371,7 +371,8 @@ reading, nothing else.
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
   unsupported. A shadow occurrence/sample/timeline model exists in
-  `src/timeline.rs` but is not wired into execution.
+  `src/timeline.rs` and records emissions in `RunResult`, but execution
+  still uses the global cycle log.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
