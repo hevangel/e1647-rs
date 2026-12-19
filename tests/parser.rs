@@ -1434,10 +1434,9 @@ fn define_replacement_substitutes_subsequent_code() {
 }
 
 #[test]
-fn define_replacement_is_single_pass() {
-    // The spliced replacement tokens are not rescanned (documented v1
-    // approximation in src/preproc.rs): `A` becomes `B` even though `B`
-    // is itself defined.
+fn define_replacement_is_rescanned() {
+    // Replacement tokens are rescanned against the rules in force at
+    // the use site, so `A` becomes `B` and then `2`.
     let declarations = expect_clean(
         "#define A B\n#define B 2\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
     );
@@ -1450,10 +1449,54 @@ fn define_replacement_is_single_pass() {
     else {
         panic!("expected a var declaration");
     };
-    let Expr::Ident { name, .. } = init else {
-        panic!("expected the unsubstituted identifier, got {init:?}");
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the rescanned integer literal, got {init:?}");
     };
-    assert_eq!(name, "B");
+    assert_eq!(text, "2");
+}
+
+#[test]
+fn backtick_preprocessor_names_share_plain_rule_keys() {
+    // Backtick-prefixed Verilog-style names normalize to the plain rule
+    // key in directives and use sites.
+    let declarations = expect_clean(
+        "#define `WIDTH 8\nextend sys {\n    run() is also {\n        var x: uint = `WIDTH;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the backtick-expanded integer, got {init:?}");
+    };
+    assert_eq!(text, "8");
+}
+
+#[test]
+fn define_replacement_cycle_stops_at_repeated_name() {
+    // A malformed replacement containing its own name must not loop.
+    // The repeated name is emitted as an ordinary identifier.
+    let declarations = expect_clean(
+        "#define A B\n#define B A\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::Ident { name, .. } = init else {
+        panic!("expected the cycle-stopping identifier, got {init:?}");
+    };
+    assert_eq!(name, "A");
 }
 
 #[test]
