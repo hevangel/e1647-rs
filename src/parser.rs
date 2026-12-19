@@ -257,14 +257,31 @@ pub fn parse(source: &str) -> ParseResult {
 /// implementation every file is one module (an imported file is spliced
 /// as whole declarations before the importing file's own), so the check
 /// must see each file alone.
+/// State shared by a multi-file parse in include order: the replacement
+/// rules used by the pre-pass and the flag set consulted by conditional
+/// directives.
+#[derive(Debug, Default)]
+pub struct ParseState {
+    defined: BTreeSet<String>,
+    preproc: crate::preproc::State,
+}
+
 pub fn parse_unchecked(source: &str) -> ParseResult {
+    parse_unchecked_with_state(source, &mut ParseState::default())
+}
+
+/// Parse one file while sharing preprocessor and conditional-directive
+/// state with earlier files in an import chain.
+pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> ParseResult {
     let mut diagnostics = Vec::new();
     let tokens = match lexer::tokenize(source) {
         // The pre-passes run in phase order (see `parse`).
         Ok(tokens) => {
             let mut table_diagnostics = Vec::new();
-            let tokens =
-                tables::expand_tables(preproc::substitute_defines(tokens), &mut table_diagnostics);
+            let tokens = tables::expand_tables(
+                preproc::substitute_defines_with_state(tokens, &mut state.preproc),
+                &mut table_diagnostics,
+            );
             diagnostics.extend(table_diagnostics);
             macros::expand_macros(tokens)
         }
@@ -287,7 +304,9 @@ pub fn parse_unchecked(source: &str) -> ParseResult {
         column: 1,
     });
     let mut parser = Parser::new(tokens, eof);
+    parser.defined = std::mem::take(&mut state.defined);
     let declarations = parser.parse_program();
+    state.defined = std::mem::take(&mut parser.defined);
     diagnostics.extend(parser.diagnostics);
     diagnostics.extend(crate::check::check_annotation_module_scope(&declarations));
     ParseResult {
