@@ -174,10 +174,11 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   standard meta-character and `/.../` pattern forms currently rejected by
   E0410. **Done when:** matching semantics and invalid patterns have
   independently authored fixtures.
-- [ ] **LANG-09 (S) — Enforce `list_ptr==` type checks.** Remove the current
+- [x] **LANG-09 (S) — Enforce `list_ptr==` type checks.** Remove the current
   fallback that skips the same-type check when an element type is unknown.
-  **Depends:** TS-02. **Done when:** identity comparison is type-checked or
-  rejected, never silently accepted.
+  **Done when:** identity comparison is type-checked or rejected, never
+  silently accepted. Wave 5 requires both element types to be known and
+  equal; unknown creation-site types now report E0411.
 - [ ] **LANG-10 (L) — Widen numeric storage and precision.** Support storage
   beyond the i128 model and numeric widths beyond the implemented static
   precision contexts without overflow panics. **Depends:** TS-06. **Done

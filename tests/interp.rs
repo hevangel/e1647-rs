@@ -863,6 +863,20 @@ fn clause_4_11_4_list_ptr_requires_lists_of_the_same_type() {
 }
 
 #[test]
+fn clause_4_11_4_list_ptr_rejects_unknown_element_types() {
+    // The identity operator must not silently compare lists whose
+    // creation sites did not record an element type.
+    let diagnostics = run_error(
+        "extend sys {\n    run() is also {\n        var a := {};\n        \
+         var b := {};\n        out(a list_ptr== b);\n    };\n};\n",
+    );
+    assert!(
+        diagnostics[0].contains("E0411") && diagnostics[0].contains("known list types"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn clause_4_6_list_concat_builds_a_fresh_list() {
     // `{ e1; e2; ... }` (clause 4.6, Table 12): a list element
     // contributes its items, a scalar element contributes itself.

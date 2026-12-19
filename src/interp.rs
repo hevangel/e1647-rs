@@ -142,10 +142,9 @@
 //! equality) are depth-bounded so a list that was illegally stored inside
 //! itself renders or compares unequal instead of overflowing the stack.
 //! A list value also carries the declared element type of its creation
-//! site when it is known (`list of int` → `"int"`); the value model does
-//! not infer it from the items, so the `list_ptr==` same-type check is
-//! skipped for a pair where either side's creation site could not know —
-//! a documented approximation.
+//! site when it is known (`list of int` → `"int"`). `list_ptr==` requires
+//! both element types to be known and equal; an unknown creation-site
+//! type reports E0411 instead of silently comparing identity.
 //!
 //! ## Clause 27 list pseudo-methods — documented gaps
 //!
@@ -17646,12 +17645,18 @@ impl<'a> Interp<'a> {
                         span,
                     ));
                 };
-                if let (Some(ta), Some(tb)) = (&a.element, &b.element)
-                    && ta != tb
-                {
+                if let (Some(ta), Some(tb)) = (&a.element, &b.element) {
+                    if ta != tb {
+                        return Err(self.error(
+                            "E0411",
+                            "list_ptr== operands must be lists of the same type",
+                            span,
+                        ));
+                    }
+                } else {
                     return Err(self.error(
                         "E0411",
-                        "list_ptr== operands must be lists of the same type",
+                        "list_ptr== operands must have known list types",
                         span,
                     ));
                 }
