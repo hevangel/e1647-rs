@@ -184,8 +184,10 @@ in the same pull request that lands the work.
       21.3 replacement rules as a token pre-pass (the replacement
       text substitutes for every occurrence of the name in subsequent
       code, except inside string literals and the directives
-      themselves; single-pass, per-file), `#else` flips the included
-      side of a conditional (both `} #else { .. };` and `}; #else {
+      themselves; substitution is rescanned with cycle/depth bounds,
+      backtick names normalize to plain rule keys, and imported files
+      share replacement/flag state in include order), `#else` flips the
+      included side of a conditional (both `} #else { .. };` and `}; #else {
       .. };` spellings; the 21.3 syntax examples are images in the
       local redline copy, so only the prose is implemented), and
       excluded branches are skipped without parsing. Spanned
@@ -226,11 +228,9 @@ in the same pull request that lands the work.
       `detach`/`delay`/`exec` TEs, select
       choice policies beyond the constant-expression subset (the
       full choice-expression grammar and soft-order interactions),
-      `$1`-`$27` match captures,
-      the preprocessor's rescanned/repeated substitution (replacement
-      rules apply in one pass; the backtick Verilog-style names of
-      4.1.5.4 and the cross-file include-order visibility of B.5 are
-      not modeled)
+      `$1`-`$27` match captures, and cross-file include-order visibility now
+      shares replacement/flag state in include order. Remaining preprocessor
+      limits are the documented cycle/depth bounds.
 - [x] Disambiguate adjacent tick-qualified names from apostrophe numerals:
       `when active_state'flag` and numeric-looking suffixes such as
       `p.active_state'hFF` retain separate tick/name tokens. Complete standalone

@@ -81,8 +81,9 @@ single-source browser sandbox API runs in disposable workers (see
   parsing (21.3), and `#else` flips the included side — both
   `} #else { .. };` and `}; #else { .. };` spellings (the 21.3 syntax
   examples are images in the local redline copy, so only the prose is
-  implemented; substitution is single-pass and per-file, and no
-  `#endif` is accepted). The conditional forms are rejected at module
+  implemented; substitution is rescanned with cycle/depth bounds,
+  backtick names normalize to plain rule keys, imported files share
+  replacement/flag state in include order, and no `#endif` is accepted). The conditional forms are rejected at module
   level (`E0117`). Clause 15
   macro definitions (`define <name'category> "match expression" as
   [computed] { body };`) are recorded — header, pattern string and raw
@@ -836,10 +837,12 @@ Two diagnostics explain most of the current boundary behavior:
   enforcing do-keeping blocks; event-port behavior beyond hdl_path-bound edge
   sampling (MVL edge spellings and bind connections remain unmodeled).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names
-  and cross-import include-order visibility. Replacement rules currently apply
-  once per file. Computed macros cover only the documented body subset; method
-  calls, is-a, else-if chains and list/number bodies decline. Match repetition
-  and category validation remain incomplete.
+  and cross-import include-order visibility are implemented: replacement
+  tokens rescan with cycle/depth bounds, backtick names normalize to plain
+  rule keys, and imported files share replacement/flag state with the
+  importing file in include order. The `#else` group of a conditional whose
+  first group is included remains dead code, matching the parser's skipped
+  branch.
 - Template when-subtype instances, extension members beyond the implemented
   fields/constraints/methods/on subset and subtype propagation of applied
   extensions. Original template actual-category validation remains excluded

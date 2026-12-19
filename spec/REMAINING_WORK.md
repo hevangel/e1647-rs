@@ -78,7 +78,9 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   defined diagnostics and the checker/runtime share the same binding model.
   Design: [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Wave 3 lands the
   shadow scope/binding model in `src/resolve.rs` with namespace, shadowing
-  and ambiguity tests; it is not wired into checking or execution.
+  and ambiguity tests; it is not wired into checking or execution. Wave 5
+  adds declaration-driven scope construction and cross-check tests for
+  types, fields, statics and methods.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -151,13 +153,14 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   behavior per definition. **Depends:** LANG-03. **Done when:** unsupported
   bodies decline deterministically and supported bodies have golden
   expansion fixtures.
-- [ ] **LANG-05 (M) — Complete preprocessing composition.** Add rescanned /
+- [x] **LANG-05 (M) — Complete preprocessing composition.** Add rescanned /
   repeated substitution, backtick preprocessor names and cross-import
   include-order visibility while preserving deterministic per-file
   behavior. **Done when:** repeated substitution and imported directives
-  have explicit ordering tests. Wave 2 lands rescanned substitutions,
-  cycle/depth protection and backtick-name normalization with tests;
-  cross-import visibility remains open.
+  have explicit ordering tests. Wave 5 completes cross-import state
+  sharing: imported files contribute replacement rules and conditional
+  flags before the importing file is parsed. Tests cover repeated
+  substitution, cycle/depth bounds, backtick names and CLI import order.
 - [ ] **LANG-06 (L) — Model the literal `global` struct.** Implement global
   storage and path-less `global` name resolution, including the restrictions
   on static members and extensions. **Depends:** TS-01. **Done when:**

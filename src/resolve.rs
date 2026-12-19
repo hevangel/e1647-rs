@@ -11,7 +11,7 @@
 //! against the scope graph. The result is explicit: resolved, ambiguous,
 //! or unresolved.
 
-use crate::ast::{Span, TypeExpr};
+use crate::ast::{Declaration, DeclarationKind, Member, Span, TypeExpr};
 use std::collections::BTreeMap;
 
 /// Stable identity of a declaration within one resolved program.
@@ -99,6 +99,8 @@ pub struct ResolveModel {
     scopes: Vec<Scope>,
     bindings: Vec<Binding>,
     references: Vec<Reference>,
+    /// Member scope associated with a type declaration's binding.
+    binding_scopes: BTreeMap<BindingId, ScopeId>,
 }
 
 impl ResolveModel {
@@ -112,6 +114,7 @@ impl ResolveModel {
             }],
             bindings: Vec::new(),
             references: Vec::new(),
+            binding_scopes: BTreeMap::new(),
         }
     }
 
@@ -165,6 +168,11 @@ impl ResolveModel {
 
     pub fn binding(&self, id: BindingId) -> Option<&Binding> {
         self.bindings.get(id.0 as usize)
+    }
+
+    /// Member scope attached to a type binding, if the model has one.
+    pub fn scope_of_binding(&self, id: BindingId) -> Option<ScopeId> {
+        self.binding_scopes.get(&id).copied()
     }
 
     /// Resolve a name from `scope` outward. A scope with multiple matching
@@ -223,6 +231,115 @@ impl ResolveModel {
 impl Default for ResolveModel {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl ResolveModel {
+    /// Build a shadow scope graph from parsed declarations. This is the
+    /// TS-01 slice-2 cross-check entry point: it records the names that
+    /// the current parser/checker already expose without changing any
+    /// execution path.
+    pub fn from_declarations(declarations: &[Declaration]) -> Self {
+        let mut model = Self::new();
+        for declaration in declarations {
+            let binding_kind = match declaration.kind {
+                DeclarationKind::Type | DeclarationKind::NumericType => BindingKind::Type,
+                DeclarationKind::Interface => BindingKind::Type,
+                DeclarationKind::Annotation { .. } => BindingKind::Type,
+                DeclarationKind::Struct | DeclarationKind::Unit => BindingKind::Type,
+                DeclarationKind::Extend => BindingKind::Type,
+            };
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                binding_kind,
+                &declaration.name,
+                declaration.name_span,
+                declaration.underlying.clone(),
+            );
+            model.binding_scopes.insert(binding, scope);
+            for member in &declaration.members {
+                declare_member(&mut model, scope, member);
+            }
+        }
+        model
+    }
+}
+
+fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
+    match member {
+        Member::Field(field) => {
+            model.declare(
+                scope,
+                Namespace::Value,
+                if field.is_static {
+                    BindingKind::Static
+                } else {
+                    BindingKind::Value
+                },
+                &field.name,
+                field.name_span,
+                Some(field.ty.clone()),
+            );
+        }
+        Member::Method(method) => {
+            model.declare(
+                scope,
+                Namespace::Method,
+                BindingKind::Method,
+                &method.name,
+                method.name_span,
+                method.return_type.clone(),
+            );
+        }
+        Member::Event(event) => {
+            model.declare(
+                scope,
+                Namespace::Value,
+                BindingKind::Event,
+                &event.name,
+                event.name_span,
+                None,
+            );
+        }
+        Member::Port(port) => {
+            model.declare(
+                scope,
+                Namespace::Value,
+                BindingKind::Value,
+                &port.name,
+                port.name_span,
+                None,
+            );
+        }
+        Member::Enumeral(enumeral) => {
+            model.declare(
+                scope,
+                Namespace::Value,
+                BindingKind::Value,
+                &enumeral.name,
+                enumeral.name_span,
+                None,
+            );
+        }
+        Member::Define { name, span, .. } => {
+            model.declare(
+                scope,
+                Namespace::Value,
+                BindingKind::Value,
+                name,
+                *span,
+                None,
+            );
+        }
+        Member::When(when) => {
+            let nested = model.push_scope(scope, ScopeKind::Type);
+            for member in &when.members {
+                declare_member(model, nested, member);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -349,5 +466,39 @@ mod tests {
             model.reference_result(missing).map(|r| &r.resolution),
             Some(&Resolution::Unresolved)
         );
+    }
+
+    #[test]
+    fn builds_shadow_scopes_from_parsed_declarations() {
+        let parsed = crate::parser::parse(
+            "struct counter { value: uint; static total: uint; bump(): uint is { return 1; }; };",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let model = ResolveModel::from_declarations(&parsed.declarations);
+        let ty = model.resolve(model.root(), Namespace::Type, "counter");
+        let Resolution::Resolved(ty_id) = ty else {
+            panic!("counter type should resolve: {ty:?}");
+        };
+        let ty_scope = model
+            .bindings()
+            .find(|binding| binding.id == ty_id)
+            .map(|binding| binding.declaring_scope)
+            .expect("type binding");
+        assert_eq!(ty_scope, model.root());
+        let type_scope = model.scope_of_binding(ty_id).expect("type member scope");
+        assert_eq!(model.scope_kind(type_scope), Some(ScopeKind::Type));
+        assert!(matches!(
+            model.resolve(type_scope, Namespace::Value, "value"),
+            Resolution::Resolved(_)
+        ));
+        assert!(matches!(
+            model.resolve(type_scope, Namespace::Method, "bump"),
+            Resolution::Resolved(_)
+        ));
+        let static_binding = model
+            .bindings()
+            .find(|binding| binding.name == "total")
+            .expect("static binding");
+        assert_eq!(static_binding.kind, BindingKind::Static);
     }
 }
