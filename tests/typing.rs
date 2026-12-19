@@ -7,6 +7,11 @@ fn tick_literal_language_fixtures_match_expected() {
 }
 
 #[test]
+fn hdl_path_language_fixtures_match_expected() {
+    check_fixture_directory("fixtures/hdl-paths");
+}
+
+#[test]
 fn tick_qualifiers_and_based_literals_execute_together() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tick-literals");
     for command in ["elab", "run"] {

@@ -644,6 +644,111 @@ fn quoted_hdl_paths_parse() {
 }
 
 #[test]
+fn escaped_and_indexed_quoted_hdl_paths_parse() {
+    let source = "struct s {\n    run() is {\n        \
+         var a := 'top.bus[3].data';\n        \
+         var b := 'top.bus[7:0]';\n        \
+         var c := 'top.dut.\\g_core[0]';\n        \
+         var d := 'top.\\escaped.name';\n        \
+         var e := 'hFF\\suffix';\n        \
+         var f := 'hFF[3]';\n        \
+         var g := 'top.123';\n    };\n};\n";
+    let declarations = expect_clean(source);
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let expected = [
+        "top.bus[3].data",
+        "top.bus[7:0]",
+        "top.dut.\\g_core[0]",
+        "top.\\escaped.name",
+        "hFF\\suffix",
+        "hFF[3]",
+        "top.123",
+    ];
+    assert_eq!(run.body.len(), expected.len());
+    for (statement, expected_path) in run.body.iter().zip(expected) {
+        let Stmt::VarDecl {
+            init: Some(Expr::HdlPath { path, span }),
+            ..
+        } = statement
+        else {
+            panic!("expected a quoted HDL path initializer");
+        };
+        assert_eq!(path, expected_path);
+        // The span covers both quotes and preserves the exact source text.
+        assert_eq!(
+            source[span.0.byte..span.1.byte].to_owned(),
+            format!("'{expected_path}'")
+        );
+    }
+}
+
+#[test]
+fn malformed_quoted_hdl_paths_have_precise_diagnostics() {
+    for (case, message, span_text) in [
+        (
+            "var a := '';",
+            "expected a path segment after the opening quote",
+            "'",
+        ),
+        (
+            "var a := 'top..sig';",
+            "expected '.' or a closing quote in the quoted path",
+            "..",
+        ),
+        (
+            "var a := 'top.sig.';",
+            "expected a path segment after '.'",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[]';",
+            "expected an index expression inside '[...]'",
+            "]",
+        ),
+        (
+            "var a := 'top.sig[3';",
+            "expected ']' before the closing quote in the indexed HDL path",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[3;",
+            "expected ']' before ';' in the indexed HDL path",
+            ";",
+        ),
+        (
+            "var a := 'top.\\';",
+            "expected an escaped HDL identifier after '\\'",
+            "'",
+        ),
+        (
+            "var a := 'top. sig';",
+            "whitespace is not allowed inside a quoted HDL path",
+            "sig",
+        ),
+        (
+            "var a := 'top.sig[3]junk';",
+            "expected '.' or a closing quote in the quoted path",
+            "junk",
+        ),
+    ] {
+        let source = format!("struct s {{ run() is {{ {case} }}; }};\n");
+        let result = parse(&source);
+        let diagnostic = result.diagnostics.first().unwrap_or_else(|| {
+            panic!("expected a diagnostic for {case}");
+        });
+        assert_eq!(diagnostic.code, "E0102", "{case}");
+        assert_eq!(diagnostic.message, message, "{case}");
+        assert_eq!(
+            &source[diagnostic.start.byte..diagnostic.end.byte],
+            span_text,
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn recovery_reports_each_bad_declaration() {
     let result = parse("foo bar;\nstruct ok_s { a: uint; };\nunit also_bad;\n");
     let codes: Vec<&str> = result.diagnostics.iter().map(|d| d.code).collect();
@@ -1329,10 +1434,9 @@ fn define_replacement_substitutes_subsequent_code() {
 }
 
 #[test]
-fn define_replacement_is_single_pass() {
-    // The spliced replacement tokens are not rescanned (documented v1
-    // approximation in src/preproc.rs): `A` becomes `B` even though `B`
-    // is itself defined.
+fn define_replacement_is_rescanned() {
+    // Replacement tokens are rescanned against the rules in force at
+    // the use site, so `A` becomes `B` and then `2`.
     let declarations = expect_clean(
         "#define A B\n#define B 2\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
     );
@@ -1345,10 +1449,54 @@ fn define_replacement_is_single_pass() {
     else {
         panic!("expected a var declaration");
     };
-    let Expr::Ident { name, .. } = init else {
-        panic!("expected the unsubstituted identifier, got {init:?}");
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the rescanned integer literal, got {init:?}");
     };
-    assert_eq!(name, "B");
+    assert_eq!(text, "2");
+}
+
+#[test]
+fn backtick_preprocessor_names_share_plain_rule_keys() {
+    // Backtick-prefixed Verilog-style names normalize to the plain rule
+    // key in directives and use sites.
+    let declarations = expect_clean(
+        "#define `WIDTH 8\nextend sys {\n    run() is also {\n        var x: uint = `WIDTH;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the backtick-expanded integer, got {init:?}");
+    };
+    assert_eq!(text, "8");
+}
+
+#[test]
+fn define_replacement_cycle_stops_at_repeated_name() {
+    // A malformed replacement containing its own name must not loop.
+    // The repeated name is emitted as an ordinary identifier.
+    let declarations = expect_clean(
+        "#define A B\n#define B A\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::Ident { name, .. } = init else {
+        panic!("expected the cycle-stopping identifier, got {init:?}");
+    };
+    assert_eq!(name, "A");
 }
 
 #[test]

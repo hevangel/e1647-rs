@@ -1,0 +1,228 @@
+//! Shadow event-timeline model (TMP-01, migration slice 1).
+//!
+//! This module is not wired into the interpreter. It defines the
+//! occurrence/sample/timeline identities from
+//! `spec/TEMPORAL_TIMELINES.md` so the runtime can adopt them behind a
+//! comparison phase. The current interpreter still uses its global cycle
+//! log; nothing here changes execution.
+
+/// Stable identity of one event firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OccurrenceId(pub u64);
+
+/// Stable identity of one sampling timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimelineId(pub u32);
+
+/// Identity of one sample: timeline, cycle and within-cycle sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SampleId {
+    pub timeline: TimelineId,
+    pub cycle: u64,
+    pub sequence: u32,
+}
+
+/// The sampling clock or event stream behind a timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimelineKind {
+    GlobalCycle,
+    EventClock(OccurrenceId),
+    InstanceEvent { instance: u64, event: OccurrenceId },
+    SimulatorEdge(String),
+}
+
+/// A value captured at a sampling point. The runtime's full `Value` type
+/// is intentionally not referenced here; TMP-02 defines the value-history
+/// contract.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SampleValue {
+    Bool(bool),
+    Int(i128),
+    Real(f64),
+    Text(String),
+}
+
+/// One sampled state on one timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    pub id: SampleId,
+    pub values: Vec<(String, SampleValue)>,
+}
+
+/// One independent sampling timeline.
+#[derive(Debug, Clone)]
+pub struct Timeline {
+    pub id: TimelineId,
+    pub kind: TimelineKind,
+    samples: Vec<Sample>,
+    sequences: std::collections::BTreeMap<u64, u32>,
+}
+
+impl Timeline {
+    fn new(id: TimelineId, kind: TimelineKind) -> Self {
+        Self {
+            id,
+            kind,
+            samples: Vec::new(),
+            sequences: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// Append one sample. Multiple samples in one cycle receive distinct
+    /// sequence numbers, so occurrence identity is never lost.
+    pub fn append(&mut self, cycle: u64, values: Vec<(String, SampleValue)>) -> SampleId {
+        let sequence = self.sequences.entry(cycle).or_insert(0);
+        let id = SampleId {
+            timeline: self.id,
+            cycle,
+            sequence: *sequence,
+        };
+        *sequence += 1;
+        self.samples.push(Sample { id, values });
+        id
+    }
+
+    pub fn samples(&self) -> &[Sample] {
+        &self.samples
+    }
+
+    pub fn get(&self, id: SampleId) -> Option<&Sample> {
+        self.samples.iter().find(|sample| sample.id == id)
+    }
+}
+
+/// A monitor's read cursor into one timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorCursor {
+    pub timeline: TimelineId,
+    pub position: usize,
+    pub retained: Vec<SampleId>,
+}
+
+impl MonitorCursor {
+    pub fn new(timeline: TimelineId) -> Self {
+        Self {
+            timeline,
+            position: 0,
+            retained: Vec::new(),
+        }
+    }
+}
+
+/// Collection of independent timelines for one run.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineSet {
+    timelines: Vec<Timeline>,
+}
+
+impl TimelineSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn create(&mut self, kind: TimelineKind) -> TimelineId {
+        let id = TimelineId(self.timelines.len() as u32);
+        self.timelines.push(Timeline::new(id, kind));
+        id
+    }
+
+    pub fn get(&self, id: TimelineId) -> Option<&Timeline> {
+        self.timelines.get(id.0 as usize)
+    }
+
+    pub fn get_mut(&mut self, id: TimelineId) -> Option<&mut Timeline> {
+        self.timelines.get_mut(id.0 as usize)
+    }
+
+    /// Append a sample to one timeline.
+    pub fn append(
+        &mut self,
+        timeline: TimelineId,
+        cycle: u64,
+        values: Vec<(String, SampleValue)>,
+    ) -> Option<SampleId> {
+        Some(self.get_mut(timeline)?.append(cycle, values))
+    }
+
+    /// Consume samples appended since the cursor's last position. The
+    /// cursor records the sample IDs it retained, so a later attempt
+    /// cannot silently switch to newer values.
+    pub fn poll(&mut self, cursor: &mut MonitorCursor) -> Vec<Sample> {
+        let Some(timeline) = self.timelines.get(cursor.timeline.0 as usize) else {
+            return Vec::new();
+        };
+        let new = timeline.samples[cursor.position..].to_vec();
+        cursor.position = timeline.samples.len();
+        cursor.retained.extend(new.iter().map(|sample| sample.id));
+        new
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_cycle_samples_keep_distinct_identity() {
+        let mut timeline = Timeline::new(TimelineId(0), TimelineKind::GlobalCycle);
+        let first = timeline.append(7, vec![("a".into(), SampleValue::Int(1))]);
+        let second = timeline.append(7, vec![("a".into(), SampleValue::Int(1))]);
+        assert_ne!(first, second);
+        assert_eq!(first.sequence, 0);
+        assert_eq!(second.sequence, 1);
+        assert_eq!(timeline.samples().len(), 2);
+    }
+
+    #[test]
+    fn instance_event_timelines_are_independent() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::InstanceEvent {
+            instance: 1,
+            event: OccurrenceId(10),
+        });
+        let b = set.create(TimelineKind::InstanceEvent {
+            instance: 2,
+            event: OccurrenceId(10),
+        });
+        let a_sample = set
+            .append(a, 3, vec![("v".into(), SampleValue::Bool(true))])
+            .expect("timeline a");
+        let b_sample = set
+            .append(b, 3, vec![("v".into(), SampleValue::Bool(false))])
+            .expect("timeline b");
+        assert_eq!(a_sample.sequence, 0);
+        assert_eq!(b_sample.sequence, 0);
+        assert_ne!(a_sample.timeline, b_sample.timeline);
+        assert_eq!(
+            set.get(a)
+                .and_then(|timeline| timeline.get(a_sample))
+                .map(|sample| sample.values.clone()),
+            Some(vec![("v".to_owned(), SampleValue::Bool(true))])
+        );
+        assert!(
+            set.get(a)
+                .and_then(|timeline| timeline.get(b_sample))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn monitor_cursor_consumes_each_sample_once() {
+        let mut set = TimelineSet::new();
+        let timeline = set.create(TimelineKind::EventClock(OccurrenceId(1)));
+        let mut cursor = MonitorCursor::new(timeline);
+        assert!(set.poll(&mut cursor).is_empty());
+        let first = set
+            .append(timeline, 1, vec![("x".into(), SampleValue::Int(10))])
+            .expect("first sample");
+        let second = set
+            .append(timeline, 1, vec![("x".into(), SampleValue::Int(11))])
+            .expect("second sample");
+        let polled = set.poll(&mut cursor);
+        assert_eq!(polled.len(), 2);
+        assert_eq!(polled[0].id, first);
+        assert_eq!(polled[1].id, second);
+        assert_eq!(cursor.retained, vec![first, second]);
+        assert!(set.poll(&mut cursor).is_empty());
+    }
+}

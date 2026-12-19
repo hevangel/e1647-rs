@@ -76,6 +76,9 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   names once, with scopes, instead of relying on the current distributed
   conservative lookups. **Done when:** ambiguous and unresolved names have
   defined diagnostics and the checker/runtime share the same binding model.
+  Design: [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Wave 3 lands the
+  shadow scope/binding model in `src/resolve.rs` with namespace, shadowing
+  and ambiguity tests; it is not wired into checking or execution.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -132,10 +135,13 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   rather than tokenization-only support. **Done when:** arithmetic,
   diagnostics and HDL transport either preserve MVL semantics or reject them
   explicitly at a documented boundary.
-- [ ] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
+- [x] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
   current simple quoted-path handling without changing adjacent tick/numeral
   disambiguation. **Done when:** escaped/indexed forms round-trip through
-  parser, runtime lookup and fixtures.
+  parser, runtime lookup and fixtures. Wave 1 preserves escaped/indexed path
+  text through parsing, injected signal history and fixtures. Escaped names
+  remain verbatim; full Verilog escape-termination semantics stay outside the
+  declared subset.
 - [ ] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
   full match-expression grammar, `$1`–`$27` captures, repetition and category
   validation. **Done when:** whitespace, literals, non-terminals and
@@ -149,7 +155,9 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   repeated substitution, backtick preprocessor names and cross-import
   include-order visibility while preserving deterministic per-file
   behavior. **Done when:** repeated substitution and imported directives
-  have explicit ordering tests.
+  have explicit ordering tests. Wave 2 lands rescanned substitutions,
+  cycle/depth protection and backtick-name normalization with tests;
+  cross-import visibility remains open.
 - [ ] **LANG-06 (L) — Model the literal `global` struct.** Implement global
   storage and path-less `global` name resolution, including the restrictions
   on static members and extensions. **Depends:** TS-01. **Done when:**
@@ -214,7 +222,11 @@ limits.
 - [ ] **GEN-01 (M) — Align solver and interpreter integer semantics.** Match
   precision, signedness, truncation and overflow behavior in the constraint
   IR. **Done when:** exhaustive small-domain tests show identical solution
-  sets for supported shapes and deliberate fallback otherwise.
+  sets for supported shapes and deliberate fallback otherwise. Wave 3 adds
+  a precision-safety analysis: non-joint generation falls back to rejection
+  sampling when 32-bit wrapping could change the mathematical answer.
+  Joint-solver Unsat parity and seed-for-seed solution-set equivalence
+  remain open.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
@@ -269,17 +281,22 @@ limits.
 Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
 `docs/ARCHITECTURE.md` (suspension/continuation boundaries).
 
-- [ ] **EX-01 (S) — Specify the legal suspension matrix.** For scoped
+- [x] **EX-01 (S) — Specify the legal suspension matrix.** For scoped
   `evaluate`/constructors, list callbacks, generation/coverage observation,
   static methods, `on` blocks and check-failure actions, record which
   suspensions are legal and which are forbidden. **Done when:** every atomic
   boundary is classified as standard semantics or a missing continuation,
   with E-codes for forbidden time-consuming actions.
+  Matrix: [../docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md#suspension-legality-matrix).
 - [ ] **EX-02 (L) — Add continuations for scoped actions/constructors.**
   Preserve locals and partially committed effects for legal suspension in
-  `evaluate` and `new ... with`. **Depends:** EX-01, TS-02. **Done when:**
-  waits/resource calls in those bodies resume exactly once with their scoped
-  state intact.
+  `evaluate` and `new ... with`, and preserve static context/locals for
+  ordinary `Type::method()` calls reached from a scheduled TCM. Static
+  methods are not TCMs and still cannot be started or computed. **Depends:**
+  EX-01, TS-02. **Done when:** legal blocking/resource calls in those
+  bodies (never direct `wait`/`sync`/`return` in `evaluate`, which is
+  E0123), legal constructor waits/resource calls, and ordinary static-call
+  suspensions resume exactly once with their scoped state intact.
 - [ ] **EX-03 (L) — Add continuations for list callbacks.** Preserve
   traversal position, bindings and mutation semantics across legal
   suspensions in expression-taking list routines. **Depends:** EX-01.
@@ -316,7 +333,10 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   timelines.** Replace the single global cycle-log model where compound
   temporal expressions require separate sampling clocks/histories. **Done
   when:** compound events on different instances/clocks do not share false
-  matches.
+  matches. Design: [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Wave 4
+  lands the shadow occurrence/sample/timeline model in `src/timeline.rs`
+  with same-cycle identity, per-instance timelines and monitor-cursor
+  tests; it is not wired into execution.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -347,11 +367,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   triggers, `cycle`, grouped guards and simulator-sampling-point
   `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
   **Done when:** each trigger form has injected-history and live-HDL tests.
-- [ ] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
+- [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
   everywhere. **Done when:** STATUS, ARCHITECTURE, ROADMAP and
-  [STATUS.md](STATUS.md) agree.
+  [STATUS.md](STATUS.md) agree. Finite real samples are retained and
+  non-finite samples are not; the remaining edge gaps are MVL/custom-numeric
+  edges and static edge-width checks.
 
 ## 6. Coverage
 
@@ -436,17 +458,23 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   0/1-step profile, including simulator maximum-time behavior and 64-bit
   boundaries. **Done when:** supported delay ranges and failures are
   explicit in the profile.
-- [ ] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
+- [x] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
   from bridge replies so reserved-looking design text cannot corrupt a
   session. **Done when:** adversarial output fixtures preserve framing.
-- [ ] **HDL-07 (M) — Manage standalone process trees.** Extend owned-child
+  Wave 1 adds per-session `SESSION <tag>` negotiation and
+  `E1647/1 <tag> <payload>` reply framing with adversarial output tests. The
+  tag is framing, not authentication against a design that can read simulator
+  stdin.
+- [x] **HDL-07 (M) — Manage standalone process trees.** Extend owned-child
   cleanup to descendants for ordinary sessions, not only the qualification
   runner. **Done when:** timeout/abort tests leave no owned simulator or
-  child process behind.
-- [ ] **HDL-08 (S) — Make every finish path checked.** Remove or wrap the
+  child process behind. Wave 1 uses Unix process groups for ordinary
+  sessions; non-Unix retains the documented direct-child-only fallback.
+- [x] **HDL-08 (S) — Make every finish path checked.** Remove or wrap the
   legacy error-ignoring `finish()` entry so cleanup failures surface through
   the checked E0408 path. **Done when:** no public native path silently
-  discards simulator shutdown errors.
+  discards simulator shutdown errors. Wave 1 removes the error-ignoring
+  public finish path; checked shutdown reports process/status failures.
 
 ## 8. Browser sandbox
 
@@ -508,10 +536,12 @@ corpus item and Part 2 notes).
   qualified adapter and record observations. **Depends:** QUAL-01. **Done
   when:** reports no longer say `reference-not-run` for these cases and any
   semantic differences have follow-up task IDs.
-- [ ] **QUAL-03 (M) — Stage imported dependencies for qualification.** Add
+- [x] **QUAL-03 (M) — Stage imported dependencies for qualification.** Add
   deterministic source-bundle staging and hashing so cases need not be
   self-contained. **Done when:** native/reference runs receive identical
-  bundles and mutation/escape attempts fail.
+  bundles and mutation/escape attempts fail. Wave 1 adds explicit manifest
+  dependency lists, complete-bundle hashes and identical staged bundles for
+  both backends; import inference remains a separate follow-up.
 - [ ] **QUAL-04 (M) — Complete the Part 2 reference session.** Record CRC-32
   settings and empty-real-extrema behavior listed in
   `qualification/PART2_SPECMAN_CHECKS.md`. **Depends:** QUAL-01. **Done
@@ -571,18 +601,22 @@ structs already landed.
 
 ## 11. Documentation and inventory hygiene
 
-- [ ] **DOC-01 (S) — Generate a current unsupported-name inventory.**
+- [x] **DOC-01 (S) — Generate a current unsupported-name inventory.**
   Produce a checked list of E0405/E0419 names from source and map each to a
   task ID or candidate exclusion. **Done when:** the list is reproducible and
   LANG-11/EX-06 can use it as their completion checklist.
-- [ ] **DOC-02 (S) — Remove stale roadmap wording.** Update old statements
+  Inventory: [UNSUPPORTED_NAMES.md](UNSUPPORTED_NAMES.md); generator:
+  [../scripts/unsupported_names.py](../scripts/unsupported_names.py).
+- [x] **DOC-02 (S) — Remove stale roadmap wording.** Update old statements
   such as “No event-driven scheduling” and superseded expression-form gaps
   so they match the detailed current status. **Done when:** ROADMAP no
   longer contradicts STATUS/ARCHITECTURE.
-- [ ] **DOC-03 (S) — Keep this plan synchronized.** Add the task-ID update
+- [x] **DOC-03 (S) — Keep this plan synchronized.** Add the task-ID update
   rule to the pull-request checklist and link every newly discovered gap to
   a task or the scope-boundary appendix. **Done when:** no new documented
   limitation lacks an owner task or an explicit non-goal.
+  `CONTRIBUTING.md` now requires task IDs in every PR and same-change
+  checkbox/status updates.
 
 ## Deliberate scope boundaries, not scheduled defects
 

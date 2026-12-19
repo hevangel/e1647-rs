@@ -1,0 +1,179 @@
+# Name-resolution design (TS-01)
+
+This is the implementation design for task **TS-01** in
+[REMAINING_WORK.md](REMAINING_WORK.md). It is a design, not a claim that the
+pass exists. The goal is one binding model shared by checking, elaboration
+and runtime lookup, replacing the current collection of conservative
+lookups.
+
+## Problem
+
+Names currently resolve in several places:
+
+- the parser's structural declarations and imports;
+- `elab.rs` composed types, `when` views and static registries;
+- `typing.rs` conservative kind propagation;
+- `interp.rs` runtime receiver/member/static/event lookup.
+
+That split is why ambiguous names stay unknown, why bare static calls remain
+a special gap, and why inference cannot safely use one scope model. A new
+pass must not change behavior silently. It should first record bindings
+alongside the existing lookups, compare them in tests, and only then become
+the authoritative source.
+
+## Design goals
+
+- One `BindingId` per declaration, with stable identity across composed
+  views, template instances and runtime instances.
+- One scope graph per elaborated program, independent of any particular
+  execution instance.
+- Explicit resolution results: a name resolves to a binding, is ambiguous,
+  or is unresolved. Callers must handle all three; no silent fallback.
+- Preserve source spans for every reference and declaration.
+- Keep instance-relative lookup (receiver paths, event owners, coverage
+  `inst`) separate from static name resolution. Instance lookup consumes
+  binding identities; it does not re-resolve names.
+
+## Data model
+
+Add a module `src/resolve.rs` (name may change during implementation) with:
+
+```text
+BindingId(u32)          stable within one resolved program
+ScopeId(u32)            lexical/type/module/static scope
+BindingKind             Type | Value | Method | Event | Static | Template
+Binding {
+    id, kind, name, span,
+    declaring_scope,
+    type_expr: Option<TypeExpr>,   // unresolved until TS-02
+    flags: { static, const, physical, generated, ... }
+}
+Reference {
+    name, span, scope,
+    expected_namespace: Type | Value | Method | Any,
+    resolution: Resolved | Ambiguous(Vec<BindingId>) | Unresolved
+}
+ResolvedProgram {
+    scopes: ScopeGraph,
+    bindings: BindingTable,
+    references: ReferenceTable,
+    imports: Vec<ImportEdge>
+}
+```
+
+`ScopeGraph` should use arena indices rather than `Rc` cycles. A scope stores
+its parent, its kind, and a name-to-bindings map. Duplicate declarations stay
+visible as multiple candidates so ambiguity is not lost.
+
+## Scope and namespace rules
+
+Resolve in this order, recording every step:
+
+1. The reference's lexical scope: parameters, locals, loop variables,
+   keyed-list `it`/`index`, `evaluate` result locals.
+2. Enclosing method/action scopes, including `me`, `inst` and failure-action
+   bindings where they are in scope.
+3. The receiver type's composed members: fields, methods, events, coverage
+   items and `on` declarations, including inherited and `when`-view members.
+4. Static members and qualified `Type::member` references. A qualified
+   reference must resolve in the named type, not a parent, when the current
+   static rule requires it.
+5. Module/import scope, in import order.
+6. Predefined constants, types and routines.
+7. Literal `global`, once LANG-06 models the global struct.
+
+Type names, value names and method names need explicit namespaces. A name
+that exists in two namespaces is not automatically ambiguous; the expected
+namespace comes from the syntax and, later, the inference context.
+
+## Interaction with composition
+
+- `like` chains and `extend` blocks contribute bindings before resolution.
+- A `when` view inherits base bindings and adds its own. Determinants must
+  remain linked to their base fields for TS-07.
+- Template instances bind actuals to formals as ordinary bindings with
+  substituted type expressions and source spans. A materialized instance
+  must not share mutable scope state with another instance.
+- Static declarations are registered per type before extend contributions,
+  independent of source order, matching the current registry rule.
+- Imported files are separate modules with their own lexical scopes; only
+  declarations intended for export enter the importer's module scope.
+
+## Type expressions
+
+TS-01 records references, not full types. It must nevertheless resolve the
+name-bearing parts of:
+
+- `typeof()` / `typeof_item()` and unresolved type placeholders;
+- keyed-list key expressions, with `it` bound to the element type;
+- template actuals and value parameters;
+- width expressions in annotations, in their declaring scope.
+
+TS-02 consumes these resolved references for bidirectional/interprocedural
+inference. TS-03 consumes binding facts for flow-sensitive narrowing.
+
+## Runtime boundary
+
+The interpreter should stop treating a path string as the identity of a
+member. It can keep its existing storage layout, but lookups should take a
+`BindingId` and an instance identity:
+
+- physical event identity remains `(owner instance, event BindingId)`;
+- static storage remains keyed by type and static `BindingId`;
+- list/struct member reads use the resolved member binding;
+- dynamic `when` views map the base binding to the selected view's slot.
+
+This is the piece that lets TS-04 prove signature equivalence and EX-02
+preserve static-call context across suspension.
+
+## Diagnostics
+
+Reuse existing diagnostics where their meaning matches. New resolution
+failures should be allocated in the E02xx range before implementation and
+recorded in the migration/task docs. Required cases:
+
+- unresolved name, with namespace and scope in the message;
+- ambiguous name, listing candidate spans;
+- qualified member not declared in the named type;
+- static/instance misuse;
+- duplicate binding that the composition rules reject;
+- references that are valid at runtime but not statically provable, which
+  remain conservative rather than becoming false errors.
+
+## Migration slices
+
+1. **Shadow model.** Build scopes/bindings and expose a debug/test dump.
+   Do not change execution.
+2. **Cross-check.** For every existing lookup, add a test that the resolved
+   binding matches current behavior, including imports, static fields,
+   `when` views, templates, keyed lists and event paths.
+3. **Checker adoption.** Make `typing.rs` query the binding model while
+   preserving conservative behavior for unknown kinds.
+4. **Elaboration adoption.** Use binding identities in composed types,
+   coverage schemas and template instances.
+5. **Runtime adoption.** Replace path-based member/event/static lookup one
+   category at a time. Keep a compatibility fallback behind tests until the
+   category is complete.
+6. **Remove fallbacks.** Delete ad-hoc resolution only after the relevant
+   category is covered by differential and fixture tests.
+
+## Test matrix
+
+- lexical shadowing: parameters, locals, loop variables, `it`, `inst`;
+- inherited fields/methods/events with the same name;
+- `Type::static_member` declared in a parent versus the named type;
+- `when` base fields and view-local members with identical spellings;
+- template formals, value actuals and substituted method bodies;
+- imports: same name in imported and importing modules, missing import;
+- keyed-list key/index scopes and `typeof` references;
+- coverage `inst` and unit-scope references;
+- physical event identity across bare/dotted/alias paths;
+- unresolved and ambiguous names with stable diagnostics.
+
+## Completion criteria for TS-01
+
+TS-01 is complete when the resolver is the single source of binding
+identity for checker, elaboration and runtime; ambiguous and unresolved
+names are explicit; the migration fallbacks are gone; and the tests above
+pass without changing the honest claims about inference (TS-02/TS-03) or
+signature equivalence (TS-04).

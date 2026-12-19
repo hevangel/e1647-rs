@@ -48,8 +48,10 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   fixture-tested output (`tests/fixtures/`).
   Glued tick suffixes remain identifiers even when numeric-looking; separate
   complete apostrophe numerals remain numbers. Partial prefixes no longer split
-  names, and simple numeric-looking quoted HDL paths keep their quotes. This
-  does not extend escaped/indexed HDL path parsing or execute MVL numerals.
+  names, and simple numeric-looking quoted HDL paths keep their quotes.
+  Escaped and indexed HDL paths retain their exact path text through parsing
+  and runtime lookup; full Verilog escape-termination semantics remain
+  outside the declared subset. MVL numerals are tokenized, not executed.
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
@@ -134,7 +136,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   replay. Runtime-resolved instance receivers use the same call engine.
   Scoped evaluate/constructor actions, list callbacks, generation/coverage
   observation, static methods, on blocks and check failure actions remain
-  atomic. Compute arguments receive declared parameter hints,
+  atomic; the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
+  classifies each boundary and its follow-up. Compute arguments receive
+  declared parameter hints,
   including contextual constructors and evaluate expressions. Physical event
   keys distinguish owners and unify bare/dotted/alias references. Emission
   receivers evaluate once, including calls/indexes; on actions and coverage
@@ -305,10 +309,13 @@ The [explicit xezim 0.11.3 profile](HDL_QUALIFICATION.md) runs real VPI
 simulation, checking named and default backend selection, signed 32-bit
 transfers, both mixed counter examples, error diagnostics, VCD transitions
 and HDL code coverage. The native session
-has bounded startup/command/finish handshakes and reaps its owned child on
-failure. Wider/MVL transfers are rejected; E1647_XEZIM_WAVE enables optional
-wave instrumentation. Explicit `hdl_run` resumes at the target tick's
-writable post-NBA checkpoint. Default cargo tests cover transport and
+has bounded startup/command/finish handshakes, per-session tagged reply
+framing and, on Unix, owned process-group cleanup for descendant processes.
+Reserved design output cannot forge a bridge reply without the session tag.
+Checked shutdown reports transport/process failures; the older error-ignoring
+public finish path is gone. Wider/MVL transfers are rejected;
+E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
+resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
 the real profile, retaining owned evidence and image identity. The Dockerfile
 image and both qualify-hdl/verify Compose services have also passed locally,
@@ -339,8 +346,9 @@ reading, nothing else.
   constraints, `on` bodies, coverage items and the synthesized `when`
   views; local declarations propagate known initializer kinds, but
   ambiguous kinds stay unknown and there is no interprocedural type
-  inference or full name-resolution pass. Supported coverage option
-  syntax and unit scopes are checked. Boolean filters/visibility and
+  inference or full name-resolution pass. A shadow scope/binding model
+  exists in `src/resolve.rs` but is not wired into checking or execution.
+  Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
   numeric list aggregates and CRC-8 windows participate in definite-kind
@@ -357,8 +365,13 @@ reading, nothing else.
   snapshot of every variable or a general event-specific timeline. Physical
   event and rule ownership is per instance, with one global cycle log.
   The log retains occurrence counts and matching evaluates one state per
-  cycle. MVL and custom-numeric edges and static edge-width checks remain
-  unsupported.
+  cycle. Finite real samples are retained; non-finite real samples are
+  not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
+  multiple distinct same-cycle samples (TMP-03), event-specific and
+  per-instance compound timelines (TMP-01), arbitrary variable snapshots
+  (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
+  unsupported. A shadow occurrence/sample/timeline model exists in
+  `src/timeline.rs` but is not wired into execution.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear

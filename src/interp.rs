@@ -6466,6 +6466,12 @@ impl<'a> Interp<'a> {
             Ok(problem) => problem,
             Err(_) => return Ok(None),
         };
+        if !enumerate_linear && !crate::solve::precision_safe(&problem) {
+            // The assignment would be checked by the mathematical solver
+            // but the interpreter wraps this expression's arithmetic.
+            // Let seeded rejection sampling enforce the real semantics.
+            return Ok(None);
+        }
         let outcome = match self.solver.solve(&problem, self.seed) {
             crate::solve::SolveOutcome::Unsupported if enumerate_linear => {
                 crate::solve::solve_by_enumeration(&problem, self.seed)
@@ -13173,11 +13179,12 @@ impl<'a> Interp<'a> {
     }
 
     fn coverage_domain_variable(&self, name: &str, unit: Option<usize>) -> bool {
-        !matches!(name, "me" | "self" | "NULL" | "TEST_DONE")
-            && !name.ends_with('$')
-            && !self.defines.contains_key(name)
-            && predefined_constant(name).is_none()
-            && !(name == "inst" && unit.is_some())
+        let predefined = matches!(name, "me" | "self" | "NULL" | "TEST_DONE")
+            || name.ends_with('$')
+            || self.defines.contains_key(name)
+            || predefined_constant(name).is_some();
+        let unit_inst = name == "inst" && unit.is_some();
+        !predefined && !unit_inst
     }
 
     fn coverage_region_proof(
@@ -15953,8 +15960,8 @@ impl<'a> Interp<'a> {
                                 || singleton == "files"
                                 || singleton == "table_manager")
                             && !frame.locals.contains_key(singleton)
-                            && !me
-                                .is_some_and(|index| self.instances[index].get(singleton).is_some())
+                            && me
+                                .is_none_or(|index| self.instances[index].get(singleton).is_none())
                         {
                             return match singleton.as_str() {
                                 "covers" => self.call_covers_method(name, values, *span),
@@ -21275,9 +21282,6 @@ mod simulator_cleanup_tests {
         }
         fn run(&mut self, _: u64) -> Result<(), String> {
             unreachable!()
-        }
-        fn finish(&mut self) {
-            unreachable!("checked finish must dispatch")
         }
         fn finish_checked(&mut self) -> Result<(), String> {
             Err("owned finish failure".to_owned())

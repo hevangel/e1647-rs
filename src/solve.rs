@@ -242,6 +242,85 @@ pub fn translate(
     })
 }
 
+/// Whether every value the solver can compute is guaranteed to match the
+/// interpreter's 5.6.3 precision rules. The IR uses mathematical integers;
+/// the interpreter may wrap at 32 or 64 bits. Restricting all variable
+/// bounds and intermediate sums to the signed 32-bit range makes the
+/// mathematical and wrapped semantics coincide. Wider/unsafe problems
+/// fall back to rejection sampling, which evaluates the actual expression.
+pub(crate) fn precision_safe(problem: &Problem) -> bool {
+    let limit = i128::from(i32::MAX);
+    if problem
+        .vars
+        .iter()
+        .any(|var| i128::from(var.lower) < -limit - 1 || i128::from(var.upper) > limit)
+    {
+        return false;
+    }
+    problem
+        .constraints
+        .iter()
+        .all(|node| node_precision_safe(node, &problem.vars))
+}
+
+fn node_precision_safe(node: &BoolNode, vars: &[BoundedInt]) -> bool {
+    match node {
+        BoolNode::Atom(linear) => linear_precision_safe(linear, vars),
+        BoolNode::Poly(polynomial) => polynomial_precision_safe(polynomial, vars),
+        BoolNode::Remainder {
+            divisor, remainder, ..
+        } => {
+            i128::from(*divisor).abs() <= i128::from(i32::MAX)
+                && i128::from(*remainder).abs() <= i128::from(i32::MAX)
+        }
+        BoolNode::All(nodes) | BoolNode::Any(nodes) => {
+            nodes.iter().all(|node| node_precision_safe(node, vars))
+        }
+    }
+}
+
+fn linear_precision_safe(linear: &Linear, vars: &[BoundedInt]) -> bool {
+    // Charging the absolute sum, rather than only the final value, keeps
+    // every intermediate addition/subtraction inside the 32-bit range.
+    let mut magnitude = i128::from(linear.rhs).abs();
+    for (name, coefficient) in &linear.terms {
+        let Some(var) = vars.iter().find(|var| &var.name == name) else {
+            return false;
+        };
+        let max_abs = i128::from(var.lower).abs().max(i128::from(var.upper).abs());
+        magnitude =
+            magnitude.saturating_add(i128::from(*coefficient).abs().saturating_mul(max_abs));
+        if magnitude > i128::from(i32::MAX) {
+            return false;
+        }
+    }
+    magnitude <= i128::from(i32::MAX)
+}
+
+fn polynomial_precision_safe(polynomial: &Polynomial, vars: &[BoundedInt]) -> bool {
+    let mut magnitude = i128::from(polynomial.rhs).abs();
+    for (monomial, coefficient) in &polynomial.terms {
+        let mut term = i128::from(*coefficient).abs();
+        for (name, exponent) in monomial {
+            let Some(var) = vars.iter().find(|var| &var.name == name) else {
+                return false;
+            };
+            let max_abs = i128::from(var.lower).abs().max(i128::from(var.upper).abs());
+            for _ in 0..*exponent {
+                term = term.saturating_mul(max_abs);
+                if term > i128::from(i32::MAX) {
+                    return false;
+                }
+            }
+        }
+        magnitude = magnitude.saturating_add(term);
+        if magnitude > i128::from(i32::MAX) {
+            return false;
+        }
+    }
+    magnitude <= i128::from(i32::MAX)
+}
+
 fn translate_bool(
     expr: &Expr,
     bounds: &BTreeMap<String, (i64, i64)>,
