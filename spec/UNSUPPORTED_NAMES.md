@@ -12,13 +12,13 @@ conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
 
-- Last commit that changed any scanned source file: `f65d0be32f41515600ed6f39c6a009280a6ee4c3`.
+- Last commit that changed any scanned source file: `b4ecae9ae2fd67f641c597f80c19de607f8e4622`.
   Documentation-only commits after this basis do not change the
   inventory; a source change requires a deliberate regeneration.
 - The generator verifies that the working tree copies of the scanned
   files still match that basis; otherwise it stops and asks for an
   updated inventory rather than silently mixing revisions.
-- `src/interp.rs` blob at this basis: `7fb72b5acb4969f96993677d7b5d359cc7021072`.
+- `src/interp.rs` blob at this basis: `afc9ff3fea829d07448aa0a287a71c8051bbec37`.
 - `src/builtins.rs` blob at this basis: `c3821b7efa7ddd066ee6262f80e726050562757e`.
 - `src/tables.rs` blob at this basis: `df6f2f80070f56acb1661650877bb033c61cbc2e`.
 - Regenerate exactly with: `python3 scripts/unsupported_names.py --write`.
@@ -58,28 +58,28 @@ treat every open fallback as reachable with an arbitrary name.
 
 | Line | Code | Function | Surface | Owner / classification |
 | --- | --- | --- | --- | --- |
-| 8048 | E0405 | `call_builtin` | A recognized builtin with neither an implementation nor a table entry | Non-goal/defensive: every current BUILTIN_ROUTINES name is implemented, handled before call_builtin, or in UNIMPLEMENTED_2019. Reaching this is a dispatch defect, not a standard-name backlog item. |
-| 8115 | E0419 | `call_annotation_type_method` | get_attached_annotation / get_attached_annotations_list | LANG-17 |
-| 8134 | E0419 | `call_annotation_type_method` | get_definition_element | LANG-17 |
-| 8152 | E0419 | `call_annotation_type_method` | is_applicable | LANG-17 |
-| 8159 | E0405 | `call_annotation_type_method` | Any method on @T other than get_all_annotations and the four recognized stubs | Non-goal for arbitrary unknown names; LANG-17 owns the four recognized clause 35.4 stubs. |
-| 8196 | E0419 | `unimplemented_2019` | Every name in UNIMPLEMENTED_2019 with compatible arity | Mapped per entry in the table below |
-| 8578 | E0419 | `set_runtime_config` | Any set_config/set_config_max category other than cover | COV-07; LANG-16 owns the four named coverage-configuration routines |
-| 8678 | E0419 | `set_runtime_config` | Any unsupported cover option keyword | COV-07; LANG-16 owns the four named coverage-configuration routines |
-| 8776 | E0405 | `call_covers_method` | Any covers.* method outside the implemented sampling/grade subset | LANG-16 for the remaining standard coverage surface (with COV-07); non-goal for arbitrary unknown names. |
-| 8881 | E0405 | `call_files_method` | Any files.* method other than the E0419-dispatched names | LANG-11 for the remaining Part 2 library; flush_log_file is LANG-15; non-goal for arbitrary unknown names. |
-| 9064 | E0419 | `call_instance_iterator_method` | skip_field / skip_instance / with_ports | STD-05 |
-| 9069 | E0405 | `call_instance_iterator_method` | Any instance_iterator method outside the implemented 32.2 subset | STD-05 for the remaining standard iterator surface; non-goal for arbitrary unknown names. |
-| 9315 | E0405 | `call_instance_path_item_method` | Any instance_path_item method outside the implemented accessors | STD-05; non-goal for arbitrary unknown names. |
-| 9448 | E0405 | `call_sync_method` | Any unknown method on semaphore, rdv_semaphore or locker | Non-goal: the implemented clause 33 surface is a deliberate scope boundary (semaphores are not deferred work). |
-| 10015 | E0419 | `call_table_manager_method` | read_table_from_excel / read_all_tables_from_excel | STD-02 |
-| 10050 | E0405 | `call_table_manager_method` | Any table_manager method outside the implemented 32.3 subset | LANG-11; the two Excel readers are STD-02; non-goal for arbitrary unknown names. |
-| 10345 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 10434 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 15408 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
-| 16048 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | EX-06 for expression-taking forms and implicit index bindings; LANG-11 for other standard list names; non-goal for arbitrary unknown names. |
-| 16059 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 16634 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
+| 8054 | E0405 | `call_builtin` | A recognized builtin with neither an implementation nor a table entry | Non-goal/defensive: every current BUILTIN_ROUTINES name is implemented, handled before call_builtin, or in UNIMPLEMENTED_2019. Reaching this is a dispatch defect, not a standard-name backlog item. |
+| 8121 | E0419 | `call_annotation_type_method` | get_attached_annotation / get_attached_annotations_list | LANG-17 |
+| 8140 | E0419 | `call_annotation_type_method` | get_definition_element | LANG-17 |
+| 8158 | E0419 | `call_annotation_type_method` | is_applicable | LANG-17 |
+| 8165 | E0405 | `call_annotation_type_method` | Any method on @T other than get_all_annotations and the four recognized stubs | Non-goal for arbitrary unknown names; LANG-17 owns the four recognized clause 35.4 stubs. |
+| 8202 | E0419 | `unimplemented_2019` | Every name in UNIMPLEMENTED_2019 with compatible arity | Mapped per entry in the table below |
+| 8584 | E0419 | `set_runtime_config` | Any set_config/set_config_max category other than cover | COV-07; LANG-16 owns the four named coverage-configuration routines |
+| 8684 | E0419 | `set_runtime_config` | Any unsupported cover option keyword | COV-07; LANG-16 owns the four named coverage-configuration routines |
+| 8782 | E0405 | `call_covers_method` | Any covers.* method outside the implemented sampling/grade subset | LANG-16 for the remaining standard coverage surface (with COV-07); non-goal for arbitrary unknown names. |
+| 8887 | E0405 | `call_files_method` | Any files.* method other than the E0419-dispatched names | LANG-11 for the remaining Part 2 library; flush_log_file is LANG-15; non-goal for arbitrary unknown names. |
+| 9070 | E0419 | `call_instance_iterator_method` | skip_field / skip_instance / with_ports | STD-05 |
+| 9075 | E0405 | `call_instance_iterator_method` | Any instance_iterator method outside the implemented 32.2 subset | STD-05 for the remaining standard iterator surface; non-goal for arbitrary unknown names. |
+| 9321 | E0405 | `call_instance_path_item_method` | Any instance_path_item method outside the implemented accessors | STD-05; non-goal for arbitrary unknown names. |
+| 9454 | E0405 | `call_sync_method` | Any unknown method on semaphore, rdv_semaphore or locker | Non-goal: the implemented clause 33 surface is a deliberate scope boundary (semaphores are not deferred work). |
+| 10021 | E0419 | `call_table_manager_method` | read_table_from_excel / read_all_tables_from_excel | STD-02 |
+| 10056 | E0405 | `call_table_manager_method` | Any table_manager method outside the implemented 32.3 subset | LANG-11; the two Excel readers are STD-02; non-goal for arbitrary unknown names. |
+| 10351 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 10440 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 15414 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
+| 16054 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | EX-06 for expression-taking forms and implicit index bindings; LANG-11 for other standard list names; non-goal for arbitrary unknown names. |
+| 16065 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 16640 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
 
 ### `src/tables.rs`
 
@@ -96,15 +96,15 @@ member spelling.
 
 | Name | Clause | Site | Task |
 | --- | --- | --- | --- |
-| `get_attached_annotation` | 35.4 | `src/interp.rs:8115` | LANG-17 |
-| `get_attached_annotations_list` | 35.4 | `src/interp.rs:8115` | LANG-17 |
-| `get_definition_element` | 35.4 | `src/interp.rs:8134` | LANG-17 |
-| `is_applicable` | 35.4 | `src/interp.rs:8152` | LANG-17 |
-| `skip_field` | 32.2 | `src/interp.rs:9064` | STD-05 |
-| `skip_instance` | 32.2 | `src/interp.rs:9064` | STD-05 |
-| `with_ports` | 32.2 | `src/interp.rs:9064` | STD-05 |
-| `read_table_from_excel` | 32.3 | `src/interp.rs:10015` | STD-02 |
-| `read_all_tables_from_excel` | 32.3 | `src/interp.rs:10015` | STD-02 |
+| `get_attached_annotation` | 35.4 | `src/interp.rs:8121` | LANG-17 |
+| `get_attached_annotations_list` | 35.4 | `src/interp.rs:8121` | LANG-17 |
+| `get_definition_element` | 35.4 | `src/interp.rs:8140` | LANG-17 |
+| `is_applicable` | 35.4 | `src/interp.rs:8158` | LANG-17 |
+| `skip_field` | 32.2 | `src/interp.rs:9070` | STD-05 |
+| `skip_instance` | 32.2 | `src/interp.rs:9070` | STD-05 |
+| `with_ports` | 32.2 | `src/interp.rs:9070` | STD-05 |
+| `read_table_from_excel` | 32.3 | `src/interp.rs:10021` | STD-02 |
+| `read_all_tables_from_excel` | 32.3 | `src/interp.rs:10021` | STD-02 |
 | `excel_to_table` | 26.3 | `src/tables.rs:1267` | STD-02 |
 
 ## `UNIMPLEMENTED_2019` entries
