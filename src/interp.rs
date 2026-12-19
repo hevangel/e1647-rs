@@ -1968,6 +1968,14 @@ fn origin_span() -> crate::ast::Span {
     (origin(), origin())
 }
 
+enum JointFieldKind {
+    Integer,
+    Boolean,
+    ListLength(TypeExpr),
+    ListSelection,
+    ListElement { position: usize, boolean: bool },
+}
+
 impl<'a> Interp<'a> {
     /// The struct/unit instances of the field tree under `root`, in
     /// depth-first field order — the order the Table 1 phase methods
@@ -4638,6 +4646,98 @@ impl<'a> Interp<'a> {
     /// Build one scalar constraint problem for independently active siblings.
     /// The parent contributes one binding per shared field, while each
     /// sibling gets its own bindings even when two declarations share a name.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn apply_joint_candidate(
+        &mut self,
+        index: usize,
+        problem: &crate::solve::Problem,
+        fields: &BTreeMap<String, (usize, &crate::ast::Field, JointFieldKind)>,
+        views: &[&crate::elab::ElaboratedType],
+        validation: &[(Vec<Expr>, BTreeMap<String, Vec<Expr>>)],
+        range_fields: &[Vec<(String, TypeExpr)>],
+        parent: &crate::elab::ElaboratedType,
+        values: &[i128],
+    ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
+        let mut held = vec![BTreeSet::new(); views.len()];
+        for (variable, value) in problem.vars.iter().zip(values.iter().copied()) {
+            let (scope, field, kind) = &fields[&variable.name];
+            // Range variables are existential witnesses. The range
+            // pass computes their complete sets and concrete values.
+            if field.range_gen {
+                continue;
+            }
+            let value = match kind {
+                JointFieldKind::Integer => Value::Int(value),
+                JointFieldKind::Boolean => Value::Bool(value == 1),
+                JointFieldKind::ListLength(element) => self.sample_list(element, value as usize)?,
+                JointFieldKind::ListElement { .. } | JointFieldKind::ListSelection => continue,
+            };
+            self.set_generated_field(index, &views[*scope].name, &field.name, value);
+            held[*scope].insert(field.name.clone());
+        }
+        for (variable, value) in problem.vars.iter().zip(values.iter().copied()) {
+            let (scope, field, kind) = &fields[&variable.name];
+            let JointFieldKind::ListElement { position, boolean } = kind else {
+                continue;
+            };
+            let Some(Value::List(list)) =
+                self.read_instance_field(index, Some(&views[*scope].name), &field.name)?
+            else {
+                return Ok(None);
+            };
+            let mut items = list.items.borrow_mut();
+            let Some(item) = items.get_mut(*position) else {
+                // Slots that belong only to an unselected index are
+                // witnesses, and need not be present in the list.
+                continue;
+            };
+            *item = if *boolean {
+                Value::Bool(value == 1)
+            } else {
+                Value::Int(value)
+            };
+        }
+        // Validate in the original scopes and reduce ranges from the
+        // committed candidate rather than the solver's witnesses.
+        for (scope, (view, (plain, ranges))) in views.iter().zip(validation).enumerate() {
+            let mut frame = Frame {
+                method_owner: Some(view.name.clone()),
+                ..Frame::default()
+            };
+            let predicates = plain.iter().collect::<Vec<_>>();
+            if !self.generation_candidate_matches(
+                &predicates,
+                Some(&mut frame),
+                index,
+                view.span,
+            )? {
+                return Ok(None);
+            }
+            if scope != 0 {
+                self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
+                held[scope].extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
+            }
+        }
+        for (name, field_ty) in &range_fields[0] {
+            let scoped_constraints =
+                views
+                    .iter()
+                    .zip(validation)
+                    .flat_map(|(view, (_, ranges))| {
+                        ranges
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .map(|expr| (*view, expr))
+                    });
+            self.generate_scoped_rgf_field(index, parent, name, field_ty, scoped_constraints)?;
+        }
+        for scope in &mut held {
+            scope.extend(range_fields[0].iter().map(|(name, _)| name.clone()));
+        }
+        Ok(Some(held))
+    }
+
     fn solve_active_siblings(
         &mut self,
         index: usize,
@@ -4647,14 +4747,6 @@ impl<'a> Interp<'a> {
         include_soft: bool,
         fixed: &[crate::ast::Field],
     ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
-        enum JointFieldKind {
-            Integer,
-            Boolean,
-            ListLength(TypeExpr),
-            ListSelection,
-            ListElement { position: usize, boolean: bool },
-        }
-
         let views: Vec<_> = std::iter::once(parent)
             .chain(siblings.iter().copied())
             .collect();
@@ -5381,14 +5473,17 @@ impl<'a> Interp<'a> {
                 }
                 outcome => outcome,
             };
-            let values = match assignment {
+            let solver_values = match assignment {
                 crate::solve::SolveOutcome::Solved(values)
                     if values.len() == problem.vars.len()
                         && problem.vars.iter().zip(&values).all(|(var, value)| {
                             (i128::from(var.lower)..=i128::from(var.upper)).contains(value)
                         }) =>
                 {
-                    values
+                    Some(values)
+                }
+                crate::solve::SolveOutcome::Unsat if !crate::solve::precision_safe(&problem) => {
+                    None
                 }
                 crate::solve::SolveOutcome::Unsat => continue 'attempt,
                 _ => {
@@ -5397,110 +5492,77 @@ impl<'a> Interp<'a> {
                 }
             };
             let checkpoint = (self.instances.len(), self.instances[index].clone());
-            let mut held = vec![BTreeSet::new(); views.len()];
-            let outcome = (|| {
-                for (variable, &value) in problem.vars.iter().zip(&values) {
-                    let (scope, field, kind) = &fields[&variable.name];
-                    // Range variables are existential witnesses. The range
-                    // pass computes their complete sets and concrete values.
-                    if field.range_gen {
-                        continue;
+            if let Some(values) = solver_values {
+                match self.apply_joint_candidate(
+                    index,
+                    &problem,
+                    &fields,
+                    &views,
+                    &validation,
+                    &range_fields,
+                    parent,
+                    &values,
+                ) {
+                    Ok(Some(held)) => return Ok(Some(held)),
+                    Ok(None) | Err(ExecError::Diagnostic(_)) => {
+                        self.restore_generation_candidate(index, &checkpoint);
                     }
-                    let value = match kind {
-                        JointFieldKind::Integer => Value::Int(value),
-                        JointFieldKind::Boolean => Value::Bool(value == 1),
-                        JointFieldKind::ListLength(element) => {
-                            self.sample_list(element, value as usize)?
-                        }
-                        JointFieldKind::ListElement { .. } | JointFieldKind::ListSelection => {
-                            continue;
-                        }
-                    };
-                    self.set_generated_field(index, &views[*scope].name, &field.name, value);
-                    held[*scope].insert(field.name.clone());
-                }
-                for (variable, value) in problem.vars.iter().zip(values) {
-                    let (scope, field, kind) = &fields[&variable.name];
-                    let JointFieldKind::ListElement { position, boolean } = kind else {
-                        continue;
-                    };
-                    let Some(Value::List(list)) =
-                        self.read_instance_field(index, Some(&views[*scope].name), &field.name)?
-                    else {
-                        return Ok(false);
-                    };
-                    let mut items = list.items.borrow_mut();
-                    let Some(item) = items.get_mut(*position) else {
-                        // Slots that belong only to an unselected index are
-                        // witnesses, and need not be present in the list.
-                        continue;
-                    };
-                    *item = if *boolean {
-                        Value::Bool(value == 1)
-                    } else {
-                        Value::Int(value)
-                    };
-                }
-                // Validate in the original scopes and reduce ranges from the
-                // committed candidate rather than the solver's witnesses.
-                for (scope, (view, (plain, ranges))) in views.iter().zip(&validation).enumerate() {
-                    let mut frame = Frame {
-                        method_owner: Some(view.name.clone()),
-                        ..Frame::default()
-                    };
-                    let predicates = plain.iter().collect::<Vec<_>>();
-                    if !self.generation_candidate_matches(
-                        &predicates,
-                        Some(&mut frame),
-                        index,
-                        view.span,
-                    )? {
-                        return Ok(false);
+                    Err(error) => {
+                        self.restore_generation_candidate(index, &checkpoint);
+                        return Err(error);
                     }
-                    if scope != 0 {
-                        self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
-                        held[scope]
-                            .extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
-                    }
-                }
-                for (name, field_ty) in &range_fields[0] {
-                    let scoped_constraints =
-                        views
-                            .iter()
-                            .zip(&validation)
-                            .flat_map(|(view, (_, ranges))| {
-                                ranges
-                                    .get(name)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|expr| (*view, expr))
-                            });
-                    self.generate_scoped_rgf_field(
-                        index,
-                        parent,
-                        name,
-                        field_ty,
-                        scoped_constraints,
-                    )?;
-                }
-                for scope in &mut held {
-                    scope.extend(range_fields[0].iter().map(|(name, _)| name.clone()));
-                }
-                Ok(true)
-            })();
-            match outcome {
-                Ok(true) => {}
-                Ok(false) | Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {
-                    self.restore_generation_candidate(index, &checkpoint);
-                    declined = true;
-                    continue 'attempt;
-                }
-                Err(error) => {
-                    self.restore_generation_candidate(index, &checkpoint);
-                    return Err(error);
                 }
             }
-            return Ok(Some(held));
+
+            // The mathematical solver can report Unsat for a problem whose
+            // wrapped 32-bit semantics still has a solution. Search bounded
+            // domains with the interpreter's own candidate validation so
+            // the fallback preserves the actual generation semantics.
+            let mut ranges = Vec::with_capacity(problem.vars.len());
+            let mut combinations: u128 = 1;
+            let mut searchable = !problem.vars.is_empty();
+            for var in &problem.vars {
+                let width = (i128::from(var.upper) - i128::from(var.lower) + 1).max(0) as u128;
+                combinations = combinations.saturating_mul(width.max(1));
+                if width == 0 || combinations > 262_144 {
+                    searchable = false;
+                    break;
+                }
+                ranges.push((var.lower, var.upper));
+            }
+            if searchable {
+                let mut candidate: Vec<i128> =
+                    ranges.iter().map(|(lower, _)| i128::from(*lower)).collect();
+                loop {
+                    match self.apply_joint_candidate(
+                        index,
+                        &problem,
+                        &fields,
+                        &views,
+                        &validation,
+                        &range_fields,
+                        parent,
+                        &candidate,
+                    ) {
+                        Ok(Some(held)) => return Ok(Some(held)),
+                        Ok(None) | Err(ExecError::Diagnostic(_)) => {
+                            self.restore_generation_candidate(index, &checkpoint);
+                        }
+                        Err(error) => {
+                            self.restore_generation_candidate(index, &checkpoint);
+                            return Err(error);
+                        }
+                    }
+                    if !next_assignment(&mut candidate, &ranges) {
+                        break;
+                    }
+                }
+                // Exhaustive search over the bounded domain proved there
+                // is no assignment under the interpreter's own semantics.
+                continue 'attempt;
+            }
+            self.restore_generation_candidate(index, &checkpoint);
+            continue 'attempt;
         }
     }
 
@@ -21312,6 +21374,17 @@ impl<'a> Interp<'a> {
             )),
         }
     }
+}
+
+fn next_assignment(current: &mut [i128], ranges: &[(i64, i64)]) -> bool {
+    for (value, (lower, upper)) in current.iter_mut().zip(ranges) {
+        if *value < i128::from(*upper) {
+            *value += 1;
+            return true;
+        }
+        *value = i128::from(*lower);
+    }
+    false
 }
 
 #[cfg(test)]

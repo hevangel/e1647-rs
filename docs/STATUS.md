@@ -172,9 +172,14 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   (`a * b == c`, squares) through a feature-independent bounded
   enumeration solver — disjunctive shapes (`||`, `not`, item-set
   membership) translate in both paths, and every run is deterministic
-  per seed within each backend. The CLI regression verifies complete
-  nested objects and lists across separate processes for both implicit
-  generation and explicit `gen`. `select` distributions
+  per seed within each backend. Non-joint generation falls back when
+  the solver's mathematical integers could differ from the
+  interpreter's 32-bit wrapped arithmetic; bounded joint generation
+  searches up to 262,144 candidates under the interpreter's own
+  semantics before declaring a wrapped problem unsatisfiable. Larger
+  joint domains keep the documented solver limit. The CLI regression
+  verifies complete nested objects and lists across separate processes
+  for both implicit generation and explicit `gen`. `select` distributions
   (weights/min/max/edges/others/normal) bias the sampler.
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.

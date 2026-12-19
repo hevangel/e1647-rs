@@ -229,8 +229,11 @@ limits.
   sets for supported shapes and deliberate fallback otherwise. Wave 3 adds
   a precision-safety analysis: non-joint generation falls back to rejection
   sampling when 32-bit wrapping could change the mathematical answer.
-  Joint-solver Unsat parity and seed-for-seed solution-set equivalence
-  remain open.
+  Wave 7 adds a bounded exhaustive joint-candidate search (262,144
+  assignments) that validates wrapped semantics through the interpreter's
+  own generation path, with a joint wrapped-arithmetic regression fixture.
+  Large-domain joint Unsat parity and seed-for-seed solution-set
+  equivalence remain open.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
