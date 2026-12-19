@@ -6466,6 +6466,12 @@ impl<'a> Interp<'a> {
             Ok(problem) => problem,
             Err(_) => return Ok(None),
         };
+        if !enumerate_linear && !crate::solve::precision_safe(&problem) {
+            // The assignment would be checked by the mathematical solver
+            // but the interpreter wraps this expression's arithmetic.
+            // Let seeded rejection sampling enforce the real semantics.
+            return Ok(None);
+        }
         let outcome = match self.solver.solve(&problem, self.seed) {
             crate::solve::SolveOutcome::Unsupported if enumerate_linear => {
                 crate::solve::solve_by_enumeration(&problem, self.seed)

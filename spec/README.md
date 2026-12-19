@@ -12,6 +12,10 @@ who need the exact scope of a claim.
 - [REMAINING_WORK.md](REMAINING_WORK.md) — the dependency-ordered task
   breakdown for every documented remaining gap, with acceptance criteria
   and a separate list of deliberate scope boundaries.
+- [NAME_RESOLUTION.md](NAME_RESOLUTION.md) — TS-01 design for one binding
+  model across checking, elaboration and runtime.
+- [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md) — TMP-01 design for
+  occurrence/sample identity and event-specific timelines.
 - [UNSUPPORTED_NAMES.md](UNSUPPORTED_NAMES.md) — the reproducible static
   inventory of E0405/E0419 fallback sites and the E0419 name registries,
   mapped to those task IDs; regenerate it with

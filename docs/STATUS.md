@@ -346,8 +346,9 @@ reading, nothing else.
   constraints, `on` bodies, coverage items and the synthesized `when`
   views; local declarations propagate known initializer kinds, but
   ambiguous kinds stay unknown and there is no interprocedural type
-  inference or full name-resolution pass. Supported coverage option
-  syntax and unit scopes are checked. Boolean filters/visibility and
+  inference or full name-resolution pass. A shadow scope/binding model
+  exists in `src/resolve.rs` but is not wired into checking or execution.
+  Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
   numeric list aggregates and CRC-8 windows participate in definite-kind
@@ -369,7 +370,8 @@ reading, nothing else.
   multiple distinct same-cycle samples (TMP-03), event-specific and
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
-  unsupported.
+  unsupported. A shadow occurrence/sample/timeline model exists in
+  `src/timeline.rs` but is not wired into execution.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear

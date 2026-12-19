@@ -76,6 +76,9 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   names once, with scopes, instead of relying on the current distributed
   conservative lookups. **Done when:** ambiguous and unresolved names have
   defined diagnostics and the checker/runtime share the same binding model.
+  Design: [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Wave 3 lands the
+  shadow scope/binding model in `src/resolve.rs` with namespace, shadowing
+  and ambiguity tests; it is not wired into checking or execution.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -152,7 +155,9 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   repeated substitution, backtick preprocessor names and cross-import
   include-order visibility while preserving deterministic per-file
   behavior. **Done when:** repeated substitution and imported directives
-  have explicit ordering tests.
+  have explicit ordering tests. Wave 2 lands rescanned substitutions,
+  cycle/depth protection and backtick-name normalization with tests;
+  cross-import visibility remains open.
 - [ ] **LANG-06 (L) — Model the literal `global` struct.** Implement global
   storage and path-less `global` name resolution, including the restrictions
   on static members and extensions. **Depends:** TS-01. **Done when:**
@@ -217,7 +222,11 @@ limits.
 - [ ] **GEN-01 (M) — Align solver and interpreter integer semantics.** Match
   precision, signedness, truncation and overflow behavior in the constraint
   IR. **Done when:** exhaustive small-domain tests show identical solution
-  sets for supported shapes and deliberate fallback otherwise.
+  sets for supported shapes and deliberate fallback otherwise. Wave 3 adds
+  a precision-safety analysis: non-joint generation falls back to rejection
+  sampling when 32-bit wrapping could change the mathematical answer.
+  Joint-solver Unsat parity and seed-for-seed solution-set equivalence
+  remain open.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
@@ -324,7 +333,10 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   timelines.** Replace the single global cycle-log model where compound
   temporal expressions require separate sampling clocks/histories. **Done
   when:** compound events on different instances/clocks do not share false
-  matches.
+  matches. Design: [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Wave 4
+  lands the shadow occurrence/sample/timeline model in `src/timeline.rs`
+  with same-cycle identity, per-instance timelines and monitor-cursor
+  tests; it is not wired into execution.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -599,10 +611,12 @@ structs already landed.
   such as “No event-driven scheduling” and superseded expression-form gaps
   so they match the detailed current status. **Done when:** ROADMAP no
   longer contradicts STATUS/ARCHITECTURE.
-- [ ] **DOC-03 (S) — Keep this plan synchronized.** Add the task-ID update
+- [x] **DOC-03 (S) — Keep this plan synchronized.** Add the task-ID update
   rule to the pull-request checklist and link every newly discovered gap to
   a task or the scope-boundary appendix. **Done when:** no new documented
   limitation lacks an owner task or an explicit non-goal.
+  `CONTRIBUTING.md` now requires task IDs in every PR and same-change
+  checkbox/status updates.
 
 ## Deliberate scope boundaries, not scheduled defects
 

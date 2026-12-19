@@ -71,6 +71,13 @@ The pull request description must include:
 - **Why**: Motivation or issue reference
 - **Verification**: The exact checks run and their results, plus any limitations
 - **Agent**: Which AI agent authored the changes
+- **Tasks**: The `spec/REMAINING_WORK.md` task IDs addressed, or `none` for
+  changes outside the plan
+
+When a pull request completes a task, update its checkbox and the central
+status documents in the same change. When it discovers a new limitation,
+add or update a task ID, or record why it is a deliberate scope boundary;
+do not leave it as an unexplained `E0405`/`E0419` or prose-only gap.
 
 ### 6. Review Process
 
