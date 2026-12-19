@@ -52,13 +52,26 @@ use std::collections::BTreeMap;
 /// identifier token.
 const MAX_DEFINE_EXPANSION_DEPTH: usize = 64;
 
+/// Replacement rules shared across a multi-file preprocessing session.
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    rules: BTreeMap<String, Vec<Token>>,
+}
+
 /// Substitute the clause 21.3 replacement rules through one token
 /// stream, in source order.
 pub fn substitute_defines(tokens: Vec<Token>) -> Vec<Token> {
+    let mut state = State::default();
+    substitute_defines_with_state(tokens, &mut state)
+}
+
+/// Apply replacement rules using a caller-owned state. Multi-file
+/// drivers pass the same state in include order so definitions from an
+/// imported file reach later files.
+pub fn substitute_defines_with_state(tokens: Vec<Token>, state: &mut State) -> Vec<Token> {
     let tokens = normalize_backtick_names(tokens);
-    let mut rules: BTreeMap<String, Vec<Token>> = BTreeMap::new();
     let mut output = Vec::with_capacity(tokens.len());
-    walk(&tokens, 0, tokens.len(), &mut rules, &mut output);
+    walk(&tokens, 0, tokens.len(), &mut state.rules, &mut output);
     output
 }
 

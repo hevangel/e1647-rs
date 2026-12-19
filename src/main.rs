@@ -12,7 +12,22 @@ const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage]\n
 /// Specman's load order. Unresolvable imports stay in the AST (the
 /// existing E0101/E0203 diagnostics name them) — no silent drops.
 fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
-    let result = e1647::parser::parse_unchecked(source);
+    let mut state = e1647::parser::ParseState::default();
+    parse_with_imports_state(path, source, &mut state)
+}
+
+fn parse_with_imports_state(
+    path: &str,
+    source: &str,
+    state: &mut e1647::parser::ParseState,
+) -> e1647::parser::ParseResult {
+    // Discover imports with a throwaway state first. The real parse runs
+    // after imported files have contributed their definitions, in include
+    // order, so the importing file sees them too.
+    let discovery = e1647::parser::parse_unchecked_with_state(
+        source,
+        &mut e1647::parser::ParseState::default(),
+    );
     let mut declarations = Vec::new();
     // Imported files' diagnostics come first (their declarations precede
     // ours); spans carry no file name yet, so they render under the
@@ -22,7 +37,7 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
-    for declaration in &result.declarations {
+    for declaration in &discovery.declarations {
         for member in &declaration.members {
             let Member::Import { names, .. } = member else {
                 continue;
@@ -38,8 +53,11 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
                     let Ok(imported) = fs::read_to_string(candidate) else {
                         continue;
                     };
-                    let imported =
-                        parse_with_imports(candidate.to_string_lossy().as_ref(), &imported);
+                    let imported = parse_with_imports_state(
+                        candidate.to_string_lossy().as_ref(),
+                        &imported,
+                        state,
+                    );
                     diagnostics.extend(imported.diagnostics);
                     declarations.extend(imported.declarations);
                     loaded = true;
@@ -57,6 +75,7 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
             }
         }
     }
+    let result = e1647::parser::parse_unchecked_with_state(source, state);
     declarations.extend(result.declarations);
     diagnostics.extend(result.diagnostics);
     // The well-formedness pass runs once over the MERGED declaration set
