@@ -160,6 +160,23 @@ updates due there. A read immediately after driving a clock, before any
 step, can still observe the previous value. The e virtual scheduler advances
 independently.
 
+### Event-ordering contract (HDL-04)
+
+The `event-ordering` fixture pins the observable ordering across several
+signals in one snapshot:
+
+- a write before `hdl_run(0)` is not visible to an immediate read;
+- the first zero-delay step settles due active/NBA work at the current tick;
+- a repeated zero-delay step is idempotent;
+- `hdl_run(1)` advances to the next tick and exposes updates due there,
+  including delayed nonblocking assignments;
+- a write after a tick, followed by a one-tick step, exposes the next edge's
+  values at the same post-NBA checkpoint.
+
+The fixture is part of the real xezim profile. It does not claim general
+IEEE 1647/1800 event ordering, and multi-item temporal trigger wiring remains
+tracked separately as TMP-08.
+
 Signal paths contain 1..511 printable ASCII bytes without whitespace. The
 bridge transports vpiIntVal, explicitly rejecting signals outside 1..32 bits,
 X/Z reads and writes outside signed 32-bit range. A 32-bit high bit is read as

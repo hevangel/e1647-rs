@@ -132,7 +132,8 @@ original item or its index; the latest item wins a tie.
 
 List queries `has`, `count`, `all` and `all_indices` accept one boolean
 expression with `it` bound to each item. Filtering preserves order and
-returns a fresh list; implicit index bindings remain unsupported.
+returns a fresh list; item expressions bind both `it` and the zero-based
+`index` snapshot, including in `all_indices`, `count`, and `apply`.
 `and_all` and `or_all` also accept an expression and reduce its Boolean
 results across the list.
 `first`, `last` and their index forms stop at the first match in the

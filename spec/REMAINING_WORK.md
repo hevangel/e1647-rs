@@ -321,11 +321,15 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   general testbenches rather than the current built-in-`sys` subset.
   **Depends:** EX-01, TMP-01. **Done when:** multi-sequence scheduling,
   lifecycle and end-of-run behavior have integration coverage.
-- [ ] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
+- [x] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
   remaining unsupported expression-taking forms and implicit index bindings
-  currently diagnosed as E0405. **Depends:** TS-02, LANG-11. **Done when:**
-  the source-derived E0405 inventory is empty or explicitly classified as a
-  candidate standard feature.
+  currently diagnosed as E0405. **Done when:** the source-derived E0405
+  inventory is empty or explicitly classified as a candidate standard
+  feature. The current expression-taking list forms bind both `it` and the
+  zero-based `index`; the new `index-binding` fixture covers `all_indices`,
+  `count` and `apply`. Remaining E0405 sites are mapped to LANG-11 for
+  standard names or classified as non-goal/defensive in
+  `spec/UNSUPPORTED_NAMES.md`.
 - [ ] **EX-07 (L) — Qualify full method/execution semantics.** Compare
   composed methods, lifecycle hooks, inline sequence MAIN and suspension
   behavior against a reference simulator. **Depends:** EX-02 through EX-05,
@@ -470,10 +474,14 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
   unknown values have transport and diagnostic fixtures.
-- [ ] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
+- [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and
-  tested for immediate, NBA and multi-item cases.
+  tested for immediate, NBA and multi-item cases. The xezim profile now
+  documents the post-NBA checkpoint contract, and `event-ordering.e` pins
+  immediate reads, zero-delay steps, one-tick advances, delayed NBA updates
+  and multiple signals per snapshot. General IEEE 1647/1800 ordering remains
+  out of scope; multi-item temporal trigger wiring is TMP-08.
 - [x] **HDL-05 (M) — Qualify large delays.** Test delays beyond the current
   0/1-step profile, including simulator maximum-time behavior and 64-bit
   boundaries. **Done when:** supported delay ranges and failures are

@@ -119,9 +119,9 @@ SITES = {
     ("src/interp.rs", "E0405", 11): (
         "eval_inner",
         "Any list pseudo-method outside the implemented clause 27 subset",
-        "EX-06 for expression-taking forms and implicit index bindings; "
-        "LANG-11 for other standard list names; non-goal for arbitrary "
-        "unknown names.",
+        "LANG-11 for remaining standard list names; non-goal for arbitrary "
+        "unknown names. EX-06 verified the expression-taking forms and "
+        "implicit index bindings present in the current subset.",
     ),
     ("src/interp.rs", "E0405", 12): (
         "eval_inner",
@@ -307,7 +307,8 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("STD-* mappings are candidate backlog items, not committed work;")
     add("\"non-goal/defensive\" marks a closed boundary that needs a new product")
     add("decision before it becomes an implementation task. This is a")
-    add("completion checklist for LANG-11 and EX-06, not a claim of IEEE")
+    add("completion checklist for LANG-11; EX-06's current expression-taking")
+    add("forms and index bindings are verified by the list-query fixtures.")
     add("conformance or runtime-exhaustive coverage.")
     add("")
     add("## Source and commit basis")
