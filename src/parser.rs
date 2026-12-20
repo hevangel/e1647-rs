@@ -5482,10 +5482,7 @@ impl Parser {
             path.push('\\');
             let mut previous_end = backslash.end;
             let mut any = false;
-            loop {
-                let Some(token) = self.peek().cloned() else {
-                    break;
-                };
+            while let Some(token) = self.peek().cloned() {
                 if self.at_punct(".")
                     || self.at_punct("[")
                     || self.at_punct("'")
