@@ -87,7 +87,9 @@ bit-slice and table-test results retain known kinds. Selected list routines
 retain item and list kinds and diagnose definite argument mismatches.
 Registered `Type::field` accesses and `Type::method(...)` signatures also
 retain kinds, and static bodies use their declaring namespace without an
-instance. Bare static method calls remain unsupported; use the qualified form.
+instance. Bare static method calls are an explicit non-goal; a bare name
+that resolves to a static method on another type reports E0401 with the
+required qualified form.
 
 Explicit `is a T(name)` bindings retain their matched types along proven
 Boolean guard paths, including short-circuit operands and guarded branches.

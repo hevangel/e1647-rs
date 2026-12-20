@@ -2549,6 +2549,27 @@ fn static_method_rejects_instance_dispatch() {
 }
 
 #[test]
+fn bare_static_call_reports_qualified_form() {
+    // TS-08: a bare call that names a static method on another type
+    // gets an explicit qualified-form diagnostic, not a generic
+    // method-not-found error.
+    let result = run_source(
+        "<'\nstruct math {\n    static twice(a: int): int is { return a * 2; };\n};\nextend sys {\n    run() is also {\n        out(twice(2));\n    };\n};\n'>\n",
+        1,
+    );
+    let rendered = result
+        .diagnostics
+        .iter()
+        .map(|d| d.render())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("E0401") && rendered.contains("must be called as math::twice"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn static_event_fires_both_on_forms_with_no_instance() {
     // T2.3 (clauses 11.1.4.1, 11.2): `emit Type::event` triggers the
     // declaring type's `static on` blocks and every type-qualified

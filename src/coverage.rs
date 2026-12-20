@@ -811,6 +811,49 @@ impl TypeCoverage {
             .filter(|group| group.event_path.as_deref() == Some(event_path))
             .collect()
     }
+
+    /// Read collected hit counts without changing the coverage mode.
+    ///
+    /// This is the report-side counterpart of `count_only`: collection may
+    /// be paused or disabled, but callers can still consume the counts that
+    /// were recorded. Basic buckets and derived combination labels are
+    /// returned in collection order. Hidden groups/items are included; use
+    /// the ordinary report view when visibility filtering is required.
+    pub fn counts(&self) -> Vec<CoverageCount> {
+        let mut counts = Vec::new();
+        for group in &self.groups {
+            for item in &group.items {
+                for bucket in &item.buckets {
+                    counts.push(CoverageCount {
+                        group: group.name.clone(),
+                        item: item.name.clone(),
+                        bucket: Some(bucket.label.clone()),
+                        hits: bucket.hits,
+                    });
+                }
+            }
+            for derived in &group.derived {
+                for (label, hits) in &derived.combos {
+                    counts.push(CoverageCount {
+                        group: group.name.clone(),
+                        item: derived.name.clone(),
+                        bucket: Some(label.clone()),
+                        hits: *hits,
+                    });
+                }
+            }
+        }
+        counts
+    }
+}
+
+/// One collected count read through [`TypeCoverage::counts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageCount {
+    pub group: String,
+    pub item: String,
+    pub bucket: Option<String>,
+    pub hits: u64,
 }
 
 /// Coverage schema options: enablement (14.2) and default integer
@@ -1168,10 +1211,40 @@ fn build_item(
                 };
                 (buckets, note)
             }
-            _ => (
-                Vec::new(),
-                Some("no ranges clause: values are recorded, not graded"),
-            ),
+            _ if enum_domain.is_some() => {
+                let domain = enum_domain.as_ref().expect("guarded enum domain");
+                let buckets = domain
+                    .names
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, name)| CoverBucket {
+                        excluded: false,
+                        explicit_goal: false,
+                        numeric_label: false,
+                        real_bounds_bits: None,
+                        label: name.clone(),
+                        lo: ordinal as i128,
+                        hi: ordinal as i128,
+                        goal: 1,
+                        hits: 0,
+                    })
+                    .collect::<Vec<_>>();
+                (buckets, None)
+            }
+            _ => {
+                let note = match &scalar_type {
+                    Some(TypeExpr::Scalar {
+                        base: crate::ast::ScalarBase::Real,
+                        ..
+                    }) => "real item without ranges: values recorded, not graded",
+                    Some(TypeExpr::Scalar {
+                        base: crate::ast::ScalarBase::String,
+                        ..
+                    }) => "string item has no finite bucket domain: values recorded, not graded",
+                    _ => "no ranges clause: values are recorded, not graded",
+                };
+                (Vec::new(), Some(note))
+            }
         }
     } else {
         (ranges, None)

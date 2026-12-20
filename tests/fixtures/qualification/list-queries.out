@@ -1,0 +1,6 @@
+E1647_RESULT count_one=2
+E1647_RESULT unique_count=3
+E1647_RESULT sorted_first=1
+E1647_RESULT sorted_last=3
+E1647_RESULT all_positive=1
+E1647_DONE list-queries

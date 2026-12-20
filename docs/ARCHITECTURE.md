@@ -289,8 +289,10 @@ single-source browser sandbox API runs in disposable workers (see
   now receive E0225 contract checks after composition/template substitution;
   general type equivalence stays conservative. Unregistered/template entries stay
   conservative. New initializers clear the caller's static context and restore
-  it afterward. Bare static method calls remain unsupported in the runtime
-  and unknown to this checker; qualified calls are the supported form.
+  it afterward. Bare static method calls are an explicit non-goal: when a
+  bare name resolves to a static method on another type, the runtime
+  reports E0401 with the required `Type::method` qualified form. Calls
+  inside the declaring static scope still use their declaring namespace.
   The runtime carries contextual TypeExpr hints separately from its existing
   arithmetic-precision lookup. Context lookup inspects metadata without
   evaluating receivers or indexes: it follows known members, static fields,
@@ -429,7 +431,9 @@ single-source browser sandbox API runs in disposable workers (see
   shadowing aliased source types. Integer-minimum negation reports E0402 rather
   than panicking. Constant prefixes can still exclude nodes before domain work.
   All basic and derived masks commit together after successful classification.
-  Unbucketed real/string/enumeral sources filter points only and remain ungraded.
+  Unbucketed real/string sources filter points only and remain ungraded
+  with an explicit note. Enumeral items use declaration-order buckets even
+  without an explicit ranges clause.
   Constant predicates work over nested sources; source-dependent classification
   over mixed composite inputs remains E0402. Composite-valued predicates,
   general wide-domain classification, typed-domain/precision proofs and exact

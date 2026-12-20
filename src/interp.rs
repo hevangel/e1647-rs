@@ -2157,6 +2157,21 @@ fn resolve_method_blocks<'a>(
         .filter(|method| method.name == name)
         .collect();
     if blocks.is_empty() {
+        if let Some(owner) = types.iter().find(|ty| {
+            ty.methods
+                .iter()
+                .any(|method| method.is_static && method.name == name)
+        }) {
+            return Err(ExecError::new(
+                "E0401",
+                format!(
+                    "static method '{name}' on '{}' must be called as {}::{name}",
+                    owner.name, owner.name
+                ),
+                span.0,
+                span.1,
+            ));
+        }
         return Err(ExecError::new(
             "E0401",
             format!("method '{name}' not found on '{type_name}'"),

@@ -187,7 +187,8 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   buckets and grades on their sampling event after
   `set_config(cover, mode, normal)` enables collection. Collection
   starts disabled; `off` pauses it without clearing counts, and
-  `count_only` collects counts with no interactive post-processing API.
+  `count_only` collects counts. `TypeCoverage::counts()` reads the recorded
+  basic-bucket and derived combination counts without re-enabling collection.
   `max_int_buckets` accepts 0–65536 before sampling starts; explicit
   ranges and Boolean buckets retain their declared/default shapes.
   `run --coverage` reports collected groups; `print`/`out` and the
@@ -240,7 +241,9 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   per derived item refresh, charging proofs and concrete checks; excess work
   reports E0402. Storage-boundary wrapping and short-circuit errors are
   preserved. Basic metadata lookup selects item declarations even when an
-  extension's transition physically precedes its aliased source. Unbucketed real/string/enumeral values only filter actual observations.
+  extension's transition physically precedes its aliased source. Unbucketed
+  real/string values only filter actual observations and remain ungraded
+  with an explicit note; enumeral items use declaration-order buckets.
   Masks commit atomically across basic and derived items and propagate to
   descendants. Composite predicate operands remain unsupported (E0224), and
   source-dependent classification over mixed composite inputs reports E0402.

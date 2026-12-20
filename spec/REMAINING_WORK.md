@@ -111,11 +111,13 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   base-typed instances matching live determinants. **Depends:** TS-01.
   **Done when:** invalid or stale determinant combinations cannot select a
   view silently.
-- [ ] **TS-08 (S) — Resolve bare static method-call policy.** Either
+- [x] **TS-08 (S) — Resolve bare static method-call policy.** Either
   implement bare calls in static scopes with receiver/namespace rules, or
   replace the current runtime/checker gap with a deliberate, documented
-  diagnostic. **Depends:** TS-01. **Done when:** only qualified calls are
-  accepted by explicit design, or bare calls work with equivalent tests.
+  diagnostic. **Done when:** only qualified calls are accepted by explicit
+  design, or bare calls work with equivalent tests. Wave 10 keeps qualified
+  calls as the explicit policy: a bare call that names a static method on
+  another type reports E0401 with the required `Type::method` spelling.
 - [ ] **TS-09 (L) — Generalize width, storage and constant resolution.**
   Support general storage narrowing, unresolved widths, enumerals in constant
   expressions, dynamic initialization and item-domain width proofs.
@@ -423,14 +425,20 @@ plan deferred list.
   `at_least` and `check_illegal_immediately`; keep unknown options
   diagnosed. **Done when:** accepted configuration is documented and
   applied atomically with lifecycle rules.
-- [ ] **COV-08 (S) — Add `count_only` post-processing.** Provide the
+- [x] **COV-08 (S) — Add `count_only` post-processing.** Provide the
   interactive/report API needed to consume counts collected in that mode.
   **Done when:** counts can be read without re-enabling full collection.
-- [ ] **COV-09 (M) — Grade finite real/string/enumeral domains where
+  `TypeCoverage::counts()` now returns collected basic-bucket and derived
+  combination counts without changing the coverage mode; a regression test
+  reads counts recorded in `count_only`.
+- [x] **COV-09 (M) — Grade finite real/string/enumeral domains where
   required.** Replace the current observation-only behavior for unbucketed
   sources with a defined domain/grade model, or document the standard-based
-  reason a source stays ungraded. **Depends:** COV-04. **Done when:**
-  reports distinguish ungradeable sources from unimplemented grading.
+  reason a source stays ungraded. **Done when:** reports distinguish
+  ungradeable sources from unimplemented grading. Enumeral items now get
+  declaration-order buckets by default. Real/string items without finite
+  ranges keep observation-only filtering with an explicit ungradeable
+  note, so the report no longer conflates them with unimplemented grading.
 - [ ] **COV-10 (M) — Qualify filter side effects and reporting order.**
   Compare ignore/illegal precedence, mutable masks and deferred error-phase
   placement with a reference simulator. **Depends:** QUAL-01. **Done when:**
@@ -504,11 +512,14 @@ boundaries), `docs/ROADMAP.md` (M4).
   wrapper boundary. **Done when:** findings are resolved or documented with
   severity and residual risk; the page no longer needs the unqualified
   “not a security audit” warning, or that warning links to the review.
-- [ ] **WEB-04 (M, candidate) — Decide host-capability expansion.** Either
+- [x] **WEB-04 (M, candidate) — Decide host-capability expansion.** Either
   retain the explicit no-simulator/no-filesystem/no-network/no-user-callback
   diagnostics as permanent boundaries or design reviewed transports for
   them. **Done when:** the decision and rationale are recorded; no task
-  implies silent support.
+  implies silent support. Wave 10 records the permanent version-1
+  no-host-capability boundary in `docs/BROWSER_SANDBOX.md`; embedders that
+  need host services must use the native library and define their own trust
+  boundary.
 - [ ] **WEB-05 (M) — Expose detailed coverage identities.** Serialize bucket
   identities and unsampled combinations where the schema permits, keeping
   null/overflow semantics explicit. **Depends:** COV-09. **Done when:**
@@ -522,12 +533,15 @@ boundaries), `docs/ROADMAP.md` (M4).
   and define streaming/abort behavior for oversized output. **Done when:**
   quotas have adversarial tests and remaining browser-owned allocations are
   documented.
-- [ ] **WEB-08 (M) — Define native `sandbox::evaluate` host limits.** Decide
+- [x] **WEB-08 (M) — Define native `sandbox::evaluate` host limits.** Decide
   whether native library calls receive worker-style isolation, cancellation
   and deadlines or remain an explicitly non-isolated trusted-host API.
   **Depends:** WEB-03. **Done when:** the native and browser execution
   boundaries have equivalent documentation and tests for the chosen
-  behavior.
+  behavior. The version-1 decision is a synchronous trusted-host API with
+  no worker isolation or deadline; callers enforce their own limits. The
+  direct-call behavior is covered by `tests/sandbox.rs`; the boundary is
+  documented in `docs/BROWSER_SANDBOX.md`.
 
 ## 9. Differential qualification and verification
 

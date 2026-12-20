@@ -33,6 +33,20 @@ rejected, including imports nested in when members. There is no filesystem,
 network, native simulator or user-supplied host callback exposed to e code.
 `hdl_load` retains the WASM backend's no-simulator diagnostic.
 
+## Host-capability decision (WEB-04)
+
+The browser API deliberately has **no host-capability expansion path** in
+version 1: imports, filesystem, network, native simulators and user-supplied
+host callbacks are permanent non-goals for this ABI, not missing features
+waiting for a transport. e code receives only its source, deterministic
+seed and interpreter state. Hosts that need files, simulators or callbacks
+must use the native library API outside the browser sandbox and define their
+own trust boundary; they must not add ad-hoc imports to the WASM module.
+
+This decision is tested: the browser/native suite asserts import rejection
+and the `hdl_load` no-simulator diagnostic, and the client rejects modules
+with host imports.
+
 The response has `version: 1`, `operation`, `seed`, `ok`, `output`,
 `diagnostics`, `dutErrors`, `coverage` and `error`. Diagnostics contain
 `code`, `message` and `start`/`end` positions with byte, line and column.
@@ -82,8 +96,12 @@ JSON results are limited to 1 MiB; excess results become `result_limit`
 errors. Serialization and execution can allocate before that result limit
 is checked; the linear-memory cap and worker deadline are the outer bounds.
 The source string, browser module compilation and browser-owned allocations
-sit outside the WASM memory cap. Native `sandbox::evaluate` calls do not
-receive worker isolation/deadlines. This experimental API is not a security
+sit outside the WASM memory cap. Native `sandbox::evaluate` calls are a
+**synchronous trusted-host API**: they do not create a worker, enforce a
+wall-clock deadline, or isolate memory/faults. Callers that need cancellation
+or deadlines must run the library on their own thread/process and enforce
+them there. This is a deliberate version-1 boundary, not a promise of
+browser-equivalent isolation. This experimental API is not a security
 audit or a resource guarantee for the entire browser process.
 
 ## ABI v1

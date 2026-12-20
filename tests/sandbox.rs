@@ -2,6 +2,19 @@ use e1647::sandbox::{Operation, evaluate};
 use std::{fs, path::Path};
 
 #[test]
+fn native_evaluate_is_a_synchronous_trusted_host_api() {
+    let result = evaluate(
+        "extend sys { run() is also { out(\"native\\n\"); } };",
+        Operation::Run,
+        7,
+    );
+    assert!(result.ok(), "{:?}", result.diagnostics);
+    assert_eq!(result.operation, Operation::Run);
+    assert_eq!(result.seed, 7);
+    assert_eq!(result.output, "native\n");
+}
+
+#[test]
 fn browser_sources_share_native_pipeline_results() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm-api");
     for name in [
