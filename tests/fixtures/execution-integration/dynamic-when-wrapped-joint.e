@@ -1,8 +1,8 @@
 type mode_t: [alpha, beta];
 type size_t: [small, large];
 struct packet_s {
-    mode: mode_t;
-    size: size_t;
+    !mode: mode_t = alpha;
+    !size: size_t = large;
     shared: uint(bits: 3);
     when alpha'mode {
         count: uint(bits: 3);

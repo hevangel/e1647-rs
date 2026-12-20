@@ -106,11 +106,14 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   conversions into the type lattice instead of leaving them conservative.
   **Depends:** TS-02. **Done when:** operator results and diagnostics follow
   the implemented precision rules for typed and inferred operands.
-- [ ] **TS-07 (M) — Revalidate dynamic subtype determinants.** Check every
+- [x] **TS-07 (M) — Revalidate dynamic subtype determinants.** Check every
   synthesized `when` view's determinant pairs against base fields, including
-  base-typed instances matching live determinants. **Depends:** TS-01.
-  **Done when:** invalid or stale determinant combinations cannot select a
-  view silently.
+  base-typed instances matching live determinants. **Done when:** invalid or
+  stale determinant combinations cannot select a view silently. The checker
+  now permits subtype-only members on base-typed receivers, and runtime
+  revalidates all determinant pairs on every access. Regression tests cover
+  a base-typed instance whose determinant changes from `a` to `b`: the first
+  qualified access succeeds, the second reports E0413.
 - [x] **TS-08 (S) — Resolve bare static method-call policy.** Either
   implement bare calls in static scopes with receiver/namespace rules, or
   replace the current runtime/checker gap with a deliberate, documented
@@ -517,13 +520,12 @@ boundaries), `docs/ROADMAP.md` (M4).
   nested in `when` members. **Depends:** QUAL-03 for shared staging design.
   **Done when:** multi-file browser runs are deterministic and cannot escape
   the supplied bundle.
-- [ ] **WEB-02 (M) — Qualify additional browser engines.** Run the ABI,
+- [x] **WEB-02 (M) — Qualify additional browser engines.** Run the ABI,
   worker, cancellation and demo tests on Firefox and WebKit in addition to
   Chromium. **Done when:** CI records per-engine results and unsupported
-  engines are named precisely. The harness now takes
-  `E1647_BROWSER_ENGINE` and the CI job is a three-engine matrix. Chromium
-  passes locally in this sandbox; Firefox/WebKit launch locally only after
-  installing their OS dependencies, which this sandbox cannot do.
+  engines are named precisely. The harness takes `E1647_BROWSER_ENGINE` and
+  the CI job is a three-engine matrix. The matrix passed for Chromium,
+  Firefox and WebKit in CI run 50656470676.
 - [ ] **WEB-03 (L) — Obtain an independent security review.** Audit worker
   isolation, host-message validation, resource accounting and the trusted
   wrapper boundary. **Done when:** findings are resolved or documented with

@@ -1304,6 +1304,12 @@ impl<'a> TypeChecker<'a> {
         if !t.whens.is_empty() {
             return Ty::Unknown;
         }
+        // A subtype of this receiver may declare the member in a `when`
+        // view. The runtime revalidates the live determinants before the
+        // access, so the conservative answer is unknown, not E0221.
+        if self.subtype_declares_member(type_name, name) {
+            return Ty::Unknown;
+        }
         // The predefined any-instance members are not declared per type.
         if PREDEFINED_MEMBERS.contains(&name) {
             return Ty::Unknown;
@@ -1314,6 +1320,32 @@ impl<'a> TypeChecker<'a> {
             span,
         ));
         Ty::Unknown
+    }
+
+    fn subtype_declares_member(&self, type_name: &str, name: &str) -> bool {
+        self.types.iter().any(|ty| {
+            if ty.name == type_name {
+                return false;
+            }
+            let mut base = ty.base.as_deref();
+            let mut descendant = false;
+            while let Some(current) = base {
+                if current == type_name {
+                    descendant = true;
+                    break;
+                }
+                base = self
+                    .types
+                    .iter()
+                    .find(|candidate| candidate.name == current)
+                    .and_then(|candidate| candidate.base.as_deref());
+            }
+            descendant
+                && (ty.fields.iter().any(|field| field.name == name)
+                    || ty.methods.iter().any(|method| method.name == name)
+                    || ty.events.iter().any(|event| event.name == name)
+                    || ty.ports.iter().any(|port| port.name == name))
+        })
     }
 
     fn infer_call(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {

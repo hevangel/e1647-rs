@@ -785,9 +785,11 @@ Two diagnostics explain most of the current boundary behavior:
   The conservative
   checker leaves unknown/custom numeric kinds silent and set scalar domains
   untracked.
-- Dynamic subtype matching for base-typed instances. When-qualified fields,
-  chained modifiers and nested views compose, but a view's determinant pairs
-  are not fully revalidated against base fields.
+- Dynamic subtype matching for base-typed instances. The checker now stays
+  conservative when a subtype of the receiver declares the member, and the
+  runtime revalidates every determinant against the live instance before a
+  qualified access. Chained modifiers and nested views compose; a determinant
+  change after an earlier access invalidates the old subtype view.
 - General constraint solving: wide domains, division/modulo and temporal
   constraints exceed the bounded linear/polynomial solvers. Full connected
   field sets and select soft-order interactions remain incomplete.
@@ -857,11 +859,13 @@ Two diagnostics explain most of the current boundary behavior:
   modifiers. Set literals, set_of_values/full_set_of_values and the selected
   set/list pseudo-methods already execute; their presence does not imply the
   rest of the library is implemented.
-- Simulator bindings beyond xezim (including VHPI/VHDL) and
-  browser engines beyond Chromium. The browser serializes native basic and
-  derived coverage summaries, preserving duplicate combination labels and
-  decimal-string counts; detailed bucket identities are not exposed. The single-source WASM ABI and worker runtime have real browser
-  tests; this is an experimental declared-subset API, not a security audit.
+- Simulator bindings beyond xezim (including VHPI/VHDL). The browser
+  serializes native basic and derived coverage summaries, preserving
+  duplicate combination labels and decimal-string counts; detailed bucket
+  identities and unsampled combinations are exposed where the schema
+  permits. The single-source WASM ABI and worker runtime have real browser
+  tests on Chromium, Firefox and WebKit; this is an experimental
+  declared-subset API, not a security audit.
 
 ## Qualification runner
 

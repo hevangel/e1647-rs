@@ -7266,3 +7266,30 @@ fn hdl_run_rejects_negative_delays_before_loading_a_simulator() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn base_typed_subtype_fields_are_revalidated_at_runtime() {
+    let result = run_source(
+        r#"
+        type mode_t: [a, b];
+        struct base_s { m: mode_t; };
+        struct derived_s like base_s {
+            when a'm { !x: uint = 7; };
+            when b'm { !y: uint = 8; };
+        };
+        extend sys {
+            run() is also {
+                var base: base_s = new derived_s;
+                base.m = a;
+                out(base.a'x, "\n");
+                base.m = b;
+                out(base.a'x, "\n");
+            };
+        };
+        "#,
+        1,
+    );
+    assert_eq!(result.output, "7\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0413");
+}

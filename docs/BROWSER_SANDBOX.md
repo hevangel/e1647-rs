@@ -156,9 +156,10 @@ E1647_BROWSER_ENGINE=firefox node scripts/test_browser.mjs
 E1647_BROWSER_ENGINE=webkit node scripts/test_browser.mjs
 ```
 
-CI installs Chromium with its OS dependencies. Local installation can use
+CI installs Chromium, Firefox and WebKit with their OS dependencies and runs
+the suite once per engine. Local installation can use
 `PLAYWRIGHT_BROWSERS_PATH` to select a cache; `E1647_BROWSER_CHANNEL=chrome`
-or `msedge` selects an installed channel. Tests start a loopback-only HTTP
+or `msedge` selects an installed Chromium channel. Tests start a loopback-only HTTP
 server and close it and the browser afterward. They assert parse/check/run,
 full-width seeds, spanned diagnostics, DUT checks, basic coverage, imports,
 conditional binding type diagnostics,
