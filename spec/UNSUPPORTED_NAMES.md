@@ -7,7 +7,8 @@ in [REMAINING_WORK.md](REMAINING_WORK.md) or to an explicit non-goal.
 STD-* mappings are candidate backlog items, not committed work;
 "non-goal/defensive" marks a closed boundary that needs a new product
 decision before it becomes an implementation task. This is a
-completion checklist for LANG-11 and EX-06, not a claim of IEEE
+completion checklist for LANG-11; EX-06's current expression-taking
+forms and index bindings are verified by the list-query fixtures.
 conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
@@ -77,7 +78,7 @@ treat every open fallback as reachable with an arbitrary name.
 | 10445 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
 | 10534 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
 | 15539 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
-| 16179 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | EX-06 for expression-taking forms and implicit index bindings; LANG-11 for other standard list names; non-goal for arbitrary unknown names. |
+| 16179 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | LANG-11 for remaining standard list names; non-goal for arbitrary unknown names. EX-06 verified the expression-taking forms and implicit index bindings present in the current subset. |
 | 16190 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
 | 16765 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
 
