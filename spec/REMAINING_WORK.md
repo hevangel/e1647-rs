@@ -540,7 +540,7 @@ corpus item and Part 2 notes).
   keep credentials and vendor output out of the repository. **Done when:**
   adapter protocol, tool identity, source/seed identity and evidence
   recording pass the documented contract.
-- [ ] **QUAL-02 (M) — Compare the five candidate cases live.** Run the
+- [ ] **QUAL-02 (M) — Compare the seven candidate cases live.** Run the
   manifest through the qualified adapter and record observations.
   **Depends:** QUAL-01. **Done when:** reports no longer say
   `reference-not-run` for these cases and any semantic differences have
@@ -565,8 +565,9 @@ corpus item and Part 2 notes).
   methods and generation rather than relying on two recorded examples.
   **Depends:** QUAL-01. **Done when:** corpus coverage is reported by
   feature/clause and limitations are explicit. Wave 8 adds native-passing
-  list-query and method-composition candidates, bringing the manifest to
-  five cases; live reference comparison still depends on QUAL-01.
+  list-query and method-composition candidates; wave 9 adds interface
+  dispatch and static members, bringing the manifest to seven cases. Live
+  reference comparison still depends on QUAL-01.
 - [ ] **QUAL-07 (M) — Make generation observations comparable.** Define
   deterministic, owned generation summaries so randomized object dumps do
   not remain outside comparison. **Depends:** GEN-01. **Done when:** the

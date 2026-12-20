@@ -873,7 +873,7 @@ Reports contain owned case values, fingerprints and status categories, not
 raw process output or command arguments. Native-only mode explicitly records
 reference-not-run and has a separate scope. Protocol fixture processes in the
 Python unit tests exercise failure handling; CI separately builds the real
-native executable and checks the five candidate programs. Qualification
+native executable and checks the seven candidate programs. Qualification
 cases may list explicit dependency bundles: both backends receive identical
 staged files, complete-bundle hashes are checked before/after execution, and
 path escapes, symlinks, mutation, deletion and extra files fail. No qualified

@@ -70,6 +70,31 @@
       "expected": {
         "bumped": "4"
       }
+    },
+    {
+      "id": "interface-dispatch",
+      "source": "tests/fixtures/qualification/interface-dispatch.e",
+      "seed": 1,
+      "clauses": [
+        "6.3",
+        "6.13"
+      ],
+      "expected": {
+        "twice": "14"
+      }
+    },
+    {
+      "id": "static-members",
+      "source": "tests/fixtures/qualification/static-members.e",
+      "seed": 1,
+      "clauses": [
+        "6.9.3",
+        "17.2"
+      ],
+      "expected": {
+        "static_total": "5",
+        "static_get": "5"
+      }
     }
   ]
 }

@@ -1,9 +1,9 @@
 # Differential case runner
 
 The runner compares independently authored observable values for a selected
-case corpus. It is not a conformance suite. The five initial candidates
+case corpus. It is not a conformance suite. The seven initial candidates
 cover instance-event ownership, list multiplicity, contextual values, list
-queries and method composition. They pass natively; no new Specman reference
+queries, method composition, interface dispatch and static members. They pass natively; no new Specman reference
 run has been recorded for them.
 
 Requires Python 3.10+ and a native e1647 binary. From the repository root:
