@@ -440,3 +440,46 @@ fn monitor_matches_rule_failed_over_random_logs() {
         }
     }
 }
+
+#[test]
+fn first_match_repeats_work_outside_sequence_position() {
+    let booleans = std::collections::BTreeMap::new();
+    let numerics = std::collections::BTreeMap::new();
+    let callbacks = callbacks(&booleans, &numerics);
+    let unbounded = parse_temporal_expression("{[..]*@a}").expect("parses");
+    assert!(
+        succeeds(
+            &unbounded,
+            &[State::new(&["b"]), State::new(&["b"])],
+            &callbacks
+        )
+        .unwrap(),
+        "a zero lower bound is trivially satisfied"
+    );
+    let two = parse_temporal_expression("{[2..3]*@a}").expect("parses");
+    assert!(
+        succeeds(
+            &two,
+            &[State::new(&["a"]), State::new(&["a"]), State::new(&["b"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+    assert!(
+        !succeeds(
+            &two,
+            &[State::new(&["a"]), State::new(&["b"]), State::new(&["a"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+    let impossible = parse_temporal_expression("{[3..2]*@a}").expect("parses");
+    assert!(
+        !succeeds(
+            &impossible,
+            &[State::new(&["a"]), State::new(&["a"]), State::new(&["a"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+}

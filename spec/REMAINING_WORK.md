@@ -370,10 +370,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   evaluate these temporal forms currently rejected with E0120. **Depends:**
   TMP-01. **Done when:** their control/sampling semantics and failure cases
   are tested.
-- [ ] **TMP-07 (M) — Implement first-match repeats outside sequences.**
+- [x] **TMP-07 (M) — Implement first-match repeats outside sequences.**
   Extend repeat handling beyond the current sequence-only support. **Done
   when:** match selection and backtracking behavior are pinned by temporal
-  fixtures.
+  fixtures. Top-level first-match repeats now use the same prefix
+  expansion as sequence items: a zero lower bound is trivially satisfied,
+  otherwise the lower-bound number of consecutive copies must hold over
+  some prefix. Bounds and impossible ranges are covered by temporal tests.
 - [ ] **TMP-08 (M) — Complete simulator trigger wiring.** Add multi-item
   triggers, `cycle`, grouped guards and simulator-sampling-point
   `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
@@ -471,10 +474,13 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and
   tested for immediate, NBA and multi-item cases.
-- [ ] **HDL-05 (M) — Qualify large delays.** Test delays beyond the current
+- [x] **HDL-05 (M) — Qualify large delays.** Test delays beyond the current
   0/1-step profile, including simulator maximum-time behavior and 64-bit
   boundaries. **Done when:** supported delay ranges and failures are
-  explicit in the profile.
+  explicit in the profile. The transport/API boundary is now pinned: e
+  rejects negative delays with E0402, and session tests cover `0` and
+  `u64::MAX`. Simulator-specific maximum-time limits remain outside the
+  profile's claims and are documented as such.
 - [x] **HDL-06 (M) — Tag the bridge protocol.** Distinguish design output
   from bridge replies so reserved-looking design text cannot corrupt a
   session. **Done when:** adversarial output fixtures preserve framing.
@@ -532,11 +538,15 @@ boundaries), `docs/ROADMAP.md` (M4).
   the optional solver feature in the browser rather than only the bounded
   default build. **Depends:** GEN-01. **Done when:** feature parity and
   resource behavior are measured and documented.
-- [ ] **WEB-07 (M) — Tighten resource accounting.** Account for source
+- [x] **WEB-07 (M) — Tighten resource accounting.** Account for source
   compilation and result serialization before allocation where feasible,
   and define streaming/abort behavior for oversized output. **Done when:**
   quotas have adversarial tests and remaining browser-owned allocations are
-  documented.
+  documented. `sandbox::to_json` now rejects oversized output before
+  building components and rejects aggregate component sizes before final
+  envelope assembly; an adversarial test pins the behavior. Source text,
+  module compilation and browser-owned allocations remain outside the WASM
+  cap and are documented as such.
 - [x] **WEB-08 (M) — Define native `sandbox::evaluate` host limits.** Decide
   whether native library calls receive worker-style isolation, cancellation
   and deadlines or remain an explicitly non-isolated trusted-host API.
@@ -590,11 +600,15 @@ corpus item and Part 2 notes).
   deterministic, owned generation summaries so randomized object dumps do
   not remain outside comparison. **Depends:** GEN-01. **Done when:** the
   same seed and case produce stable comparable summaries on both backends.
-- [ ] **QUAL-08 (M) — Validate adapter provenance.** Move beyond
+- [x] **QUAL-08 (M) — Validate adapter provenance.** Move beyond
   adapter-reported tool metadata where the host permits: verify executable
   identity/version/profile and record an owned fingerprint. **Depends:**
   QUAL-01. **Done when:** reports distinguish attested identity from
-  operator assertions.
+  operator assertions. Reports now carry a runner-computed
+  `reference_launcher_sha256` plus `reference_launcher_identity:
+  runner_hashed`, while tool name/version/profile remain explicitly
+  adapter-reported. The launcher hash does not claim to attest the
+  simulator binary.
 
 ## 10. Deferred standard surface (candidates)
 

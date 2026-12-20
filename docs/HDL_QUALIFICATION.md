@@ -166,8 +166,15 @@ X/Z reads and writes outside signed 32-bit range. A 32-bit high bit is read as
 a signed integer; this is not a general packed-vector/MVL transport. Rejected
 local paths/values send no command. The C bridge preserves the high/low halves
 of unsigned 64-bit delays, while the current e CLI accepts nonnegative i64
-delays. Actual large-delay behavior beyond the profile's 0/1 steps is not
+delays. Actual simulator behavior beyond the profile's 0/1 steps is not
 qualified here, including the simulator's own maximum-time limits.
+
+**Delay boundary (HDL-05).** The e-level API accepts nonnegative `i64`
+delays and rejects negative values with E0402 before contacting a
+simulator. The C bridge preserves unsigned 64-bit delay halves, and the
+session protocol test pins both `0` and `u64::MAX` framing. Values above
+the simulator's own maximum time are a simulator-specific failure outside
+this profile's claims; the profile does not pretend to qualify them.
 
 `E1647_XEZIM_WAVE=1` enables xezim's waveform instrumentation; 0/unset leaves
 it off. The HDL design still selects its dump path. The profile uses owned

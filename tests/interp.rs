@@ -7255,3 +7255,14 @@ fn sim_events_sample_indexed_and_escaped_hdl_paths() {
     );
     assert!(result.output.ends_with("END\n"), "{}", result.output);
 }
+
+#[test]
+fn hdl_run_rejects_negative_delays_before_loading_a_simulator() {
+    let diagnostics = run_error("extend sys { run() is also { hdl_run(-1); } };\n");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|line| line.contains("E0402") && line.contains("non-negative delay")),
+        "{diagnostics:?}"
+    );
+}

@@ -370,6 +370,28 @@ class QualificationRunnerTests(unittest.TestCase):
         self.assertNotIn("PRIVATE_BACKEND_TEXT", json.dumps(result))
         self.assertNotIn(str(self.fixture), json.dumps(result))
 
+    def test_reference_launcher_identity_is_runner_hashed(self):
+        case = {key: value for key, value in self.case.items() if key != "source_path"}
+        manifest = self.root / "manifest.json"
+        report = self.root / "report.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}), encoding="utf-8")
+        reference = self.reference()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = runner.main([
+                "--manifest", str(manifest),
+                "--report", str(report),
+                "--native-command", json.dumps(self.native()),
+                "--reference-command", json.dumps(reference),
+            ])
+        self.assertEqual(code, 0)
+        result = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(result["reference_identity"], "adapter_reported")
+        self.assertEqual(result["reference_launcher_identity"], "runner_hashed")
+        self.assertEqual(
+            result["reference_launcher_sha256"],
+            runner.launcher_fingerprint(reference),
+        )
+
     def test_cli_requires_an_explicit_reference_or_native_only_mode(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             runner.main([])

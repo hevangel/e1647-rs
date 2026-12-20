@@ -99,8 +99,10 @@ Allocation failure/traps discard the worker. The client checks that the
 module has zero imports before instantiating it.
 
 JSON results are limited to 1 MiB; excess results become `result_limit`
-errors. Serialization and execution can allocate before that result limit
-is checked; the linear-memory cap and worker deadline are the outer bounds.
+errors. The API rejects oversized output before building response
+components, and checks aggregate component sizes before final envelope
+assembly. Serialization and execution can still allocate before those
+checks; the linear-memory cap and worker deadline are the outer bounds.
 The source string, browser module compilation and browser-owned allocations
 sit outside the WASM memory cap. Native `sandbox::evaluate` calls are a
 **synchronous trusted-host API**: they do not create a worker, enforce a

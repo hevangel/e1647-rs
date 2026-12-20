@@ -46,6 +46,12 @@ impl Response {
     /// JSON v1 uses decimal strings for the seed, counters and bucket bounds so
     /// JavaScript never rounds a 64/128-bit integer through Number.
     pub fn to_json(&self) -> String {
+        if self.output.len() > MAX_RESULT_BYTES {
+            return api_error_json(
+                "result_limit",
+                "The result exceeds the browser response limit",
+            );
+        }
         let diagnostics = self.diagnostics.iter().map(|diagnostic| format!(
             "{{\"code\":{},\"message\":{},\"start\":{{\"byte\":{},\"line\":{},\"column\":{}}},\"end\":{{\"byte\":{},\"line\":{},\"column\":{}}}}}",
             json_string(diagnostic.code), json_string(&diagnostic.message),
@@ -135,6 +141,17 @@ impl Response {
                 json_string(message)
             )
         });
+        if diagnostics
+            .len()
+            .saturating_add(coverage.len())
+            .saturating_add(self.output.len())
+            > MAX_RESULT_BYTES
+        {
+            return api_error_json(
+                "result_limit",
+                "The result exceeds the browser response limit",
+            );
+        }
         let json = format!(
             "{{\"version\":{API_VERSION},\"operation\":{},\"seed\":{},\"ok\":{},\"output\":{},\"diagnostics\":[{}],\"dutErrors\":{},\"coverage\":[{}],\"error\":{}}}",
             json_string(self.operation.name()),

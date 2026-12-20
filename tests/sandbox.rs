@@ -1,4 +1,4 @@
-use e1647::sandbox::{Operation, evaluate};
+use e1647::sandbox::{MAX_RESULT_BYTES, Operation, Response, evaluate};
 use std::{fs, path::Path};
 
 #[test]
@@ -126,4 +126,20 @@ fn derived_coverage_json_preserves_native_report_data() {
         );
         assert_eq!(response.to_json(), expected, "{name}");
     }
+}
+
+#[test]
+fn oversized_output_is_rejected_before_envelope_assembly() {
+    let response = Response {
+        operation: Operation::Run,
+        seed: 0,
+        diagnostics: Vec::new(),
+        output: "x".repeat(MAX_RESULT_BYTES + 1),
+        coverage: Vec::new(),
+        dut_errors: 0,
+        error: None,
+    };
+    let json = response.to_json();
+    assert!(json.contains("\"code\":\"result_limit\""), "{json}");
+    assert!(json.len() < MAX_RESULT_BYTES);
 }

@@ -1133,6 +1133,7 @@ mod tests {
             );
         }
         assert_eq!(session.get("top.values[0]").unwrap(), -123);
+        session.run(0).unwrap();
         session.run(u64::MAX).unwrap();
         session.finish_checked().unwrap();
         session.finish_checked().unwrap();

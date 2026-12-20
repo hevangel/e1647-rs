@@ -177,7 +177,8 @@ single-source browser sandbox API runs in disposable workers (see
   (12.2.9), yield as a universal check over the lhs's successful
   prefixes with vacuous hold when it fails (12.2.14), fixed and
   true-match repeats (12.2.10–12.2.11), first-match repeats as sequence
-  items (12.2.12), `fail`/`not`/`eventually` (12.2.13/17/15).
+  items and at top level (12.2.12), `fail`/`not`/`eventually`
+  (12.2.13/17/15).
   Propositions and repeat bounds are evaluated through caller-supplied
   callbacks or recorded history; `change/rise/fall(exp)` read recorded
   edge results (12.2.18). Missing or unsupported edge samples report

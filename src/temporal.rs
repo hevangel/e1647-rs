@@ -13,11 +13,10 @@
 //! Coverage of the grammar:
 //! - evaluated: event atoms, `cycle`, `true(exp)` (via the callbacks),
 //!   sequences, `=>` yield, `and`/`or`/`not`/`fail`/`eventually`,
-//!   fixed and true-match repeats, sampling and grouping, and recorded
-//!   `change/rise/fall(exp)` scalar edge results;
+//!   fixed, true-match and first-match repeats, sampling and grouping,
+//!   and recorded `change/rise/fall(exp)` scalar edge results;
 //! - not evaluated: edges without a supported recorded sample
-//!   ([`EvalError::EdgeSample`]) and first-match repeats outside
-//!   sequences ([`EvalError::Unsupported`]);
+//!   ([`EvalError::EdgeSample`]);
 //!   `detach`/`delay`/`exec` never parse (see the parser's `E0120`).
 //!
 //! Semantics are documented per function against their subclauses.
@@ -153,8 +152,7 @@ pub enum EvalError {
     /// value/clock is outside the supported subset.
     EdgeSample(&'static str),
     /// A construct the evaluator does not handle (`detach`/`delay`/
-    /// `exec` never parse; first-match repeats are handled inside
-    /// sequences only) or an expression the callbacks could not
+    /// `exec` never parse) or an expression the callbacks could not
     /// evaluate.
     Unsupported(&'static str),
 }
@@ -433,11 +431,29 @@ fn holds_tight(
                 }
                 Ok(false)
             }
-            // First-match repeats are sequence items (12.2.12) and are
-            // handled by `seq_holds`.
-            RepeatKind::FirstMatch => Err(EvalError::Unsupported(
-                "first-match repeats are sequence constructs",
-            )),
+            // First-match repeats are normally sequence items (12.2.12)
+            // and are handled by `seq_holds`. Outside a sequence, the
+            // same expansion applies with no following item: some
+            // prefix must hold between `low` and `high` consecutive
+            // copies. A zero lower bound is trivially satisfied.
+            RepeatKind::FirstMatch => {
+                let low = match low.as_ref() {
+                    Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+                    None => 0,
+                };
+                let high = match high {
+                    Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
+                    None => states.len(),
+                };
+                if low > high || low > states.len() {
+                    return Ok(false);
+                }
+                if low == 0 {
+                    return Ok(true);
+                }
+                let expanded = unroll(inner, low);
+                succeeded_somewhere(&expanded, states, callbacks)
+            }
         },
         // In sampled normal form every atom carries the same sampling
         // event, so a Sampled node evaluates its inner over the same

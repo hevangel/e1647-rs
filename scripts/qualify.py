@@ -501,7 +501,9 @@ def main(argv=None):
                   "native_command_sha256": command_fingerprint(native),
                   "native_launcher_sha256": launcher_fingerprint(native),
                   "reference_command_sha256": None if reference is None else command_fingerprint(reference),
+                  "reference_launcher_sha256": None if reference is None else launcher_fingerprint(reference),
                   "reference_identity": "not_requested" if reference is None else "adapter_reported",
+                  "reference_launcher_identity": "not_requested" if reference is None else "runner_hashed",
                   "cases": results}
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

@@ -95,7 +95,11 @@ checks or extraction fail. Never map a vendor process's zero exit alone to
 `passed`: some tools report DUT errors without a nonzero process exit. Extract
 only the case's owned result values; do not copy simulator logs into the JSON.
 Tool identity/version/profile are adapter-reported metadata, not independently
-attested by the runner. The operator remains responsible for authorization,
+attested by the runner. The report separately records
+`reference_launcher_sha256`, a runner-computed hash of the adapter launcher
+executable, and marks `reference_launcher_identity` as `runner_hashed`.
+That hash attests only the launcher bytes, not the simulator binary or the
+reported tool identity. The operator remains responsible for authorization,
 correct simulator invocation, compatible host/clock setup and interpretation
 of its result.
 
