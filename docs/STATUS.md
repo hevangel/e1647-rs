@@ -296,14 +296,14 @@ names.
 
 CI replays two source-pinned examples against observations recorded
 from authorized Specman 2025.03 runs. The replay executes the current
-native interpreter. The three newer candidates still await live
+native interpreter. The five newer candidates still await live
 reference comparisons.
 
 `scripts/qualify.py` checks a self-contained manifest corpus against independently
 expected values. It supports native-only checks and a configured reference
 adapter with strict case/source/seed identity and success envelopes. Reports
 retain owned result data and fingerprints, not vendor output dumps. The initial
-three candidates pass natively and CI verifies the runner protocol. No licensed
+five candidates pass natively and CI verifies the runner protocol. No licensed
 Specman adapter or actual reference comparison of these candidates is qualified
 yet; native-only reports explicitly record reference-not-run. See
 [qualification/README.md](../qualification/README.md).

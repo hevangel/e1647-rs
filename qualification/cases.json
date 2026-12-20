@@ -43,6 +43,33 @@
         "constructor": "7",
         "returned": "9"
       }
+    },
+    {
+      "id": "list-queries",
+      "source": "tests/fixtures/qualification/list-queries.e",
+      "seed": 1,
+      "clauses": [
+        "27"
+      ],
+      "expected": {
+        "count_one": "2",
+        "unique_count": "3",
+        "sorted_first": "1",
+        "sorted_last": "3",
+        "all_positive": "1"
+      }
+    },
+    {
+      "id": "method-composition",
+      "source": "tests/fixtures/qualification/method-composition.e",
+      "seed": 1,
+      "clauses": [
+        "6.3",
+        "17.1"
+      ],
+      "expected": {
+        "bumped": "4"
+      }
     }
   ]
 }

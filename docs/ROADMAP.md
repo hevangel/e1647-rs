@@ -308,7 +308,7 @@ in the same pull request that lands the work.
       16 deterministic observations from the arithmetic and methods case
       and the literal and completion observations from the generation
       example. New candidates can run through the manifest-driven reference
-      adapter. The three newer candidates still await live Specman
+      adapter. The five candidates still await live Specman
       comparisons. See [qualification/README.md](../qualification/README.md).
 
 ## M2 — Elaboration and randomization
