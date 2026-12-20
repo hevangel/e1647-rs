@@ -219,6 +219,17 @@ enum BucketIdentity {
     Derived(usize),
 }
 
+impl BucketIdentity {
+    fn label(&self) -> String {
+        match self {
+            BucketIdentity::Basic(index) => format!("basic:{index}"),
+            BucketIdentity::Unbucketed => "unbucketed".to_owned(),
+            BucketIdentity::Outside => "outside".to_owned(),
+            BucketIdentity::Derived(index) => format!("derived:{index}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScalarSample {
     Int(i128),
@@ -345,6 +356,17 @@ impl CoverDerivedData {
         Some(covered as f64 / total as f64)
     }
 
+    /// Bucket identities parallel to the observed `combos` array.
+    /// Basic buckets are `basic:<index>`, nested derived buckets are
+    /// `derived:<index>`, and unbucketed/outside observations are named
+    /// explicitly.
+    pub fn bucket_identities(&self) -> Vec<Vec<String>> {
+        self.keys
+            .iter()
+            .map(|key| key.buckets.iter().map(BucketIdentity::label).collect())
+            .collect()
+    }
+
     fn record(&mut self, labels: Vec<String>, buckets: Vec<BucketIdentity>) -> usize {
         let index = self
             .keys
@@ -397,6 +419,67 @@ impl CoverGroupData {
 
     pub(crate) fn is_reported(&self) -> bool {
         !self.options.hidden && (self.options.unit_scope.is_none() || self.unit_owner.is_some())
+    }
+
+    /// Unsampled allowed combinations for one derived item, using the
+    /// group's basic-item domains. Returns `None` when a source is not a
+    /// finite basic-item domain or the combination space exceeds the
+    /// browser serialization bound.
+    pub fn derived_unsampled_bucket_identities(
+        &self,
+        derived_index: usize,
+    ) -> Option<Vec<Vec<String>>> {
+        let derived = self.derived.get(derived_index)?;
+        let mut domains: Vec<Vec<usize>> = Vec::new();
+        for source in &derived.sources {
+            let item = self.items.iter().find(|item| item.name == *source)?;
+            if item.buckets.is_empty() {
+                return None;
+            }
+            domains.push((0..item.buckets.len()).collect());
+        }
+        if derived.kind == CoverItemKind::Transition {
+            if domains.len() != 1 {
+                return None;
+            }
+            domains.push(domains[0].clone());
+        }
+        let mut total = 1usize;
+        for domain in &domains {
+            total = total.checked_mul(domain.len())?;
+            if total > 65_536 {
+                return None;
+            }
+        }
+        let mut observed = BTreeSet::new();
+        for key in &derived.keys {
+            let mut indices = Vec::with_capacity(key.buckets.len());
+            for bucket in &key.buckets {
+                let BucketIdentity::Basic(index) = bucket else {
+                    return None;
+                };
+                indices.push(*index);
+            }
+            observed.insert(indices);
+        }
+        let mut unsampled = Vec::new();
+        for combination in cartesian_indices(&domains) {
+            if let Some(allowed) = &derived.allowed
+                && !allowed.contains(&combination)
+            {
+                continue;
+            }
+            if observed.contains(&combination) {
+                continue;
+            }
+            unsampled.push(
+                combination
+                    .into_iter()
+                    .map(|index| format!("basic:{index}"))
+                    .collect(),
+            );
+        }
+        Some(unsampled)
     }
     /// The group's grade (14.3/14.4.2). With no `per_instance` items:
     /// the weighted average of the gradeable items' (basic and derived)
@@ -801,6 +884,22 @@ fn render_value(value: &crate::interp::Value) -> String {
 pub struct TypeCoverage {
     pub type_name: String,
     pub groups: Vec<CoverGroupData>,
+}
+
+fn cartesian_indices(domains: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut combinations = vec![Vec::new()];
+    for domain in domains {
+        let mut next = Vec::new();
+        for prefix in &combinations {
+            for value in domain {
+                let mut combination = prefix.clone();
+                combination.push(*value);
+                next.push(combination);
+            }
+        }
+        combinations = next;
+    }
+    combinations
 }
 
 impl TypeCoverage {

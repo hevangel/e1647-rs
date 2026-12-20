@@ -59,14 +59,20 @@ Coverage is a flat array of group summaries with type/name/unit owner,
 samples, grade, basic items/buckets and a derived array for cross/transition
 summaries. Each derived entry has name, kind (cross or transition), sources
 (in declaration order), samples, goal, weight, totalCombos, grade and a
-combinations array of label/hits objects. Transition sources contains one
-name; its labels describe previous/current observations. Nested derived sources
-are named, including sources hidden from the reported view. Hidden groups and
+combinations array of label/hits objects. Each derived entry also carries
+`bucketIds`, parallel to `combinations`, identifying the underlying
+basic/derived bucket indices (`basic:0`, `derived:2`, `unbucketed`,
+`outside`). When the source schema has a finite basic-bucket domain,
+`unsampled` lists the allowed combinations that were not observed; it is
+null for unbucketed, nested-derived or unbounded domains, and enumeration is
+capped at 65536 combinations. Transition sources contains one name; its
+labels describe previous/current observations. Nested derived sources are
+named, including sources hidden from the reported view. Hidden groups and
 items are omitted using the native report filtering. Combinations stay an
-array because different bucket identities can render the same label; duplicate
-labels are preserved as separate entries. Detailed bucket identities and
-unsampled combinations are not serialized. totalCombos is a decimal string,
-or null for an ungradeable/overflowing domain; zero remains the string "0".
+array because different bucket identities can render the same label;
+duplicate labels are preserved as separate entries. totalCombos is a decimal
+string, or null for an ungradeable/overflowing domain; zero remains the
+string "0".
 Grades follow the native collector and can be null (including zero goals or
 empty domains). The derived field is additive within response version 1. Coverage starts disabled until source config enables it. Seeds,
 coverage counters/goals and signed 128-bit bucket bounds are **decimal

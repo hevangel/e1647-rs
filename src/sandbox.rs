@@ -70,7 +70,7 @@ impl Response {
                 format!("{{\"name\":{},\"samples\":{},\"ungradeableHits\":{},\"buckets\":[{}]}}",
                     json_string(&item.name), json_string(&item.samples.to_string()), json_string(&item.ungradeable_hits.to_string()), buckets)
             }).collect::<Vec<_>>().join(",");
-            let derived = group.derived.iter().map(|item| {
+            let derived = group.derived.iter().enumerate().map(|(derived_index, item)| {
                 let kind = match item.kind {
                     crate::ast::CoverItemKind::Cross => "cross",
                     crate::ast::CoverItemKind::Transition => "transition",
@@ -82,10 +82,47 @@ impl Response {
                 let combinations = item.combos.iter().map(|(label, hits)| format!(
                     "{{\"label\":{},\"hits\":{}}}", json_string(label), json_string(&hits.to_string()),
                 )).collect::<Vec<_>>().join(",");
+                let bucket_ids = item
+                    .bucket_identities()
+                    .iter()
+                    .map(|ids| {
+                        format!(
+                            "[{}]",
+                            ids.iter()
+                                .map(|id| json_string(id))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let unsampled = group
+                    .derived_unsampled_bucket_identities(derived_index)
+                    .map_or_else(
+                    || "null".to_owned(),
+                    |combinations| {
+                        format!(
+                            "[{}]",
+                            combinations
+                                .iter()
+                                .map(|ids| {
+                                    format!(
+                                        "[{}]",
+                                        ids.iter()
+                                            .map(|id| json_string(id))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    },
+                );
                 let total = item.total_combos.map_or("null".to_owned(), |total| json_string(&total.to_string()));
-                format!("{{\"name\":{},\"kind\":{},\"sources\":[{}],\"samples\":{},\"goal\":{},\"weight\":{},\"totalCombos\":{},\"grade\":{},\"combinations\":[{}]}}",
+                format!("{{\"name\":{},\"kind\":{},\"sources\":[{}],\"samples\":{},\"goal\":{},\"weight\":{},\"totalCombos\":{},\"grade\":{},\"combinations\":[{}],\"bucketIds\":[{}],\"unsampled\":{}}}",
                     json_string(&item.name), json_string(kind), sources, json_string(&item.samples.to_string()),
-                    json_string(&item.goal.to_string()), json_string(&item.weight.to_string()), total, json_grade(item.grade()), combinations)
+                    json_string(&item.goal.to_string()), json_string(&item.weight.to_string()), total, json_grade(item.grade()), combinations, bucket_ids, unsampled)
             }).collect::<Vec<_>>().join(",");
             format!("{{\"type\":{},\"name\":{},\"unit\":{},\"samples\":{},\"grade\":{},\"items\":[{}],\"derived\":[{}]}}",
                 json_string(&ty.type_name), json_string(&group.name),

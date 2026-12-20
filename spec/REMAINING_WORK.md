@@ -520,10 +520,14 @@ boundaries), `docs/ROADMAP.md` (M4).
   no-host-capability boundary in `docs/BROWSER_SANDBOX.md`; embedders that
   need host services must use the native library and define their own trust
   boundary.
-- [ ] **WEB-05 (M) — Expose detailed coverage identities.** Serialize bucket
+- [x] **WEB-05 (M) — Expose detailed coverage identities.** Serialize bucket
   identities and unsampled combinations where the schema permits, keeping
   null/overflow semantics explicit. **Depends:** COV-09. **Done when:**
-  browser and native reports agree for the exposed detail level.
+  browser and native reports agree for the exposed detail level. Derived
+  JSON now carries `bucketIds` parallel to observed combinations and an
+  `unsampled` array for finite basic-bucket domains (capped at 65536),
+  with null for unbucketed/nested/unbounded domains. Browser fixtures and a
+  dedicated identity/unsampled test pin the output.
 - [ ] **WEB-06 (M, candidate) — Build a solver-feature WASM variant.** Test
   the optional solver feature in the browser rather than only the bounded
   default build. **Depends:** GEN-01. **Done when:** feature parity and
