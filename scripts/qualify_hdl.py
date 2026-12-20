@@ -178,13 +178,13 @@ def qualify(native: Path, report_path: Path) -> dict:
         cases.append({"case": name, "status": "passed", "exit_code": code})
     # The bridge itself rejects bad raw commands without narrowing/partial
     # application. This is real VPI evidence, distinct from Rust transport doubles.
-    commands = ("SESSION qualification-raw-bridge\n"
+    commands = ("SESSION qualificationrawbridge\n"
                 "RUN 1\nSET profile.word 2147483648\nGET profile.word\n"
                 "GET profile.wide\nGET profile.unknown_bits\nRUN -1\nRUN 12junk\n"
                 "SET profile.word 1 extra\nGET profile.word extra\n" + "x" * 1100 + "\nFINISH\n")
     code, stdout, _ = run([str(simulator), "--simulate", "--vpi-lib", str(bridge),
                            "-s", "profile", str(design)], env, work, commands)
-    frame_prefix = "E1647/1 qualification-raw-bridge "
+    frame_prefix = "E1647/1 qualificationrawbridge "
     tokens = [line[len(frame_prefix):] for line in stdout.splitlines()
               if line.startswith(frame_prefix)]
     require(code == 0 and tokens == ["READY", "OK", "READY",
