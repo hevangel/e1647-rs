@@ -520,7 +520,10 @@ boundaries), `docs/ROADMAP.md` (M4).
 - [ ] **WEB-02 (M) — Qualify additional browser engines.** Run the ABI,
   worker, cancellation and demo tests on Firefox and WebKit in addition to
   Chromium. **Done when:** CI records per-engine results and unsupported
-  engines are named precisely.
+  engines are named precisely. The harness now takes
+  `E1647_BROWSER_ENGINE` and the CI job is a three-engine matrix. Chromium
+  passes locally in this sandbox; Firefox/WebKit launch locally only after
+  installing their OS dependencies, which this sandbox cannot do.
 - [ ] **WEB-03 (L) — Obtain an independent security review.** Audit worker
   isolation, host-message validation, resource accounting and the trusted
   wrapper boundary. **Done when:** findings are resolved or documented with

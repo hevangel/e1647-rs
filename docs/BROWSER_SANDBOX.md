@@ -14,7 +14,9 @@ python3 -m http.server 8000 --directory browser --bind 127.0.0.1
 Open `http://127.0.0.1:8000`. Use `py` instead of `python3` on Windows.
 The generated `browser/e1647.wasm` is ignored by Git. Serve over HTTP rather
 than opening the HTML as a local file. A modern browser with module workers,
-WebAssembly and BigInt is required. Chromium is the currently tested engine.
+WebAssembly and BigInt is required. CI runs the browser suite on Chromium,
+Firefox and WebKit through `E1647_BROWSER_ENGINE`; local runs need the
+corresponding Playwright browser and OS dependencies.
 
 ## JavaScript interface
 
@@ -147,9 +149,11 @@ bounded native constraint solver rather than the optional solver feature.
 
 ```sh
 npm ci --prefix browser --ignore-scripts
-node browser/node_modules/playwright/cli.js install chromium
+node browser/node_modules/playwright/cli.js install chromium firefox webkit
 node scripts/build_browser.mjs
-node scripts/test_browser.mjs
+E1647_BROWSER_ENGINE=chromium node scripts/test_browser.mjs
+E1647_BROWSER_ENGINE=firefox node scripts/test_browser.mjs
+E1647_BROWSER_ENGINE=webkit node scripts/test_browser.mjs
 ```
 
 CI installs Chromium with its OS dependencies. Local installation can use
