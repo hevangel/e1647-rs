@@ -29,6 +29,7 @@ mod crc;
 pub mod diagnostic;
 pub mod elab;
 pub mod hdl;
+pub mod imports;
 pub mod interp;
 pub mod lexer;
 pub mod macros;
