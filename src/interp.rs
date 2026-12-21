@@ -102,6 +102,39 @@
 //! - `E0423` `locker.release()` by an entity that does not hold the lock,
 //!   or on a locker nothing holds (31.2.5: `lock()` and `release()` are
 //!   issued by the same entity)
+//! - `E0424` a `keep` form that can neither gate generation nor be
+//!   consumed as a recorded binding or attribute (GEN-07, see
+//!   "Keep-form classification" below); reported before the setup phase
+//!   through the run diagnostics, and the run continues without it
+//!
+//! ## Keep-form classification (GEN-07)
+//!
+//! Every parsed `keep` falls in one of three classes; none is dropped
+//! without a trace:
+//!
+//! 1. **Value constraints** — every form not listed below. They gate
+//!    `gen` through the solver or the rejection predicate. A predicate
+//!    the interpreter cannot evaluate (an unknown port attribute such as
+//!    `p.buffer_size()`) fails generation with its own diagnostic.
+//! 2. **Recorded bindings and attributes** — consumed outside the value
+//!    problem, so generation skips them on purpose: the whole-constraint
+//!    `<port>.hdl_path() == "<path>"` on a port of the declaring type
+//!    (the port's HDL binding, recorded by elaboration);
+//!    `<event port>.edge() == change|rise|fall|any_change` (9.7.3, the
+//!    event-port sampler); `<field>.pack_options() == ..` and
+//!    `<field>.per_inst_cover() == ..` naming a field of the same
+//!    declaration (7.3.4/7.3.5, recorded in `unit_attributes`); and
+//!    `keep bind(p, q)` between two ports of the declaring unit or
+//!    `keep bind(p, empty)` (9.13, the port binding model).
+//! 3. **Unsupported** — any other `keep bind`, and any constraint that
+//!    calls `hdl_path()`, `delayed()`, `edge()`, `pack_options()` or
+//!    `per_inst_cover()` without being exactly a class-2 form: unit
+//!    `hdl_path()`, `delayed()` (no write-delay model exists), an
+//!    attribute combined with other operators (`x == 1 or
+//!    p.hdl_path() == "a"`), and so on. These report `E0424`.
+//!
+//! `select` distributions (GEN-06) and `chosen_from` (GEN-08) keep their
+//! own paths and are not classified here.
 //!
 //! ## Execution phases (Table 1, 28.3; generation sub-phases 9.13)
 //!
@@ -1680,6 +1713,16 @@ fn run_inner(
         overall_grade: None,
         table_cache: BTreeMap::new(),
     };
+    // GEN-07: every parsed `keep` either participates in generation or is
+    // consumed as a recorded attribute/binding; the rest report E0424
+    // through the run diagnostics before any phase runs.
+    let unconsumed = unconsumed_keep_forms(
+        elaborated,
+        &interp.type_port_binds,
+        &interp.type_port_unbound,
+        &interp.port_edges,
+    );
+    interp.pending_diagnostics.extend(unconsumed);
     // The static fields are created at declaration (clause 6.9.3):
     // every store entry exists before any instance does, initialised
     // from the init value or the type default. Init values are constant
@@ -21475,6 +21518,270 @@ fn collect_port_edge_attributes(elaborated: &Elaborated) -> BTreeMap<(String, St
         }
     }
     edges
+}
+
+/// The attribute routines whose `keep` constraints are declarative
+/// settings rather than value constraints: generation skips any
+/// conjunct that calls one (see [`generation_metadata`]), so each such
+/// constraint must be consumed by a recorder or reported.
+const KEEP_ATTRIBUTES: &[&str] = &[
+    "hdl_path",
+    "delayed",
+    "edge",
+    "pack_options",
+    "per_inst_cover",
+];
+
+/// The `edge()` values the event-port sampler models (9.7.3); others
+/// would fall back to `change` at the sampling point.
+const MODELED_EDGES: &[&str] = &["change", "rise", "fall", "any_change"];
+
+/// The first [`KEEP_ATTRIBUTES`] routine called anywhere in `expr`.
+/// Unlike [`expr_calls_any`], a `select` distribution does not match.
+fn keep_attribute_call(expr: &Expr) -> Option<&'static str> {
+    let mut found = None;
+    let mut visit = |expr: &Expr| {
+        if found.is_some() {
+            return;
+        }
+        if let Expr::Call { callee, .. } = expr {
+            let name = match callee.as_ref() {
+                Expr::Ident { name, .. } | Expr::MemberAccess { name, .. } => name.as_str(),
+                _ => return,
+            };
+            found = KEEP_ATTRIBUTES.iter().copied().find(|attr| *attr == name);
+        }
+    };
+    walk_keep_expr(expr, &mut visit);
+    found
+}
+
+/// Visit `expr` and the sub-expressions [`expr_calls_any`] descends
+/// into, in the same shape.
+fn walk_keep_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            walk_keep_expr(callee, visit);
+            for arg in args {
+                walk_keep_expr(arg, visit);
+            }
+        }
+        Expr::MemberAccess { object, .. } => walk_keep_expr(object, visit),
+        Expr::Unary { expr: inner, .. }
+        | Expr::Paren { expr: inner, .. }
+        | Expr::CastAs { expr: inner, .. } => walk_keep_expr(inner, visit),
+        Expr::Binary { lhs, rhs, .. } => {
+            walk_keep_expr(lhs, visit);
+            walk_keep_expr(rhs, visit);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            walk_keep_expr(cond, visit);
+            walk_keep_expr(then_expr, visit);
+            walk_keep_expr(else_expr, visit);
+        }
+        Expr::BitSlice {
+            base, high, low, ..
+        } => {
+            walk_keep_expr(base, visit);
+            walk_keep_expr(high, visit);
+            walk_keep_expr(low, visit);
+        }
+        Expr::Index { base, index, .. } => {
+            walk_keep_expr(base, visit);
+            walk_keep_expr(index, visit);
+        }
+        Expr::InSet { element, set, .. } => {
+            walk_keep_expr(element, visit);
+            match set {
+                crate::ast::InSetExpr::Items(items) => {
+                    for item in items {
+                        walk_keep_expr(item, visit);
+                    }
+                }
+                crate::ast::InSetExpr::Range(low, high) => {
+                    walk_keep_expr(low, visit);
+                    walk_keep_expr(high, visit);
+                }
+                crate::ast::InSetExpr::Expr(inner) => walk_keep_expr(inner, visit),
+            }
+        }
+        Expr::ChosenFrom { target, list, .. } => {
+            walk_keep_expr(target, visit);
+            walk_keep_expr(list, visit);
+        }
+        _ => {}
+    }
+}
+
+/// A whole-constraint attribute equality `<object>.<attribute>() ==
+/// <value>` in either orientation: (object name, attribute, value).
+fn keep_attribute_equality(expr: &Expr) -> Option<(&str, &str, &Expr)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    for (call, value) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())] {
+        let Expr::Call { callee, args, .. } = call else {
+            continue;
+        };
+        if !args.is_empty() {
+            continue;
+        }
+        let Expr::MemberAccess { object, name, .. } = callee.as_ref() else {
+            continue;
+        };
+        let Expr::Ident { name: object, .. } = object.as_ref() else {
+            continue;
+        };
+        if KEEP_ATTRIBUTES.contains(&name.as_str()) {
+            return Some((object, name, value));
+        }
+    }
+    None
+}
+
+/// GEN-07's classification of one `keep` in the type `ty` that carries
+/// it. `Ok(true)`: a declarative binding or attribute the elaborator or
+/// the port model recorded for `ty`. `Ok(false)`: a value constraint —
+/// generation enforces it (solver or rejection predicate). `Err`: a
+/// binding or attribute form nothing records, so generation would
+/// silently skip it; the message says why.
+fn classify_keep(
+    ty: &crate::elab::ElaboratedType,
+    keep: &KeepConstraint,
+    binds: &BTreeMap<String, Vec<(String, String)>>,
+    unbound: &BTreeMap<String, Vec<String>>,
+    edges: &BTreeMap<(String, String), String>,
+) -> Result<bool, String> {
+    let port = |name: &str| ty.ports.iter().find(|port| port.name == name);
+    if keep.is_bind {
+        // 9.13: the port model keeps type-level binds between two of the
+        // type's own ports, and `bind(p, empty)`.
+        if let Expr::Call { args, .. } = &keep.expr
+            && let [
+                Expr::Ident { name: first, .. },
+                Expr::Ident { name: second, .. },
+            ] = args.as_slice()
+        {
+            let pair = (first.clone(), second.clone());
+            if binds
+                .get(&ty.name)
+                .is_some_and(|edges| edges.contains(&pair))
+                || (second == "empty"
+                    && unbound
+                        .get(&ty.name)
+                        .is_some_and(|ports| ports.contains(first)))
+            {
+                return Ok(true);
+            }
+        }
+        return Err(
+            "only `keep bind(p, q)` between two ports of the declaring unit and \
+             `keep bind(p, empty)` are modeled (9.13); this binding is neither recorded \
+             nor a generation constraint"
+                .to_owned(),
+        );
+    }
+    let Some(attribute) = keep_attribute_call(&keep.expr) else {
+        return Ok(false);
+    };
+    let recorded =
+        keep_attribute_equality(&keep.expr).is_some_and(|(object, name, value)| match name {
+            "hdl_path" => {
+                matches!(value, Expr::StringLiteral { .. })
+                    && port(object).is_some_and(|port| port.hdl_path.is_some())
+            }
+            "edge" => {
+                matches!(value, Expr::Ident { name, .. } if MODELED_EDGES.contains(&name.as_str()))
+                    && port(object).is_some_and(|port| port.is_event)
+                    && edges.contains_key(&(ty.name.clone(), object.to_owned()))
+            }
+            "pack_options" | "per_inst_cover" => ty
+                .unit_attributes
+                .iter()
+                .any(|(field, attr, _)| field == object && attr == name),
+            _ => false,
+        });
+    if recorded {
+        return Ok(true);
+    }
+    if attribute != "delayed" && keep_attribute_equality(&keep.expr).is_none() {
+        return Err(format!(
+            "{attribute}() is recorded only from a whole-constraint \
+             `<name>.{attribute}() == <value>`; generation skips the conjuncts that \
+             call it, so that part of this constraint is neither recorded nor enforced"
+        ));
+    }
+    Err(match attribute {
+        "hdl_path" => "only `<port>.hdl_path() == \"<path>\"` on a port of the declaring \
+             type is recorded (as the port's HDL binding); this hdl_path() constraint is \
+             neither recorded nor a generation constraint"
+            .to_owned(),
+        "delayed" => "the delayed() port attribute is not modeled (port writes reach the \
+             simulator bridge in the cycle they are made); this constraint is neither \
+             enforced nor a generation constraint"
+            .to_owned(),
+        "edge" => "only `<event port>.edge() == change|rise|fall|any_change` is recorded \
+             for event-port sampling (9.7.3); this edge() constraint is neither recorded \
+             nor a generation constraint"
+            .to_owned(),
+        _ => format!(
+            "only `<field>.{attribute}() == <value>` naming a field of the same \
+             declaration is recorded (7.3.4/7.3.5); this {attribute}() constraint is \
+             neither recorded nor a generation constraint"
+        ),
+    })
+}
+
+/// The E0424 diagnostics of GEN-07: every `keep` that is neither a
+/// value constraint generation enforces nor a binding/attribute some
+/// type records (see [`classify_keep`]). A constraint composed into
+/// several types (a base and its `like`/`when` views) is reported once,
+/// and not at all when any carrying type records it.
+fn unconsumed_keep_forms(
+    elaborated: &Elaborated,
+    binds: &BTreeMap<String, Vec<(String, String)>>,
+    unbound: &BTreeMap<String, Vec<String>>,
+    edges: &BTreeMap<(String, String), String>,
+) -> Vec<ExecError> {
+    let mut consumed: Vec<crate::ast::Span> = Vec::new();
+    let mut rejected: Vec<(crate::ast::Span, String)> = Vec::new();
+    for ty in &elaborated.types {
+        for keep in &ty.constraints {
+            match classify_keep(ty, keep, binds, unbound, edges) {
+                Ok(true) => consumed.push(keep.span),
+                Ok(false) => {}
+                Err(reason) => {
+                    if !rejected.iter().any(|(span, _)| *span == keep.span) {
+                        rejected.push((keep.span, reason));
+                    }
+                }
+            }
+        }
+    }
+    rejected
+        .into_iter()
+        .filter(|(span, _)| !consumed.contains(span))
+        .map(|(span, reason)| {
+            ExecError::new(
+                "E0424",
+                format!("keep constraint cannot participate in generation: {reason}"),
+                span.0,
+                span.1,
+            )
+        })
+        .collect()
 }
 
 /// Whether the expression calls any of the named routines anywhere in its
