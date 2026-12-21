@@ -1,0 +1,3 @@
+RULE BEFOREexpect rule else body: 7:9: error[E0425]: 'wait' cannot run inside an expect/assume failure action (11.4): the region is atomic and has no continuation, so it cannot suspend or advance time
+expect rule failed: temporal property not satisfied, else body aborted before reporting
+Checking is complete - 1 DUT error(s).

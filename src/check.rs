@@ -56,6 +56,12 @@
 //!   `dut_error`/`dut_errorf`, `message`/`messagef`) inside a static
 //!   method (clauses 10.6.2, 16.3.2.1, 16.3.3, 16.3.4, 24.4.1; the
 //!   same restriction applies in the static `on` forms)
+//! - `E0228` a `wait`, temporal `wait` or `sync` at any depth of a
+//!   `check that` failure action (16.3.2.1) or an `expect`/`assume`
+//!   failure action (11.4). The failure forms are a `dut_error` report;
+//!   general action bodies are accepted, but they run atomically with no
+//!   continuation (EX-04), so a time-consuming action in one is rejected.
+//!   A suspension reached through a called method is `E0425` at run time
 //! - `E0217` reserved ("static method 'f' can only be extended in the
 //!   struct that declares it" is reported as `E0309`, see below)
 //! - `E0218` a keyed-list key that is a static field or of list/set
@@ -337,6 +343,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         );
         check_static_members_in_whens(declaration, &mut diagnostics);
         check_static_method_extensions(declaration, declarations, &mut diagnostics);
+        check_failure_actions(&declaration.members, &mut diagnostics);
         for_each_on(&declaration.members, &mut |on| {
             let mut seen: BTreeSet<&str> = BTreeSet::new();
             let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
@@ -2380,6 +2387,103 @@ fn check_on_body_time_consumption(
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// The statement bodies nested directly in `statement`.
+fn nested_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
+    match statement {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            let mut bodies = vec![then_body.as_slice()];
+            if let Some(else_body) = else_body {
+                bodies.push(else_body);
+            }
+            bodies
+        }
+        Stmt::While { body, .. }
+        | Stmt::RepeatUntil { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::ForTo { body, .. } => vec![body.as_slice()],
+        Stmt::Case { arms, default, .. } => {
+            let mut bodies: Vec<&[Stmt]> = arms.iter().map(|(_, body)| body.as_slice()).collect();
+            if let Some(default) = default {
+                bodies.push(default);
+            }
+            bodies
+        }
+        Stmt::Check { else_body, .. } => vec![else_body.as_slice()],
+        _ => Vec::new(),
+    }
+}
+
+/// EX-04: check and rule failure actions are permanently atomic (see
+/// `E0228` in the module docs). Visits every method, `on` block and
+/// `expect`/`assume` member, descending into `when` subtype members.
+fn check_failure_actions(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+    for member in members {
+        match member {
+            Member::Method(method) => find_check_failure_actions(&method.body, diagnostics),
+            Member::On(on) => find_check_failure_actions(&on.body, diagnostics),
+            Member::Expect(expect) => {
+                let what = match expect.kind {
+                    crate::ast::ExpectKind::Expect => "an 'expect' failure action (11.4)",
+                    crate::ast::ExpectKind::Assume => "an 'assume' failure action (11.4)",
+                };
+                reject_failure_action_waits(&expect.else_body, what, diagnostics);
+            }
+            Member::When(when) => check_failure_actions(&when.members, diagnostics),
+            _ => {}
+        }
+    }
+}
+
+/// Find every `check that` in `statements` and reject the time-consuming
+/// actions of its failure body.
+fn find_check_failure_actions(statements: &[Stmt], diagnostics: &mut Vec<Diagnostic>) {
+    for statement in statements {
+        if let Stmt::Check { else_body, .. } = statement {
+            // The failure walk covers nested checks in the body too.
+            reject_failure_action_waits(
+                else_body,
+                "a 'check that' failure action (16.3.2.1)",
+                diagnostics,
+            );
+            continue;
+        }
+        for body in nested_bodies(statement) {
+            find_check_failure_actions(body, diagnostics);
+        }
+    }
+}
+
+/// `E0228` for each `wait`, temporal `wait` or `sync` at any depth of a
+/// failure action body.
+fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mut Vec<Diagnostic>) {
+    for statement in statements {
+        let action = match statement {
+            Stmt::Wait { .. } => Some("'wait'"),
+            Stmt::WaitTemporal { .. } => Some("a temporal 'wait'"),
+            Stmt::Sync { .. } => Some("'sync'"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let span = statement.span();
+            diagnostics.push(Diagnostic::new(
+                "E0228",
+                format!(
+                    "{what} contains {action}; failure actions run atomically and cannot contain time-consuming actions"
+                ),
+                span.0,
+                span.1,
+            ));
+        }
+        for body in nested_bodies(statement) {
+            reject_failure_action_waits(body, what, diagnostics);
         }
     }
 }
