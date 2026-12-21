@@ -1,0 +1,4 @@
+5:23: error[E0120]: 'delay(exp)' is not supported: the run loop counts virtual cycles and has no simulation-time units to delay by
+6:27: error[E0120]: 'exec' action blocks in temporal expressions are not supported: actions need per-attempt success instants, which the retained-history evaluator does not track
+10:14: error[E0120]: 'delay(exp)' is not supported: the run loop counts virtual cycles and has no simulation-time units to delay by
+11:17: error[E0120]: 'exec' action blocks in temporal expressions are not supported: actions need per-attempt success instants, which the retained-history evaluator does not track

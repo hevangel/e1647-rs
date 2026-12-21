@@ -14,10 +14,16 @@
 //! - evaluated: event atoms, `cycle`, `true(exp)` (via the callbacks),
 //!   sequences, `=>` yield, `and`/`or`/`not`/`fail`/`eventually`,
 //!   fixed, true-match and first-match repeats, sampling and grouping,
-//!   and recorded `change/rise/fall(exp)` scalar edge results;
+//!   recorded `change/rise/fall(exp)` scalar edge results, and
+//!   `detach(te)` on the single timeline (the operand's own attempts
+//!   start with the enclosing attempt, see [`Attempt`]; its sampling is
+//!   the inherited context sampling, so a distinct detached clock waits
+//!   on TMP-01's event-specific timelines like every explicit sampling);
 //! - not evaluated: edges without a supported recorded sample
-//!   ([`EvalError::EdgeSample`]);
-//!   `detach`/`delay`/`exec` never parse (see the parser's `E0120`).
+//!   ([`EvalError::EdgeSample`]); `delay(exp)` (no simulation-time
+//!   units in the virtual-cycle run loop) and `te exec { .. }` (needs
+//!   per-attempt success instants from TMP-01 monitor cursors) are
+//!   recognized by the parser and rejected with a precise `E0120`.
 //!
 //! Semantics are documented per function against their subclauses.
 
@@ -151,9 +157,8 @@ pub enum EvalError {
     /// `change/rise/fall(exp)` has no recorded result, or its sampled
     /// value/clock is outside the supported subset.
     EdgeSample(&'static str),
-    /// A construct the evaluator does not handle (`detach`/`delay`/
-    /// `exec` never parse) or an expression the callbacks could not
-    /// evaluate.
+    /// A construct the evaluator does not handle (`delay`/`exec` never
+    /// parse) or an expression the callbacks could not evaluate.
     Unsupported(&'static str),
 }
 
@@ -236,6 +241,11 @@ fn normal_form(te: &TemporalExpr, q: &TemporalExpr) -> TemporalExpr {
         crate::ast::TemporalExpr::Eventually(inner) => {
             crate::ast::TemporalExpr::Eventually(Box::new(sub(inner)))
         }
+        // A detached operand inherits the context sampling event; only
+        // its attempt start differs (see `holds_tight`).
+        crate::ast::TemporalExpr::Detach(inner) => {
+            crate::ast::TemporalExpr::Detach(Box::new(sub(inner)))
+        }
         // An explicit sub-sampling overrides the context for everything
         // below it (12.2.6); the normal form is rebuilt under its own
         // event, whose wrapper is the result — no extra sampling layer.
@@ -264,21 +274,64 @@ fn sub_form(child: &TemporalExpr, q: &TemporalExpr) -> TemporalExpr {
 /// The path is a sequence of consecutive sampling states of the
 /// expression's sampling event (in sampled normal form every atom
 /// shares it, so evaluation walks the same event's points).
+///
+/// Each suffix is a separate attempt of `te`: a `detach` operand starts
+/// with the suffix (see [`Attempt`]).
 pub fn succeeds(
     te: &TemporalExpr,
     path: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
-    if path.is_empty() {
-        return Ok(false);
-    }
     // Success at the last point: some suffix holds tightly.
     for start in 0..path.len() {
-        if holds_tight(te, &path[start..], callbacks)? {
+        let suffix = &path[start..];
+        if holds_tight(te, suffix, Attempt::fresh(suffix), callbacks)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// [`succeeds`] for a sub-expression inside an attempt that started
+/// earlier: `path` begins at `attempt.at`, and every suffix keeps the
+/// enclosing attempt's start.
+fn succeeds_in(
+    te: &TemporalExpr,
+    path: &[State],
+    attempt: Attempt,
+    callbacks: &EvalCallbacks,
+) -> Result<bool, EvalError> {
+    for start in 0..path.len() {
+        if holds_tight(te, &path[start..], attempt.shift(start), callbacks)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One attempt of a top-level expression: `states` begins at the
+/// sampling point where the attempt started, and the slice currently
+/// being checked begins at `states[at]`. Only `detach` reads it: the
+/// detached operand runs its own attempts from the enclosing attempt's
+/// start up to the current point, independently of where the enclosing
+/// sequence has got to. Every other operator just forwards it.
+#[derive(Clone, Copy)]
+struct Attempt<'s> {
+    states: &'s [State],
+    at: usize,
+}
+
+impl<'s> Attempt<'s> {
+    fn fresh(states: &'s [State]) -> Self {
+        Attempt { states, at: 0 }
+    }
+
+    fn shift(self, by: usize) -> Self {
+        Attempt {
+            states: self.states,
+            at: self.at + by,
+        }
+    }
 }
 
 /// Tight satisfaction (12.1.1.2) of `te` over the whole path: "a TE
@@ -293,13 +346,15 @@ pub fn holds_tightly(
     path: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
-    holds_tight(te, path, callbacks)
+    holds_tight(te, path, Attempt::fresh(path), callbacks)
 }
 
-/// Tight satisfaction (12.1.1.2) of `te` over the whole state slice.
+/// Tight satisfaction (12.1.1.2) of `te` over the whole state slice,
+/// which begins at `attempt.at` within its attempt.
 fn holds_tight(
     te: &TemporalExpr,
     states: &[State],
+    attempt: Attempt,
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
     if states.is_empty() {
@@ -353,24 +408,30 @@ fn holds_tight(
         // period following the one where the previous succeeded
         // (12.2.9). A first-match repeat item (12.2.12) tries every
         // repetition count within its bounds.
-        crate::ast::TemporalExpr::Sequence { items } => seq_holds(items, states, callbacks),
+        crate::ast::TemporalExpr::Sequence { items } => {
+            seq_holds(items, states, attempt, callbacks)
+        }
         // Both TEs succeed in the same sampling periods (12.2.7).
-        crate::ast::TemporalExpr::And(a, b) => {
-            Ok(holds_tight(a, states, callbacks)? && holds_tight(b, states, callbacks)?)
-        }
+        crate::ast::TemporalExpr::And(a, b) => Ok(holds_tight(a, states, attempt, callbacks)?
+            && holds_tight(b, states, attempt, callbacks)?),
         // Either TE succeeds (12.2.8).
-        crate::ast::TemporalExpr::Or(a, b) => {
-            Ok(holds_tight(a, states, callbacks)? || holds_tight(b, states, callbacks)?)
-        }
+        crate::ast::TemporalExpr::Or(a, b) => Ok(holds_tight(a, states, attempt, callbacks)?
+            || holds_tight(b, states, attempt, callbacks)?),
         // `not te` holds when the sub-expression does not hold tightly
         // on the slice (12.2.17).
-        crate::ast::TemporalExpr::Not(inner) => Ok(!holds_tight(inner, states, callbacks)?),
+        crate::ast::TemporalExpr::Not(inner) => {
+            Ok(!holds_tight(inner, states, attempt, callbacks)?)
+        }
         // `fail te` holds when every possibility to satisfy `te` is
         // exhausted on the slice (12.2.13).
-        crate::ast::TemporalExpr::Fail(inner) => Ok(!succeeds(inner, states, callbacks)?),
+        crate::ast::TemporalExpr::Fail(inner) => {
+            Ok(!succeeds_in(inner, states, attempt, callbacks)?)
+        }
         // `eventually te` holds when the sub-expression succeeds at any
         // point of the slice (12.2.15).
-        crate::ast::TemporalExpr::Eventually(inner) => succeeds(inner, states, callbacks),
+        crate::ast::TemporalExpr::Eventually(inner) => {
+            succeeds_in(inner, states, attempt, callbacks)
+        }
         // The yield (12.2.14): "succeeds without evaluating the second
         // expression if the first expression fails. If the first
         // expression succeeds, then the second expression needs to also
@@ -389,8 +450,8 @@ fn holds_tight(
             // in the slice there is no obligation and the yield holds
             // vacuously (12.2.14).
             for split in 1..=states.len() {
-                if holds_tight(lhs, &states[..split], callbacks)?
-                    && !succeeds(rhs, &states[split..], callbacks)?
+                if holds_tight(lhs, &states[..split], attempt, callbacks)?
+                    && !succeeds_in(rhs, &states[split..], attempt.shift(split), callbacks)?
                 {
                     return Ok(false);
                 }
@@ -408,7 +469,7 @@ fn holds_tight(
             RepeatKind::Fixed => {
                 let n = repeat_bound(low.as_ref(), states.first(), callbacks)?;
                 let unrolled = unroll(inner, n);
-                holds_tight(&unrolled, states, callbacks)
+                holds_tight(&unrolled, states, attempt, callbacks)
             }
             // `~[l..h]*te` — a true-match repeat holds when the
             // sub-expression holds over k consecutive states for some
@@ -425,7 +486,7 @@ fn holds_tight(
                 };
                 for k in low..=high.min(states.len()) {
                     let unrolled = unroll(inner, k);
-                    if holds_tight(&unrolled, states, callbacks)? {
+                    if holds_tight(&unrolled, states, attempt, callbacks)? {
                         return Ok(true);
                     }
                 }
@@ -452,16 +513,28 @@ fn holds_tight(
                     return Ok(true);
                 }
                 let expanded = unroll(inner, low);
-                succeeded_somewhere(&expanded, states, callbacks)
+                succeeded_somewhere_in(&expanded, states, attempt, callbacks)
             }
         },
         // In sampled normal form every atom carries the same sampling
         // event, so a Sampled node evaluates its inner over the same
         // states; the node is recorded for the engine's bookkeeping.
         crate::ast::TemporalExpr::Sampled { te: inner, .. } => {
-            holds_tight(inner, states, callbacks)
+            holds_tight(inner, states, attempt, callbacks)
         }
-        crate::ast::TemporalExpr::Group(inner) => holds_tight(inner, states, callbacks),
+        crate::ast::TemporalExpr::Group(inner) => holds_tight(inner, states, attempt, callbacks),
+        // `detach(te)` behaves like an event atom whose occurrences are
+        // the operand's successes: it holds on a single state where the
+        // operand succeeds, with the operand's own attempts starting
+        // anywhere from the enclosing attempt's start (not only after
+        // the preceding sequence item). Each of those is a fresh
+        // attempt of the operand, so a nested `detach` starts with it.
+        crate::ast::TemporalExpr::Detach(inner) => {
+            if states.len() != 1 {
+                return Ok(false);
+            }
+            succeeds(inner, &attempt.states[..=attempt.at], callbacks)
+        }
     }
 }
 
@@ -469,6 +542,7 @@ fn holds_tight(
 fn seq_holds(
     items: &[TemporalExpr],
     states: &[State],
+    attempt: Attempt,
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
     let Some((first, rest)) = items.split_first() else {
@@ -498,7 +572,7 @@ fn seq_holds(
             let expanded = unroll(inner, k);
             let mut expanded_items = vec![expanded];
             expanded_items.extend_from_slice(rest);
-            if seq_holds(&expanded_items, states, callbacks)? {
+            if seq_holds(&expanded_items, states, attempt, callbacks)? {
                 return Ok(true);
             }
         }
@@ -507,8 +581,8 @@ fn seq_holds(
     // The first item holds on some prefix; the rest must hold on the
     // strictly following states.
     for split in 1..=states.len() {
-        if holds_tight(first, &states[..split], callbacks)?
-            && seq_holds(rest, &states[split..], callbacks)?
+        if holds_tight(first, &states[..split], attempt, callbacks)?
+            && seq_holds(rest, &states[split..], attempt.shift(split), callbacks)?
         {
             return Ok(true);
         }
@@ -578,7 +652,26 @@ pub fn succeeded_somewhere(
 ) -> Result<bool, EvalError> {
     for end in 1..=states.len() {
         for start in 0..end {
-            if holds_tight(te, &states[start..end], callbacks)? {
+            let window = &states[start..end];
+            if holds_tight(te, window, Attempt::fresh(window), callbacks)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// [`succeeded_somewhere`] for a sub-expression inside an attempt that
+/// started earlier: `states` begins at `attempt.at`.
+fn succeeded_somewhere_in(
+    te: &TemporalExpr,
+    states: &[State],
+    attempt: Attempt,
+    callbacks: &EvalCallbacks,
+) -> Result<bool, EvalError> {
+    for end in 1..=states.len() {
+        for start in 0..end {
+            if holds_tight(te, &states[start..end], attempt.shift(start), callbacks)? {
                 return Ok(true);
             }
         }
@@ -622,8 +715,16 @@ pub fn rule_failed(
         crate::ast::TemporalExpr::Yield { lhs, rhs } => {
             for end in 1..=log.len() {
                 for start in 0..end {
-                    if holds_tight(lhs, &log[start..end], callbacks)?
-                        && !succeeded_somewhere(rhs, &log[end..], callbacks)?
+                    // The rhs continues the lhs's attempt, so a
+                    // `detach` in the rhs starts with the lhs match.
+                    let attempt = Attempt::fresh(&log[start..]);
+                    if holds_tight(lhs, &log[start..end], attempt, callbacks)?
+                        && !succeeded_somewhere_in(
+                            rhs,
+                            &log[end..],
+                            attempt.shift(end - start),
+                            callbacks,
+                        )?
                     {
                         return Ok(true);
                     }
@@ -675,10 +776,12 @@ pub enum RuleMonitor {
     Yield {
         lhs: Box<TemporalExpr>,
         rhs: Box<TemporalExpr>,
-        /// The window-start index of each still-pending obligation —
-        /// one past the last state of its lhs match, matching the
-        /// engine's `rhs succeeded somewhere in log[end..]` reading.
-        obligations: Vec<usize>,
+        /// Each still-pending obligation as `(origin, window)`: the
+        /// start of its lhs match (the attempt start a `detach` in the
+        /// rhs uses) and the window-start index, one past the last
+        /// state of the lhs match, matching the engine's `rhs
+        /// succeeded somewhere in log[end..]` reading.
+        obligations: Vec<(usize, usize)>,
         consumed: usize,
     },
     SucceedRequired {
@@ -729,11 +832,16 @@ impl RuleMonitor {
     /// callers supply their own evaluation policy.
     pub fn observe(&mut self, log: &[State], callbacks: &EvalCallbacks) -> Result<bool, EvalError> {
         let from = self.consumed_index();
+        let detached_rhs = match self {
+            RuleMonitor::Yield { rhs, .. } => contains_detach(rhs),
+            _ => false,
+        };
         for index in from..log.len() {
             // A tight match ending at `index`: every start position.
             let match_ends_here = |te: &TemporalExpr| -> Result<bool, EvalError> {
                 for start in 0..=index {
-                    if holds_tight(te, &log[start..=index], callbacks)? {
+                    let window = &log[start..=index];
+                    if holds_tight(te, window, Attempt::fresh(window), callbacks)? {
                         return Ok(true);
                     }
                 }
@@ -752,22 +860,49 @@ impl RuleMonitor {
                     ..
                 } => {
                     let mut rhs_starts: Vec<usize> = Vec::new();
-                    let mut lhs_matches_here = 0usize;
+                    let mut lhs_starts: Vec<usize> = Vec::new();
                     for start in 0..=index {
-                        if holds_tight(rhs, &log[start..=index], callbacks)? {
+                        let window = &log[start..=index];
+                        if !detached_rhs
+                            && holds_tight(rhs, window, Attempt::fresh(window), callbacks)?
+                        {
                             rhs_starts.push(start);
                         }
-                        if holds_tight(lhs, &log[start..=index], callbacks)? {
-                            lhs_matches_here += 1;
+                        if holds_tight(lhs, window, Attempt::fresh(window), callbacks)? {
+                            lhs_starts.push(start);
                         }
                     }
-                    // A rhs match starting at `start` closes every
-                    // obligation whose window started at or before it —
-                    // the engine's `succeeded somewhere in log[end..]`
-                    // reading (the window slice begins at the lhs
-                    // match's last state).
-                    if !rhs_starts.is_empty() {
-                        obligations.retain(|window_start| {
+                    if detached_rhs {
+                        // A `detach` in the rhs depends on where the
+                        // obligation's lhs match started, so each
+                        // obligation checks its own rhs attempts.
+                        let mut pending = Vec::with_capacity(obligations.len());
+                        for &(origin, window_start) in obligations.iter() {
+                            let attempt = Attempt::fresh(&log[origin..=index]);
+                            let mut closed = false;
+                            for start in window_start..=index {
+                                if holds_tight(
+                                    rhs,
+                                    &log[start..=index],
+                                    attempt.shift(start - origin),
+                                    callbacks,
+                                )? {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if !closed {
+                                pending.push((origin, window_start));
+                            }
+                        }
+                        *obligations = pending;
+                    } else if !rhs_starts.is_empty() {
+                        // A rhs match starting at `start` closes every
+                        // obligation whose window started at or before
+                        // it — the engine's `succeeded somewhere in
+                        // log[end..]` reading (the window slice begins
+                        // at the lhs match's last state).
+                        obligations.retain(|(_, window_start)| {
                             !rhs_starts
                                 .iter()
                                 .any(|match_start| window_start <= match_start)
@@ -777,8 +912,8 @@ impl RuleMonitor {
                     // whose window starts at the next state — the
                     // engine's `log[end..]` slice begins strictly after
                     // the match's last state.
-                    for _ in 0..lhs_matches_here {
-                        obligations.push(index + 1);
+                    for start in lhs_starts {
+                        obligations.push((start, index + 1));
                     }
                 }
                 RuleMonitor::SucceedRequired { te, succeeded, .. } => {
@@ -825,6 +960,31 @@ impl RuleMonitor {
     }
 }
 
+/// Whether `te` contains a `detach` operand anywhere.
+fn contains_detach(te: &TemporalExpr) -> bool {
+    match te {
+        TemporalExpr::Detach(_) => true,
+        TemporalExpr::Sequence { items } => items.iter().any(contains_detach),
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs)
+        | TemporalExpr::Sampled {
+            te: lhs,
+            event: rhs,
+        } => contains_detach(lhs) || contains_detach(rhs),
+        TemporalExpr::Not(inner)
+        | TemporalExpr::Fail(inner)
+        | TemporalExpr::Eventually(inner)
+        | TemporalExpr::Group(inner)
+        | TemporalExpr::Repeat { te: inner, .. } => contains_detach(inner),
+        TemporalExpr::EventRef { .. }
+        | TemporalExpr::IndexedEventRef { .. }
+        | TemporalExpr::Cycle
+        | TemporalExpr::True { .. }
+        | TemporalExpr::EdgeSample { .. } => false,
+    }
+}
+
 /// Collect the proposition (`true(exp)`) and numeric repeat-bound
 /// expressions appearing in `te`, in evaluation order — the caller
 /// evaluates them once (the values the callbacks will supply for every
@@ -864,6 +1024,7 @@ pub fn collect_exprs<'te>(
         crate::ast::TemporalExpr::Not(inner)
         | crate::ast::TemporalExpr::Fail(inner)
         | crate::ast::TemporalExpr::Eventually(inner)
+        | crate::ast::TemporalExpr::Detach(inner)
         | crate::ast::TemporalExpr::Sampled { te: inner, .. }
         | crate::ast::TemporalExpr::Group(inner) => {
             collect_exprs(inner, propositions, bounds);
@@ -895,7 +1056,8 @@ pub fn collect_edges<'te>(
         | TemporalExpr::Group(te)
         | TemporalExpr::Not(te)
         | TemporalExpr::Fail(te)
-        | TemporalExpr::Eventually(te) => collect_edges(te, sampling, out),
+        | TemporalExpr::Eventually(te)
+        | TemporalExpr::Detach(te) => collect_edges(te, sampling, out),
         TemporalExpr::Sequence { items } => {
             for item in items {
                 collect_edges(item, sampling, out);

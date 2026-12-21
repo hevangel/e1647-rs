@@ -1176,6 +1176,7 @@ impl<'a> TypeChecker<'a> {
             TemporalExpr::Not(te)
             | TemporalExpr::Fail(te)
             | TemporalExpr::Eventually(te)
+            | TemporalExpr::Detach(te)
             | TemporalExpr::Group(te) => self.check_temporal(te),
             TemporalExpr::IndexedEventRef { target } => {
                 if let Expr::MemberAccess { object, .. } = target {
