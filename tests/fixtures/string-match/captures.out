@@ -1,0 +1,28 @@
+$0= $1= $2= $3=
+TRUE
+$0=Core_Driver $1=_Driver $2= $3=
+TRUE
+$0=unit 7 not ready $1=7 $2=not $3=
+TRUE
+$0=Unit 7 Ready $1=7 $2= $3=
+FALSE
+$0=Unit 7 Ready $1=7 $2= $3=
+TRUE
+$0=xaya $1=xay $2= $3=
+TRUE
+$0=hello $1= $2= $3=
+TRUE
+$0=ERR code=42 $1=ERR $2=42 $3=
+TRUE
+$0=2024-05 $1=2024-05 $2=2024 $3=05
+TRUE
+$0=abcabc $1=abc $2= $3=
+TRUE
+$0=b $1= $2= $3=
+TRUE
+$0=abab $1=b $2= $3=
+FALSE
+$0=id=9 $1=9 $2= $3=
+TRUE
+value/key
+TRUE

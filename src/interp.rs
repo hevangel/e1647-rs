@@ -1105,6 +1105,12 @@ struct Interp<'a> {
     log_flushes: Vec<usize>,
     /// `define` constants resolved to values.
     defines: std::collections::BTreeMap<String, Value>,
+    /// The `$0`-`$N` captures of the run's last successful `~` / `!~`
+    /// match (clause 4.12): index 0 is `$0`. One store for the whole run,
+    /// shared by all methods and TCMs (an assumption; no standard text
+    /// pinned the scope). Empty before any successful match; a failed
+    /// match leaves it unchanged; a `$N` past the end reads as "".
+    match_captures: Vec<String>,
     /// Source definitions for constant expressions parsed from select arms.
     define_expressions: &'a BTreeMap<String, Expr>,
     /// The static field store (T2.1): one shared occurrence per
@@ -1661,6 +1667,7 @@ fn run_inner(
         objections_ended: false,
         log_flushes: Vec::new(),
         defines,
+        match_captures: Vec::new(),
         define_expressions: &elaborated.defines,
         statics: BTreeMap::new(),
         static_fields: &elaborated.static_fields,
@@ -3194,6 +3201,17 @@ impl<'a> Interp<'a> {
                 let hint = self.contextual_type_of(target, frame, me);
                 let value = self.eval_with_hint(hint, value, frame, me)?;
                 match target {
+                    // Only a successful `~` / `!~` match sets the
+                    // string-match captures (clause 4.12).
+                    Expr::Ident { name, span }
+                        if crate::string_match::capture_variable(name).is_some() =>
+                    {
+                        Err(self.error(
+                            "E0402",
+                            format!("the string-match capture '{name}' cannot be assigned"),
+                            *span,
+                        ))
+                    }
                     Expr::HdlPath { path, span } => {
                         if self.hdl.is_none() {
                             return Err(self.error(
@@ -16238,6 +16256,12 @@ impl<'a> Interp<'a> {
                 if let Some(port) = name.strip_suffix('$') {
                     return self.read_port_value(port, me, *span);
                 }
+                // `$0`-`$N` — the last successful string match's captures
+                // (clause 4.12); see `match_captures`.
+                if let Some(index) = crate::string_match::capture_variable(name) {
+                    let text = self.match_captures.get(index).cloned();
+                    return Ok(Value::Str(text.unwrap_or_default()));
+                }
                 // `define` constants.
                 if let Some(value) = self.defines.get(name) {
                     return Ok(value.clone());
@@ -18425,6 +18449,15 @@ impl<'a> Interp<'a> {
                             span,
                         ));
                     }
+                };
+                // A successful match (of `~` or `!~`) replaces the `$0`-`$N`
+                // captures; a failed match leaves them as they were.
+                let matched = match matched {
+                    Some(captures) => {
+                        self.match_captures = captures;
+                        true
+                    }
+                    None => false,
                 };
                 Ok(Value::Bool(if op == Match { matched } else { !matched }))
             }

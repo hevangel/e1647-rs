@@ -288,6 +288,24 @@ fn operators_longest_match() {
 }
 
 #[test]
+fn string_match_capture_variables_are_identifiers() {
+    // `$0`-`$N` (clause 4.12) are one identifier token; a `$` glued to a
+    // word stays part of the word, and a `$` before a non-digit stays
+    // punctuation.
+    assert_eq!(
+        kinds("$0 $12 p$ p$1 $ x"),
+        vec![
+            TokenKind::Identifier("$0".into()),
+            TokenKind::Identifier("$12".into()),
+            TokenKind::Identifier("p$".into()),
+            TokenKind::Identifier("p$1".into()),
+            TokenKind::Punctuation("$".into()),
+            TokenKind::Identifier("x".into()),
+        ]
+    );
+}
+
+#[test]
 fn negative_string_match_is_one_token() {
     // `!~` is the negative string-match operator (clause 4.12); the
     // spaced form stays a logical not followed by a bitwise not.

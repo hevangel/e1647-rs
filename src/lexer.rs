@@ -718,6 +718,16 @@ impl<'a> Cursor<'a> {
                 self.bump();
             }
             TokenKind::Punctuation("!list_ptr=".to_owned())
+        } else if first == '$' && self.peek_second().is_some_and(|c| c.is_ascii_digit()) {
+            // `$0`-`$N`, the string-match capture variables (clause 4.12),
+            // are one identifier token. A `$` glued to a word (`port$`)
+            // was already read as part of that word, and a `$` before
+            // anything but a digit stays punctuation.
+            self.bump();
+            while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                self.bump();
+            }
+            TokenKind::Identifier(self.source[start.byte..self.byte].to_owned())
         } else if first.is_ascii_digit() {
             self.read_number()?
         } else if first == '"' {
