@@ -21,6 +21,11 @@ IDENTIFIER = re.compile(r"[a-zA-Z0-9_.-]+\Z")
 RESULT = re.compile(r"E1647_RESULT ([a-zA-Z0-9_.-]+)=(.*)\Z")
 OUTPUT_LIMIT = 1_048_576
 BUNDLE_TAG = b"e1647-qualification-bundle-v1\0"
+# A generation summary records seed-independent properties of generated
+# objects, so every listed seed (and a repeat of the case seed) must yield
+# the same owned values on each backend.
+OBSERVATIONS = ("deterministic", "generation_summary")
+SUMMARY_SEED_LIMIT = 8
 
 
 class ConfigurationError(ValueError):
@@ -312,6 +317,35 @@ def values_valid(values):
     )
 
 
+def unsigned_seed(value):
+    return type(value) is int and 0 <= value <= 2**64 - 1
+
+
+def validate_observation(case):
+    """Check the optional observation kind and its summary seeds."""
+    observation = case.get("observation", "deterministic")
+    if observation not in OBSERVATIONS:
+        raise ConfigurationError("case observation must be deterministic or generation_summary")
+    seeds = case.get("summary_seeds")
+    if observation == "deterministic":
+        if seeds is not None:
+            raise ConfigurationError("summary seeds require a generation_summary observation")
+        return
+    if (not isinstance(seeds, list) or not 1 <= len(seeds) <= SUMMARY_SEED_LIMIT
+            or not all(unsigned_seed(seed) for seed in seeds)):
+        raise ConfigurationError(
+            f"generation summaries need 1..{SUMMARY_SEED_LIMIT} unsigned 64-bit summary seeds")
+    if len(set(seeds)) != len(seeds) or case["seed"] in seeds:
+        raise ConfigurationError("summary seeds must be distinct from each other and the case seed")
+
+
+def summary_seeds(case):
+    """Seeds re-run after the primary run: the case seed again, then each summary seed."""
+    if case.get("observation", "deterministic") != "generation_summary":
+        return []
+    return [case["seed"], *case["summary_seeds"]]
+
+
 def load_cases(path, root=ROOT):
     try:
         document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
@@ -331,8 +365,9 @@ def load_cases(path, root=ROOT):
         if not isinstance(name, str) or not IDENTIFIER.fullmatch(name) or name in seen:
             raise ConfigurationError("case IDs must be unique identifiers")
         seen.add(name)
-        if type(case.get("seed")) is not int or not 0 <= case["seed"] <= 2**64 - 1:
+        if not unsigned_seed(case.get("seed")):
             raise ConfigurationError("case seed must be an unsigned 64-bit integer")
+        validate_observation(case)
         if not values_valid(case.get("expected")):
             raise ConfigurationError("case expected values must be nonempty string markers")
         source_rel = repository_relative_path(case.get("source"), "case source")
@@ -419,18 +454,68 @@ def reference_values(output, request):
     return response["values"], {key: tool[key] for key in ("name", "version", "profile")}
 
 
+def native_attempt(case, native_command, staged, seed, timeout):
+    arguments = [arg.replace("{source}", str(staged["source"])).replace("{seed}", str(seed)) for arg in native_command]
+    native, output = execute(arguments, timeout)
+    if not staged_bundle_matches(staged):
+        native["status"] = "source_changed"
+    if native["status"] == "ok":
+        try:
+            native["values"] = native_values(output, case["id"])
+            if native["values"] != case["expected"]:
+                native["status"] = "value_mismatch"
+        except ValueError:
+            native["status"] = "invalid_markers"
+    return native
+
+
+def reference_attempt(case, reference_command, staged, work, checksum, seed, timeout):
+    restore_staged_bundle(staged, work)
+    request = {"schema_version": 1, "case_id": case["id"], "source": str(staged["source"]),
+               "source_sha256": checksum, "seed": seed, "work_dir": str(work)}
+    reference, output = execute(reference_command, timeout, request)
+    if not staged_bundle_matches(staged):
+        reference["status"] = "source_changed"
+    if reference["status"] == "ok":
+        try:
+            reference["values"], reference["tool"] = reference_values(output, request)
+            if reference["values"] != case["expected"]:
+                reference["status"] = "value_mismatch"
+        except AdapterFailure:
+            reference["status"] = "adapter_failed"
+        except (ValueError, TypeError):
+            reference["status"] = "invalid_envelope"
+    return reference
+
+
+def summary_record(seed, attempt):
+    record = {"seed": seed, "status": attempt["status"]}
+    # Matching values equal the case's expected values; keep only mismatches.
+    if "values" in attempt and attempt["status"] != "ok":
+        record["values"] = attempt["values"]
+    return record
+
+
+def apply_summary_runs(primary, runs):
+    """A generation summary passes only if every repeat matched the oracle."""
+    if primary["status"] == "ok" and any(run["status"] != "ok" for run in runs):
+        primary["status"] = "summary_unstable"
+
+
 def run_case(case, native_command, reference_command, timeout, work_root=None):
     entries = case_bundle(case)
     source_entry = next(entry for entry in entries if entry["source"])
     source_bytes = source_entry["data"]
     checksum = digest(source_bytes)
     bundle_checksum = bundle_digest(entries)
+    repeats = summary_seeds(case)
     result = {"id": case["id"], "source": case["source"], "source_sha256": checksum,
               "bundle_sha256": bundle_checksum, "bundle_files": bundle_file_records(entries),
-              "seed": case["seed"], "clauses": case["clauses"], "expected": case["expected"],
+              "seed": case["seed"], "observation": case.get("observation", "deterministic"),
+              "clauses": case["clauses"], "expected": case["expected"],
               "comparison": "not_run"}
     # Both backends receive the same staged bundle. The complete bundle is
-    # checked after each process; the reference input is restored first.
+    # checked after each process; it is restored before every later process.
     work_root = ROOT / "local/qualification-work" if work_root is None else Path(work_root)
     work_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="case-", dir=work_root, ignore_cleanup_errors=True) as directory:
@@ -438,38 +523,32 @@ def run_case(case, native_command, reference_command, timeout, work_root=None):
         if not work.is_relative_to(work_root.resolve()):
             raise ConfigurationError("staging directory escaped its work root")
         staged = stage_case_bundle(case, work, entries)
-        source = staged["source"]
-        arguments = [arg.replace("{source}", str(source)).replace("{seed}", str(case["seed"])) for arg in native_command]
-        native, output = execute(arguments, timeout)
+        native = native_attempt(case, native_command, staged, case["seed"], timeout)
         result["native"] = native
-        if not staged_bundle_matches(staged):
-            native["status"] = "source_changed"
-        if native["status"] == "ok":
-            try:
-                native["values"] = native_values(output, case["id"])
-                if native["values"] != case["expected"]:
-                    native["status"] = "value_mismatch"
-            except ValueError:
-                native["status"] = "invalid_markers"
+        if repeats:
+            runs = []
+            for seed in repeats:
+                restore_staged_bundle(staged, work)
+                runs.append(summary_record(seed, native_attempt(case, native_command, staged, seed, timeout)))
+            result["summary_runs"] = {"native": runs}
+            apply_summary_runs(native, runs)
         if reference_command is None:
             result["reference"] = {"status": "not_requested"}
+            if repeats:
+                result["summary_runs"]["reference"] = "not_requested"
             return result
-        restore_staged_bundle(staged, work)
-        request = {"schema_version": 1, "case_id": case["id"], "source": str(source),
-                   "source_sha256": checksum, "seed": case["seed"], "work_dir": str(work)}
-        reference, output = execute(reference_command, timeout, request)
+        reference = reference_attempt(case, reference_command, staged, work, checksum, case["seed"], timeout)
         result["reference"] = reference
-        if not staged_bundle_matches(staged):
-            reference["status"] = "source_changed"
-        if reference["status"] == "ok":
-            try:
-                reference["values"], reference["tool"] = reference_values(output, request)
-                if reference["values"] != case["expected"]:
-                    reference["status"] = "value_mismatch"
-            except AdapterFailure:
-                reference["status"] = "adapter_failed"
-            except (ValueError, TypeError):
-                reference["status"] = "invalid_envelope"
+        if repeats:
+            runs = []
+            for seed in repeats:
+                attempt = reference_attempt(case, reference_command, staged, work, checksum, seed, timeout)
+                # Every summary run must come from the tool that produced the primary run.
+                if attempt["status"] == "ok" and attempt.get("tool") != reference.get("tool"):
+                    attempt["status"] = "tool_changed"
+                runs.append(summary_record(seed, attempt))
+            result["summary_runs"]["reference"] = runs
+            apply_summary_runs(reference, runs)
         if native["status"] == "ok" and reference["status"] == "ok":
             result["comparison"] = "matched"
         else:

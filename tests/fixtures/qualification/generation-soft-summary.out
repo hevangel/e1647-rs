@@ -1,0 +1,6 @@
+E1647_RESULT samples=20
+E1647_RESULT soft_kept=20
+E1647_RESULT hard_over_soft=20
+E1647_RESULT soft_range_narrowed=20
+E1647_RESULT later_soft_wins=20
+E1647_DONE generation-soft-summary
