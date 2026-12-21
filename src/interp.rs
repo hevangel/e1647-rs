@@ -316,6 +316,9 @@ pub struct RuntimeConfig {
     /// has no garbage collector, so the value is validated and recorded
     /// without further effect. `None` until a call sets it.
     pub memory_gc_threshold: Option<u64>,
+    /// The coverage hierarchy configuration recorded by the LANG-16
+    /// `covers.*` calls.
+    pub coverage_hierarchy: crate::coverage::CoverageHierarchy,
 }
 
 impl Default for RuntimeConfig {
@@ -327,6 +330,7 @@ impl Default for RuntimeConfig {
             },
             print_radix: PrintRadix::Dec,
             memory_gc_threshold: None,
+            coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
         }
     }
 }
@@ -1185,6 +1189,11 @@ struct Interp<'a> {
     /// The non-coverage `set_config` categories (29.9).
     print_radix: PrintRadix,
     memory_gc_threshold: Option<u64>,
+    /// The `covers.*` coverage hierarchy configuration (LANG-16).
+    coverage_hierarchy: crate::coverage::CoverageHierarchy,
+    /// `covers.set_unicov_hier()` labels keyed by the unit instance, so
+    /// a label follows the physical unit across rebinding.
+    unicov_units: BTreeMap<usize, String>,
     /// The radix `format_value` applies to integers while a `print`
     /// action renders a value; `None` (decimal) everywhere else.
     active_print_radix: Option<PrintRadix>,
@@ -1500,11 +1509,8 @@ const UNIMPLEMENTED_2019: &[(&str, &str, (usize, usize))] = &[
     // `remap_hdl_path()` (9.13) left this table in LANG-14: see
     // `Interp::request_rerun`, `Interp::do_bind_unit` and
     // `Interp::call_port_method`.
-    // 14.9.15-14.9.17 coverage-configuration calls.
-    ("set_per_inst_for_struct", "14.9.15-14.9.17", (2, 2)),
-    ("set_unicov_hier", "14.9.15-14.9.17", (2, 2)),
-    ("set_cross_instance_collection", "14.9.15-14.9.17", (3, 3)),
-    ("get_top_size_items", "14.9.15-14.9.17", (1, 1)),
+    // The 14.9.15-14.9.17 coverage-configuration calls left this table
+    // in LANG-16: see `Interp::call_covers_method`.
     // 19.1: `swap` is a predefined pack tool name; the byte-order swap
     // itself is not implemented.
     ("swap", "19.1", (1, 1)),
@@ -1808,6 +1814,8 @@ fn run_inner(
         coverage_illegal_pending: Vec::new(),
         print_radix: PrintRadix::Dec,
         memory_gc_threshold: None,
+        coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
+        unicov_units: BTreeMap::new(),
         active_print_radix: None,
         stop_requested: false,
         dut_errors: 0,
@@ -1894,6 +1902,7 @@ fn run_inner(
     else {
         // No `sys`: a declarations-only program runs to completion with no
         // output.
+        let coverage = interp.coverage_report();
         return RunResult {
             runtime_config: interp.runtime_config(),
             dut_errors: interp.dut_errors,
@@ -1905,11 +1914,7 @@ fn run_inner(
                 .into_iter()
                 .map(ExecError::into_diagnostic)
                 .collect(),
-            coverage: if interp.coverage_was_enabled {
-                crate::coverage::for_report(&interp.coverage)
-            } else {
-                Vec::new()
-            },
+            coverage,
             shadow_timelines: interp.shadow_timelines,
         };
     };
@@ -2179,6 +2184,7 @@ fn run_inner(
     // Field init-value failures collected during instance creation
     // (clause 6.9.1/6.9.4) join the run's diagnostics.
     diagnostics.append(&mut interp.pending_diagnostics);
+    let coverage = interp.coverage_report();
     RunResult {
         runtime_config: interp.runtime_config(),
         dut_errors: interp.dut_errors,
@@ -2189,11 +2195,7 @@ fn run_inner(
             .into_iter()
             .map(ExecError::into_diagnostic)
             .collect(),
-        coverage: if interp.coverage_was_enabled {
-            crate::coverage::for_report(&interp.coverage)
-        } else {
-            Vec::new()
-        },
+        coverage,
         shadow_timelines: interp.shadow_timelines,
     }
 }
@@ -9601,6 +9603,7 @@ impl<'a> Interp<'a> {
                 ..config.clone()
             };
             self.coverage = crate::coverage::build_types(self.types, &schema_config);
+            self.apply_per_inst_for_struct();
             self.overall_grade = None;
         }
         self.coverage_was_enabled |= config.mode;
@@ -9696,6 +9699,7 @@ impl<'a> Interp<'a> {
             cover: self.coverage_config.clone(),
             print_radix: self.print_radix,
             memory_gc_threshold: self.memory_gc_threshold,
+            coverage_hierarchy: self.coverage_hierarchy.clone(),
         }
     }
 
@@ -9747,6 +9751,54 @@ impl<'a> Interp<'a> {
                 // is the empty string.
                 Ok(Value::Str(String::new()))
             }
+            // 14.9.15-14.9.17 hierarchy configuration (LANG-16). The
+            // argument shapes and effects are this implementation's
+            // choices; docs/RUNTIME_CONFIG.md is the catalog.
+            ("set_per_inst_for_struct", [Value::Str(type_name), Value::Str(unit_type)]) => {
+                self.set_per_inst_for_struct(type_name, unit_type, span)?;
+                Ok(Value::Void)
+            }
+            ("set_per_inst_for_struct", _) => Err(self.error(
+                "E0402",
+                "'covers.set_per_inst_for_struct' expects the struct type name and the unit type name strings",
+                span,
+            )),
+            ("set_unicov_hier", [Value::Object(unit), Value::Str(path)]) => {
+                self.set_unicov_hier(*unit, path, span)?;
+                Ok(Value::Void)
+            }
+            ("set_unicov_hier", _) => Err(self.error(
+                "E0402",
+                "'covers.set_unicov_hier' expects a unit instance and a hierarchy path string",
+                span,
+            )),
+            (
+                "set_cross_instance_collection",
+                [Value::Str(item), Value::Str(pattern), Value::Bool(enable)],
+            ) => {
+                self.set_cross_instance_collection(item, pattern, *enable, span)?;
+                Ok(Value::Void)
+            }
+            ("set_cross_instance_collection", _) => Err(self.error(
+                "E0402",
+                "'covers.set_cross_instance_collection' expects the \"type.group.item\" string, an instance pattern string and a bool",
+                span,
+            )),
+            ("get_top_size_items", [Value::Int(count)]) => {
+                if *count < 0 {
+                    return Err(self.error(
+                        "E0402",
+                        "'covers.get_top_size_items' expects a nonnegative item count",
+                        span,
+                    ));
+                }
+                Ok(self.top_size_items(usize::try_from(*count).unwrap_or(usize::MAX)))
+            }
+            ("get_top_size_items", _) => Err(self.error(
+                "E0402",
+                "'covers.get_top_size_items' expects a nonnegative integer item count",
+                span,
+            )),
             _ => {
                 if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
                     return Err(diagnostic);
@@ -9785,6 +9837,317 @@ impl<'a> Interp<'a> {
         let grade = if count == 0 { 0.0 } else { sum / count as f64 };
         self.overall_grade = Some(grade);
         grade
+    }
+
+    /// The coverage a run returns: the report view plus the enabled
+    /// cross-instance aggregates. Empty when collection never ran.
+    fn coverage_report(&self) -> Vec<crate::coverage::TypeCoverage> {
+        if !self.coverage_was_enabled {
+            return Vec::new();
+        }
+        crate::coverage::for_report(
+            &self.coverage,
+            &self.coverage_hierarchy.cross_instance,
+            check_message_matches,
+        )
+    }
+
+    /// `covers.set_per_inst_for_struct("type", "unit_type")`: the
+    /// type's cover groups that declare no `per_unit_instance` collect
+    /// per instance of the nearest containing `unit_type` unit, as if
+    /// they declared `per_unit_instance = unit_type`. A later call for
+    /// the same type replaces the unit type. Only before the type's
+    /// first coverage sample, since the split changes where counts go.
+    fn set_per_inst_for_struct(
+        &mut self,
+        type_name: &str,
+        unit_type: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if !self.types.iter().any(|ty| ty.name == type_name) {
+            return Err(self.error(
+                "E0401",
+                format!("covers.set_per_inst_for_struct: unknown type '{type_name}'"),
+                span,
+            ));
+        }
+        if !self
+            .types
+            .iter()
+            .any(|ty| ty.name == unit_type && ty.kind == DeclarationKind::Unit)
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_per_inst_for_struct: '{unit_type}' is not a declared unit type"
+                ),
+                span,
+            ));
+        }
+        let Some(entry) = self
+            .coverage
+            .iter()
+            .find(|entry| entry.type_name == type_name)
+        else {
+            return Err(self.error(
+                "E0402",
+                format!("covers.set_per_inst_for_struct: type '{type_name}' has no cover groups"),
+                span,
+            ));
+        };
+        if self.evaluating_coverage {
+            return Err(self.error(
+                "E0402",
+                "coverage schema options cannot change during coverage expression evaluation",
+                span,
+            ));
+        }
+        if entry.groups.iter().any(|group| group.samples != 0) {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_per_inst_for_struct cannot change '{type_name}' after its coverage sampling starts"
+                ),
+                span,
+            ));
+        }
+        self.coverage_hierarchy
+            .per_inst_for_struct
+            .insert(type_name.to_owned(), unit_type.to_owned());
+        self.apply_per_inst_for_struct();
+        self.overall_grade = None;
+        Ok(())
+    }
+
+    /// Apply the recorded `set_per_inst_for_struct` scopes to the
+    /// type-level schemas (also after a schema rebuild). A configured
+    /// group drops its not-yet-sampled instance copies so they rebuild
+    /// under the new scope.
+    fn apply_per_inst_for_struct(&mut self) {
+        for entry in &mut self.coverage {
+            let Some(unit_type) = self
+                .coverage_hierarchy
+                .per_inst_for_struct
+                .get(&entry.type_name)
+            else {
+                continue;
+            };
+            let mut changed = BTreeSet::new();
+            for group in entry
+                .groups
+                .iter_mut()
+                .filter(|group| group.unit_owner.is_none())
+            {
+                if group.options.unit_scope.is_none() || group.options.per_inst_configured {
+                    group.options.unit_scope = Some(unit_type.clone());
+                    group.options.per_inst_configured = true;
+                    changed.insert(group.name.clone());
+                }
+            }
+            entry
+                .groups
+                .retain(|group| group.unit_owner.is_none() || !changed.contains(&group.name));
+        }
+    }
+
+    /// `covers.set_unicov_hier(unit, "path")`: the unit's
+    /// per-unit-instance coverage is labelled with the given hierarchy
+    /// path in reports and illegal-value messages, in place of its e
+    /// path. Two units cannot share a path.
+    fn set_unicov_hier(
+        &mut self,
+        unit: usize,
+        path: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if !self.instance_is_unit(unit) {
+            return Err(self.error(
+                "E0402",
+                "covers.set_unicov_hier expects a unit instance",
+                span,
+            ));
+        }
+        if path.is_empty() || path.chars().any(char::is_whitespace) {
+            return Err(self.error(
+                "E0402",
+                format!("covers.set_unicov_hier: invalid hierarchy path \"{path}\" (nonempty, no whitespace)"),
+                span,
+            ));
+        }
+        if self
+            .unicov_units
+            .iter()
+            .any(|(other, label)| *other != unit && label == path)
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_unicov_hier: hierarchy path \"{path}\" already labels another unit"
+                ),
+                span,
+            ));
+        }
+        let Some(e_path) = self
+            .instances
+            .iter()
+            .position(|instance| instance.type_name == "sys")
+            .and_then(|root| {
+                self.walk_instance_tree(root)
+                    .into_iter()
+                    .find(|path| path.last().is_some_and(|item| item.instance == unit))
+                    .map(|path| render_iterator_path(&path, "sys"))
+            })
+        else {
+            return Err(self.error(
+                "E0402",
+                "covers.set_unicov_hier: the unit is not in the sys instance tree",
+                span,
+            ));
+        };
+        if let Some(previous) = self.unicov_units.insert(unit, path.to_owned()) {
+            self.coverage_hierarchy
+                .unicov_hier
+                .retain(|_, label| *label != previous);
+        }
+        self.coverage_hierarchy
+            .unicov_hier
+            .insert(e_path, path.to_owned());
+        for group in self
+            .coverage
+            .iter_mut()
+            .flat_map(|entry| &mut entry.groups)
+            .filter(|group| group.unit_owner == Some(unit))
+        {
+            group.unit_instance = Some(path.to_owned());
+        }
+        Ok(())
+    }
+
+    /// `covers.set_cross_instance_collection("type.group.item",
+    /// "pattern", enable)`: TRUE adds a report aggregate of the basic
+    /// item summed over the group's unit instances whose report label
+    /// matches the pattern (`set_check` wildcards); FALSE removes it.
+    fn set_cross_instance_collection(
+        &mut self,
+        spec: &str,
+        pattern: &str,
+        enable: bool,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let Some((type_name, group_name, item_name)) = crate::coverage::split_item_spec(spec)
+        else {
+            return Err(self.error(
+                "E0402",
+                "covers.set_cross_instance_collection expects \"type.group.item\"",
+                span,
+            ));
+        };
+        let Some(group) = self
+            .coverage
+            .iter()
+            .find(|entry| entry.type_name == type_name)
+            .and_then(|entry| {
+                entry
+                    .groups
+                    .iter()
+                    .find(|group| group.name == group_name && group.unit_owner.is_none())
+            })
+        else {
+            return Err(self.error(
+                "E0401",
+                format!("no cover group '{type_name}.{group_name}'"),
+                span,
+            ));
+        };
+        if !group.items.iter().any(|item| item.name == item_name) {
+            return Err(if group.derived.iter().any(|item| item.name == item_name) {
+                self.error(
+                        "E0402",
+                        format!("covers.set_cross_instance_collection supports basic items; '{item_name}' is a derived item"),
+                        span,
+                    )
+            } else {
+                self.error(
+                    "E0401",
+                    format!(
+                        "no basic item '{item_name}' in cover group '{type_name}.{group_name}'"
+                    ),
+                    span,
+                )
+            });
+        }
+        if group.options.unit_scope.is_none() {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_cross_instance_collection requires a per-unit-instance group; '{type_name}.{group_name}' collects per type"
+                ),
+                span,
+            ));
+        }
+        if pattern.is_empty() {
+            return Err(self.error(
+                "E0402",
+                "covers.set_cross_instance_collection expects a nonempty instance pattern",
+                span,
+            ));
+        }
+        let key = (spec.to_owned(), pattern.to_owned());
+        let cross = &mut self.coverage_hierarchy.cross_instance;
+        if enable {
+            if !cross.contains(&key) {
+                cross.push(key);
+            }
+        } else {
+            cross.retain(|existing| *existing != key);
+        }
+        Ok(())
+    }
+
+    /// `covers.get_top_size_items(n)`: the `"type.group.item"` names of
+    /// the n largest presented items of the type-level schemas, largest
+    /// first, ties in declaration order. The size of a basic item is its
+    /// bucket count after exclusions; of a derived item its combination
+    /// count (the observed count when the item is unbucketed).
+    fn top_size_items(&self, count: usize) -> Value {
+        let mut sized: Vec<(u64, String)> = Vec::new();
+        for entry in &self.coverage {
+            for group in entry
+                .groups
+                .iter()
+                .filter(|group| group.unit_owner.is_none() && !group.options.hidden)
+            {
+                for item in group.items.iter().filter(|item| !item.options.hidden) {
+                    let size = item
+                        .buckets
+                        .iter()
+                        .filter(|bucket| !bucket.excluded)
+                        .count();
+                    sized.push((
+                        size as u64,
+                        format!("{}.{}.{}", entry.type_name, group.name, item.name),
+                    ));
+                }
+                for item in group.derived.iter().filter(|item| !item.options.hidden) {
+                    let size = item.total_combos.unwrap_or(item.combos.len() as u64);
+                    sized.push((
+                        size,
+                        format!("{}.{}.{}", entry.type_name, group.name, item.name),
+                    ));
+                }
+            }
+        }
+        // A stable sort keeps declaration order among equal sizes.
+        sized.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let names = sized
+            .into_iter()
+            .take(count)
+            .map(|(_, name)| Value::Str(name))
+            .collect();
+        Value::List(ListValue {
+            items: Rc::new(RefCell::new(names)),
+            element: Some("string".to_owned()),
+        })
     }
 
     /// `covers.sample_cg("type.group")` (14.8.2.10): sample every live
@@ -15060,7 +15423,9 @@ impl<'a> Interp<'a> {
             self.coverage[entry].groups.len() - 1
         };
         // Counts follow the physical unit. The path is its current
-        // display label and may change after rebinding an alias.
+        // display label and may change after rebinding an alias; a
+        // `covers.set_unicov_hier()` label replaces it.
+        let path = self.unicov_units.get(&unit).cloned().unwrap_or(path);
         self.coverage[entry].groups[index].unit_instance = Some(path);
         index
     }

@@ -71,10 +71,99 @@ other effect. `set_config_max` applies.
 ## Not accepted
 
 Every other category (for example `gen`) and every other option reports
-E0419. The coverage-configuration routines owned by LANG-16
-(`set_per_inst_for_struct`, `set_unicov_hier`,
-`set_cross_instance_collection`, `get_top_size_items`) are separate calls
+E0419. The coverage hierarchy routines below are separate `covers.*` calls
 and are not part of `set_config`.
 
 Tests: `tests/coverage_config.rs` and the fixtures in
 `tests/fixtures/coverage-config/`.
+
+# Coverage hierarchy configuration (`covers.*`)
+
+IEEE 1647-2019 clauses 14.9.15-14.9.17 name four `covers` routines:
+`set_per_inst_for_struct`, `set_unicov_hier`,
+`set_cross_instance_collection` and `get_top_size_items`. No lawful source
+available to this project defines their argument types or effects beyond
+the names and argument counts, so everything below is an implementation
+decision, not a reading of the standard or of a vendor tool.
+
+The recorded state is available to library clients as
+`RunResult::runtime_config.coverage_hierarchy`
+(`e1647::coverage::CoverageHierarchy`). A call that reports a diagnostic
+changes nothing. A call whose arguments do not have the shape below
+reports E0402.
+
+## `covers.set_per_inst_for_struct(type, unit_type)`
+
+Both arguments are type-name strings. The cover groups of `type` that
+declare no `per_unit_instance` option then collect per instance of the
+nearest containing `unit_type` unit, as if they declared
+`per_unit_instance = unit_type`. Groups that declare the option keep their
+declared unit type. A later call for the same type replaces the unit type.
+The setting applies to cover groups declared on exactly that type name and
+survives a schema rebuild caused by `max_int_buckets` or `at_least`.
+
+- An unknown `type` reports E0401.
+- A `unit_type` that is not a declared unit reports E0402.
+- A `type` with no cover groups reports E0402.
+- A call after any of the type's groups sampled, or during coverage
+  expression evaluation, reports E0402.
+
+Stored as `per_inst_for_struct` (type name to unit type name). Reports show
+each unit instance's group under `unit instance <label>:`.
+
+## `covers.set_unicov_hier(unit, path)`
+
+`unit` is a unit instance and `path` a string. The unit's
+per-unit-instance coverage is labelled `path` in reports
+(`CoverGroupData::unit_instance`, the `run --coverage` output) and in
+illegal-value messages, in place of its e path. The label follows the
+unit if it is rebound. A later call for the same unit replaces its label.
+
+- A value that is not a unit instance reports E0402.
+- An empty path or a path containing whitespace reports E0402.
+- A path that already labels another unit reports E0402.
+- A unit outside the `sys` instance tree reports E0402.
+
+Stored as `unicov_hier`, keyed by the unit's e path at the call.
+
+## `covers.set_cross_instance_collection(item, pattern, enable)`
+
+`item` is a `"type.group.item"` string naming a basic item of a
+per-unit-instance group (declared, or configured by
+`set_per_inst_for_struct` before this call). `pattern` is a nonempty
+string matched against the instances' report labels with the `set_check`
+wildcards: case-insensitive, `...` matches any characters and `*` any run
+of non-whitespace characters. `enable` is a Boolean.
+
+`TRUE` adds a cross-instance aggregate for the (item, pattern) pair.
+`FALSE` removes it. At the end of the run the aggregate sums the item's
+hits, samples and ungradeable hits over the presented unit instances
+whose label matches. A bucket stays when at least one matching instance
+keeps it. With no matching instance the aggregate shows the schema's
+buckets with zero hits. Aggregates are a report view: they do not enter
+any group grade or `covers.compute_overall_grade()`.
+
+- A malformed item string reports E0402.
+- An unknown type or group, or an unknown basic item, reports E0401.
+- A derived item (cross or transition) reports E0402: aggregation
+  supports basic items only.
+- A group that collects per type reports E0402.
+
+Stored as `cross_instance` ((item, pattern) pairs in the order first
+enabled). Reported in `TypeCoverage::cross_instance` and printed by
+`run --coverage` as `cross-instance <group>.<item> over "<pattern>"`. The
+browser sandbox JSON does not include aggregates.
+
+## `covers.get_top_size_items(n)`
+
+`n` is a nonnegative integer. The result is a `list of string` with the
+`"type.group.item"` names of the `n` largest presented items of the
+type-level schemas (per-unit-instance copies are not listed separately),
+largest first, ties in declaration order. The size of a basic item is its
+bucket count after exclusions. The size of a derived item is its
+combination count, or the number of observed combinations when a source
+is unbucketed. `n` larger than the item count returns every item. A
+negative `n` reports E0402.
+
+Tests: `tests/coverage_hierarchy.rs` and the fixture in
+`tests/fixtures/coverage-hierarchy/`.
