@@ -291,8 +291,9 @@
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
 //! the event path resolves to. The simulator-side triggers fire through
-//! the same machinery: `rise/fall/change(HDL expression) @sim` events
-//! (11.1.4.2) and bound event ports (9.5, 9.7.3) are sampled every
+//! the same machinery: events whose trigger items all sample `@sim`
+//! (11.1.4.2: edge, `true(exp)`, bare/`cycle` items, `or` lists and
+//! single-operator grouped guards) and bound event ports (9.5, 9.7.3) are sampled every
 //! virtual cycle while an HDL source is available — a live session or
 //! the injected per-cycle test seam ([`crate::hdl::SignalSource`]);
 //! without one they never fire (HDL signals without a simulator). A TCM
@@ -997,21 +998,35 @@ impl Rng {
     }
 }
 
-/// One `rise/fall/change(HDL expression) @sim` event trigger (11.1.4.2),
-/// collected from the elaborated types for the per-cycle sampling.
+/// One event trigger whose every item samples `@sim` (11.1.4.2),
+/// collected from the elaborated types for the per-cycle sampling:
+/// `rise/fall/change(exp) @sim`, `true(exp) @sim`, `[cycle] @sim`, the
+/// `or`-joined multi-item forms of those, and the grouped guards
+/// `(item and item ...) @sim` / `(item or item ...) @sim`.
 #[derive(Clone)]
 struct SimTrigger {
     /// The type that declares the event; every instance of it owns the
     /// event (11.1.2).
     type_name: String,
     event_name: String,
-    /// `rise` / `fall` / `change` as written.
-    routine: String,
-    /// The monitored HDL expression inside the edge routine's
-    /// parentheses.
-    condition: Expr,
+    /// The sampled items, in source order.
+    items: Vec<SimTriggerItem>,
+    /// A grouped `and` guard: the event occurs at a sampling point only
+    /// when every item holds there. Otherwise (an `or` list or group) any
+    /// item holding is one occurrence.
+    all: bool,
     span: crate::ast::Span,
     subtype_local: bool,
+}
+
+/// One item of a [`SimTrigger`].
+#[derive(Clone)]
+struct SimTriggerItem {
+    /// `rise` / `fall` / `change` / `true` as written; absent for a bare
+    /// `@sim` (or `cycle @sim`) item, which holds at every sampling point.
+    routine: Option<String>,
+    /// The monitored expression inside the routine's parentheses.
+    condition: Option<Expr>,
 }
 
 /// Where a simple port's value lives (LANG-20, see
@@ -1221,14 +1236,16 @@ struct Interp<'a> {
     wait_budget: u64,
     /// Events fired by `emit`, keyed by their path as written.
     emitted: std::collections::BTreeSet<String>,
-    /// The `rise/fall/change(HDL expression) @sim` event triggers
+    /// The `@sim` event triggers
     /// (11.1.4.2) collected from the elaborated types.
     sim_triggers: Vec<SimTrigger>,
     /// The last sampled value per monitored trigger, keyed by (instance,
     /// event-or-port path) — the edge detection's baseline. `None` marks
     /// a trigger whose expression has not been sampleable yet.
     sim_prev: BTreeMap<String, crate::hdl::Sample>,
-    sim_trigger_prev: BTreeMap<(usize, String, String), i128>,
+    /// The last sampled value per edge item of a `@sim` trigger, keyed by
+    /// (instance, declaring type, event, item index).
+    sim_trigger_prev: BTreeMap<(usize, String, String, usize), i128>,
     /// The `keep <port>.edge() == <value>` attribute values (9.7.3)
     /// per (type name, port name); the sampling default is `change`.
     port_edges: BTreeMap<(String, String), String>,
@@ -1826,9 +1843,12 @@ fn run_inner(
             Some((name.clone(), value))
         })
         .collect();
-    // The simulator-side event triggers: the `rise/fall/change(HDL
-    // expression) @sim` shapes (11.1.4.2) that the run loop samples each
-    // virtual cycle.
+    // The simulator-side event triggers: the triggers whose every item
+    // samples `@sim` (11.1.4.2) that the run loop samples each virtual
+    // cycle. A grouped guard joining its items with both `and` and `or`
+    // keeps no structure in the parsed item list, so it is reported
+    // instead of being read as either operator.
+    let mut sim_trigger_diagnostics = Vec::new();
     let sim_triggers: Vec<SimTrigger> = elaborated
         .types
         .iter()
@@ -1843,32 +1863,58 @@ fn run_inner(
                 .enumerate()
                 .filter_map(move |(position, event)| {
                     let trigger = event.trigger.as_ref()?;
-                    // Only the single-item edge shapes are wired: multi-item
-                    // triggers, `cycle`, grouped guards and `true(exp)`
-                    // samples would need the temporal engine at the sampling
-                    // point (documented v1 limit).
-                    if trigger.cycle || trigger.group_op.is_some() || trigger.items.len() != 1 {
-                        return None;
-                    }
-                    let item = &trigger.items[0];
                     // `@sim` is the simulation tick the virtual cycles stand
-                    // in for; other sampling events are not wired here.
-                    if item.path.as_slice() != ["sim"] {
+                    // in for. A trigger with any item on another sampling
+                    // event is not wired here (event-to-event triggers are
+                    // a separate gap), so wiring only its `@sim` half
+                    // would under-report its occurrences.
+                    if trigger.items.is_empty()
+                        || trigger
+                            .items
+                            .iter()
+                            .any(|item| item.path.as_slice() != ["sim"])
+                    {
                         return None;
                     }
-                    let routine = item.routine.as_deref()?;
-                    if !matches!(routine, "rise" | "fall" | "change") {
-                        return None;
+                    let mut items = Vec::new();
+                    for item in &trigger.items {
+                        match (item.routine.as_deref(), &item.condition) {
+                            (Some("rise" | "fall" | "change" | "true"), Some(_)) | (None, None) => {
+                                items.push(SimTriggerItem {
+                                    routine: item.routine.clone(),
+                                    condition: item.condition.clone(),
+                                });
+                            }
+                            _ => return None,
+                        }
                     }
-                    Some(SimTrigger {
+                    if trigger.group_op.as_deref() == Some("mixed") {
+                        return Some(Err(ExecError::new(
+                            "E0402",
+                            format!(
+                                "unsupported @sim trigger of event '{}': a grouped guard \
+                                 joining its items with both 'and' and 'or' is not sampled; \
+                                 use one operator per group",
+                                event.name
+                            ),
+                            event.span.0,
+                            event.span.1,
+                        )));
+                    }
+                    Some(Ok(SimTrigger {
                         type_name: ty.name.clone(),
                         event_name: event.name.clone(),
-                        routine: routine.to_owned(),
-                        condition: item.condition.clone()?,
+                        items,
+                        all: trigger.group_op.as_deref() == Some("and"),
                         span: event.span,
                         subtype_local: !ty.when_of.is_empty() && position >= inherited,
-                    })
+                    }))
                 })
+        })
+        .filter_map(|trigger| {
+            trigger
+                .map_err(|diagnostic| sim_trigger_diagnostics.push(diagnostic))
+                .ok()
         })
         .collect();
     let mut interp = Interp {
@@ -1975,6 +2021,7 @@ fn run_inner(
         &interp.port_edges,
     );
     interp.pending_diagnostics.extend(unconsumed);
+    interp.pending_diagnostics.extend(sim_trigger_diagnostics);
     // The static fields are created at declaration (clause 6.9.3):
     // every store entry exists before any instance does, initialised
     // from the init value or the type default. Init values are constant
@@ -2148,8 +2195,9 @@ fn run_inner(
     // eligible, one cycle passes.
     interp.push_main_coroutine(sys_index);
     // Cycle 0's sample only establishes the monitored values' baseline —
-    // no previous value, so no edge can fire on it.
-    interp.sample_sim_events();
+    // no previous value, so no edge can fire on it (and the level and
+    // bare `@sim` items wait for the first cycle boundary too).
+    interp.sample_sim_events(true);
     // The clause 11.4 live monitoring: one pass per scheduler cycle
     // boundary, over every not-yet-fired rule.
     interp.rules_enabled = true;
@@ -2193,7 +2241,7 @@ fn run_inner(
             // The virtual cycle advanced: sample the simulator-side
             // triggers (11.1.4.2). A fire feeds the temporal log, runs
             // the event's `on` blocks and wakes TCMs parked on it.
-            interp.sample_sim_events();
+            interp.sample_sim_events(false);
             // The next cycle starts: the rerun targets are reactivated:
             // sys's `run()` plan becomes a fresh main coroutine, any
             // other instance's `run()` blocks are called.
@@ -15835,23 +15883,29 @@ impl<'a> Interp<'a> {
     }
 
     /// The simulator-side sampling point (11.1.4.2): every virtual
-    /// cycle, sample each `rise/fall/change(HDL expression) @sim` event
-    /// trigger and each bound event port's HDL object, and fire the ones
-    /// whose monitored value crossed their edge. A fire uses the same
+    /// cycle, sample each `@sim` event trigger and each bound event
+    /// port's HDL object, and fire the ones that hold. A trigger item
+    /// holds when its monitored value crossed its `rise`/`fall`/`change`
+    /// edge, when its `true(exp)` expression is true at this sampling
+    /// point, or always for a bare `@sim`/`cycle @sim` item; an `or`
+    /// trigger (list or group) occurs once when any item holds, a grouped
+    /// `and` guard when all of them hold. A fire uses the same
     /// machinery as `emit` — the temporal log, the `on` blocks, coverage,
     /// and the wake of TCMs parked on the event.
     ///
     /// Approximations, documented: without an HDL source there is nothing
     /// to sample (the events never fire — HDL signals without a
-    /// simulator); the first sample only establishes the baseline (no X
-    /// initial state, so no edge on it); values are plain integers (the
+    /// simulator); the first (`baseline`) pass, before the run phase's
+    /// first turn, only establishes edge baselines and fires nothing,
+    /// level and bare items included (no X initial state, so no edge on
+    /// it); values are plain integers (the
     /// MVL transitions of 9.7.3 are not modeled — `any_change`
     /// degrades to `change`); sampling happens at the scheduler's cycle
     /// boundaries only (the inline spins of atomic contexts do not
     /// advance the HDL, the existing v1 limitation); a firing's on-block
     /// errors surface in the output like a TCM's, since no turn owns the
     /// firing.
-    fn sample_sim_events(&mut self) {
+    fn sample_sim_events(&mut self, baseline: bool) {
         if self.hdl.is_none() {
             return;
         }
@@ -15875,32 +15929,64 @@ impl<'a> Interp<'a> {
                 })
                 .map(|(index, _)| index)
                 .collect();
-            self.sim_trigger_prev.retain(|(owner, ty, event), _| {
+            self.sim_trigger_prev.retain(|(owner, ty, event, _), _| {
                 ty != &trigger.type_name || event != &trigger.event_name || owners.contains(owner)
             });
             for owner in owners {
-                let sampled = self
-                    .eval(
-                        &trigger.condition,
-                        &mut Frame {
-                            method_owner: Some(trigger.type_name.clone()),
-                            ..Frame::default()
-                        },
-                        Some(owner),
-                    )
-                    .ok()
-                    .and_then(|value| match value {
-                        Value::Int(value) => Some(value),
-                        Value::Bool(value) => Some(i128::from(value)),
-                        _ => None,
-                    });
-                // An unsampleable expression never produces an edge.
-                let Some(value) = sampled else {
-                    continue;
+                // Every item is sampled at the same sampling point, so an
+                // edge item's baseline advances even when another item
+                // already decided the occurrence.
+                let mut holds = Vec::with_capacity(trigger.items.len());
+                for (index, item) in trigger.items.iter().enumerate() {
+                    let Some(condition) = &item.condition else {
+                        // Bare `@sim` / `cycle @sim`: every sampling point.
+                        holds.push(!baseline);
+                        continue;
+                    };
+                    let sampled = self
+                        .eval(
+                            condition,
+                            &mut Frame {
+                                method_owner: Some(trigger.type_name.clone()),
+                                ..Frame::default()
+                            },
+                            Some(owner),
+                        )
+                        .ok()
+                        .and_then(|value| match value {
+                            Value::Int(value) => Some(value),
+                            Value::Bool(value) => Some(i128::from(value)),
+                            _ => None,
+                        });
+                    // An unsampleable expression never holds.
+                    let Some(value) = sampled else {
+                        holds.push(false);
+                        continue;
+                    };
+                    let routine = item.routine.as_deref().unwrap_or("change");
+                    if routine == "true" {
+                        // `true(exp)` is a level sample: it holds at each
+                        // sampling point at which the expression is true.
+                        holds.push(!baseline && value != 0);
+                        continue;
+                    }
+                    let key = (
+                        owner,
+                        trigger.type_name.clone(),
+                        trigger.event_name.clone(),
+                        index,
+                    );
+                    let previous = self.sim_trigger_prev.insert(key, value);
+                    holds.push(edge_fires(routine, previous, value));
+                }
+                let occurs = if trigger.all {
+                    holds.iter().all(|held| *held)
+                } else {
+                    holds.iter().any(|held| *held)
                 };
-                let key = (owner, trigger.type_name.clone(), trigger.event_name.clone());
-                let previous = self.sim_trigger_prev.insert(key, value);
-                if edge_fires(&trigger.routine, previous, value)
+                // One occurrence per sampling point, however many items
+                // of an `or` trigger hold there.
+                if occurs
                     && let Err(diagnostic) = self.fire_event(
                         &trigger.event_name,
                         Some(owner),

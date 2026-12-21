@@ -1,0 +1,14 @@
+step 1: every
+step 2: any_edge
+step 2: every
+step 3: any_edge
+step 3: every
+step 3: either
+step 4: every
+step 4: level
+step 4: guarded
+step 4: either
+step 5: any_edge
+step 5: every
+step 5: level
+done
