@@ -1046,6 +1046,12 @@ struct Interp<'a> {
     rng: Rng,
     /// The run's seed, handed to the constraint-solver backend for `gen`.
     seed: u64,
+    /// How many per-type solves `try_solve_fields` has issued this run.
+    /// Each solve after the first derives a fresh backend seed from it,
+    /// so a retried enclosing generation (for example a `when` view whose
+    /// predicate rejects a sub-object) gets a different assignment for the
+    /// sub-object instead of the same one every attempt (GEN-14).
+    solve_calls: std::cell::Cell<u64>,
     solver: &'a dyn crate::solve::SolverBackend,
     output: String,
     depth: usize,
@@ -1653,6 +1659,7 @@ fn run_inner(
         instances: Vec::new(),
         rng: Rng::new(seed),
         seed,
+        solve_calls: std::cell::Cell::new(0),
         solver,
         output: String::new(),
         depth: 0,
@@ -6809,9 +6816,10 @@ impl<'a> Interp<'a> {
             // Let seeded rejection sampling enforce the real semantics.
             return Ok(None);
         }
-        let outcome = match self.solver.solve(&problem, self.seed) {
+        let seed = self.next_solve_seed();
+        let outcome = match self.solver.solve(&problem, seed) {
             crate::solve::SolveOutcome::Unsupported if enumerate_linear => {
-                crate::solve::solve_by_enumeration(&problem, self.seed)
+                crate::solve::solve_by_enumeration(&problem, seed)
             }
             outcome => outcome,
         };
@@ -6840,6 +6848,19 @@ impl<'a> Interp<'a> {
                 Ok(None)
             }
         }
+    }
+
+    /// The backend seed for the next `try_solve_fields` solve: the run
+    /// seed for the first solve, then a deterministic splitmix64 mix of
+    /// the run seed and the solve count, so each attempt differs while the
+    /// run stays reproducible per seed.
+    fn next_solve_seed(&self) -> u64 {
+        let calls = self.solve_calls.get();
+        self.solve_calls.set(calls.wrapping_add(1));
+        if calls == 0 {
+            return self.seed;
+        }
+        Rng::new(self.seed ^ calls.wrapping_mul(0xD1B5_4A32_D192_ED03)).next_u64()
     }
 
     fn is_generation_constant(&self, name: &str) -> bool {
