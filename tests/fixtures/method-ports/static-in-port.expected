@@ -1,0 +1,5 @@
+5:5: error[E0428]: in method port 'p' has no implementing method 'p$'
+9:5: error[E0428]: method 'p$' does not match method_type 'm_t' of in method port 'p'
+13:5: error[E0428]: method 'p$' does not match method_type 'm_t' of in method port 'p'
+17:5: error[E0428]: method 'p$' does not match method_type 'm_t' of in method port 'p'
+20:5: error[E0428]: out method port 'p' cannot be implemented: 'p$' is declared (only an in method port has an implementing method)

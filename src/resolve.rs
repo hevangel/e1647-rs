@@ -244,7 +244,7 @@ impl ResolveModel {
         for declaration in declarations {
             let binding_kind = match declaration.kind {
                 DeclarationKind::Type | DeclarationKind::NumericType => BindingKind::Type,
-                DeclarationKind::Interface => BindingKind::Type,
+                DeclarationKind::Interface | DeclarationKind::MethodType => BindingKind::Type,
                 DeclarationKind::Annotation { .. } => BindingKind::Type,
                 DeclarationKind::Struct | DeclarationKind::Unit => BindingKind::Type,
                 DeclarationKind::Extend => BindingKind::Type,

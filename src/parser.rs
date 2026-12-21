@@ -794,6 +794,26 @@ impl Parser {
                     packaged = true;
                     continue;
                 }
+                // `method_type NAME(params) [: type];` (clause 9.13): a
+                // named method signature that method ports reference.
+                // The word is contextual (it is not a lexer keyword), so
+                // it opens a declaration only before a method name and
+                // `(`.
+                Some(TokenKind::Identifier(word))
+                    if word == "method_type"
+                        && matches!(
+                            self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                            Some(TokenKind::Punctuation(p)) if p == "("
+                        ) =>
+                {
+                    let declaration = self.parse_method_type_declaration();
+                    pending_annotations.clear();
+                    packaged = false;
+                    if let Some(declaration) = declaration {
+                        declarations.push(declaration);
+                    }
+                    continue;
+                }
                 // File-level preprocessor directives: only `#define` /
                 // `#undef` (clause 21.3 lists the conditional forms as
                 // statement, struct-member and action positions, not
@@ -1097,6 +1117,44 @@ impl Parser {
             });
         }
         Some(annotations)
+    }
+
+    /// `method_type NAME(params) [: type];` (clause 9.13): the
+    /// signature is recorded as the single body-less method member of a
+    /// [`DeclarationKind::MethodType`] declaration, so parameters and the
+    /// return type reuse the method grammar.
+    fn parse_method_type_declaration(&mut self) -> Option<Declaration> {
+        let start = self.current_span().0;
+        self.bump(); // 'method_type'
+        let saved_interface_body = self.interface_body;
+        self.interface_body = true;
+        let signature = self.parse_method();
+        self.interface_body = saved_interface_body;
+        let Some(Member::Method(method)) = signature else {
+            self.recover_to_declaration_boundary();
+            return None;
+        };
+        let end = self.last_end();
+        Some(Declaration {
+            kind: DeclarationKind::MethodType,
+            name: method.name.clone(),
+            name_span: method.name_span,
+            underlying: None,
+            subtype_range: None,
+            template_params: Vec::new(),
+            template_conditions: Vec::new(),
+            template_extend: None,
+            packaged: false,
+            like: None,
+            like_span: None,
+            like_type: None,
+            bases: Vec::new(),
+            implements: Vec::new(),
+            modifiers: Vec::new(),
+            annotations: Vec::new(),
+            members: vec![Member::Method(method)],
+            span: (start, end),
+        })
     }
 
     /// `[package] [repeatable] annotation @name { member; ... };`
@@ -3596,7 +3654,7 @@ impl Parser {
             && matches!(
                 self.tokens.get(self.pos + 3).map(|t| &t.kind),
                 Some(TokenKind::Identifier(id))
-                    if id == "simple_port" || id == "event_port"
+                    if id == "simple_port" || id == "event_port" || id == "method_port"
             )
     }
 
@@ -3654,12 +3712,44 @@ impl Parser {
                     name_span,
                     direction,
                     element,
+                    method_type: None,
+                    annotations: Vec::new(),
+                    span: (start, end),
+                }));
+            }
+            // A method port (9.13): `p: in|out method_port of <method_type>
+            // is instance;` — the element names a `method_type`.
+            Some(TokenKind::Identifier(id)) if id == "method_port" => {
+                self.bump();
+                if !self.eat_keyword("of") {
+                    self.error_here("E0112", "expected 'of' after 'method_port'");
+                    return None;
+                }
+                let (type_name, type_span) =
+                    self.expect_type_name("expected the method_type name after 'of'")?;
+                if self.eat_keyword("is") {
+                    self.eat_keyword("instance");
+                }
+                self.expect_punct(";", "E0105", "expected ';' after the port declaration")?;
+                let end = self.last_end();
+                return Some(Member::Port(PortDecl {
+                    name,
+                    name_span,
+                    direction,
+                    element: TypeExpr::Named {
+                        name: "method_port".to_owned(),
+                        span: type_span,
+                    },
+                    method_type: Some((type_name, type_span)),
                     annotations: Vec::new(),
                     span: (start, end),
                 }));
             }
             _ => {
-                self.error_here("E0104", "expected 'simple_port' or 'event_port'");
+                self.error_here(
+                    "E0104",
+                    "expected 'simple_port', 'event_port' or 'method_port'",
+                );
                 return None;
             }
         }
@@ -3680,6 +3770,7 @@ impl Parser {
             name_span,
             direction,
             element,
+            method_type: None,
             annotations: Vec::new(),
             span: (start, end),
         }))

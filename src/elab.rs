@@ -607,6 +607,21 @@ pub struct PortInfo {
     /// triggerable by sampling the bound HDL object per its `edge()`
     /// attribute (9.7.3), not only by `emit port$`.
     pub is_event: bool,
+    /// A method port (9.13): the referenced `method_type` and the
+    /// direction. `None` for simple and event ports.
+    pub method: Option<MethodPortInfo>,
+}
+
+/// The method-port part of a [`PortInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodPortInfo {
+    /// The `method_type` the port is declared `of`.
+    pub type_name: String,
+    /// `in` ports are implemented by the owning unit's `name$` method;
+    /// `out` ports call through a connected `in` port.
+    pub is_in: bool,
+    /// The port declaration's span, for diagnostics.
+    pub span: crate::ast::Span,
 }
 
 /// One `sequence NAME using item = T, created_driver = D, created_kind
@@ -663,6 +678,10 @@ pub struct Elaborated {
     /// `repeatable` flag — the interpreter's `new` rejection (E0402)
     /// and the clause 35.4 API dispatch read this.
     pub annotation_types: BTreeMap<String, bool>,
+    /// The `method_type` signatures (clause 9.13) by name: a body-less
+    /// [`MethodDecl`] carrying the parameters and return type. Method
+    /// ports reference these.
+    pub method_types: BTreeMap<String, MethodDecl>,
     /// The attached annotations (clause 35.3) by annotation type name,
     /// in attachment order — the clause 35.4 `get_all_annotations()`
     /// returns these. Extend blocks fold into their target types, but
@@ -803,6 +822,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     let mut extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut template_extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut annotation_types: BTreeMap<String, bool> = BTreeMap::new();
+    let mut method_types: BTreeMap<String, MethodDecl> = BTreeMap::new();
     for (index, declaration) in declarations.iter().enumerate() {
         match declaration.kind {
             DeclarationKind::Extend => {
@@ -837,6 +857,16 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             // `repeatable` flag are recorded for the clause 35.4 API.
             DeclarationKind::Annotation { repeatable } => {
                 annotation_types.insert(declaration.name.clone(), repeatable);
+            }
+            // A method_type (9.13) is a signature only: it joins no
+            // composition. A repeated name is the generic duplicate
+            // declaration (E0201); the first signature wins.
+            DeclarationKind::MethodType => {
+                if let Some(Member::Method(signature)) = declaration.members.first() {
+                    method_types
+                        .entry(declaration.name.clone())
+                        .or_insert_with(|| signature.clone());
+                }
             }
         }
     }
@@ -974,14 +1004,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                     ports: composed
                         .ports
                         .into_iter()
-                        .map(|(port, _)| PortInfo {
-                            name: port.name.clone(),
-                            hdl_path: port_paths.get(port.name.as_str()).cloned(),
-                            is_event: matches!(
-                                &port.element,
-                                crate::ast::TypeExpr::Named { name, .. } if name == "event"
-                            ),
-                        })
+                        .map(|(port, _)| port_info(port, &port_paths))
                         .collect(),
                     unit_attributes,
                     implements,
@@ -1097,6 +1120,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
             // API reads the attachment registry). Extends of it are
             // rejected (E0320).
             DeclarationKind::Annotation { .. } => {}
+            DeclarationKind::MethodType => {}
             DeclarationKind::Extend => {}
         }
     }
@@ -1616,6 +1640,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         sequences,
         diagnostics: elaborator.diagnostics,
         annotation_types,
+        method_types,
         attached_annotations,
         static_fields: static_registry(declarations),
         static_methods: static_registry(declarations),
@@ -1623,6 +1648,9 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         static_ons: static_registry(declarations),
     };
     result.diagnostics.extend(coverage_constant_diagnostics);
+    result
+        .diagnostics
+        .extend(check_method_ports(&result, declarations));
     // Keep declaration-time storage aligned with the same resolved const
     // initializer used by instance fields and coverage schemas.
     for (owner, fields) in &mut result.static_fields {
@@ -1711,6 +1739,99 @@ fn composed_method_layers(
         }
     }
     layers
+}
+
+/// Static checks of method-port declarations (9.13), reported as `E0428`.
+/// Implementation decisions, since no public source states them:
+/// a port's `method_type` must be declared; an `in` method port is
+/// implemented by a method of the owning type named `<port>$` whose
+/// parameter count, parameter types and return type match the
+/// `method_type`; an `out` method port has no implementing method, so a
+/// `<port>$` method on it is a conflict.
+fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for ty in &elaborated.types {
+        for port in &ty.ports {
+            let Some(method) = &port.method else { continue };
+            let (start, end) = method.span;
+            let Some(signature) = elaborated.method_types.get(&method.type_name) else {
+                diagnostics.push(Diagnostic::new(
+                    "E0428",
+                    format!(
+                        "method port '{}' refers to unknown method_type '{}'",
+                        port.name, method.type_name
+                    ),
+                    start,
+                    end,
+                ));
+                continue;
+            };
+            let implementation_name = format!("{}$", port.name);
+            let implementation = ty
+                .methods
+                .iter()
+                .find(|candidate| candidate.name == implementation_name);
+            if !method.is_in {
+                if implementation.is_some() {
+                    diagnostics.push(Diagnostic::new(
+                        "E0428",
+                        format!(
+                            "out method port '{}' cannot be implemented: '{implementation_name}' \
+                             is declared (only an in method port has an implementing method)",
+                            port.name
+                        ),
+                        start,
+                        end,
+                    ));
+                }
+                continue;
+            }
+            let Some(implementation) = implementation else {
+                diagnostics.push(Diagnostic::new(
+                    "E0428",
+                    format!(
+                        "in method port '{}' has no implementing method '{implementation_name}'",
+                        port.name
+                    ),
+                    start,
+                    end,
+                ));
+                continue;
+            };
+            let differs = |left: &Option<TypeExpr>, right: &Option<TypeExpr>| match (left, right) {
+                (Some(a), Some(b)) => {
+                    crate::check::signature_type_differs(a, b, declarations, &elaborated.defines, 0)
+                }
+                (None, None) => false,
+                _ => true,
+            };
+            let mismatch = implementation.params.len() != signature.params.len()
+                || implementation
+                    .params
+                    .iter()
+                    .zip(&signature.params)
+                    .any(|(a, b)| differs(&a.ty, &b.ty))
+                || differs(&implementation.return_type, &signature.return_type);
+            if mismatch {
+                diagnostics.push(Diagnostic::new(
+                    "E0428",
+                    format!(
+                        "method '{implementation_name}' does not match method_type '{}' of in \
+                         method port '{}'",
+                        method.type_name, port.name
+                    ),
+                    implementation.name_span.0,
+                    implementation.name_span.1,
+                ));
+            }
+        }
+    }
+    // An inherited port is declared on every derived type view; report
+    // each problem once.
+    let mut seen = BTreeSet::new();
+    diagnostics
+        .retain(|diagnostic| seen.insert((diagnostic.message.clone(), diagnostic.start.byte)));
+    diagnostics
 }
 
 /// Extensions inherit omitted annotations by parameter position. Explicit
@@ -2289,14 +2410,7 @@ impl<'a> Elaborator<'a> {
                 ports: composed
                     .ports
                     .into_iter()
-                    .map(|(port, _)| PortInfo {
-                        name: port.name.clone(),
-                        hdl_path: port_paths.get(port.name.as_str()).cloned(),
-                        is_event: matches!(
-                            &port.element,
-                            crate::ast::TypeExpr::Named { name, .. } if name == "event"
-                        ),
-                    })
+                    .map(|(port, _)| port_info(port, &port_paths))
                     .collect(),
                 unit_attributes: extend_indices
                     .iter()
@@ -3576,6 +3690,14 @@ fn port_info(port: &crate::ast::PortDecl, paths: &BTreeMap<String, String>) -> P
         name: port.name.clone(),
         hdl_path: paths.get(&port.name).cloned(),
         is_event: matches!(&port.element, TypeExpr::Named { name, .. } if name == "event"),
+        method: port
+            .method_type
+            .as_ref()
+            .map(|(type_name, _)| MethodPortInfo {
+                type_name: type_name.clone(),
+                is_in: port.direction == crate::ast::PortDirection::In,
+                span: port.span,
+            }),
     }
 }
 

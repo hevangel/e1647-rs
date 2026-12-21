@@ -30,6 +30,11 @@ pub enum DeclarationKind {
     /// numeric_type operator machinery itself is a later milestone
     /// (the migration plan's T7.1).
     NumericType,
+    /// `method_type name(params) [: type];` (clause 9.13): a named
+    /// method signature that `method_port` declarations reference. The
+    /// signature is the declaration's single body-less
+    /// [`Member::Method`].
+    MethodType,
     /// `[package] interface name [like base, ...] { signature; ... }`
     /// (clause 6.13): a named collection of method signatures. No object
     /// is *of* an interface type; a value of interface type points at an
@@ -383,6 +388,10 @@ pub struct PortDecl {
     pub name_span: Span,
     pub direction: PortDirection,
     pub element: TypeExpr,
+    /// `of <method_type>` of a `method_port` (9.13): the referenced
+    /// `method_type` name and its span. `None` for simple and event
+    /// ports.
+    pub method_type: Option<(String, Span)>,
     /// `@name(...)` attachments written immediately before the member
     /// (clause 35.3), recorded only.
     pub annotations: Vec<Annotation>,
