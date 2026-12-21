@@ -42,8 +42,12 @@
 //! goals and at_least defaults apply per bucket as for one interval. An
 //! ignore/illegal predicate excludes the bucket only when it excludes every
 //! part, and derived (cross/transition) classification checks each part as
-//! a region of the same bucket identity. Real items keep one interval: a
-//! multi-interval real range reports E0224.
+//! a region of the same bucket identity. Real items follow the same rule
+//! (COV-13): parts are closed binary64 intervals, sorted and merged when
+//! they overlap or touch (reals have no adjacency), the union bucket keeps
+//! them in `real_parts` with `real_bounds` as the envelope, and
+//! `interval_texts()` reports each part. Each part classifies as its own
+//! ordinal region (`real_ordinal`), and a width subdivides each part.
 //!
 //! Structural option/scope errors report E0224 after composition. The
 //! interpreter evaluates Boolean filters and per-unit visibility. The
@@ -115,6 +119,10 @@ pub struct CoverBucket {
     /// Sorted, disjoint, nonadjacent parts of a multi-interval bucket
     /// (`range([0, 3..5])`); empty for a single interval.
     parts: Vec<(i128, i128)>,
+    /// Sorted, disjoint, closed binary64 parts (bit patterns) of a
+    /// multi-interval real bucket (COV-13); empty for a single interval.
+    /// `real_bounds` then holds the envelope.
+    real_parts: Vec<(u64, u64)>,
 }
 
 impl CoverBucket {
@@ -138,10 +146,61 @@ impl CoverBucket {
         }
     }
 
-    /// Interval set used for ignore/illegal classification.
+    /// Every interval as display text, `(lo, hi)` in ascending order. A
+    /// real bucket reports its binary64 parts; only the last part of a
+    /// single-interval real bucket may exclude its upper bound
+    /// (`upper_inclusive`).
+    pub fn interval_texts(&self) -> Vec<(String, String)> {
+        if let Some((lo, hi)) = self.real_bounds() {
+            if self.real_parts.is_empty() {
+                vec![(lo.to_string(), hi.to_string())]
+            } else {
+                self.real_parts
+                    .iter()
+                    .map(|(lo, hi)| {
+                        (
+                            f64::from_bits(*lo).to_string(),
+                            f64::from_bits(*hi).to_string(),
+                        )
+                    })
+                    .collect()
+            }
+        } else {
+            self.intervals()
+                .into_iter()
+                .map(|(lo, hi)| (lo.to_string(), hi.to_string()))
+                .collect()
+        }
+    }
+
+    /// Whether a real bucket holds `number` (callers check `real_bounds`).
+    fn contains_real(&self, number: f64) -> bool {
+        let Some((lo, hi)) = self.real_bounds() else {
+            return false;
+        };
+        if self.real_parts.is_empty() {
+            number >= lo && (number < hi || (number == hi && self.upper_inclusive()))
+        } else {
+            self.real_parts
+                .iter()
+                .any(|(lo, hi)| (f64::from_bits(*lo)..=f64::from_bits(*hi)).contains(&number))
+        }
+    }
+
+    /// Interval set used for ignore/illegal classification. Real buckets
+    /// use ordered binary64 ordinals (`real_ordinal`), one per part.
     pub(crate) fn effect_intervals(&self) -> Vec<(i128, i128)> {
         if self.real_bounds_bits.is_some() {
-            vec![self.effect_bounds()]
+            if self.real_parts.is_empty() {
+                vec![self.effect_bounds()]
+            } else {
+                self.real_parts
+                    .iter()
+                    .map(|(lo, hi)| {
+                        real_effect_interval(f64::from_bits(*lo), f64::from_bits(*hi), true)
+                    })
+                    .collect()
+            }
         } else {
             self.intervals()
         }
@@ -166,18 +225,23 @@ impl CoverBucket {
 
     pub(crate) fn effect_bounds(&self) -> (i128, i128) {
         if let Some((low, high)) = self.real_bounds() {
-            let first = real_ordinal(if low == 0.0 { -0.0 } else { low });
-            let inclusive = self.upper_inclusive();
-            let high = if high == 0.0 {
-                if inclusive { 0.0 } else { -0.0 }
-            } else {
-                high
-            };
-            (first, real_ordinal(high) - i128::from(!inclusive))
+            real_effect_interval(low, high, self.upper_inclusive())
         } else {
             (self.lo, self.hi)
         }
     }
+}
+
+/// The ordinal interval of real values in `[low..high]` (or `[low..high)`),
+/// counting both signed zeros as members of a bound written as zero.
+fn real_effect_interval(low: f64, high: f64, inclusive: bool) -> (i128, i128) {
+    let first = real_ordinal(if low == 0.0 { -0.0 } else { low });
+    let high = if high == 0.0 {
+        if inclusive { 0.0 } else { -0.0 }
+    } else {
+        high
+    };
+    (first, real_ordinal(high) - i128::from(!inclusive))
 }
 
 /// Ordered binary64 values, including both signed zeros so arithmetic
@@ -640,13 +704,13 @@ impl CoverGroupData {
             None => value_to_int(value),
         };
         let index = item.buckets.iter().position(|bucket| {
-            if let Some((lo, hi)) = bucket.real_bounds() {
+            if bucket.real_bounds().is_some() {
                 let number = match value {
                     crate::interp::Value::Real(number) => *number,
                     crate::interp::Value::Int(number) => *number as f64,
                     _ => return false,
                 };
-                number >= lo && (number < hi || (number == hi && bucket.upper_inclusive()))
+                bucket.contains_real(number)
             } else {
                 as_int.is_some_and(|value| bucket.contains(value))
             }
@@ -1426,6 +1490,7 @@ fn build_item(
                         goal: 1,
                         hits: 0,
                         parts: Vec::new(),
+                        real_parts: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 (buckets, None)
@@ -1532,6 +1597,7 @@ fn bool_buckets() -> Vec<CoverBucket> {
             goal: 1,
             hits: 0,
             parts: Vec::new(),
+            real_parts: Vec::new(),
         },
         CoverBucket {
             excluded: false,
@@ -1544,6 +1610,7 @@ fn bool_buckets() -> Vec<CoverBucket> {
             goal: 1,
             hits: 0,
             parts: Vec::new(),
+            real_parts: Vec::new(),
         },
     ]
 }
@@ -1625,6 +1692,7 @@ fn default_int_buckets(max: u64, radix: CoverageRadix) -> Vec<CoverBucket> {
             goal: 1,
             hits: 0,
             parts: Vec::new(),
+            real_parts: Vec::new(),
         })
         .collect()
 }
@@ -1872,13 +1940,6 @@ fn parse_ranges(
                 "coverage ranges require one value or two finite bounds (14.3)",
             ));
         }
-        if real && pieces.len() > 1 {
-            return Err(option_error(
-                parameters[0],
-                "multi-interval coverage ranges are not supported for real items (14.3)",
-            ));
-        }
-        let bounds = &pieces[0];
         let name = parameters
             .get(1)
             .map(|tokens| {
@@ -1915,60 +1976,123 @@ fn parse_ranges(
                     Ok(width)
                 })
                 .transpose()?;
-            let lo = real_range_bound(bounds[0])?;
-            let hi = match bounds.get(1) {
-                Some(end) => real_range_bound(end)?,
-                None => lo,
-            };
-            if lo > hi {
-                return Err(option_error(
-                    parameters[0],
-                    "coverage range lower bound exceeds upper bound (14.3)",
-                ));
+            let mut parts = Vec::with_capacity(pieces.len());
+            for piece in &pieces {
+                let lo = real_range_bound(piece[0])?;
+                let hi = match piece.get(1) {
+                    Some(end) => real_range_bound(end)?,
+                    None => lo,
+                };
+                if lo > hi {
+                    return Err(option_error(
+                        parameters[0],
+                        "coverage range lower bound exceeds upper bound (14.3)",
+                    ));
+                }
+                parts.push((lo, hi));
             }
-            let mut start = lo;
-            // Compute every boundary from the original lower bound so
-            // rounding does not accumulate across the subdivision.
-            for step in 1.. {
+            // Canonical union (COV-13): ascending, with overlapping or
+            // touching closed parts merged. Reals have no adjacency, so
+            // `[0..1, 1..2]` merges but `[0..1, 2..3]` stays two parts.
+            parts.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+            let mut merged: Vec<(f64, f64)> = Vec::with_capacity(parts.len());
+            for (lo, hi) in parts {
+                match merged.last_mut() {
+                    Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            if width.is_none() && merged.len() > 1 {
+                // One bucket covering the whole union.
                 if buckets.len() >= 65_536 {
                     return Err(option_error(
                         entry,
                         "coverage ranges exceed the 65536 bucket construction limit (14.3)",
                     ));
                 }
-                let end = width.map_or(hi, |width| width.mul_add(f64::from(step), lo).min(hi));
-                if start < hi && end <= start {
-                    return Err(option_error(
-                        entry,
-                        "real coverage range width cannot advance at this precision (14.3)",
-                    ));
-                }
-                let inclusive = end == hi;
-                let label = if !name.is_empty() {
-                    name.clone()
-                } else if start == end {
-                    start.to_string()
-                } else if inclusive {
-                    format!("{start}..{end}")
+                let label = if name.is_empty() {
+                    bracket_union(
+                        merged
+                            .iter()
+                            .map(|(lo, hi)| {
+                                if lo == hi {
+                                    lo.to_string()
+                                } else {
+                                    format!("{lo}..{hi}")
+                                }
+                            })
+                            .collect(),
+                    )
                 } else {
-                    format!("{start}..<{end}")
+                    name.clone()
                 };
+                let (first, last) = (merged[0].0, merged[merged.len() - 1].1);
                 buckets.push(CoverBucket {
                     excluded: false,
                     explicit_goal: goal.is_some(),
                     numeric_label: false,
-                    real_bounds_bits: Some((start.to_bits(), end.to_bits(), inclusive)),
+                    real_bounds_bits: Some((first.to_bits(), last.to_bits(), true)),
                     label,
                     lo: 0,
                     hi: 0,
                     goal: goal.unwrap_or(1),
                     hits: 0,
                     parts: Vec::new(),
+                    real_parts: merged
+                        .iter()
+                        .map(|(lo, hi)| (lo.to_bits(), hi.to_bits()))
+                        .collect(),
                 });
-                if inclusive {
-                    break;
+                continue;
+            }
+            // A width (or a single part) subdivides each part separately,
+            // so every resulting bucket stays a single interval.
+            for (lo, hi) in merged {
+                let mut start = lo;
+                // Compute every boundary from the original lower bound so
+                // rounding does not accumulate across the subdivision.
+                for step in 1.. {
+                    if buckets.len() >= 65_536 {
+                        return Err(option_error(
+                            entry,
+                            "coverage ranges exceed the 65536 bucket construction limit (14.3)",
+                        ));
+                    }
+                    let end = width.map_or(hi, |width| width.mul_add(f64::from(step), lo).min(hi));
+                    if start < hi && end <= start {
+                        return Err(option_error(
+                            entry,
+                            "real coverage range width cannot advance at this precision (14.3)",
+                        ));
+                    }
+                    let inclusive = end == hi;
+                    let label = if !name.is_empty() {
+                        name.clone()
+                    } else if start == end {
+                        start.to_string()
+                    } else if inclusive {
+                        format!("{start}..{end}")
+                    } else {
+                        format!("{start}..<{end}")
+                    };
+                    buckets.push(CoverBucket {
+                        excluded: false,
+                        explicit_goal: goal.is_some(),
+                        numeric_label: false,
+                        real_bounds_bits: Some((start.to_bits(), end.to_bits(), inclusive)),
+                        label,
+                        lo: 0,
+                        hi: 0,
+                        goal: goal.unwrap_or(1),
+                        hits: 0,
+                        parts: Vec::new(),
+                        real_parts: Vec::new(),
+                    });
+                    if inclusive {
+                        break;
+                    }
+                    start = end;
                 }
-                start = end;
             }
             continue;
         }
@@ -2055,6 +2179,7 @@ fn parse_ranges(
                 goal: goal.unwrap_or(1),
                 hits: 0,
                 parts: if merged.len() > 1 { merged } else { Vec::new() },
+                real_parts: Vec::new(),
             });
             continue;
         };
@@ -2091,6 +2216,7 @@ fn parse_ranges(
                     goal: goal.unwrap_or(1),
                     hits: 0,
                     parts: Vec::new(),
+                    real_parts: Vec::new(),
                 });
                 if end == hi {
                     break;

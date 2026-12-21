@@ -575,8 +575,8 @@ fn print_coverage(coverage: &[e1647::coverage::TypeCoverage]) {
 fn print_buckets(buckets: &[e1647::coverage::CoverBucket]) {
     for bucket in buckets {
         let (lo, hi) = bucket.bounds_text();
-        let intervals = bucket.intervals();
-        let range_text = if bucket.real_bounds().is_none() && intervals.len() > 1 {
+        let intervals = bucket.interval_texts();
+        let range_text = if intervals.len() > 1 {
             let parts: Vec<_> = intervals
                 .iter()
                 .map(|(lo, hi)| {

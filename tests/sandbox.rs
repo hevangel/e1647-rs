@@ -119,6 +119,22 @@ fn coverage_json_lists_multi_interval_bucket_parts() {
     assert!(json.contains(
         r#""lo":"11","hi":"14","label":"merged","hits":"1","goal":"1","excluded":false}"#
     ));
+    // A multi-interval real bucket lists its closed real parts (COV-13).
+    let real = evaluate(
+        include_str!("fixtures/coverage-ranges/multi-interval-real.e"),
+        Operation::Run,
+        1,
+    );
+    assert!(real.ok(), "{:?}", real.diagnostics);
+    let json = real.to_json();
+    assert!(
+        json.contains(r#""lo":"3","hi":"6","label":"three_to_four_or_six","hits":"2","goal":"2","excluded":false,"upperInclusive":true,"intervals":[{"lo":"3","hi":"4"},{"lo":"6","hi":"6"}]"#),
+        "{json}"
+    );
+    assert!(
+        json.contains(r#""lo":"8","hi":"8.5","label":"8..<8.5","hits":"1","goal":"1","excluded":false,"upperInclusive":false}"#),
+        "{json}"
+    );
 }
 
 #[test]
