@@ -10747,6 +10747,43 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             }
+            if !is_event {
+                let describe = |owner: usize| {
+                    self.instance_port_declarations(owner)
+                        .find(|(_, info)| info.name == name)
+                        .map(|(_, info)| (info.direction, info.element_name()))
+                };
+                if let (Some((source_dir, source_element)), Some((target_dir, target_element))) =
+                    (describe(source), describe(target))
+                {
+                    if let (Some(first), Some(second)) = (&source_element, &target_element)
+                        && first != second
+                    {
+                        return Err(self.error(
+                            "E0429",
+                            format!(
+                                "'do_bind_unit': port '{name}' is {first} in '{}' but {second} in \
+                                 '{}'; bound ports must have the same element type (9.13)",
+                                self.instances[source].type_name, self.instances[target].type_name
+                            ),
+                            span,
+                        ));
+                    }
+                    if source_dir == crate::ast::PortDirection::Out
+                        && target_dir == crate::ast::PortDirection::Out
+                    {
+                        return Err(self.error(
+                            "E0428",
+                            format!(
+                                "'do_bind_unit': port '{name}' is an 'out' port in both '{}' and \
+                                 '{}'; at most one port of a bound set may drive it (9.13)",
+                                self.instances[source].type_name, self.instances[target].type_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
             for (owner, port) in [(source, &name), (target, &name)] {
                 let type_name = &self.instances[owner].type_name;
                 if self
@@ -21937,21 +21974,36 @@ impl<'a> Interp<'a> {
         let path = match self.simple_port_source(index, port, span)? {
             SimplePortSource::Hdl(path) => path,
             SimplePortSource::Shared(_) => {
-                return Ok(self
-                    .port_values
-                    .get(&(index, port.to_owned()))
-                    .cloned()
-                    .unwrap_or(Value::Int(0)));
+                let element = self.simple_port_element(index, port);
+                let stored = self.port_values.get(&(index, port.to_owned())).cloned();
+                return Ok(match (stored, element) {
+                    (Some(value), Some(element)) => convert_port_element(element, value),
+                    (Some(value), None) => value,
+                    (None, Some(element)) => port_element_default(element),
+                    (None, None) => Value::Int(0),
+                });
             }
         };
         if self.hdl.is_none() {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
         }
         let cycle = self.cycle;
+        let element = self.simple_port_element(index, port);
         match self.hdl.as_mut().unwrap().get(&path, cycle) {
-            Ok(value) => Ok(Value::Int(value)),
+            Ok(value) => Ok(match element {
+                Some(element) => convert_port_element(element, Value::Int(value)),
+                None => Value::Int(value),
+            }),
             Err(msg) => Err(self.error("E0408", msg, span)),
         }
+    }
+
+    /// The element type of a simple port declared on instance `index`
+    /// (`None` for an event port or an unknown name).
+    fn simple_port_element(&self, index: usize, port: &str) -> Option<&'a TypeExpr> {
+        self.instance_port_declarations(index)
+            .find(|(_, info)| info.name == port && !info.is_event)
+            .map(|(_, info)| &info.element)
     }
 
     /// `port$ = value` write through the simulator bridge.
@@ -21964,6 +22016,41 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let Some(index) = me else {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
+        };
+        let declared = self
+            .instance_port_declarations(index)
+            .find(|(_, info)| info.name == port && !info.is_event)
+            .map(|(_, info)| (info.direction, &info.element));
+        let value = match declared {
+            Some((direction, element)) => {
+                // 9.4: an `in` port is read by e code and driven by the
+                // HDL side, so e code may not write it.
+                if direction == crate::ast::PortDirection::In {
+                    return Err(self.error(
+                        "E0428",
+                        format!(
+                            "port '{port}' of '{}' is an 'in' port; e code may read it but not \
+                             write it (9.4)",
+                            self.instances[index].type_name
+                        ),
+                        span,
+                    ));
+                }
+                if !port_element_accepts(element, &value) {
+                    return Err(self.error(
+                        "E0429",
+                        format!(
+                            "cannot write {} to port '{port}' of '{}': its element type is {}",
+                            port_value_kind(&value),
+                            self.instances[index].type_name,
+                            render_port_element(element)
+                        ),
+                        span,
+                    ));
+                }
+                convert_port_element(element, value)
+            }
+            None => value,
         };
         let path = match self.simple_port_source(index, port, span)? {
             SimplePortSource::Hdl(path) => path,
@@ -21991,6 +22078,73 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// The LANG-22 rules for a bound set of simple ports, checked when a
+    /// member is accessed (the same point as the `E0427` checks):
+    ///
+    /// - every member with a comparable element type has the same one
+    ///   (`E0429`); `uint` and `uint(bits: 8)` are different types;
+    /// - at most one member is an `out` port (`E0428`): two `out` ports
+    ///   would both drive the shared value. `in` and `inout` members
+    ///   place no limit.
+    ///
+    /// These are implementation decisions, not rules quoted from a
+    /// reference simulator.
+    fn check_bound_set_rules(
+        &self,
+        index: usize,
+        port: &str,
+        members: &[(usize, String)],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut drivers: Vec<String> = Vec::new();
+        for (owner, name) in members {
+            let Some((_, info)) = self
+                .instance_port_declarations(*owner)
+                .find(|(_, info)| info.name == *name)
+            else {
+                continue;
+            };
+            let label = format!("'{name}' of '{}'", self.instances[*owner].type_name);
+            if info.direction == crate::ast::PortDirection::Out {
+                drivers.push(label.clone());
+            }
+            if let Some(element) = info.element_name() {
+                elements.entry(element).or_default().push(label);
+            }
+        }
+        if elements.len() > 1 {
+            let listed: Vec<String> = elements
+                .iter()
+                .map(|(element, owners)| format!("{} is {element}", owners.join(", ")))
+                .collect();
+            return Err(self.error(
+                "E0429",
+                format!(
+                    "the bound set of simple port '{port}' of '{}' mixes element types ({}); \
+                     bound ports share one value, so their element types must match (9.13)",
+                    self.instances[index].type_name,
+                    listed.join("; ")
+                ),
+                span,
+            ));
+        }
+        if drivers.len() > 1 {
+            return Err(self.error(
+                "E0428",
+                format!(
+                    "the bound set of simple port '{port}' of '{}' has {} 'out' ports ({}); \
+                     at most one port of a bound set may drive it (9.13)",
+                    self.instances[index].type_name,
+                    drivers.len(),
+                    drivers.join(", ")
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
     /// Where `port$` on instance `index` reads and writes (LANG-20).
     /// Simple ports joined by `keep bind(p, q)` or `do_bind_unit()`
     /// share one value across their bound set ([`Interp::port_bound_set`],
@@ -22003,8 +22157,7 @@ impl<'a> Interp<'a> {
     /// - no HDL path, and the set has another member: the interpreter
     ///   holds the value. A write stores it on every member of the
     ///   writer's current bound set; a member that was never written
-    ///   reads 0. The value is not converted, since the elaborated port
-    ///   data keeps no element type;
+    ///   reads the element type's default (0 for integers);
     /// - two or more different HDL paths: `E0427`, naming the members
     ///   and their paths, because the set has no single value source.
     ///   Each member's path is its effective one: a `remap_hdl_path()`
@@ -22016,9 +22169,10 @@ impl<'a> Interp<'a> {
     /// - a lone, never-disconnected port with no HDL path: `E0401`
     ///   (nothing supplies a value).
     ///
-    /// Port directions are not kept by elaboration either, so any member
-    /// may be read or written; an `in` port written through is not
-    /// diagnosed. These are implementation decisions, not checked
+    /// The members must also satisfy [`Interp::check_bound_set_rules`]
+    /// (matching element types, at most one `out` port). Values are
+    /// converted to the accessed port's element type on read and write
+    /// (LANG-22). These are implementation decisions, not checked
     /// against a reference simulator. An event port's `$` value access
     /// keeps the older rule: its own HDL path, else `E0401`.
     fn simple_port_source(
@@ -22057,6 +22211,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
+        self.check_bound_set_rules(index, port, &members, span)?;
         let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (owner, name) in &members {
             if let Some(path) = self.instance_hdl_path(*owner, name) {
@@ -22418,6 +22573,85 @@ fn render_attached_annotation(annotation: &crate::elab::AttachedAnnotation) -> S
         .collect::<Vec<_>>()
         .join(", ");
     format!("@{}({})", annotation.type_name, attrs)
+}
+
+/// Whether a value may be written to a simple port of this element
+/// type (LANG-22): numeric element types take integers and booleans,
+/// `real` also takes reals, `string` takes strings. Other element
+/// types (enums, lists, named types) are not checked.
+fn port_element_accepts(element: &TypeExpr, value: &Value) -> bool {
+    let TypeExpr::Scalar { base, .. } = element else {
+        return true;
+    };
+    match base {
+        ScalarBase::String => matches!(value, Value::Str(_)),
+        ScalarBase::Real => matches!(value, Value::Int(_) | Value::Bool(_) | Value::Real(_)),
+        _ => matches!(value, Value::Int(_) | Value::Bool(_)),
+    }
+}
+
+/// Convert a value to a simple port's element type on access: integer
+/// types wrap to their width and signedness (5.6.3), `bool` is
+/// non-zero, `real` widens an integer. Other types pass unchanged.
+fn convert_port_element(element: &TypeExpr, value: Value) -> Value {
+    let TypeExpr::Scalar { base, .. } = element else {
+        return value;
+    };
+    let integer = match &value {
+        Value::Int(i) => Some(*i),
+        Value::Bool(b) => Some(i128::from(*b)),
+        _ => None,
+    };
+    match (base, integer) {
+        (ScalarBase::Bool, Some(i)) => Value::Bool(i != 0),
+        (ScalarBase::Real, Some(i)) => Value::Real(i as f64),
+        (ScalarBase::String | ScalarBase::Real | ScalarBase::Bool, _) => value,
+        (_, Some(i)) => Value::Int(match operand_class(Some(element)) {
+            OperandClass::Int { bits, signed } => wrap_to_width(i, bits, !signed),
+            OperandClass::Long { signed } => wrap_to_width(i, 64, !signed),
+            _ => i,
+        }),
+        (_, None) => value,
+    }
+}
+
+/// The value of a never-written shared port: the element type's default.
+fn port_element_default(element: &TypeExpr) -> Value {
+    match element {
+        TypeExpr::Scalar {
+            base: ScalarBase::Bool,
+            ..
+        } => Value::Bool(false),
+        TypeExpr::Scalar {
+            base: ScalarBase::Real,
+            ..
+        } => Value::Real(0.0),
+        TypeExpr::Scalar {
+            base: ScalarBase::String,
+            ..
+        } => Value::Str(String::new()),
+        _ => Value::Int(0),
+    }
+}
+
+fn port_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Int(_) => "an integer",
+        Value::Real(_) => "a real",
+        Value::Bool(_) => "a boolean",
+        Value::Str(_) => "a string",
+        Value::Enum { .. } => "an enumeral",
+        Value::List(_) => "a list",
+        _ => "a value of another type",
+    }
+}
+
+fn render_port_element(element: &TypeExpr) -> String {
+    match element {
+        TypeExpr::Scalar { base, .. } => base.name().to_owned(),
+        TypeExpr::Named { name, .. } => name.clone(),
+        _ => "a compound type".to_owned(),
+    }
 }
 
 fn as_i64(value: &Value) -> Option<i64> {

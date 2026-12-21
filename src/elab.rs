@@ -607,6 +607,48 @@ pub struct PortInfo {
     /// triggerable by sampling the bound HDL object per its `edge()`
     /// attribute (9.7.3), not only by `emit port$`.
     pub is_event: bool,
+    /// The declared direction (`in`/`out`/`inout`), kept for the 9.13
+    /// bound-set and access checks (LANG-22).
+    pub direction: crate::ast::PortDirection,
+    /// The declared element type (`simple_port of <type>`); an event
+    /// port carries the `event` placeholder.
+    pub element: crate::ast::TypeExpr,
+}
+
+impl PortInfo {
+    /// The element type as a span-free canonical name, for comparing the
+    /// element types of bound ports. `None` when the type has a shape
+    /// this comparison does not model (templates, `typeof`, formals), in
+    /// which case no element-type rule applies. A bare `int`/`uint` and
+    /// the same type spelled `(bits: 32)` compare equal.
+    pub fn element_name(&self) -> Option<String> {
+        fn name(ty: &crate::ast::TypeExpr) -> Option<String> {
+            use crate::ast::{Expr, ScalarBase, TypeExpr};
+            match ty {
+                TypeExpr::Scalar { base, width, .. } => match width.as_deref() {
+                    None => Some(base.name().to_owned()),
+                    Some(Expr::IntLiteral { text, .. })
+                        if text == "32" && matches!(base, ScalarBase::Int | ScalarBase::Uint) =>
+                    {
+                        Some(base.name().to_owned())
+                    }
+                    Some(Expr::IntLiteral { text, .. }) => {
+                        Some(format!("{}(bits: {text})", base.name()))
+                    }
+                    Some(Expr::Ident { name, .. }) if name == "*" => {
+                        Some(format!("{}(bits: *)", base.name()))
+                    }
+                    Some(_) => None,
+                },
+                TypeExpr::List {
+                    element, key: None, ..
+                } => name(element).map(|inner| format!("list of {inner}")),
+                TypeExpr::Named { name, .. } => Some(name.clone()),
+                _ => None,
+            }
+        }
+        name(&self.element)
+    }
 }
 
 /// One `sequence NAME using item = T, created_driver = D, created_kind
@@ -974,14 +1016,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                     ports: composed
                         .ports
                         .into_iter()
-                        .map(|(port, _)| PortInfo {
-                            name: port.name.clone(),
-                            hdl_path: port_paths.get(port.name.as_str()).cloned(),
-                            is_event: matches!(
-                                &port.element,
-                                crate::ast::TypeExpr::Named { name, .. } if name == "event"
-                            ),
-                        })
+                        .map(|(port, _)| port_info(port, &port_paths))
                         .collect(),
                     unit_attributes,
                     implements,
@@ -2289,14 +2324,7 @@ impl<'a> Elaborator<'a> {
                 ports: composed
                     .ports
                     .into_iter()
-                    .map(|(port, _)| PortInfo {
-                        name: port.name.clone(),
-                        hdl_path: port_paths.get(port.name.as_str()).cloned(),
-                        is_event: matches!(
-                            &port.element,
-                            crate::ast::TypeExpr::Named { name, .. } if name == "event"
-                        ),
-                    })
+                    .map(|(port, _)| port_info(port, &port_paths))
                     .collect(),
                 unit_attributes: extend_indices
                     .iter()
@@ -3576,6 +3604,8 @@ fn port_info(port: &crate::ast::PortDecl, paths: &BTreeMap<String, String>) -> P
         name: port.name.clone(),
         hdl_path: paths.get(&port.name).cloned(),
         is_event: matches!(&port.element, TypeExpr::Named { name, .. } if name == "event"),
+        direction: port.direction,
+        element: port.element.clone(),
     }
 }
 
