@@ -3494,7 +3494,7 @@ fn for_each_stmt_expr<'a>(statement: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
 /// embedded in expressions (`new`'s type, casts, `typeof` arguments'
 /// type grammar) contribute their expression children only where the
 /// grammar stores one (`typeof`/`typeof_item` arguments).
-fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+pub(crate) fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     f(expr);
     match expr {
         Expr::IntLiteral { .. }

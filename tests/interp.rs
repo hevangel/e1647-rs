@@ -2700,7 +2700,9 @@ fn select_constraints_are_no_ops_for_the_sampler() {
 }
 
 #[test]
-fn select_expressions_report_an_honest_eval_diagnostic() {
+fn action_select_range_keywords_report_e0426() {
+    // GEN-06: `min` refers to a generated field's legal range, which an
+    // action-position select has not got.
     let result = run(
         &elaborate(
             &parse(
@@ -2712,11 +2714,12 @@ fn select_expressions_report_an_honest_eval_diagnostic() {
         1,
     );
     assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].code, "E0426");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("select distribution expressions are not evaluated yet"),
-        "expected the honest select diagnostic: {:?}",
+            .contains("select choice 'min'"),
+        "{}",
         result.diagnostics[0].render()
     );
 }
@@ -3063,7 +3066,20 @@ fn select_normal_accepts_max_uint_expressions_like_the_corpus() {
 #[test]
 fn select_normal_resolves_named_integer_arguments_and_checks_overflow() {
     let source = include_str!("fixtures/select_named_integer_arguments.e");
-    assert_eq!(clean_output(source, 1), "-14 -1 7\n");
+    assert_eq!(clean_output(source, 1), "-14 -1\n");
+    let overflow = run_source(
+        r#"
+struct sample_s {
+    code: int(bits: 8);
+    keep code == 7;
+    keep soft code == select { 1 : normal(170141183460469231731687303715884105727 + 1, 0); };
+};
+extend sys { run() is also { var sample: sample_s; gen sample; }; };
+"#,
+        1,
+    );
+    assert_eq!(overflow.diagnostics.len(), 1);
+    assert_eq!(overflow.diagnostics[0].code, "E0426");
 }
 
 #[test]
@@ -3101,17 +3117,24 @@ fn select_choice_on_either_operand_side_biases() {
 }
 
 #[test]
-fn select_with_an_unevaluable_choice_keeps_the_field_free() {
-    // An arm whose choice cannot be evaluated (an unknown name) leaves
-    // the domain unwidened — the sampler draws naturally, no error.
-    let output = clean_output(
+fn select_with_an_unevaluable_choice_reports_e0426() {
+    // GEN-06: an arm whose choice cannot be evaluated (an unknown name)
+    // is reported instead of leaving the field silently unbiased.
+    let result = run_source(
         "struct s {\n    v: uint (bits: 8);\n};\n\
          extend s {\n    keep soft v == select {\n        100 : normal(WAT/2, 1);\n    };\n};\n\
-         extend sys {\n    run() is also {\n        var x: s;\n        gen x;\n        \
-         if x.v <= 255 {\n            out(\"OK\\n\");\n        };\n    };\n};\n",
+         extend sys {\n    run() is also {\n        var x: s;\n        gen x;\n    };\n};\n",
         1,
     );
-    assert_eq!(output, "OK\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0426");
+    assert!(
+        result.diagnostics[0]
+            .render()
+            .contains("normal ( WAT / 2 , 1 )"),
+        "{}",
+        result.diagnostics[0].render()
+    );
 }
 
 #[test]
