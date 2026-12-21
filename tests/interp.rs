@@ -2160,6 +2160,25 @@ fn gen_retries_with_hard_constraints_when_soft_preferences_conflict() {
 }
 
 #[test]
+fn gen_keeps_the_highest_priority_compatible_soft_subset() {
+    // GEN-05: later soft constraints win, a conflicting high-priority soft
+    // constraint does not drop compatible lower-priority ones, and the
+    // result is the same for every seed. Lines: order (11), subset (code
+    // stays hard-bounded, other keeps its soft 6), groups (a + b == 10 and
+    // b == 2 beat a == 1), tail grouping past the rank bound (12), joint
+    // when-subtype siblings (a == 9 beats both parent preferences) and
+    // explicit chosen_from generation (code == 5 after code == 2 fails).
+    let source = include_str!("fixtures/generation_soft_priorities.e");
+    for seed in [1, 2, 7, 42] {
+        assert_eq!(
+            clean_output(source, seed),
+            "11 TRUE 6 8 2 12\n8 9\n5\n",
+            "seed {seed}"
+        );
+    }
+}
+
+#[test]
 fn gen_reports_unsatisfiable_hard_constraints_after_dropping_soft_preferences() {
     let result = run_source(
         r#"
