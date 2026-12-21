@@ -15924,12 +15924,15 @@ impl<'a> Interp<'a> {
                 if !port.is_event {
                     continue;
                 }
-                let Some(path) = port.hdl_path.as_ref() else {
+                // LANG-23: the effective path, so a `remap_hdl_path()`
+                // in connect_ports() (9.13) replaces the declared one.
+                let Some(path) = self.instance_hdl_path(owner, &port.name) else {
                     continue;
                 };
                 if path.is_empty() {
                     continue;
                 }
+                let path = path.to_owned();
                 let edge = self
                     .port_edges
                     .get(&(view.name.clone(), port.name.clone()))
@@ -21856,7 +21859,9 @@ impl<'a> Interp<'a> {
     ///   reads 0. The value is not converted, since the elaborated port
     ///   data keeps no element type;
     /// - two or more different HDL paths: `E0427`, naming the members
-    ///   and their paths, because the set has no single value source;
+    ///   and their paths, because the set has no single value source.
+    ///   Each member's path is its effective one: a `remap_hdl_path()`
+    ///   in connect_ports() replaces its `keep hdl_path()` (LANG-23);
     /// - an event port in the set of a simple port (`keep bind` does not
     ///   compare kinds): `E0427`;
     /// - a port `disconnect()`ed from its set keeps the last value it
