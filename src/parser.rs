@@ -6468,6 +6468,22 @@ pub(crate) fn parse_expression_tokens(
     })
 }
 
+/// Parse a recorded expression, keeping every diagnostic and the
+/// expression parsed despite them (the parser recovers from some
+/// errors, such as `E0123`, without losing the expression).
+pub(crate) fn parse_expression_tokens_lenient(
+    tokens: &[Token],
+) -> (Option<Expr>, Vec<crate::diagnostic::Diagnostic>) {
+    let eof = tokens.last().map(|token| token.end).unwrap_or(Position {
+        byte: 0,
+        line: 1,
+        column: 1,
+    });
+    let mut parser = Parser::new(tokens.to_vec(), eof);
+    let expr = parser.parse_expr();
+    (expr, parser.diagnostics)
+}
+
 /// Recover the element type carried by a runtime list.
 pub(crate) fn parse_type_text(source: &str) -> Option<TypeExpr> {
     let tokens = lexer::tokenize(source).ok()?;

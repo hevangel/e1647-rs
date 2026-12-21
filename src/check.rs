@@ -65,6 +65,17 @@
 //!   general action bodies are accepted, but they run atomically with no
 //!   continuation (EX-04), so a time-consuming action in one is rejected.
 //!   A suspension reached through a called method is `E0425` at run time
+//! - `E0229` a `wait`, temporal `wait` or `sync` at any depth of an
+//!   action body embedded in an operand of an `expect`/`assume` temporal
+//!   expression (11.4) or an `event` definition (11.1.3), including
+//!   bodies in parsed `select` choices (EX-11). These operands are
+//!   evaluated while the expression is sampled (clause 12), atomically
+//!   and outside any TCM; `start` stays legal
+//! - `E0123` (the parser's evaluate-body code, clause 4.17.7) for a
+//!   `return`, `wait` or `sync` in an `evaluate` body inside a `select`
+//!   choice: choices are recorded as raw tokens, so the parser does not
+//!   see these bodies and the run would reject the choice (`E0426`) only
+//!   when it is drawn (EX-11)
 //! - `E0217` reserved ("static method 'f' can only be extended in the
 //!   struct that declares it" is reported as `E0309`, see below)
 //! - `E0218` a keyed-list key that is a static field or of list/set
@@ -347,6 +358,8 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         check_static_members_in_whens(declaration, &mut diagnostics);
         check_static_method_extensions(declaration, declarations, &mut diagnostics);
         check_failure_actions(&declaration.members, &mut diagnostics);
+        check_sampled_operand_bodies(&declaration.members, &mut diagnostics);
+        check_select_choice_evaluate_bodies(&declaration.members, &mut diagnostics);
         for_each_on(&declaration.members, &mut |on| {
             let mut seen: BTreeSet<&str> = BTreeSet::new();
             let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
@@ -2573,6 +2586,179 @@ fn find_check_failure_actions(statements: &[Stmt], diagnostics: &mut Vec<Diagnos
 /// `E0228` for each `wait`, temporal `wait` or `sync` at any depth of a
 /// failure action body.
 fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mut Vec<Diagnostic>) {
+    reject_atomic_waits(
+        statements,
+        "E0228",
+        what,
+        "failure actions run atomically and cannot contain time-consuming actions",
+        diagnostics,
+    );
+}
+
+/// EX-11: the expression operands of a temporal expression outside any
+/// TCM (an `expect`/`assume` rule's or an `event` definition's) are
+/// evaluated while the expression is sampled, atomically and with no
+/// continuation. A `wait`, temporal `wait` or `sync` in an action body
+/// embedded in them (`evaluate { .. }`, which already reports `E0123`
+/// for these, and `new .. with { .. }`, at any depth and in parsed
+/// `select` choices) is `E0229`. `start` stays legal, as in a failure
+/// action. Descends into `when` subtype members.
+fn check_sampled_operand_bodies(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+    for member in members {
+        let mut roots: Vec<&Expr> = Vec::new();
+        let what = match member {
+            Member::Expect(expect) => {
+                temporal_operands(&expect.te, &mut roots);
+                match expect.kind {
+                    crate::ast::ExpectKind::Expect => {
+                        "an 'expect' temporal expression (11.4)".to_owned()
+                    }
+                    crate::ast::ExpectKind::Assume => {
+                        "an 'assume' temporal expression (11.4)".to_owned()
+                    }
+                }
+            }
+            Member::Event(event) => {
+                roots.extend(
+                    event
+                        .trigger
+                        .iter()
+                        .flat_map(|trigger| &trigger.items)
+                        .filter_map(|item| item.condition.as_ref()),
+                );
+                format!("the '{}' event definition (11.1.3)", event.name)
+            }
+            Member::When(when) => {
+                check_sampled_operand_bodies(&when.members, diagnostics);
+                continue;
+            }
+            _ => continue,
+        };
+        let mut found: Vec<&Expr> = Vec::new();
+        for root in roots {
+            for_each_sub_expr(root, &mut |expr| found.push(expr));
+        }
+        for_each_embedded_body(&found, &[], &mut |body| {
+            reject_atomic_waits(
+                body,
+                "E0229",
+                &what,
+                "temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)",
+                diagnostics,
+            )
+        });
+    }
+}
+
+/// EX-11: `E0123` for each `return`, `wait` or `sync` in an `evaluate`
+/// body of a `select` choice anywhere in `members` (see
+/// [`crate::interp::select_choice_evaluate_errors`]). The parser checks
+/// the evaluate bodies it parses; a choice is recorded as raw tokens
+/// and parsed only when the run draws it, so the check parses every
+/// choice here, nested choices included.
+fn check_select_choice_evaluate_bodies(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+    for member in members {
+        let mut found: Vec<&Expr> = Vec::new();
+        let mut statements: &[Stmt] = &[];
+        match member {
+            Member::Field(field) => found.extend(&field.init),
+            Member::Constraint(constraint) => found.push(&constraint.expr),
+            Member::Enumeral(enumeral) => found.extend(&enumeral.value),
+            Member::Define { value, .. } => found.extend(value),
+            Member::Method(method) => {
+                found.extend(&method.tcm_event);
+                statements = &method.body;
+            }
+            Member::On(on) => statements = &on.body,
+            Member::Event(event) => found.extend(
+                event
+                    .trigger
+                    .iter()
+                    .flat_map(|trigger| &trigger.items)
+                    .filter_map(|item| item.condition.as_ref()),
+            ),
+            Member::Cover(cover) => {
+                found.push(&cover.event);
+                found.extend(cover.items.iter().filter_map(|item| item.expr.as_ref()));
+            }
+            Member::Expect(expect) => {
+                temporal_operands(&expect.te, &mut found);
+                statements = &expect.else_body;
+            }
+            Member::When(when) => {
+                check_select_choice_evaluate_bodies(&when.members, diagnostics);
+                continue;
+            }
+            Member::Port(_) | Member::Import { .. } | Member::Macro(_) => continue,
+        }
+        let mut exprs: Vec<&Expr> = Vec::new();
+        for root in found {
+            for_each_sub_expr(root, &mut |expr| exprs.push(expr));
+        }
+        for_each_stmt_exprs(statements, &mut |expr| exprs.push(expr));
+        push_temporal_sub_exprs(statements, &mut exprs);
+        reject_select_choice_evaluate_actions(exprs, diagnostics);
+    }
+}
+
+/// The `E0123` walk over `exprs`, a full expression walk that does not
+/// reach temporal expressions or `select` choices yet. Each embedded
+/// body adds the operands of its `wait`/`sync` temporal expressions,
+/// and each `select` choice is parsed and walked in turn, so every
+/// choice is checked once.
+fn reject_select_choice_evaluate_actions(mut exprs: Vec<&Expr>, diagnostics: &mut Vec<Diagnostic>) {
+    let mut next = 0;
+    while let Some(&expr) = exprs.get(next) {
+        next += 1;
+        match expr {
+            Expr::Evaluate { body, .. } | Expr::New { inits: body, .. } => {
+                push_temporal_sub_exprs(body, &mut exprs)
+            }
+            Expr::Select { arms, .. } => {
+                for arm in arms {
+                    let (operands, errors) =
+                        crate::interp::select_choice_evaluate_errors(&arm.choice);
+                    diagnostics.extend(errors);
+                    let mut inner: Vec<&Expr> = Vec::new();
+                    for operand in &operands {
+                        for_each_sub_expr(operand, &mut |expr| inner.push(expr));
+                    }
+                    reject_select_choice_evaluate_actions(inner, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Push every sub-expression of the temporal expressions of the
+/// `wait`/`sync` statements in `statements` and their nested statement
+/// bodies. Bodies embedded in expressions are left to the caller, which
+/// finds each of them once through its expression walk.
+fn push_temporal_sub_exprs<'a>(statements: &'a [Stmt], out: &mut Vec<&'a Expr>) {
+    for statement in statements {
+        if let Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } = statement {
+            let mut operands = Vec::new();
+            temporal_operands(te, &mut operands);
+            for operand in operands {
+                for_each_sub_expr(operand, &mut |expr| out.push(expr));
+            }
+        }
+        for body in statement_bodies(statement) {
+            push_temporal_sub_exprs(body, out);
+        }
+    }
+}
+
+/// `code` for each `wait`, temporal `wait` or `sync` at any depth of an
+/// atomic action body; `what` names the region and `rule` the reason.
+fn reject_atomic_waits(
+    statements: &[Stmt],
+    code: &'static str,
+    what: &str,
+    rule: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for statement in statements {
         let action = match statement {
             Stmt::Wait { .. } => Some("'wait'"),
@@ -2583,16 +2769,14 @@ fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mu
         if let Some(action) = action {
             let span = statement.span();
             diagnostics.push(Diagnostic::new(
-                "E0228",
-                format!(
-                    "{what} contains {action}; failure actions run atomically and cannot contain time-consuming actions"
-                ),
+                code,
+                format!("{what} contains {action}; {rule}"),
                 span.0,
                 span.1,
             ));
         }
         for_each_nested_body(statement, &mut |body| {
-            reject_failure_action_waits(body, what, diagnostics)
+            reject_atomic_waits(body, code, what, rule, diagnostics)
         });
     }
 }
