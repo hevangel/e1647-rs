@@ -12,9 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 27, 34 of 104 tasks (33%) are checked. Wave 27
-completed LANG-18, GEN-07, GEN-10, WEB-01 and QUAL-07 and split the gaps it
-found into GEN-13 through GEN-16. Before wave 27 the count was 29 of 100.
+**Progress.** After wave 28, 38 of 106 tasks (36%) are checked. Wave 28
+completed GEN-14, EX-04, COV-07 and LANG-14, landed part of COV-01, and
+added LANG-19 and EX-08 for the gaps it found. Before wave 28 the count was
+34 of 104 (33%).
 
 ## How to use this plan
 
@@ -210,10 +211,15 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   Enforce `keeping` blocks for inline `do`, and model event-port MVL edges
   and bind connections beyond `hdl_path` sampling. **Done when:** sequence
   constraints and event-port bindings have positive and negative fixtures.
-- [ ] **LANG-14 (M) — Implement unit/port binding routines.** Cover
+- [x] **LANG-14 (M) — Implement unit/port binding routines.** Cover
   `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
   and error behavior. **Done when:** no listed name remains an unexplained
-  E0419 stub.
+  E0419 stub. Wave 28: `rerun()`, `do_bind_unit()` and `remap_hdl_path()`
+  run with lifecycle checks; calling a binding/lifecycle routine outside
+  its legal phase reports E0420. `p.connect(q)` reports a precise E0402
+  because method ports are not modelled (LANG-19). The four names left
+  `UNIMPLEMENTED_2019`. Tests: `tests/unit_binding.rs`,
+  `tests/fixtures/unit-binding/` and the `port_remap_tests` module.
 - [x] **LANG-15 (M) — Implement check, objection and recording routines.**
   Replace no-op `raise_objection`/`drop_objection` and ignored `set_check`
   behavior, then implement `set_check_by_name` and `flush_log_file`.
@@ -252,6 +258,12 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   assigning to it reports E0402. Fixtures:
   `tests/fixtures/string-match/captures.*` and `assign-capture.*`. The
   semantics are independently authored and not reference-qualified.
+- [ ] **LANG-19 (M): Model method ports and `connect()`.** `method_port`
+  and `method_type` declarations are neither parsed nor modelled, so
+  `p.connect(q)` can only report E0402 (found by LANG-14). **Depends:**
+  LANG-14. **Done when:** method-port declarations parse and type-check,
+  `connect()` binds compatible ports with lifecycle checks, and calls
+  through a bound port have positive and negative fixtures.
 
 ## 3. Constraints and generation
 
@@ -345,13 +357,18 @@ limits.
   types gate nothing (found by GEN-07). **Done when:** child-unit fields are
   generated under their type's constraints, or each ignored constraint
   reports a diagnostic, with positive and Unsat fixtures.
-- [ ] **GEN-14 (S): Seed Pumpkin sub-object solves per attempt.** Under
+- [x] **GEN-14 (S): Seed Pumpkin sub-object solves per attempt.** Under
   `solver-pumpkin`, an enclosing `keep p.v == 3` on a sub-object field gives
   E0407, likely because `try_solve_fields` reuses the fixed run seed, so a
   whole-object `gen` cannot retry the sub-object (found by GEN-10).
   **Done when:** `dynamic-when-enclosing-view-fields.e` passes in the
   `solver-pumpkin` build and its `cfg(not(feature = "solver-pumpkin"))`
-  gate is removed.
+  gate is removed. Wave 28: `try_solve_fields` keeps the run seed for the
+  first solve and derives later seeds from the run seed and a per-run solve
+  count (`next_solve_seed` in `src/interp.rs`). The gate on
+  `sibling_view_struct_fields_keep_their_own_enclosing_constraints` in
+  `tests/execution_integration.rs` is removed. Pumpkin-build values for
+  later solves change; the joint sibling solve still uses the run seed.
 - [ ] **GEN-15 (M): Include nested-view keeps in the joint sibling solve.**
   The joint sibling solve does not collect `keep` constraints from nested
   `when` views (found by GEN-10). **Depends:** GEN-04. **Done when:**
@@ -393,11 +410,19 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   suspensions in expression-taking list routines. **Depends:** EX-01.
   **Done when:** callback suspension cannot replay completed items or corrupt
   the list snapshot.
-- [ ] **EX-04 (M) — Handle observation and failure-action boundaries.**
+- [x] **EX-04 (M) — Handle observation and failure-action boundaries.**
   Implement legal continuations, or permanent atomic behavior with precise
   diagnostics, for generation/coverage observation and check-failure
   actions. **Depends:** EX-01. **Done when:** effects are neither replayed
-  nor silently dropped and standard prohibitions are enforced.
+  nor silently dropped and standard prohibitions are enforced. Wave 28
+  makes these boundaries permanently atomic. A `wait` or `sync` reached at
+  runtime inside `gen`, `pre_generate`/`post_generate`, coverage expression
+  evaluation, `check that` else bodies or `expect` failure bodies reports
+  E0425; one written directly in a check/expect/assume failure action is
+  E0228 at check time. Clause 33 blocking calls there stay E0421, whose
+  message now names the boundary. An `expect` failure body that aborts
+  before its `dut_error` still counts the failure. Tests:
+  `tests/atomic_boundaries.rs`, `tests/fixtures/atomic-boundaries/`.
 - [ ] **EX-05 (L) — Implement general testbench execution.** Add scheduled
   sequences and the remaining execution-phase coordination needed for
   general testbenches rather than the current built-in-`sys` subset.
@@ -417,6 +442,11 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   behavior against a reference simulator. **Depends:** EX-02 through EX-05,
   QUAL-01. **Done when:** reference evidence covers the claims currently
   limited to native tests.
+- [ ] **EX-08 (S): Descend into `repeat ... until` for E0210.** The
+  `on`-block time-consumption check does not walk `repeat ... until`
+  bodies, so a `wait` there escapes E0210 (found by EX-04). **Done when:**
+  every nested statement body is checked, with a fixture for a `wait`
+  inside `repeat ... until` in an `on` block.
 
 ## 5. Temporal and event semantics
 
@@ -486,7 +516,15 @@ plan deferred list.
 - [ ] **COV-01 (M) — Implement remaining option/filter semantics.** Cover
   `never`, item `using also` overrides and the remaining derived-item filter
   forms. **Done when:** each option has positive, invalid-placement and
-  interaction fixtures.
+  interaction fixtures. Wave 28 (partial): item, cross and transition
+  `using also` entries in `cover ... is also` extensions override the
+  earlier item's options, and `prev` composes the earlier
+  ignore/illegal/when filters (`src/coverage/extensions.rs`). Placement
+  errors report E0224. Tests: `tests/coverage_extensions.rs`,
+  `tests/fixtures/coverage-extensions/`. Remaining: `never` is still
+  rejected as an unsupported option (no lawful source defines it; only
+  negative fixtures exist), and the parenthesised
+  `using also (ignore = ...)` form is not parsed.
 - [ ] **COV-02 (M) — Finish coverage option typing.** Complete option/domain
   type checking and replace E0224 composite-operand limitations with real
   composite domains or a precise standard-based rejection. **Depends:**
@@ -511,11 +549,18 @@ plan deferred list.
   derived real range masks and item-domain width proofs. **Depends:**
   COV-04, COV-05. **Done when:** bucket boundaries, widths and goals are
   proven or rejected before sampling.
-- [ ] **COV-07 (M) — Implement the remaining runtime configuration surface.**
+- [x] **COV-07 (M) — Implement the remaining runtime configuration surface.**
   Add supported categories/options beyond coverage mode, bucket limits,
   `at_least` and `check_illegal_immediately`; keep unknown options
   diagnosed. **Done when:** accepted configuration is documented and
-  applied atomically with lifecycle rules.
+  applied atomically with lifecycle rules. Wave 28 adds
+  `set_config(print, radix, dec|hex|bin)`, which sets the `print` action's
+  integer radix, and `set_config(memory, gc_threshold, N)`, which is
+  validated and recorded but has no effect. Each call is staged and
+  committed atomically; `RunResult::runtime_config` exposes the values.
+  Other categories (for example `gen`) still report E0419. Accepted
+  configuration: [../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md).
+  Tests: `tests/coverage_config.rs`, `tests/fixtures/coverage-config/`.
 - [x] **COV-08 (S) — Add `count_only` post-processing.** Provide the
   interactive/report API needed to consume counts collected in that mode.
   **Done when:** counts can be read without re-enabling full collection.

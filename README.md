@@ -121,6 +121,8 @@ the available backends.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — staged plan and migration checkboxes.
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) — verification log and
   reference-simulator evidence.
+- [docs/RUNTIME_CONFIG.md](docs/RUNTIME_CONFIG.md) - the `set_config`
+  categories and options the runtime accepts.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — lawful access to the IEEE 1647
   standard and external references.
 - [qualification/README.md](qualification/README.md) — the Specman

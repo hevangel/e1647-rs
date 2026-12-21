@@ -429,9 +429,9 @@ in the same pull request that lands the work.
       full CFS lands), so when-view distribution policies drive field
       generation. Explicit `gen p`, `gen o.p`, scalar `gen` and
       `chosen_from` co-constraints also apply the instance's active `when`
-      views' constraints (GEN-10). Under `solver-pumpkin` an enclosing
-      constraint on a sub-object field can still give `E0407` (GEN-14), and
-      the joint sibling solve omits nested-view keeps (GEN-15). Exhaustive small-domain tests compare the translated
+      views' constraints (GEN-10). Under `solver-pumpkin`, later solves use
+      per-solve seeds so sub-object retries reach enclosing constraints
+      (GEN-14); the joint sibling solve omits nested-view keeps (GEN-15). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.
@@ -575,8 +575,9 @@ in the same pull request that lands the work.
       also carry evaluation continuations through assignments, conditions,
       arguments, receivers, returns, print parts and loop headers. Completed
       operator/formatting results do not replay. Scoped evaluate/constructor
-      actions, list callbacks, generation/coverage observation, static methods,
-      `on` blocks and check failure actions remain atomic; see the
+      actions, list callbacks, static methods and `on` blocks remain atomic;
+      generation, coverage observation and check/expect failure actions are
+      permanently atomic with `E0425`/`E0228` (EX-04); see the
       [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix). Combined execution/typing fixtures verify saved parameter
       and return metadata through nested waits, resource calls, entry events
       and composed bodies. Compute arguments receive parameter hints. Physical
@@ -866,7 +867,7 @@ the work.
       `extract`/`check`/`finalize`, generation sub-phases, port
       binding methods, unit queries, coverage API additions, message
       hooks, numeric list pseudo-methods, `deep_copy`, honest `E0419`
-      stubs (`rerun()` included)
+      stubs (`rerun()` was later implemented by LANG-14)
 - [x] Phase 9 — Tables (T9.1–T9.3): the `table … with { … }` preprocessor,
       `table from` operators + `csv_to_table`, the `table_manager` API
 - [x] Phase 10 — Annotations (T10.1–T10.3): `annotation @name`, attaching

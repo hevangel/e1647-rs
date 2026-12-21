@@ -139,9 +139,11 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   each body, and a suspended repeat-until condition resumes after its body.
   Operator/formatting callbacks completed before a later suspension do not
   replay. Runtime-resolved instance receivers use the same call engine.
-  Scoped evaluate/constructor actions, list callbacks, generation/coverage
-  observation, static methods, on blocks and check failure actions remain
-  atomic; the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
+  Scoped evaluate/constructor actions, list callbacks, static methods and
+  on blocks remain atomic. Generation, coverage observation and
+  check/expect failure actions are permanently atomic: a `wait` or `sync`
+  reached there is `E0425` (`E0228` when written directly in a failure
+  action) (EX-04); the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
   classifies each boundary and its follow-up. Compute arguments receive
   declared parameter hints,
   including contextual constructors and evaluate expressions. Physical event
@@ -212,9 +214,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   expressions) (GEN-07). Unit instances below `sys` are not generated, so
   their types' value constraints gate nothing yet (GEN-13). Explicit
   `gen p`, `gen o.p`, scalar `gen` and `chosen_from` apply the active
-  `when` views' constraints (GEN-10); a Pumpkin sub-object retry gap
-  (GEN-14) and nested-view keeps in the joint sibling solve (GEN-15)
-  remain open.
+  `when` views' constraints (GEN-10). Under `solver-pumpkin`, solves after
+  the first in a run use per-solve seeds derived from the run seed, so a
+  sub-object retry can reach an enclosing constraint (GEN-14); nested-view
+  keeps in the joint sibling solve (GEN-15) remain open.
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -238,6 +241,13 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   final buckets. Hit goals resolve range → item → group → global;
   zero-goal buckets retain counts without contributing to bucket grades.
   `set_config(cover, at_least, N)` configures the default before sampling.
+  `set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
+  radix and `set_config(memory, gc_threshold, N)` is validated and recorded
+  without effect; each call commits atomically and other categories report
+  `E0419` ([RUNTIME_CONFIG.md](RUNTIME_CONFIG.md), COV-07). Item, cross and
+  transition `using also` entries in `cover ... is also` extensions
+  override the earlier item's options, with `prev` composing its filters;
+  `never` and the parenthesised form remain unsupported (COV-01).
   Explicit range construction is capped at 65536 buckets per item.
   Basic-item `ignore`/`illegal` expressions use their item and constants;
   `instance_ignore`/`instance_illegal` additionally allow `inst` fields in
@@ -327,7 +337,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 Recognised-but-unimplemented 2019 library names (the full list sits in
 `UNIMPLEMENTED_2019` in `src/interp.rs`) parse, arity-check, and report
 **E0419** with their clause at run time instead of failing as unknown
-names.
+names. `rerun()`, `do_bind_unit()` and `remap_hdl_path()` are
+implemented; binding/lifecycle routines outside their legal phase report
+`E0420`, and `connect()` reports `E0402` because method ports are not
+modelled (LANG-14, LANG-19).
 
 ## Differential qualification
 
@@ -437,8 +450,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 27,
-34 of its 104 tasks (33%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 28,
+38 of its 106 tasks (36%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

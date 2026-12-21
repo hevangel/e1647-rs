@@ -70,9 +70,11 @@ Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
 arguments, receivers and return expressions. Completed expression values,
 operator results and formatted print parts survive resumption without replay.
-Scoped `evaluate`/constructor actions, list callbacks, generation/coverage
-observation, static methods, `on` blocks and check failure actions remain
-atomic and are outside this scheduled value-call support. The
+Scoped `evaluate`/constructor actions, list callbacks, static methods and
+`on` blocks remain atomic and are outside this scheduled value-call support.
+Generation, coverage observation and check/expect failure actions are
+permanently atomic: a `wait` or `sync` reached there reports E0425, and one
+written directly in a failure action reports E0228 at check time (EX-04). The
 [suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
 classifies each boundary. Static methods are not TCMs, and on actions
 prohibit time-consuming actions. Compute arguments
@@ -156,7 +158,9 @@ form that reports E0424 at run start (GEN-07). Unit instances below `sys`
 are not generated, so their types' value constraints gate nothing yet
 (GEN-13). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
 co-constraints apply the instance's active `when` views' constraints
-(GEN-10); GEN-14 and GEN-15 track the remaining view-constraint gaps.
+(GEN-10). Under `solver-pumpkin`, solves after the first in a run use
+per-solve seeds, so sub-object retries reach enclosing constraints
+(GEN-14); GEN-15 tracks the remaining view-constraint gap.
 
 ## List queries
 
@@ -201,8 +205,15 @@ Declarative options outside the supported group or item scope report `E0224`.
 `run --coverage` reports collected data. Mode `off` pauses collection
 without clearing counts; `count_only` also collects counts. Boolean
 values can enable or disable collection. The bucket limit accepts
-0–65536 and can change before the first sampling event. Other
-configuration categories/options remain unsupported.
+0–65536 and can change before the first sampling event.
+`set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
+radix; `set_config(memory, gc_threshold, N)` is validated and recorded
+without effect. Each call commits atomically. Other configuration
+categories/options report E0419 (COV-07,
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)). Item, cross and
+transition `using also` overrides in `cover ... is also` extensions
+replace the earlier item's options, with `prev` composing its filters;
+`never` and parenthesised `using also (...)` remain unsupported (COV-01).
 `set_config(cover, at_least, N)` sets the default hit goal before sampling.
 `set_config_max(cover, ...)` raises `max_int_buckets` and `at_least`
 before sampling and accepts a lower or equal request as a no-op.
