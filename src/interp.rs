@@ -1124,7 +1124,7 @@ struct Interp<'a> {
     /// The last sampled value per monitored trigger, keyed by (instance,
     /// event-or-port path) — the edge detection's baseline. `None` marks
     /// a trigger whose expression has not been sampleable yet.
-    sim_prev: BTreeMap<String, i128>,
+    sim_prev: BTreeMap<String, crate::hdl::Sample>,
     sim_trigger_prev: BTreeMap<(usize, String, String), i128>,
     /// The `keep <port>.edge() == <value>` attribute values (9.7.3)
     /// per (type name, port name); the sampling default is `change`.
@@ -4188,7 +4188,11 @@ impl<'a> Interp<'a> {
             };
             let mut rebased =
                 rebase_constraints(enclosing, name, |name| self.is_generation_constant(name));
-            rebased.extend_from_slice(keeping);
+            for keep in keeping {
+                let mut keep = keep.clone();
+                self.resolve_keeping_expr(&mut keep.expr, index, frame, me_index)?;
+                rebased.push(keep);
+            }
             self.gen_object(index, &rebased)?;
             return Ok(Flow::Normal);
         }
@@ -4267,6 +4271,220 @@ impl<'a> Interp<'a> {
             ),
             span,
         ))
+    }
+
+    /// Scope one inline `do <item> keeping { .. }` constraint to the
+    /// generated item (the object `item`), in place. `it.f` and its
+    /// `.f` shorthand name the item's field `f`, as does a bare `f` that
+    /// is a field of the item's type (or of a type related to it by
+    /// `like`/`when`). Any other bare name that resolves in the `do`'s
+    /// scope (a local of the body, a field of the sequence) and any
+    /// `me.`/local/field-rooted path is an input of the generation: it is
+    /// read once, when the `do` starts, and enters the constraint as a
+    /// constant (integer, boolean or enumeral; other kinds report
+    /// E0402). The remaining names (enumerals, defines) stay as written.
+    /// A constraint over the whole item (`it` alone) reports E0402.
+    fn resolve_keeping_expr(
+        &mut self,
+        expr: &mut Expr,
+        item: usize,
+        frame: &mut Frame,
+        me_index: usize,
+    ) -> Result<(), ExecError> {
+        match expr {
+            Expr::Ident { name, span } => {
+                if name == "it" || name == "me" {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "a keeping constraint on the whole '{name}' is not supported; \
+                             constrain the item's fields (`it.f` or `.f`)"
+                        ),
+                        *span,
+                    ));
+                }
+                if self.item_has_field(item, name) {
+                    return Ok(());
+                }
+                let span = *span;
+                let value = if let Some(value) = frame.locals.get(name.as_str()) {
+                    Some(value.clone())
+                } else {
+                    self.read_instance_field(me_index, frame.method_owner.as_deref(), name)?
+                };
+                if let Some(value) = value {
+                    *expr = self.keeping_constant(&value, name, span)?;
+                }
+                Ok(())
+            }
+            Expr::MemberAccess {
+                object, name, span, ..
+            } if matches!(object.as_ref(), Expr::Ident { name: root, .. } if root == "it") => {
+                let span = *span;
+                let name = name.clone();
+                if !self.item_has_field(item, &name) {
+                    return Err(self.error(
+                        "E0401",
+                        format!(
+                            "unknown field 'it.{name}' in keeping: the item type '{}' has no \
+                             field '{name}'",
+                            self.instances[item].type_name
+                        ),
+                        span,
+                    ));
+                }
+                *expr = Expr::Ident { name, span };
+                Ok(())
+            }
+            Expr::MemberAccess { .. } => {
+                let mut root = &*expr;
+                while let Expr::MemberAccess { object, .. } = root {
+                    root = object;
+                }
+                let Expr::Ident { name: root, .. } = root else {
+                    return Ok(());
+                };
+                if root == "it" {
+                    // A deeper `it.f.g` path: scope the inner `it.f`.
+                    if let Expr::MemberAccess { object, .. } = expr {
+                        self.resolve_keeping_expr(object, item, frame, me_index)?;
+                    }
+                    return Ok(());
+                }
+                if self.item_has_field(item, root) {
+                    return Ok(());
+                }
+                let enclosing = root == "me"
+                    || frame.locals.contains_key(root.as_str())
+                    || self
+                        .read_instance_field(me_index, frame.method_owner.as_deref(), root)?
+                        .is_some();
+                if enclosing {
+                    let span = expr.span();
+                    let value = self.eval(expr, frame, Some(me_index))?;
+                    let rendered = expr_path_segments(expr)
+                        .map(|segments| segments.join("."))
+                        .unwrap_or_default();
+                    *expr = self.keeping_constant(&value, &rendered, span)?;
+                }
+                Ok(())
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Expr::MemberAccess { object, .. } = callee.as_mut() {
+                    self.resolve_keeping_expr(object, item, frame, me_index)?;
+                }
+                for arg in args {
+                    self.resolve_keeping_expr(arg, item, frame, me_index)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.resolve_keeping_expr(lhs, item, frame, me_index)?;
+                self.resolve_keeping_expr(rhs, item, frame, me_index)
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Paren { expr: inner, .. }
+            | Expr::CastAs { expr: inner, .. } => {
+                self.resolve_keeping_expr(inner, item, frame, me_index)
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.resolve_keeping_expr(cond, item, frame, me_index)?;
+                self.resolve_keeping_expr(then_expr, item, frame, me_index)?;
+                self.resolve_keeping_expr(else_expr, item, frame, me_index)
+            }
+            Expr::Index { base, index, .. } => {
+                self.resolve_keeping_expr(base, item, frame, me_index)?;
+                self.resolve_keeping_expr(index, item, frame, me_index)
+            }
+            Expr::BitSlice {
+                base, high, low, ..
+            } => {
+                self.resolve_keeping_expr(base, item, frame, me_index)?;
+                self.resolve_keeping_expr(high, item, frame, me_index)?;
+                self.resolve_keeping_expr(low, item, frame, me_index)
+            }
+            Expr::InSet { element, set, .. } => {
+                self.resolve_keeping_expr(element, item, frame, me_index)?;
+                match set {
+                    crate::ast::InSetExpr::Items(items) => {
+                        for entry in items {
+                            self.resolve_keeping_expr(entry, item, frame, me_index)?;
+                        }
+                        Ok(())
+                    }
+                    crate::ast::InSetExpr::Range(low, high) => {
+                        self.resolve_keeping_expr(low, item, frame, me_index)?;
+                        self.resolve_keeping_expr(high, item, frame, me_index)
+                    }
+                    crate::ast::InSetExpr::Expr(inner) => {
+                        self.resolve_keeping_expr(inner, item, frame, me_index)
+                    }
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `name` is a field of the item instance's type or of a
+    /// type related to it by `like` or `when` (a supertype or a
+    /// subtype view).
+    fn item_has_field(&self, item: usize, name: &str) -> bool {
+        let type_name = &self.instances[item].type_name;
+        self.types.iter().any(|ty| {
+            (self.type_is_a(&ty.name, type_name) || self.type_is_a(type_name, &ty.name))
+                && ty.fields.iter().any(|field| field.name == name)
+        })
+    }
+
+    /// An enclosing value read into a keeping constraint as a constant.
+    fn keeping_constant(
+        &self,
+        value: &Value,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Result<Expr, ExecError> {
+        match value {
+            Value::Int(number) => {
+                let literal = Expr::IntLiteral {
+                    text: number.unsigned_abs().to_string(),
+                    span,
+                };
+                Ok(if *number < 0 {
+                    Expr::Paren {
+                        expr: Box::new(Expr::Unary {
+                            op: crate::ast::UnaryOp::Negate,
+                            expr: Box::new(literal),
+                            span,
+                        }),
+                        span,
+                    }
+                } else {
+                    literal
+                })
+            }
+            Value::Bool(value) => Ok(Expr::BoolLiteral {
+                value: *value,
+                span,
+            }),
+            Value::Enum { name, .. } => Ok(Expr::Ident {
+                name: name.clone(),
+                span,
+            }),
+            other => Err(self.error(
+                "E0402",
+                format!(
+                    "keeping reads '{name}' from the enclosing scope as a constant, but it is \
+                     {}; only integer, boolean and enumeral values are supported",
+                    self.value_kind(other)
+                ),
+                span,
+            )),
+        }
     }
 
     /// `gen <path>;` — the target is a simple member path: a bare
@@ -14653,6 +14871,63 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
         view: Option<&str>,
     ) -> Result<(), ExecError> {
+        self.fire_event_occurrence(path, owner, span, view)?;
+        if let Some(owner) = owner {
+            self.fire_bound_event_ports(path, owner, span)?;
+        }
+        Ok(())
+    }
+
+    /// Bound event ports share their occurrences (9.13): when `path` is
+    /// the event of an event port of `owner`, every other event port of
+    /// the port's bound set (`keep bind(p, q)` between the unit's own
+    /// ports and the `do_bind_unit()` edges across instances, transitive,
+    /// less the ports `disconnect()`ed since) occurs too, once each, in
+    /// the same cycle. The model keeps no port directions, so an
+    /// occurrence on any member reaches all the others; an `hdl_path()`
+    /// sampled edge propagates the same way as an `emit`.
+    fn fire_bound_event_ports(
+        &mut self,
+        path: &str,
+        owner: usize,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if is_every_cycle_event(path) {
+            return Ok(());
+        }
+        let event = path.rsplit('.').next().unwrap_or(path);
+        let Some(port) = self
+            .instance_port_declarations(owner)
+            .find(|(_, port)| port.is_event && event_port_event_name(&port.name) == event)
+            .map(|(_, port)| port.name.clone())
+        else {
+            return Ok(());
+        };
+        let origin = (owner, port);
+        let partners: Vec<(usize, String)> = self
+            .port_bound_set(origin.0, &origin.1)
+            .into_iter()
+            .filter(|member| *member != origin)
+            .filter(|(partner, name)| {
+                self.instance_port_declarations(*partner)
+                    .any(|(_, port)| port.is_event && port.name == *name)
+            })
+            .collect();
+        for (partner, name) in partners {
+            self.fire_event_occurrence(&event_port_event_name(&name), Some(partner), span, None)?;
+        }
+        Ok(())
+    }
+
+    /// One occurrence of `path` (see [`Interp::fire_event`]), without the
+    /// bound-port propagation.
+    fn fire_event_occurrence(
+        &mut self,
+        path: &str,
+        owner: Option<usize>,
+        span: crate::ast::Span,
+        view: Option<&str>,
+    ) -> Result<(), ExecError> {
         let key = if is_every_cycle_event(path) {
             path.to_owned()
         } else {
@@ -14833,14 +15108,14 @@ impl<'a> Interp<'a> {
         let active: BTreeSet<_> = port_samples.iter().map(|port| port.key.clone()).collect();
         self.sim_prev.retain(|key, _| active.contains(key));
         for port in port_samples {
-            let value = match self.hdl.as_mut().unwrap().get(&port.path, cycle) {
+            let value = match self.hdl.as_mut().unwrap().sample(&port.path, cycle) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
             let previous = self.sim_prev.insert(port.key, value);
-            if edge_fires(&port.edge, previous, value)
+            if sample_edge_fires(&port.edge, previous, value)
                 && let Err(diagnostic) = self.fire_event(
-                    &port.name,
+                    &event_port_event_name(&port.name),
                     Some(port.owner),
                     origin_span(),
                     Some(&port.view),
@@ -23002,6 +23277,62 @@ fn edge_fires(edge: &str, previous: Option<i128>, value: i128) -> bool {
     }
 }
 
+/// [`edge_fires`] over event-port samples that may carry MVL states
+/// (9.7.3's edge kinds). Two integer samples keep the integer rule. Once
+/// either side is an MVL state, the samples compare by two-state level
+/// (`MVL_0`/`MVL_L` are 0, `MVL_1`/`MVL_H` are 1, the other states have
+/// none): `rise` is a 0-to-1 transition, `fall` a 1-to-0 transition and
+/// `change` either of them, so a transition into or out of an unknown or
+/// high-impedance state fires none of these; `any_change` fires on every
+/// change of the sampled state, those transitions included. This reading
+/// awaits reference-simulator confirmation.
+fn sample_edge_fires(
+    edge: &str,
+    previous: Option<crate::hdl::Sample>,
+    value: crate::hdl::Sample,
+) -> bool {
+    use crate::hdl::Sample;
+    let Some(previous) = previous else {
+        return false;
+    };
+    if let (Sample::Int(previous), Sample::Int(value)) = (previous, value) {
+        return edge_fires(edge, Some(previous), value);
+    }
+    let level = |sample: Sample| match sample {
+        Sample::Int(0) => Some(0),
+        Sample::Int(1) => Some(1),
+        Sample::Int(_) => None,
+        Sample::Mvl(state) => state.level(),
+    };
+    let rise = level(previous) == Some(0) && level(value) == Some(1);
+    let fall = level(previous) == Some(1) && level(value) == Some(0);
+    match edge {
+        "rise" => rise,
+        "fall" => fall,
+        "any_change" => {
+            // An integer 0 or 1 is the strong MVL state of that level.
+            let state = |sample: Sample| match sample {
+                Sample::Int(0) => Sample::Mvl(crate::hdl::Mvl::Zero),
+                Sample::Int(1) => Sample::Mvl(crate::hdl::Mvl::One),
+                other => other,
+            };
+            state(previous) != state(value)
+        }
+        _ => rise || fall,
+    }
+}
+
+/// The event an event port's occurrences use: the port name with the
+/// `$` access operator (`p` -> `p$`). A port declared with the operator
+/// already in its name (`p$: in event_port`) names its event as is.
+fn event_port_event_name(port: &str) -> String {
+    if port.ends_with('$') {
+        port.to_owned()
+    } else {
+        format!("{port}$")
+    }
+}
+
 /// The sampling events that occur every virtual cycle in this model:
 /// `sys.any` — in stand-alone operation the only event that occurs
 /// automatically, the stand-alone clock (11.1.4.1.1); `sys.new_time` —
@@ -23029,9 +23360,9 @@ fn temporal_sampling_is_global(sampling: Option<&crate::ast::TemporalExpr>) -> b
 /// The `keep <port>.edge() == <value>` attribute values (9.7.3) per
 /// (type name, port name), read structurally from the composed
 /// constraints (either orientation, call on either side). Values outside
-/// the modeled subset (`change`/`rise`/`fall`/`any_change` — the MVL
-/// transitions need an MVL value model) fall back to the `change`
-/// default at the sampling point.
+/// the modeled subset (`change`/`rise`/`fall`/`any_change`, compared
+/// over MVL samples by [`sample_edge_fires`]) fall back to the `change`
+/// default at the sampling point (GEN-07 reports them as E0424).
 fn collect_port_edge_attributes(elaborated: &Elaborated) -> BTreeMap<(String, String), String> {
     let mut edges = BTreeMap::new();
     for ty in &elaborated.types {
