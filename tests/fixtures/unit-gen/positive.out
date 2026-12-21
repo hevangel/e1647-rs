@@ -1,0 +1,5 @@
+env id 12 width 4 mode SLOW
+leaf depth 9 cfg 6
+pair 4 2 mode FAST
+lanes TRUE TRUE 9
+untouched 0

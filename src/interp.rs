@@ -1324,6 +1324,12 @@ struct Interp<'a> {
     /// modifying it is the copy-first runtime error. Keyed by the
     /// resolved path and the tag.
     table_cache: BTreeMap<(String, String), Rc<RefCell<crate::tables::TableValue>>>,
+    /// GEN-13: the unit instances whose own fields are being generated,
+    /// each with the names of its unit-instance fields. A constraint
+    /// conjunct over a path through one of those fields is deferred to
+    /// the child's generation (and the parent's post-check), so the
+    /// parent's candidates are not judged against ungenerated children.
+    deferred_unit_children: Vec<(usize, Vec<String>)>,
 }
 
 /// How many `wait` statements and scheduler cycles one run may consume
@@ -1841,6 +1847,7 @@ fn run_inner(
         pending_reruns: Vec::new(),
         overall_grade: None,
         table_cache: BTreeMap::new(),
+        deferred_unit_children: Vec::new(),
     };
     // GEN-07: every parsed `keep` either participates in generation or is
     // consumed as a recorded attribute/binding; the rest report E0424
@@ -4947,7 +4954,324 @@ impl<'a> Interp<'a> {
         crate::builtins::is_builtin_type(name) && !self.types.iter().any(|t| &t.name == name)
     }
 
+    /// Generate one object: its own fields under its type's constraints
+    /// and `enclosing`, then (GEN-13) the unit instances below it.
     fn gen_object(&mut self, index: usize, enclosing: &[KeepConstraint]) -> Result<(), ExecError> {
+        let children = self.unit_instance_field_names(index);
+        if children.is_empty() {
+            return self.gen_object_fields(index, enclosing);
+        }
+        self.gen_unit_tree(index, enclosing, children)
+    }
+
+    /// The names of the `is instance` unit fields an instance of this
+    /// object's type (or of one of its `when` views) holds: the child
+    /// units generation reaches below it (9.2, 10.3). Unit references
+    /// (no `is instance`), `!` and static fields are not generated.
+    fn unit_instance_field_names(&self, index: usize) -> Vec<String> {
+        let nominal = &self.instances[index].type_name;
+        let mut names: Vec<String> = Vec::new();
+        for ty in self.types.iter().filter(|ty| {
+            &ty.name == nominal || (!ty.when_of.is_empty() && self.type_is_a(&ty.name, nominal))
+        }) {
+            for field in &ty.fields {
+                if field.is_instance
+                    && !field.no_gen
+                    && !field.is_static
+                    && self.is_unit_typed(&field.ty)
+                    && !names.contains(&field.name)
+                {
+                    names.push(field.name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// The child-unit field names whose constraint paths are deferred
+    /// while this instance's own fields are generated.
+    fn deferred_children_of(&self, index: usize) -> Option<&[String]> {
+        self.deferred_unit_children
+            .iter()
+            .rev()
+            .find(|(owner, _)| *owner == index)
+            .map(|(_, names)| names.as_slice())
+    }
+
+    /// GEN-13: generate a unit instance and the unit instances below
+    /// it, top-down. The unit's own fields are generated first, with
+    /// every constraint conjunct over a path through a child unit
+    /// deferred. Each child is then generated under its own type's
+    /// constraints plus the deferred parent constraints that rebase
+    /// onto it (parent field values already fixed enter as literals).
+    /// Finally every deferred constraint is checked against the
+    /// generated tree as written; a constraint that could not be
+    /// rebased (it spans two child units, or names a value that has no
+    /// literal form) is enforced only by this check. A failed check, or
+    /// a child that has no solution, regenerates the unit and its
+    /// children, up to [`UNIT_TREE_ATTEMPTS`] times; then E0407.
+    fn gen_unit_tree(
+        &mut self,
+        index: usize,
+        enclosing: &[KeepConstraint],
+        names: Vec<String>,
+    ) -> Result<(), ExecError> {
+        let type_name = self.instances[index].type_name.clone();
+        let span = self
+            .types
+            .iter()
+            .find(|ty| ty.name == type_name)
+            .map_or_else(origin_span, |ty| ty.span);
+        for attempt in 0..UNIT_TREE_ATTEMPTS {
+            self.deferred_unit_children.push((index, names.clone()));
+            let own = self.gen_object_fields(index, enclosing);
+            self.deferred_unit_children.pop();
+            own?;
+            let directed: Vec<KeepConstraint> = self
+                .instance_constraints(index, None, |_, _| false)
+                .into_iter()
+                .chain(enclosing)
+                .filter(|keep| !keep.is_bind && expr_touches_paths(&keep.expr, &names))
+                .cloned()
+                .collect();
+            let last = attempt + 1 == UNIT_TREE_ATTEMPTS || directed.is_empty();
+            let children: Vec<(String, usize)> = self
+                .active_instance_fields(index)
+                .into_iter()
+                .filter_map(|(name, value)| match value {
+                    Value::Object(child) if names.contains(&name) => Some((name, child)),
+                    _ => None,
+                })
+                .collect();
+            let mut rebased_spans = Vec::new();
+            let mut retry = false;
+            for (name, child) in children {
+                let path = [name.clone()];
+                let mut keeps = Vec::new();
+                for keep in directed
+                    .iter()
+                    .filter(|keep| expr_extends_path(&keep.expr, &path))
+                {
+                    if let Some(expr) =
+                        self.rebase_unit_constraint(index, &keep.expr, &name, &names)
+                    {
+                        rebased_spans.push(keep.span);
+                        keeps.push(KeepConstraint {
+                            expr,
+                            ..keep.clone()
+                        });
+                    }
+                }
+                if self.depth > 50 {
+                    return Err(self.error("E0406", "recursion too deep", span));
+                }
+                self.depth += 1;
+                let generated = self.gen_object(child, &keeps);
+                self.depth -= 1;
+                match generated {
+                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if !last => {
+                        retry = true;
+                        break;
+                    }
+                    generated => generated?,
+                }
+            }
+            if retry {
+                continue;
+            }
+            let mut holds = true;
+            for keep in &directed {
+                // A rebased soft constraint was weighed by the child's
+                // own soft passes; an unrebased one is dropped only on
+                // the final attempt.
+                if keep.is_soft && (last || rebased_spans.contains(&keep.span)) {
+                    continue;
+                }
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame::default();
+                if !self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    keep.span,
+                )? {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                return Ok(());
+            }
+            if last {
+                break;
+            }
+        }
+        Err(self.error(
+            "E0407",
+            format!(
+                "no solution found for the constraints over the unit instances of '{type_name}' after {UNIT_TREE_ATTEMPTS} attempts"
+            ),
+            span,
+        ))
+    }
+
+    /// Rebase a parent constraint onto the child unit field `child`:
+    /// `child.f...` paths lose their first segment, parent field values
+    /// (already generated) become literals, and constants stay. `None`
+    /// when any part cannot be expressed in the child's frame: a path
+    /// through another child unit, a parent value without a literal
+    /// form, a bare name the child also declares, or an unsupported
+    /// expression shape. Such constraints are enforced by the
+    /// post-generation check only.
+    fn rebase_unit_constraint(
+        &mut self,
+        parent: usize,
+        expr: &Expr,
+        child: &str,
+        children: &[String],
+    ) -> Option<Expr> {
+        let rebase = |this: &mut Self, inner: &Expr| {
+            this.rebase_unit_constraint(parent, inner, child, children)
+                .map(Box::new)
+        };
+        if let Some(segments) = constraint_path_segments(expr) {
+            let span = expr.span();
+            let (first, rest) = segments.split_first()?;
+            if first == child {
+                let (head, tail) = rest.split_first()?;
+                let start = if self.is_generation_constant(head) {
+                    Expr::MemberAccess {
+                        object: Box::new(Expr::Ident {
+                            name: "me".to_owned(),
+                            span,
+                        }),
+                        name: head.clone(),
+                        name_span: span,
+                        span,
+                    }
+                } else {
+                    Expr::Ident {
+                        name: head.clone(),
+                        span,
+                    }
+                };
+                return Some(tail.iter().fold(start, |object, name| Expr::MemberAccess {
+                    object: Box::new(object),
+                    name: name.clone(),
+                    name_span: span,
+                    span,
+                }));
+            }
+            if children.contains(first) {
+                return None;
+            }
+            let parent_field = self
+                .active_instance_fields(parent)
+                .into_iter()
+                .any(|(name, _)| &name == first);
+            if rest.is_empty() && !parent_field {
+                if self.is_generation_constant(first) {
+                    return Some(expr.clone());
+                }
+                // An enumerand or other unqualified constant evaluates
+                // the same in the child's frame, unless the child type
+                // declares a member of that name.
+                let child_type = match self.instances[parent].get(child) {
+                    Some(Value::Object(index)) => self.instances[*index].type_name.clone(),
+                    _ => return None,
+                };
+                let shadowed = self.types.iter().any(|ty| {
+                    (ty.name == child_type || self.type_is_a(&ty.name, &child_type))
+                        && (ty.fields.iter().any(|field| &field.name == first)
+                            || ty.methods.iter().any(|method| &method.name == first))
+                });
+                return (!shadowed).then(|| expr.clone());
+            }
+            if !parent_field {
+                return None;
+            }
+            let value = self.eval(expr, &mut Frame::default(), Some(parent)).ok()?;
+            return value_literal(&value, span);
+        }
+        Some(match expr {
+            Expr::IntLiteral { .. }
+            | Expr::RealLiteral { .. }
+            | Expr::BitLiteral { .. }
+            | Expr::BoolLiteral { .. }
+            | Expr::StringLiteral { .. } => expr.clone(),
+            Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+                op: *op,
+                lhs: rebase(self, lhs)?,
+                rhs: rebase(self, rhs)?,
+                span: *span,
+            },
+            Expr::Unary { op, expr, span } => Expr::Unary {
+                op: *op,
+                expr: rebase(self, expr)?,
+                span: *span,
+            },
+            Expr::Paren { expr, span } => Expr::Paren {
+                expr: rebase(self, expr)?,
+                span: *span,
+            },
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => Expr::Ternary {
+                cond: rebase(self, cond)?,
+                then_expr: rebase(self, then_expr)?,
+                else_expr: rebase(self, else_expr)?,
+                span: *span,
+            },
+            Expr::InSet { element, set, span } => Expr::InSet {
+                element: rebase(self, element)?,
+                set: match set {
+                    crate::ast::InSetExpr::Items(items) => crate::ast::InSetExpr::Items(
+                        items
+                            .iter()
+                            .map(|item| self.rebase_unit_constraint(parent, item, child, children))
+                            .collect::<Option<_>>()?,
+                    ),
+                    crate::ast::InSetExpr::Range(low, high) => {
+                        crate::ast::InSetExpr::Range(rebase(self, low)?, rebase(self, high)?)
+                    }
+                    crate::ast::InSetExpr::Expr(inner) => {
+                        crate::ast::InSetExpr::Expr(rebase(self, inner)?)
+                    }
+                },
+                span: *span,
+            },
+            // A call rebases only as a method of a path through the
+            // child (`child.items.size()`): a bare callee could name a
+            // parent method the child's frame does not see.
+            Expr::Call { callee, args, span } => {
+                let segments = constraint_path_segments(callee)?;
+                if segments.first().map(String::as_str) != Some(child) || segments.len() < 3 {
+                    return None;
+                }
+                Expr::Call {
+                    callee: rebase(self, callee)?,
+                    args: args
+                        .iter()
+                        .map(|arg| self.rebase_unit_constraint(parent, arg, child, children))
+                        .collect::<Option<_>>()?,
+                    span: *span,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The object's own fields under its type's constraints and
+    /// `enclosing` (the unit instances below it are generated by
+    /// [`Interp::gen_unit_tree`]).
+    fn gen_object_fields(
+        &mut self,
+        index: usize,
+        enclosing: &[KeepConstraint],
+    ) -> Result<(), ExecError> {
         let type_name = self.instances[index].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
         let Some(ty) = types.iter().find(|t| t.name == type_name) else {
@@ -4957,7 +5281,29 @@ impl<'a> Interp<'a> {
                 origin_span(),
             ));
         };
-        let constraints: Vec<_> = ty.constraints.iter().chain(enclosing).collect();
+        // GEN-13: the conjuncts over child-unit paths wait for the
+        // children's generation.
+        let shared: Vec<KeepConstraint>;
+        let constraints: Vec<&KeepConstraint> = match self.deferred_children_of(index) {
+            Some(children) => {
+                shared = ty
+                    .constraints
+                    .iter()
+                    .chain(enclosing)
+                    .filter_map(|keep| {
+                        if keep.is_bind || !expr_touches_paths(&keep.expr, children) {
+                            return Some(keep.clone());
+                        }
+                        Some(KeepConstraint {
+                            expr: strip_path_conjuncts(&keep.expr, children)?,
+                            ..keep.clone()
+                        })
+                    })
+                    .collect();
+                shared.iter().collect()
+            }
+            None => ty.constraints.iter().chain(enclosing).collect(),
+        };
         let checkpoint =
             (!ty.whens.is_empty()).then(|| (self.instances.len(), self.instances[index].clone()));
         let mut passes = generation_constraint_passes(&constraints).peekable();
@@ -6593,6 +6939,14 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<bool, ExecError> {
         for predicate in predicates {
+            // GEN-13: a conjunct over a child-unit path is judged after
+            // the children are generated, not against their old values.
+            if self
+                .deferred_children_of(index)
+                .is_some_and(|children| expr_touches_paths(predicate, children))
+            {
+                continue;
+            }
             let mut empty_frame = Frame::default();
             let frame = frame.as_deref_mut().unwrap_or(&mut empty_frame);
             match self.eval(predicate, frame, Some(index))? {
@@ -21390,6 +21744,74 @@ fn expr_text(expr: &Expr) -> String {
         }
         Expr::StringLiteral { value, .. } => format!("\"{value}\""),
         _ => "list".to_owned(),
+    }
+}
+
+/// How many times a unit and the unit instances below it are generated
+/// before a failed child generation or post-check reports E0407 (GEN-13).
+const UNIT_TREE_ATTEMPTS: usize = 32;
+
+/// Whether the expression contains a path through one of `fields`.
+fn expr_touches_paths(expr: &Expr, fields: &[String]) -> bool {
+    fields
+        .iter()
+        .any(|field| expr_extends_path(expr, std::slice::from_ref(field)))
+}
+
+/// The conjuncts of `expr` that do not touch a path through `fields`,
+/// rebuilt as one conjunction; `None` when every conjunct touches one.
+fn strip_path_conjuncts(expr: &Expr, fields: &[String]) -> Option<Expr> {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd,
+            lhs,
+            rhs,
+            span,
+        } => match (
+            strip_path_conjuncts(lhs, fields),
+            strip_path_conjuncts(rhs, fields),
+        ) {
+            (Some(lhs), Some(rhs)) => Some(Expr::Binary {
+                op: BinaryOp::LogicalAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span: *span,
+            }),
+            (Some(side), None) | (None, Some(side)) => Some(side),
+            (None, None) => None,
+        },
+        Expr::Paren { expr: inner, span } => Some(Expr::Paren {
+            expr: Box::new(strip_path_conjuncts(inner, fields)?),
+            span: *span,
+        }),
+        _ if expr_touches_paths(expr, fields) => None,
+        _ => Some(expr.clone()),
+    }
+}
+
+/// The literal expression of a generated integer or Boolean value.
+fn value_literal(value: &Value, span: crate::ast::Span) -> Option<Expr> {
+    match value {
+        Value::Bool(value) => Some(Expr::BoolLiteral {
+            value: *value,
+            span,
+        }),
+        Value::Int(value) if *value >= 0 => Some(Expr::IntLiteral {
+            text: value.to_string(),
+            span,
+        }),
+        Value::Int(value) => Some(Expr::Paren {
+            expr: Box::new(Expr::Unary {
+                op: crate::ast::UnaryOp::Negate,
+                expr: Box::new(Expr::IntLiteral {
+                    text: value.checked_neg()?.to_string(),
+                    span,
+                }),
+                span,
+            }),
+            span,
+        }),
+        _ => None,
     }
 }
 
