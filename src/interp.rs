@@ -34,8 +34,15 @@
 //! and a site tries soft subsets in priority order (at most 32, exact up
 //! to five soft constraints) before a final hard-only pass.
 //! Rejection sampling tries up to 1000 candidates per pass. A `when` subtype view's determinant
-//! fields are fixed to the view's values (6.7) and never sampled, while
-//! the enclosing type's when-block constraints stay unenforced. Every
+//! fields are fixed to the view's values (6.7) and never sampled. The
+//! constraints of the instance's active `when` views (nested views
+//! included) apply with the nominal type's constraints, both in a
+//! whole-object `gen` and in explicit `gen field`, `gen obj.field`, scalar
+//! `gen` and `chosen_from` co-constraints inside such an instance (GEN-10).
+//! Outside a whole-object `gen`, a view constraint that names a field
+//! introduced by a `when` view joins only where that field's per-view
+//! slot is the one generated (a view-declared struct field), and a scalar
+//! `gen` of a determinant ignores the views it determines. Every
 //! run takes an explicit seed and is fully deterministic per backend.
 //!
 //! The clause 10.5.8 `target chosen_from read_only(list)` keep form is
@@ -3944,13 +3951,15 @@ impl<'a> Interp<'a> {
         // the enclosing instance's constraints that reference it
         // (10.3.6-10.3.7's connected field sets, v1: depth-2 paths).
         if let Value::Object(index) = current {
-            let obj_type_name = self.instances[me_index].type_name.clone();
-            let types: &[crate::elab::ElaboratedType] = self.types;
-            let enclosing = types
-                .iter()
-                .find(|t| !slot_is_local && t.name == obj_type_name)
-                .map(|t| t.constraints.as_slice())
-                .unwrap_or_default();
+            // The enclosing instance's active `when` views contribute
+            // their constraints too (GEN-10).
+            let enclosing = if slot_is_local {
+                Vec::new()
+            } else {
+                self.instance_constraints(me_index, None, |view, names| {
+                    self.view_field_holds_object(me_index, view, name, names, index)
+                })
+            };
             let mut rebased =
                 rebase_constraints(enclosing, name, |name| self.is_generation_constant(name));
             rebased.extend_from_slice(keeping);
@@ -3971,13 +3980,24 @@ impl<'a> Interp<'a> {
         };
         let obj_type_name = self.instances[me_index].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let constraints: Vec<_> = types
+        let owner = frame.method_owner.as_deref().unwrap_or(&obj_type_name);
+        // A method of the instance's own type or of one of its `when`
+        // views sees the active views' constraints as well (GEN-10), except
+        // those of views the generated field determines.
+        let mut constraints: Vec<&KeepConstraint> = types
             .iter()
-            .find(|t| {
-                !slot_is_local && t.name == frame.method_owner.as_deref().unwrap_or(&obj_type_name)
-            })
+            .find(|t| !slot_is_local && t.name == owner)
             .map(|t| t.constraints.iter().collect())
             .unwrap_or_default();
+        if !slot_is_local && self.type_is_a(owner, &obj_type_name) {
+            // A view-field name resolves in the method's scope only, so
+            // only view constraints over the nominal type's fields join.
+            for keep in self.instance_constraints(me_index, Some(name), |_, _| false) {
+                if !constraints.iter().any(|held| held.span == keep.span) {
+                    constraints.push(keep);
+                }
+            }
+        }
         let field_types = [(name.clone(), declared_ty)];
         let declared_ty = &field_types[0].1;
         let mut passes = generation_constraint_passes(&constraints).peekable();
@@ -4115,13 +4135,9 @@ impl<'a> Interp<'a> {
                 span,
             ));
         };
-        let parent_type_name = self.instances[base].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let enclosing = types
-            .iter()
-            .find(|t| t.name == parent_type_name)
-            .map(|t| t.constraints.as_slice())
-            .unwrap_or_default();
+        let enclosing = self.instance_constraints(base, None, |view, names| {
+            self.view_field_holds_object(base, view, field, names, target_index)
+        });
         let rebased =
             rebase_constraints(enclosing, field, |name| self.is_generation_constant(name));
         self.gen_object(target_index, &rebased)?;
@@ -4197,18 +4213,18 @@ impl<'a> Interp<'a> {
         let mut instance = start_instance;
         let mut remaining: Vec<String> = start_remaining.to_vec();
         loop {
-            let type_name = self.instances[instance].type_name.clone();
-            if let Some(ty) = self.types.iter().find(|t| t.name == type_name) {
-                for constraint in &ty.constraints {
-                    if constraint.is_bind
-                        || !soft.admits(constraint)
-                        || matches!(constraint.expr, Expr::ChosenFrom { .. })
-                    {
-                        continue;
-                    }
-                    if expr_extends_path(&constraint.expr, &remaining) {
-                        other.push((instance, constraint.clone()));
-                    }
+            // The active `when` views' constraints over the nominal
+            // fields gate the choice too (GEN-10); they are evaluated in
+            // the instance's nominal scope.
+            for constraint in self.instance_constraints(instance, None, |_, _| false) {
+                if constraint.is_bind
+                    || !soft.admits(constraint)
+                    || matches!(constraint.expr, Expr::ChosenFrom { .. })
+                {
+                    continue;
+                }
+                if expr_extends_path(&constraint.expr, &remaining) {
+                    other.push((instance, constraint.clone()));
                 }
             }
             if remaining.len() <= 1 {
@@ -18776,6 +18792,85 @@ impl<'a> Interp<'a> {
             && self.instance_matches_view(owner, view, false)
     }
 
+    /// The `keep` constraints that govern an instance outside a
+    /// whole-object `gen` (GEN-10): its nominal type's constraints,
+    /// followed by the constraints each active `when` view adds over its
+    /// parent view, in type order. A view whose determinants (which
+    /// include its enclosing views' determinants) name `excluded` is
+    /// skipped: regenerating a determinant may leave the view, so its
+    /// constraints are conditional on the old value.
+    ///
+    /// A view constraint that names a field introduced by a `when` view
+    /// below the nominal type is kept only when `scoped` admits it: such a
+    /// name resolves to a per-view slot (sibling views may each declare
+    /// it), so the caller must confirm the slot it means. The names the
+    /// constraint uses from that set are passed to `scoped`.
+    fn instance_constraints(
+        &self,
+        owner: usize,
+        excluded: Option<&str>,
+        scoped: impl Fn(&crate::elab::ElaboratedType, &[String]) -> bool,
+    ) -> Vec<&'a KeepConstraint> {
+        let types: &'a [crate::elab::ElaboratedType] = self.types;
+        let nominal = &self.instances[owner].type_name;
+        let Some(ty) = types.iter().find(|ty| &ty.name == nominal) else {
+            return Vec::new();
+        };
+        let mut constraints: Vec<_> = ty.constraints.iter().collect();
+        let views: Vec<_> = types
+            .iter()
+            .filter(|view| {
+                !view.when_of.is_empty()
+                    && &view.name != nominal
+                    && self.type_is_a(&view.name, nominal)
+            })
+            .filter_map(|view| Some((view, self.when_parent(view)?)))
+            .collect();
+        let view_fields: BTreeSet<String> = views
+            .iter()
+            .flat_map(|(view, parent)| view.fields.get(parent.fields.len()..).unwrap_or_default())
+            .map(|field| field.name.clone())
+            .collect();
+        for (view, parent) in views {
+            if !self.instance_matches_view(owner, view, false)
+                || view
+                    .when_of
+                    .iter()
+                    .any(|(name, _)| Some(name.as_str()) == excluded)
+            {
+                continue;
+            }
+            let own = view
+                .constraints
+                .get(parent.constraints.len()..)
+                .unwrap_or_default();
+            constraints.extend(own.iter().filter(|keep| {
+                let names = rgf_field_refs(&keep.expr, &view_fields);
+                names.is_empty() || scoped(view, &names)
+            }));
+        }
+        constraints
+    }
+
+    /// Whether a view constraint naming the view fields `names` is about
+    /// the struct `target` held in the view's slot of `field`: rebasing
+    /// onto `field` keeps only `field.x` paths, so `field` must be the
+    /// only view field it names.
+    fn view_field_holds_object(
+        &self,
+        owner: usize,
+        view: &crate::elab::ElaboratedType,
+        field: &str,
+        names: &[String],
+        target: usize,
+    ) -> bool {
+        names.iter().all(|name| name == field)
+            && self
+                .subtype_field_slot(owner, Some(&view.name), field)
+                .and_then(|(slot, _)| self.instances[owner].subtype_fields.get(&slot))
+                .is_some_and(|value| matches!(value, Value::Object(held) if *held == target))
+    }
+
     fn instance_carries_type(&self, owner: usize, ty: &crate::elab::ElaboratedType) -> bool {
         self.instances[owner].type_name == ty.name || self.active_when_view(owner, ty)
     }
@@ -20665,14 +20760,14 @@ fn expr_text(expr: &Expr) -> String {
 /// (other roots, deeper paths, whole-object equalities) drops, because
 /// it cannot evaluate against the generated instance's frame. Full
 /// CFS scoping is a later milestone.
-fn rebase_constraints(
-    constraints: &[KeepConstraint],
+fn rebase_constraints<'c>(
+    constraints: impl IntoIterator<Item = &'c KeepConstraint>,
     prefix: &str,
     is_constant: impl Fn(&str) -> bool,
 ) -> Vec<KeepConstraint> {
     let path = [prefix.to_owned()];
     constraints
-        .iter()
+        .into_iter()
         .filter(|constraint| !constraint.is_bind && expr_extends_path(&constraint.expr, &path))
         .filter_map(|constraint| {
             Some(KeepConstraint {

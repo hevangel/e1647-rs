@@ -33,6 +33,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-index-multiple-offsets",
         "dynamic-when-three-generated-index-operands",
         "dynamic-when-generated-index-stride",
+        "dynamic-when-enclosing-constraints",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -236,6 +237,50 @@ fn incompatible_coupled_siblings_restore_the_previous_assignment() {
             .message
             .contains("active when subtypes")
     );
+}
+
+#[test]
+fn explicit_gen_cannot_bypass_an_active_when_view_constraint() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-enclosing-constraints-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+}
+
+// The Pumpkin backend solves a sub-object's own problem with the run seed,
+// so a whole-object `gen` cannot reach an enclosing constraint on one of
+// its sub-object fields by retrying (a pre-existing limitation, outside
+// GEN-10). The view-declared struct fields here need that path.
+#[cfg(not(feature = "solver-pumpkin"))]
+#[test]
+fn sibling_view_struct_fields_keep_their_own_enclosing_constraints() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-enclosing-view-fields.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let result = e1647::interp::run(&elaborated, 1);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "x 3\ny 5\n".repeat(3));
 }
 
 #[test]
