@@ -126,30 +126,38 @@ SITES = {
     ),
     ("src/interp.rs", "E0419", 1): (
         "set_runtime_config",
-        "Any set_config/set_config_max category other than cover",
-        "COV-07; LANG-16 owns the four named coverage-configuration routines",
+        "Any set_config/set_config_max category other than cover, print or memory",
+        "Non-goal/defensive: COV-07 implemented print and memory and keeps other "
+        "categories diagnosed; LANG-16 owns the four named coverage-configuration routines",
     ),
     ("src/interp.rs", "E0419", 2): (
         "set_runtime_config",
         "Any unsupported cover option keyword",
-        "COV-07; LANG-16 owns the four named coverage-configuration routines",
+        "Non-goal/defensive: COV-07 keeps unknown options diagnosed; LANG-16 owns "
+        "the four named coverage-configuration routines",
     ),
     ("src/interp.rs", "E0419", 3): (
+        "set_auxiliary_config",
+        "Any print option other than radix or memory option other than gc_threshold",
+        "Non-goal/defensive: COV-07 implemented print radix and memory "
+        "gc_threshold and keeps other options diagnosed",
+    ),
+    ("src/interp.rs", "E0419", 4): (
         "call_set_check",
         "The ERROR_AUTOMATIC check effect",
         "LANG-15",
     ),
-    ("src/interp.rs", "E0419", 4): (
+    ("src/interp.rs", "E0419", 5): (
         "call_instance_iterator_method",
         "skip_field / skip_instance / with_ports",
         "STD-05",
     ),
-    ("src/interp.rs", "E0419", 5): (
+    ("src/interp.rs", "E0419", 6): (
         "call_table_manager_method",
         "read_table_from_excel / read_all_tables_from_excel",
         "STD-02",
     ),
-    ("src/interp.rs", "E0419", 6): (
+    ("src/interp.rs", "E0419", 7): (
         "eval_inner",
         "Construction of every RECOGNIZED_REFLECTION_TYPES name",
         "STD-04, except the four 32.2 iterator types in STD-05",
@@ -162,12 +170,12 @@ SITES = {
 }
 
 DIRECT_NAMES = [
-    ("ERROR_AUTOMATIC", "16.3.6", "src/interp.rs", "E0419", 3, "LANG-15"),
-    ("skip_field", "32.2", "src/interp.rs", "E0419", 4, "STD-05"),
-    ("skip_instance", "32.2", "src/interp.rs", "E0419", 4, "STD-05"),
-    ("with_ports", "32.2", "src/interp.rs", "E0419", 4, "STD-05"),
-    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 5, "STD-02"),
-    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 5, "STD-02"),
+    ("ERROR_AUTOMATIC", "16.3.6", "src/interp.rs", "E0419", 4, "LANG-15"),
+    ("skip_field", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
+    ("skip_instance", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
+    ("with_ports", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
+    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 6, "STD-02"),
+    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 6, "STD-02"),
     ("excel_to_table", "26.3", "src/tables.rs", "E0419", 0, "STD-02"),
 ]
 
@@ -269,7 +277,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
            table: list[dict[str, object]], reflection: list[dict[str, object]]) -> str:
     e0405 = [key for key in sites if key[1] == "E0405"]
     e0419 = [key for key in sites if key[1] == "E0419"]
-    if len(e0405) != 13 or len(e0419) != 8:
+    if len(e0405) != 13 or len(e0419) != 9:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
     if len(table) != 66:
         raise SystemExit(f"expected 66 UNIMPLEMENTED_2019 entries, found {len(table)}")
@@ -322,7 +330,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("  stubs: 39 clause 32.1 names mapped to STD-04 and four clause 32.2")
     add("  iterator names mapped to STD-05.")
     add(f"- There are {len(e0405)} E0405 emission sites and {len(e0419)} E0419")
-    add("  emission sites. One E0419 site is the table dispatcher; two are open")
+    add("  emission sites. One E0419 site is the table dispatcher; three are open")
     add("  configuration-category/option sites; the rest are named below.")
     add("")
     add("It does **not** prove runtime exhaustiveness. E0405 sites are open")
