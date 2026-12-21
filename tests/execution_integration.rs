@@ -278,6 +278,58 @@ fn whole_object_retries_reseed_the_joint_sibling_solve() {
 }
 
 #[test]
+fn joint_sibling_solve_defers_child_unit_constraints() {
+    // GEN-21: before the deferral, the child-unit conjuncts made the joint
+    // solve decline, and the per-view fallback reported E0407 for
+    // 'alpha top_u' on every seed.
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution-integration");
+    let load = |name: &str| {
+        let source = fs::read_to_string(directory.join(name)).unwrap();
+        let parsed = e1647::parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let typing = e1647::typing::check_types(&elaborated);
+        assert!(typing.is_empty(), "{typing:?}");
+        elaborated
+    };
+    let solved = load("dynamic-when-joint-child-unit.e");
+    let unsat = load("dynamic-when-joint-child-unit-unsat.e");
+    let mut solvers = vec![e1647::solve::Solver::Auto, e1647::solve::Solver::Enumerate];
+    if cfg!(feature = "solver-pumpkin") {
+        solvers.push(e1647::solve::Solver::Pumpkin);
+    }
+    for solver in solvers {
+        for seed in 1..=8 {
+            let result = e1647::interp::run_with_solver(&solved, seed, &solver);
+            assert_eq!(
+                result.output, "47 7 0 48 50\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.diagnostics.is_empty(),
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            // The implicit gen reports its failure in the run output.
+            let result = e1647::interp::run_with_solver(&unsat, seed, &solver);
+            assert_eq!(
+                result.output,
+                "implicit gen: 9:1: error[E0407]: the constraints of active when subtypes of 'top_u' are unsatisfiable\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_view_keeps_make_the_joint_sibling_problem_unsat() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/execution-integration/dynamic-when-nested-sibling-keeps-unsat.e");
