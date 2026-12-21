@@ -67,6 +67,9 @@ pub(crate) struct GroupOptions {
     pub hidden: bool,
     pub when: Option<Expr>,
     pub unit_scope: Option<String>,
+    /// The `unit_scope` came from `covers.set_per_inst_for_struct()`
+    /// rather than a declared `per_unit_instance` option.
+    pub per_inst_configured: bool,
     pub instance_no_collect: Option<Expr>,
     radix: CoverageRadix,
     per_instance: bool,
@@ -889,6 +892,44 @@ fn render_value(value: &crate::interp::Value) -> String {
 pub struct TypeCoverage {
     pub type_name: String,
     pub groups: Vec<CoverGroupData>,
+    /// Cross-instance aggregates requested by
+    /// `covers.set_cross_instance_collection()`. Filled only in the
+    /// report view a run returns; see `docs/RUNTIME_CONFIG.md`.
+    pub cross_instance: Vec<CrossInstanceData>,
+}
+
+/// One cross-instance aggregate: a basic item of a per-unit-instance
+/// group, summed over the unit instances whose report label matches a
+/// pattern. A report view only; it does not enter any grade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossInstanceData {
+    pub group: String,
+    /// The item schema with hits, samples and ungradeable hits summed
+    /// over the matching instances. A bucket stays only when at least
+    /// one matching instance keeps it (or no instance matched).
+    pub item: CoverItemData,
+    /// The pattern as given to the call.
+    pub pattern: String,
+    /// The report labels of the instances that contributed, in group
+    /// order.
+    pub instances: Vec<String>,
+}
+
+/// The coverage hierarchy configuration (LANG-16): the state recorded by
+/// `covers.set_per_inst_for_struct()`, `covers.set_unicov_hier()` and
+/// `covers.set_cross_instance_collection()`. The semantics are this
+/// implementation's choices, documented in `docs/RUNTIME_CONFIG.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CoverageHierarchy {
+    /// Type name -> unit type name whose instances split the type's
+    /// cover groups that declare no `per_unit_instance`.
+    pub per_inst_for_struct: BTreeMap<String, String>,
+    /// Unit instance e path (at the call) -> the hierarchy path that
+    /// labels the unit's per-unit-instance coverage in reports.
+    pub unicov_hier: BTreeMap<String, String>,
+    /// Enabled cross-instance aggregates as (`"type.group.item"`,
+    /// pattern) pairs, in the order they were first enabled.
+    pub cross_instance: Vec<(String, String)>,
 }
 
 fn cartesian_indices(domains: &[Vec<usize>]) -> Vec<Vec<usize>> {
@@ -1142,6 +1183,7 @@ pub(crate) fn build_types(
         result.push(TypeCoverage {
             type_name: ty.name.clone(),
             groups,
+            cross_instance: Vec::new(),
         });
     }
     result
@@ -2564,8 +2606,19 @@ pub(crate) fn validate_types(
 
 /// Hide presentation-only data after collection, preserving hidden
 /// source items internally for derived sampling and grading.
-pub(crate) fn for_report(coverage: &[TypeCoverage]) -> Vec<TypeCoverage> {
+pub(crate) fn for_report(
+    coverage: &[TypeCoverage],
+    cross_instance: &[(String, String)],
+    matches: impl Fn(&str, &str) -> bool,
+) -> Vec<TypeCoverage> {
     let mut result = coverage.to_vec();
+    for (spec, pattern) in cross_instance {
+        if let Some((entry_index, aggregate)) =
+            cross_instance_aggregate(coverage, spec, pattern, &matches)
+        {
+            result[entry_index].cross_instance.push(aggregate);
+        }
+    }
     for entry in &mut result {
         entry.groups.retain(CoverGroupData::is_reported);
         for group in &mut entry.groups {
@@ -2577,6 +2630,93 @@ pub(crate) fn for_report(coverage: &[TypeCoverage]) -> Vec<TypeCoverage> {
         }
     }
     result
+}
+
+/// Split `"type.group.item"`: the type is before the first dot and the
+/// item after the last, so a dotted group name stays whole.
+pub(crate) fn split_item_spec(spec: &str) -> Option<(&str, &str, &str)> {
+    let (type_name, rest) = spec.split_once('.')?;
+    let (group, item) = rest.rsplit_once('.')?;
+    (!type_name.is_empty() && !group.is_empty() && !item.is_empty())
+        .then_some((type_name, group, item))
+}
+
+/// One `set_cross_instance_collection` aggregate over the presented
+/// unit instances of the group whose label matches the pattern. Returns
+/// the entry index and the aggregate, or `None` when the schema no
+/// longer has the item.
+fn cross_instance_aggregate(
+    coverage: &[TypeCoverage],
+    spec: &str,
+    pattern: &str,
+    matches: &impl Fn(&str, &str) -> bool,
+) -> Option<(usize, CrossInstanceData)> {
+    let (type_name, group_name, item_name) = split_item_spec(spec)?;
+    let entry_index = coverage
+        .iter()
+        .position(|entry| entry.type_name == type_name)?;
+    let entry = &coverage[entry_index];
+    let mut item = entry
+        .groups
+        .iter()
+        .find(|group| group.name == group_name && group.unit_owner.is_none())?
+        .items
+        .iter()
+        .find(|item| item.name == item_name)?
+        .clone();
+    item.samples = 0;
+    item.ungradeable_hits = 0;
+    for bucket in &mut item.buckets {
+        bucket.hits = 0;
+    }
+    let mut kept = vec![false; item.buckets.len()];
+    let mut instances = Vec::new();
+    for group in entry.groups.iter().filter(|group| {
+        group.name == group_name && group.unit_owner.is_some() && group.is_reported()
+    }) {
+        let Some(label) = &group.unit_instance else {
+            continue;
+        };
+        if !matches(pattern, label) {
+            continue;
+        }
+        let Some(source) = group
+            .items
+            .iter()
+            .find(|source| source.name == item_name && !source.options.hidden)
+        else {
+            continue;
+        };
+        // Instance groups clone the schema, so buckets align; a
+        // mismatch would mean a rebuilt schema and is skipped.
+        if source.buckets.len() != item.buckets.len() {
+            continue;
+        }
+        instances.push(label.clone());
+        item.samples += source.samples;
+        item.ungradeable_hits += source.ungradeable_hits;
+        for (index, bucket) in source.buckets.iter().enumerate() {
+            item.buckets[index].hits += bucket.hits;
+            kept[index] |= !bucket.excluded;
+        }
+    }
+    if instances.is_empty() {
+        kept = item.buckets.iter().map(|bucket| !bucket.excluded).collect();
+    }
+    let mut kept = kept.into_iter();
+    item.buckets.retain(|_| kept.next().unwrap_or(false));
+    for bucket in &mut item.buckets {
+        bucket.excluded = false;
+    }
+    Some((
+        entry_index,
+        CrossInstanceData {
+            group: group_name.to_owned(),
+            item,
+            pattern: pattern.to_owned(),
+            instances,
+        },
+    ))
 }
 
 fn validate_effect(

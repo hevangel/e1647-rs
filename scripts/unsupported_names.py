@@ -24,10 +24,6 @@ SOURCES = ("src/interp.rs", "src/builtins.rs", "src/tables.rs")
 # Fixed-name E0419 entries in UNIMPLEMENTED_2019 that belong to a more
 # specific task than the clause 32.1 reflection model.
 TABLE_TASKS = {
-    "set_per_inst_for_struct": "LANG-16",
-    "set_unicov_hier": "LANG-16",
-    "set_cross_instance_collection": "LANG-16",
-    "get_top_size_items": "LANG-16",
     "swap": "LANG-17",
 }
 
@@ -57,9 +53,10 @@ SITES = {
     ),
     ("src/interp.rs", "E0405", 2): (
         "call_covers_method",
-        "Any covers.* method outside the implemented sampling/grade subset",
-        "LANG-16 for the remaining standard coverage surface (with COV-07); "
-        "non-goal for arbitrary unknown names.",
+        "Any covers.* method outside the implemented sampling, grade and "
+        "hierarchy-configuration subset",
+        "Non-goal for arbitrary unknown names; LANG-16 implemented the four "
+        "named 14.9.15-14.9.17 coverage-configuration routines.",
     ),
     ("src/interp.rs", "E0405", 3): (
         "call_files_method",
@@ -128,13 +125,14 @@ SITES = {
         "set_runtime_config",
         "Any set_config/set_config_max category other than cover, print or memory",
         "Non-goal/defensive: COV-07 implemented print and memory and keeps other "
-        "categories diagnosed; LANG-16 owns the four named coverage-configuration routines",
+        "categories diagnosed; the LANG-16 coverage-configuration routines are "
+        "separate covers.* calls",
     ),
     ("src/interp.rs", "E0419", 2): (
         "set_runtime_config",
         "Any unsupported cover option keyword",
-        "Non-goal/defensive: COV-07 keeps unknown options diagnosed; LANG-16 owns "
-        "the four named coverage-configuration routines",
+        "Non-goal/defensive: COV-07 keeps unknown options diagnosed; the LANG-16 "
+        "coverage-configuration routines are separate covers.* calls",
     ),
     ("src/interp.rs", "E0419", 3): (
         "set_auxiliary_config",
@@ -279,8 +277,8 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     e0419 = [key for key in sites if key[1] == "E0419"]
     if len(e0405) != 13 or len(e0419) != 9:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
-    if len(table) != 66:
-        raise SystemExit(f"expected 66 UNIMPLEMENTED_2019 entries, found {len(table)}")
+    if len(table) != 62:
+        raise SystemExit(f"expected 62 UNIMPLEMENTED_2019 entries, found {len(table)}")
 
     out: list[str] = []
     add = out.append
@@ -317,7 +315,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("The scan reads string literals and the two registries in the current")
     add("source files. It proves:")
     add("")
-    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (66 expected at this")
+    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (62 expected at this")
     add("  basis), each with its clause and, where the plan states a signature,")
     add("  an arity check. `n..*` means no upper arity is claimed.")
     task_counts = Counter(entry["task"] for entry in table)

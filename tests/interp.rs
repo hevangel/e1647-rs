@@ -5668,19 +5668,20 @@ fn covers_compute_and_read_the_overall_grade() {
 }
 
 #[test]
-fn covers_configuration_calls_are_e0419() {
-    // T8.9 (14.9.15-14.9.17): the coverage-configuration calls are
-    // recognised stubs.
+fn covers_configuration_calls_check_their_argument_shapes() {
+    // 14.9.15-14.9.17 (LANG-16): the coverage-configuration calls are
+    // implemented (tests/coverage_hierarchy.rs); a call whose arguments
+    // do not have the documented shape reports E0402.
     for call in [
         "covers.set_per_inst_for_struct(sys, sys)",
-        "covers.set_unicov_hier(sys, \"u0\")",
+        "covers.set_unicov_hier(n, \"u0\")",
         "covers.set_cross_instance_collection(n, \"p\", TRUE)",
-        "covers.get_top_size_items(3)",
+        "covers.get_top_size_items(\"3\")",
     ] {
         let source =
             format!("extend sys {{\n    n: uint;\n    run() is also {{ {call}; }};\n}};\n");
         let result = run_source(&source, 1);
-        assert_eq!(result.diagnostics[0].code, "E0419", "call: {call}");
+        assert_eq!(result.diagnostics[0].code, "E0402", "call: {call}");
     }
 }
 
