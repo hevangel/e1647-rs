@@ -6146,6 +6146,12 @@ impl<'a> Interp<'a> {
         let mut joint_soft = selections.next().expect("at least one soft subset");
         let mut pending = vec![BTreeMap::new()];
         let mut declined = false;
+        // GEN-20: one backend seed per joint solve, drawn from the
+        // per-solve sequence on first use (the run seed for the run's
+        // first solve), so a whole-object retry draws a different joint
+        // assignment and guard preference. The guard search and the soft
+        // relaxation inside this call share the seed.
+        let joint_seed = std::cell::OnceCell::new();
         'attempt: loop {
             let Some(guards) = pending.pop() else {
                 if declined {
@@ -6754,7 +6760,8 @@ impl<'a> Interp<'a> {
                         match next_guard.take() {
                             Some(key) if guards.len() < MAX_JOINT_GUARDS => {
                                 let mut alternate = guards.clone();
-                                let preferred = (self.seed >> guards.len()) & 1 != 0;
+                                let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+                                let preferred = (seed >> guards.len()) & 1 != 0;
                                 alternate.insert(key.clone(), !preferred);
                                 pending.push(alternate);
                                 let mut first = guards;
@@ -6799,9 +6806,10 @@ impl<'a> Interp<'a> {
                 continue 'attempt;
             };
             problem.constraints.extend(indexed_choices.into_values());
-            let assignment = match self.solver.solve(&problem, self.seed) {
+            let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+            let assignment = match self.solver.solve(&problem, seed) {
                 crate::solve::SolveOutcome::Unsupported => {
-                    crate::solve::solve_with_linear_bounds(&problem, self.seed)
+                    crate::solve::solve_with_linear_bounds(&problem, seed)
                 }
                 outcome => outcome,
             };
@@ -7930,7 +7938,8 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// The backend seed for the next `try_solve_fields` solve: the run
+    /// The backend seed for the next `try_solve_fields` or joint sibling
+    /// (`solve_active_siblings`) solve: the run
     /// seed for the first solve, then a deterministic splitmix64 mix of
     /// the run seed and the solve count, so each attempt differs while the
     /// run stays reproducible per seed.
