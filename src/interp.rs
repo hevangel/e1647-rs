@@ -123,6 +123,30 @@
 //!   continuation and must not advance time; direct waits in failure
 //!   actions are already `E0228` from the well-formedness pass. Clause 33
 //!   blocking calls there stay `E0421`, naming the boundary
+//! - `E0427` a `port$` read or write on a simple port whose bound set
+//!   (9.13) has no single value source: two or more different
+//!   `hdl_path()` bindings among its members, or an event port bound
+//!   into it (LANG-20, see "Bound port values" below)
+//!
+//! ## Bound port values (LANG-20, 9.13)
+//!
+//! Simple ports joined by `keep bind(p, q)` or `do_bind_unit()` share
+//! one value across their bound set. With one HDL path in the set
+//! (several members naming the same path count once), every member
+//! reads and writes that HDL object. With none, the interpreter holds
+//! the value: a write stores it on each member of the writer's bound
+//! set at the time of the write, and a never-written member reads 0
+//! (elaboration keeps no element type, so no type default or
+//! conversion applies). A `disconnect()`ed port keeps the last value it
+//! held and then holds its own writes; any other lone port with no HDL
+//! path reports `E0401` on access. Port directions are not kept either, so any
+//! member may be read or written. Two different HDL paths in one set,
+//! or an event port in a simple port's set, report `E0427` on access.
+//! A sampled event-port edge occurs once on each port of the sampled
+//! port's bound set, and each port occurs at most once per sampling
+//! pass: two bound event ports with HDL paths occur once per edge. These
+//! rules are implementation decisions, not checked against a reference
+//! simulator. See [`Interp::simple_port_source`].
 //!
 //! ## Keep-form classification (GEN-07)
 //!
@@ -990,6 +1014,17 @@ struct SimTrigger {
     subtype_local: bool,
 }
 
+/// Where a simple port's value lives (LANG-20, see
+/// [`Interp::simple_port_source`]).
+enum SimplePortSource {
+    /// The one HDL path of the port's bound set: reads and writes go
+    /// through the simulator bridge.
+    Hdl(String),
+    /// No member of the bound set has an HDL path: the value is held by
+    /// the interpreter, and a write reaches every listed member.
+    Shared(Vec<(usize, String)>),
+}
+
 struct BoundEventPort {
     owner: usize,
     key: String,
@@ -1375,6 +1410,10 @@ struct Interp<'a> {
     /// LANG-14): undirected (instance, port) pairs, possibly across
     /// instances. `disconnect()` drops the edges that touch its port.
     unit_port_binds: Vec<((usize, String), (usize, String))>,
+    /// The values held by simple ports whose bound set has no
+    /// `hdl_path()` (LANG-20, see [`Interp::simple_port_source`]): a
+    /// write stores the value on every port of the writer's bound set.
+    port_values: BTreeMap<(usize, String), Value>,
     /// Whether the generate phases have completed (`post_generate()`
     /// has run): `covers.sample_cg()` is not permitted before it
     /// (14.8.2.10).
@@ -1915,6 +1954,7 @@ fn run_inner(
         type_port_unbound: collect_type_port_unbound(elaborated),
         disconnected_ports: BTreeSet::new(),
         unit_port_binds: Vec::new(),
+        port_values: BTreeMap::new(),
         post_generate_done: false,
         in_connect_ports: false,
         in_run_phase: false,
@@ -15428,20 +15468,25 @@ impl<'a> Interp<'a> {
         else {
             return Ok(());
         };
-        let origin = (owner, port);
-        let partners: Vec<(usize, String)> = self
-            .port_bound_set(origin.0, &origin.1)
+        for (partner, name) in self.bound_event_partners(owner, &port) {
+            self.fire_event_occurrence(&event_port_event_name(&name), Some(partner), span, None)?;
+        }
+        Ok(())
+    }
+
+    /// The other event ports of the bound set of event port `port` on
+    /// `owner` (see [`Interp::port_bound_set`]), the port itself
+    /// excluded.
+    fn bound_event_partners(&self, owner: usize, port: &str) -> Vec<(usize, String)> {
+        let origin = (owner, port.to_owned());
+        self.port_bound_set(owner, port)
             .into_iter()
             .filter(|member| *member != origin)
             .filter(|(partner, name)| {
                 self.instance_port_declarations(*partner)
                     .any(|(_, port)| port.is_event && port.name == *name)
             })
-            .collect();
-        for (partner, name) in partners {
-            self.fire_event_occurrence(&event_port_event_name(&name), Some(partner), span, None)?;
-        }
-        Ok(())
+            .collect()
     }
 
     /// One occurrence of `path` (see [`Interp::fire_event`]), without the
@@ -15629,28 +15674,48 @@ impl<'a> Interp<'a> {
         // name already carries the `$` access operator (the lexer folds
         // `p$` into one identifier), which is the event path `emit p$`
         // and `on p$` use.
+        //
+        // LANG-20: a sampled edge occurs once on every port of the
+        // sampled port's bound set, and each port occurs at most once
+        // per sampling pass. Two bound ports that both have an
+        // `hdl_path()` therefore occur once per edge, not once for their
+        // own sample plus once for the partner's propagated one; with
+        // two different paths the set occurs once in a cycle in which
+        // either (or both) of the signals has an edge.
         let port_samples = self.collect_bound_event_ports();
         let active: BTreeSet<_> = port_samples.iter().map(|port| port.key.clone()).collect();
         self.sim_prev.retain(|key, _| active.contains(key));
+        let mut occurred: BTreeSet<(usize, String)> = BTreeSet::new();
         for port in port_samples {
             let value = match self.hdl.as_mut().unwrap().sample(&port.path, cycle) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
             let previous = self.sim_prev.insert(port.key, value);
-            if sample_edge_fires(&port.edge, previous, value)
-                && let Err(diagnostic) = self.fire_event(
-                    &event_port_event_name(&port.name),
-                    Some(port.owner),
+            if !sample_edge_fires(&port.edge, previous, value) {
+                continue;
+            }
+            let origin = (port.owner, port.name.clone());
+            let mut targets = Vec::new();
+            if !occurred.contains(&origin) {
+                targets.push((origin, Some(port.view.clone())));
+            }
+            for partner in self.bound_event_partners(port.owner, &port.name) {
+                if !occurred.contains(&partner) {
+                    targets.push((partner, None));
+                }
+            }
+            for ((owner, name), view) in targets {
+                occurred.insert((owner, name.clone()));
+                if let Err(diagnostic) = self.fire_event_occurrence(
+                    &event_port_event_name(&name),
+                    Some(owner),
                     origin_span(),
-                    Some(&port.view),
-                )
-            {
-                self.output.push_str(&format!(
-                    "event port {}: {}\n",
-                    port.name,
-                    diagnostic.render()
-                ));
+                    view.as_deref(),
+                ) {
+                    self.output
+                        .push_str(&format!("event port {name}: {}\n", diagnostic.render()));
+                }
             }
         }
     }
@@ -21497,8 +21562,15 @@ impl<'a> Interp<'a> {
         let Some(index) = me else {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
-        let Some(path) = self.instance_hdl_path(index, port).map(str::to_owned) else {
-            return Err(self.error("E0401", format!("unknown port '{port}'"), span));
+        let path = match self.simple_port_source(index, port, span)? {
+            SimplePortSource::Hdl(path) => path,
+            SimplePortSource::Shared(_) => {
+                return Ok(self
+                    .port_values
+                    .get(&(index, port.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Int(0)));
+            }
         };
         if self.hdl.is_none() {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
@@ -21521,8 +21593,14 @@ impl<'a> Interp<'a> {
         let Some(index) = me else {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
-        let Some(path) = self.instance_hdl_path(index, port).map(str::to_owned) else {
-            return Err(self.error("E0401", format!("unknown port '{port}'"), span));
+        let path = match self.simple_port_source(index, port, span)? {
+            SimplePortSource::Hdl(path) => path,
+            SimplePortSource::Shared(members) => {
+                for member in members {
+                    self.port_values.insert(member, value.clone());
+                }
+                return Ok(());
+            }
         };
         let Some(int_value) = as_i64(&value) else {
             return Err(self.error(
@@ -21538,6 +21616,114 @@ impl<'a> Interp<'a> {
         match self.hdl.as_mut().unwrap().set(&path, int_value, cycle) {
             Ok(()) => Ok(()),
             Err(msg) => Err(self.error("E0408", msg, span)),
+        }
+    }
+
+    /// Where `port$` on instance `index` reads and writes (LANG-20).
+    /// Simple ports joined by `keep bind(p, q)` or `do_bind_unit()`
+    /// share one value across their bound set ([`Interp::port_bound_set`],
+    /// so the transitive closure less any `disconnect()`ed ports):
+    ///
+    /// - exactly one HDL path among the set's members (the same path
+    ///   on several members counts once): every member reads and writes
+    ///   that HDL object, so a port without its own `hdl_path()` reaches
+    ///   the signal through its bound partner;
+    /// - no HDL path, and the set has another member: the interpreter
+    ///   holds the value. A write stores it on every member of the
+    ///   writer's current bound set; a member that was never written
+    ///   reads 0. The value is not converted, since the elaborated port
+    ///   data keeps no element type;
+    /// - two or more different HDL paths: `E0427`, naming the members
+    ///   and their paths, because the set has no single value source;
+    /// - an event port in the set of a simple port (`keep bind` does not
+    ///   compare kinds): `E0427`;
+    /// - a port `disconnect()`ed from its set keeps the last value it
+    ///   held and from then on holds its own writes;
+    /// - a lone, never-disconnected port with no HDL path: `E0401`
+    ///   (nothing supplies a value).
+    ///
+    /// Port directions are not kept by elaboration either, so any member
+    /// may be read or written; an `in` port written through is not
+    /// diagnosed. These are implementation decisions, not checked
+    /// against a reference simulator. An event port's `$` value access
+    /// keeps the older rule: its own HDL path, else `E0401`.
+    fn simple_port_source(
+        &self,
+        index: usize,
+        port: &str,
+        span: crate::ast::Span,
+    ) -> Result<SimplePortSource, ExecError> {
+        let declaration = self
+            .instance_port_declarations(index)
+            .find(|(_, info)| info.name == port)
+            .map(|(_, info)| info.is_event);
+        let lone = || {
+            self.instance_hdl_path(index, port)
+                .map(|path| SimplePortSource::Hdl(path.to_owned()))
+        };
+        match declaration {
+            None | Some(true) => {
+                return lone()
+                    .ok_or_else(|| self.error("E0401", format!("unknown port '{port}'"), span));
+            }
+            Some(false) => {}
+        }
+        let members = self.port_bound_set(index, port);
+        if let Some((owner, name)) = members.iter().find(|(owner, name)| {
+            self.instance_port_declarations(*owner)
+                .any(|(_, info)| info.name == *name && info.is_event)
+        }) {
+            return Err(self.error(
+                "E0427",
+                format!(
+                    "simple port '{port}' of '{}' is bound to event port '{name}' of '{}' (9.13); \
+                     a bound set mixing simple and event ports has no shared value",
+                    self.instances[index].type_name, self.instances[*owner].type_name
+                ),
+                span,
+            ));
+        }
+        let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (owner, name) in &members {
+            if let Some(path) = self.instance_hdl_path(*owner, name) {
+                paths.entry(path.to_owned()).or_default().push(format!(
+                    "'{name}' of '{}'",
+                    self.instances[*owner].type_name
+                ));
+            }
+        }
+        match paths.len() {
+            0 if members.len() > 1
+                || self.disconnected_ports.contains(&(index, port.to_owned())) =>
+            {
+                Ok(SimplePortSource::Shared(members))
+            }
+            0 => Err(self.error(
+                "E0401",
+                format!(
+                    "simple port '{port}' has no hdl_path() and is not bound to another port \
+                     (9.13), so nothing supplies its value"
+                ),
+                span,
+            )),
+            1 => Ok(SimplePortSource::Hdl(paths.into_keys().next().unwrap())),
+            _ => {
+                let listed: Vec<String> = paths
+                    .iter()
+                    .map(|(path, owners)| format!("{} -> \"{path}\"", owners.join(", ")))
+                    .collect();
+                Err(self.error(
+                    "E0427",
+                    format!(
+                        "the bound set of simple port '{port}' has {} different hdl_path() \
+                         bindings ({}); a bound set shares one value, so at most one HDL \
+                         object may back it (9.13)",
+                        paths.len(),
+                        listed.join("; ")
+                    ),
+                    span,
+                ))
+            }
         }
     }
 
