@@ -101,9 +101,11 @@ are only the argument shapes the migration plan states
 
 (The clause 35.4 element-taking queries
 `get_attached_annotation(element)` /
-`get_attached_annotations_list(element)` are already recognised under
-the T10.3 stubs — clause 32.1.3 cites the same queries on the
-reflection side; the names are registered once, under clause 35.4.)
+`get_attached_annotations_list(element)` are dispatched on the `@T`
+receiver under clause 35.4 (LANG-17). Clause 32.1.3 cites the same
+queries on the reflection side; the names are registered once, under
+clause 35.4. Without an `rf_definition_element` model the only element
+value is NULL, so these lookups report E0402 argument diagnostics.)
 
 ## 32.1.2.14 — the template family
 
