@@ -1,0 +1,1 @@
+17:13: error[E0427]: the bound set of simple port 'p' has 2 different hdl_path() bindings ('p' of 'mon_u' -> "top.a"; 'q' of 'mon_u' -> "top.b"); a bound set shares one value, so at most one HDL object may back it (9.13)
