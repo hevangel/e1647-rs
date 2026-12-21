@@ -1147,7 +1147,8 @@ fn is_instance_suffix_is_recorded() {
     // GEN-13: generation reaches only the unit instances of the tree.
     let declarations = expect_clean(
         "unit v_u {};\nunit leaf {};\nunit u {\n    a: v_u is instance;\n    b: v_u;\n    \
-         c: list of v_u is instance;\n    leaf is instance;\n};\n",
+         c: list of v_u is instance;\n    leaf is instance;\n    d: v_u is inline;\n    \
+         inl is inline;\n};\nstruct inl {};\n",
     );
     let flags: Vec<bool> = declarations[2]
         .members
@@ -1157,7 +1158,9 @@ fn is_instance_suffix_is_recorded() {
             _ => panic!("expected a field"),
         })
         .collect();
-    assert_eq!(flags, [true, false, true, true]);
+    // GEN-17: `is inline` parses (an ordinary word, not a keyword) and
+    // does not mark a unit instance.
+    assert_eq!(flags, [true, false, true, true, false, false]);
 }
 
 #[test]

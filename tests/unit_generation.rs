@@ -16,20 +16,35 @@ fn normalize(output: &str) -> String {
         .collect()
 }
 
-/// GEN-13 unit-generation fixtures: every `tests/fixtures/unit-gen/*.e`
-/// parses, elaborates and type-checks cleanly, then runs with no run
-/// diagnostics and the output of its `.out` file under several seeds
-/// (the outputs are fixed by the constraints, not by the seed).
+/// GEN-13/GEN-17 unit-generation fixtures (`tests/fixtures/unit-gen/`,
+/// including child units of `when` subtypes and enumerated rebased
+/// values).
 #[test]
 fn unit_generation_fixtures() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unit-gen");
+    run_fixtures("tests/fixtures/unit-gen");
+}
+
+/// GEN-17 fixtures for the other instantiated objects
+/// (`tests/fixtures/object-gen/`): the started MAIN sequence and
+/// `is inline` struct fields.
+#[test]
+fn object_generation_fixtures() {
+    run_fixtures("tests/fixtures/object-gen");
+}
+
+/// Every `<dir>/*.e` parses, elaborates and type-checks cleanly, then
+/// runs with no run diagnostics and the output of its `.out` file under
+/// several seeds (the outputs are fixed by the constraints, not by the
+/// seed).
+fn run_fixtures(dir: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
     let mut paths: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "e"))
         .collect();
     paths.sort();
-    assert!(!paths.is_empty(), "no unit-generation fixtures");
+    assert!(!paths.is_empty(), "no fixtures in {dir}");
     for path in paths {
         let source = fs::read_to_string(&path).unwrap();
         let parsed = e1647::parser::parse(&source);
