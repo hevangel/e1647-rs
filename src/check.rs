@@ -59,7 +59,8 @@
 //! - `E0228` a `wait`, temporal `wait` or `sync` at any depth of a
 //!   `check that` failure action (16.3.2.1) or an `expect`/`assume`
 //!   failure action (11.4), including bodies embedded in its expressions
-//!   (`evaluate { .. }`, `new .. with { .. }`). The failure forms are a
+//!   (`evaluate { .. }`, `new .. with { .. }`), in its `select` choices
+//!   and in the operands of its temporal expressions. The failure forms are a
 //!   `dut_error` report;
 //!   general action bodies are accepted, but they run atomically with no
 //!   continuation (EX-04), so a time-consuming action in one is rejected.
@@ -139,7 +140,7 @@
 
 use crate::ast::{
     Declaration, DeclarationKind, Expr, Field, KeepConstraint, Member, MethodDecl, ScalarBase,
-    Stmt, TypeExpr,
+    Stmt, TemporalExpr, TypeExpr,
 };
 use crate::diagnostic::Diagnostic;
 use std::collections::BTreeMap;
@@ -2369,48 +2370,116 @@ fn check_on_body_time_consumption(
         }
         // Every nested statement body (if/else, while, repeat..until,
         // for, case arms, check failure bodies, evaluate and new..with
-        // bodies) is part of the block.
-        for body in nested_bodies(statement) {
-            check_on_body_time_consumption(body, on_path, diagnostics);
-        }
+        // bodies, including those in select choices and temporal
+        // expressions) is part of the block.
+        for_each_nested_body(statement, &mut |body| {
+            check_on_body_time_consumption(body, on_path, diagnostics)
+        });
     }
 }
 
-/// The statement bodies nested directly in `statement`: every `Stmt`
-/// variant that carries a statement list, then the action bodies
-/// embedded in its own expressions (`evaluate { .. }`, `new .. with
-/// { .. }`). Keep this exhaustive so the depth walkers (`E0210`,
-/// `E0228`) see every nested action.
-fn nested_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
-    let mut bodies = statement_bodies(statement);
-    let embedded = embedded_bodies(statement, &bodies);
-    bodies.extend(embedded);
-    bodies
+/// Call `f` on each statement body nested directly in `statement`:
+/// every `Stmt` variant that carries a statement list, then the action
+/// bodies embedded in its own expressions (`evaluate { .. }`, `new ..
+/// with { .. }`). The embedded bodies are searched for in the
+/// statement's expressions, the expressions of its `wait`/`sync`
+/// temporal expression (EX-10) and the choices of every `select` among
+/// them, which are recorded as raw tokens and parsed here the way the
+/// run parses them (EX-10). Keep this exhaustive so the depth walkers
+/// (`E0210`, `E0228`) see every nested action.
+fn for_each_nested_body(statement: &Stmt, f: &mut dyn FnMut(&[Stmt])) {
+    let bodies = statement_bodies(statement);
+    for body in &bodies {
+        f(body);
+    }
+    let mut found: Vec<&Expr> = Vec::new();
+    for_each_stmt_expr(statement, &mut |expr| found.push(expr));
+    let te = match statement {
+        Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => Some(te),
+        _ => None,
+    };
+    if let Some(te) = te {
+        let mut roots = Vec::new();
+        temporal_operands(te, &mut roots);
+        for root in roots {
+            for_each_sub_expr(root, &mut |expr| found.push(expr));
+        }
+    }
+    for_each_embedded_body(&found, &bodies, f);
 }
 
-/// The action bodies of the expression-embedded forms (`evaluate`,
-/// `new .. with`) that occur in `statement`'s own expressions, outside
-/// its statement bodies and outside other embedded bodies. Those deeper
-/// bodies are reached when the walker descends into their container, so
-/// each body is visited exactly once.
-fn embedded_bodies<'a>(statement: &'a Stmt, statement_bodies: &[&'a [Stmt]]) -> Vec<&'a [Stmt]> {
-    fn body_of(expr: &Expr) -> Option<&[Stmt]> {
+/// Call `f` on each `evaluate`/`new .. with` body among `found` (an
+/// expression walk) that lies outside `containers` and outside the
+/// other found bodies, then recurse into the parsed choices of each
+/// such `select`. A deeper body or `select` is reached when the walker
+/// descends into its container, so each body is visited exactly once.
+fn for_each_embedded_body(found: &[&Expr], containers: &[&[Stmt]], f: &mut dyn FnMut(&[Stmt])) {
+    let mut deeper: Vec<&Expr> = Vec::new();
+    let bodies = found.iter().filter_map(|expr| match expr {
+        Expr::Evaluate { body, .. } => Some(body.as_slice()),
+        Expr::New { inits, .. } => Some(inits.as_slice()),
+        _ => None,
+    });
+    for container in containers.iter().copied().chain(bodies) {
+        for_each_stmt_exprs(container, &mut |expr| deeper.push(expr));
+    }
+    for expr in found {
+        if deeper.iter().any(|inner| std::ptr::eq(*inner, *expr)) {
+            continue;
+        }
         match expr {
-            Expr::Evaluate { body, .. } => Some(body),
-            Expr::New { inits, .. } => Some(inits),
-            _ => None,
+            Expr::Evaluate { body, .. } => f(body),
+            Expr::New { inits, .. } => f(inits),
+            // The weights are already in `found`; a choice is parsed
+            // only when the arm is drawn, as a value, `normal()` or a
+            // range list (GEN-06).
+            Expr::Select { arms, .. } => {
+                for arm in arms {
+                    let operands = crate::interp::select_choice_operands(&arm.choice);
+                    let mut inner: Vec<&Expr> = Vec::new();
+                    for operand in &operands {
+                        for_each_sub_expr(operand, &mut |expr| inner.push(expr));
+                    }
+                    for_each_embedded_body(&inner, &[], f);
+                }
+            }
+            _ => {}
         }
     }
-    let mut found: Vec<&[Stmt]> = Vec::new();
-    for_each_stmt_expr(statement, &mut |expr| found.extend(body_of(expr)));
-    let mut deeper: Vec<&[Stmt]> = Vec::new();
-    for container in statement_bodies.iter().chain(found.iter()) {
-        for_each_stmt_exprs(container, &mut |expr| deeper.extend(body_of(expr)));
+}
+
+/// The expression operands of a temporal expression (`true(..)`, edge
+/// samples, indexed event receivers and repeat bounds), at any depth.
+fn temporal_operands<'a>(te: &'a TemporalExpr, out: &mut Vec<&'a Expr>) {
+    match te {
+        TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
+        TemporalExpr::IndexedEventRef { target } => out.push(target),
+        TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => out.push(expr),
+        TemporalExpr::Sequence { items } => {
+            for item in items {
+                temporal_operands(item, out);
+            }
+        }
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs)
+        | TemporalExpr::Sampled {
+            te: lhs,
+            event: rhs,
+        } => {
+            temporal_operands(lhs, out);
+            temporal_operands(rhs, out);
+        }
+        TemporalExpr::Not(te)
+        | TemporalExpr::Fail(te)
+        | TemporalExpr::Eventually(te)
+        | TemporalExpr::Group(te)
+        | TemporalExpr::Detach(te) => temporal_operands(te, out),
+        TemporalExpr::Repeat { low, high, te, .. } => {
+            out.extend(low.iter().chain(high.iter()));
+            temporal_operands(te, out);
+        }
     }
-    found
-        .into_iter()
-        .filter(|body| !deeper.iter().any(|inner| std::ptr::eq(*inner, *body)))
-        .collect()
 }
 
 /// The statement lists a `Stmt` variant carries directly.
@@ -2495,9 +2564,9 @@ fn find_check_failure_actions(statements: &[Stmt], diagnostics: &mut Vec<Diagnos
             );
             continue;
         }
-        for body in nested_bodies(statement) {
-            find_check_failure_actions(body, diagnostics);
-        }
+        for_each_nested_body(statement, &mut |body| {
+            find_check_failure_actions(body, diagnostics)
+        });
     }
 }
 
@@ -2522,9 +2591,9 @@ fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mu
                 span.1,
             ));
         }
-        for body in nested_bodies(statement) {
-            reject_failure_action_waits(body, what, diagnostics);
-        }
+        for_each_nested_body(statement, &mut |body| {
+            reject_failure_action_waits(body, what, diagnostics)
+        });
     }
 }
 

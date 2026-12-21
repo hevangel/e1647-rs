@@ -5956,8 +5956,18 @@ impl Parser {
                 // so the construct is recognized by position and the
                 // recognizer backtracks to a plain identifier when the
                 // tokens after `evaluate` do not fit it.
+                let (before, reported) = (self.pos, self.diagnostics.len());
                 match self.try_parse_evaluate(start) {
                     Some(expr) => Some(expr),
+                    // The recognizer committed to an evaluate block and
+                    // then failed (an unclosed body, for one): its error
+                    // stands, there is no identifier to fall back to.
+                    None if self.pos != before => {
+                        if self.diagnostics.len() == reported {
+                            self.error_here("E0108", "expected an expression");
+                        }
+                        None
+                    }
                     None => {
                         let (name, _) = self.take_identifier();
                         let expr = Expr::Ident {
