@@ -50,6 +50,74 @@ fn atomic_boundary_fixtures() {
     }
 }
 
+/// EX-10: the `select` choice bodies the static walk cannot see never
+/// run. A `wait` or `sync` in an `evaluate` body makes the choice fail
+/// to parse (`E0123`), so the walk has nothing to visit and the run
+/// rejects the drawn choice (`E0426`) before evaluating any of it. The
+/// parsed choice bodies are walked; see
+/// `tests/fixtures/on_select_choice_bodies.e`.
+#[test]
+fn unparsable_select_choice_bodies_never_run() {
+    let parsed = e1647::parser::parse(
+        "extend sys {\n    run() is also {\n        check that 1 == 2 else {\n            \
+         var a: int = select { 1: (evaluate int { out(\"body ran\"); sync; value = 7; }); };\n            \
+         out(a);\n        };\n    };\n};\n",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let result = e1647::interp::run(&elaborated, 1);
+    let codes: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code)
+        .collect();
+    assert_eq!(codes, vec!["E0426"], "{:?}", result.diagnostics);
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("cannot be evaluated"),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(!result.output.contains("body ran"), "{}", result.output);
+}
+
+/// EX-10: a `select` choice ends at its first top-level `;` or `}`
+/// (only parentheses nest), so an action body written in a choice
+/// without enclosing parentheses or brackets is cut short and the
+/// program does not parse. No such body reaches the walk or the run.
+#[test]
+fn unbracketed_select_choice_bodies_do_not_parse() {
+    for choice in [
+        "evaluate int { start watcher(); }",
+        "evaluate int { start watcher(); value = 1; }",
+        "new item_s with { wait cycle; }",
+        "new item_s with { sync; .x = 1; }",
+    ] {
+        let source = format!(
+            "struct item_s {{\n    x: int;\n}};\nunit env {{\n    event tick;\n    \
+             watcher() @tick is {{\n        wait cycle;\n    }};\n    \
+             on tick {{\n        var a: int = select {{ 1: {choice}; }};\n    }};\n}};\n"
+        );
+        let parsed = e1647::parser::parse(&source);
+        let codes: Vec<_> = parsed
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect();
+        assert!(
+            codes.iter().any(|code| matches!(*code, "E0101" | "E0103")),
+            "{choice}: {codes:?}"
+        );
+        assert!(!codes.contains(&"E0210"), "{choice}: {codes:?}");
+    }
+}
+
 /// The direct time-consuming actions of a failure body are rejected
 /// before the run (`E0228`); `start` is not time-consuming and stays legal.
 #[test]

@@ -24293,6 +24293,23 @@ fn parse_select_choice(tokens: &[Token]) -> Result<SelectChoiceSyntax, String> {
     Ok(SelectChoiceSyntax::Value(parse(tokens)?))
 }
 
+/// The operand expressions of a recorded select choice, as the run
+/// parses them: none for a keyword choice, the center and stddev of
+/// `normal()`, every bound of a range list, or the single value. A
+/// choice that does not parse has none; the run rejects it (`E0426`)
+/// before evaluating anything in it.
+pub(crate) fn select_choice_operands(tokens: &[Token]) -> Vec<Expr> {
+    match parse_select_choice(tokens) {
+        Ok(SelectChoiceSyntax::Keyword(_)) | Err(_) => Vec::new(),
+        Ok(SelectChoiceSyntax::Normal(center, stddev)) => vec![center, stddev],
+        Ok(SelectChoiceSyntax::Set(items)) => items
+            .into_iter()
+            .flat_map(|(low, high)| std::iter::once(low).chain(high))
+            .collect(),
+        Ok(SelectChoiceSyntax::Value(value)) => vec![value],
+    }
+}
+
 /// The index of the bracket closing the one at `open` (`(`/`[`/`{`).
 fn closing_bracket(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0usize;
