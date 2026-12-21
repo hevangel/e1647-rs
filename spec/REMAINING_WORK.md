@@ -12,10 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 30, 48 of 118 tasks (41%) are checked. Wave 30
-completed GEN-17, GEN-15, EX-09, LANG-21 and LANG-20, and added LANG-22,
-LANG-23, LANG-24, GEN-18, GEN-19, GEN-20, EX-10 and COV-12 for the gaps it
-found. After wave 29 the count was 43 of 110 (39%).
+**Progress.** After wave 31, 54 of 122 tasks (44%) are checked. Wave 31
+completed LANG-23, LANG-24, GEN-19, GEN-20, EX-10 and COV-12, and added
+LANG-25, GEN-21, EX-11 and COV-13 for the gaps it found. After wave 30 the
+count was 48 of 118 (41%).
 
 ## How to use this plan
 
@@ -323,17 +323,34 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   when:** both properties survive elaboration, bindings and accesses that
   violate the clause 9 direction or type rules report diagnostics, and
   each rule has positive and negative fixtures.
-- [ ] **LANG-23 (S): Apply `remap_hdl_path()` to event-port sampling.**
+- [x] **LANG-23 (S): Apply `remap_hdl_path()` to event-port sampling.**
   Event-port edge sampling reads the declared `hdl_path()` and ignores a
   path changed by `remap_hdl_path()` (found by LANG-20). **Depends:**
   LANG-14. **Done when:** a remapped event port samples the new path, with
-  a fixture.
-- [ ] **LANG-24 (S): Finish mixed set literal checks.** A mixed set literal
+  a fixture. Wave 31: `collect_bound_event_ports` in `src/interp.rs`
+  resolves each port through `instance_hdl_path(owner, name)`, so sampling
+  uses the remapped path; the E0427 conflict check already used effective
+  paths. This is an implementation decision awaiting qualification. Tests:
+  `tests/event_port_remap.rs`, `tests/fixtures/event-port-remap/`.
+- [x] **LANG-24 (S): Finish mixed set literal checks.** A mixed set literal
   whose parts name enumerands of different enumerated types is not
   rejected at runtime, and list-size constraints with a mixed set do not
   narrow the size domain (found by LANG-21). **Depends:** LANG-21. **Done
   when:** cross-type unions report a diagnostic and mixed-set list-size
-  constraints narrow like a pure range, each with a fixture.
+  constraints narrow like a pure range, each with a fixture. Wave 31:
+  `check_set_enum_types` in `src/typing.rs` reports E0223 for a set
+  literal that names enumerands of two enumerated types (ambiguous
+  enumerand names are skipped). `GenerationDomains::list_lengths` holds an
+  interval set, `narrow_membership_domain` narrows it through any constant
+  set literal, and `list_length_candidates` replaces `intersect_domain`.
+  Fixtures: `tests/fixtures/mixed-sets/cross-enum.*` and `list-size.*`.
+  Remaining: member-path values (LANG-25).
+- [ ] **LANG-25 (S): Check enumerated member paths in set literals.**
+  `check_set_enum_types` checks only bare enumerand names, so a set
+  literal that mixes a member path such as `x.c` of one enumerated type
+  with enumerands of another is not rejected (found by LANG-24).
+  **Depends:** LANG-24. **Done when:** set parts typed by member paths
+  join the enumerated-type check, with a fixture.
 
 ## 3. Constraints and generation
 
@@ -507,16 +524,32 @@ limits.
   view unit references have storage or a diagnostic, deactivated views
   release their child units, and `is inline` on a unit-typed field
   reports a diagnostic, each with a fixture.
-- [ ] **GEN-19 (S): Run the MAIN sequence's generation hooks.** The MAIN
+- [x] **GEN-19 (S): Run the MAIN sequence's generation hooks.** The MAIN
   sequence is generated before `body()` but its `pre_generate()` and
   `post_generate()` are not called (found by GEN-17). **Depends:** GEN-17.
   **Done when:** both hooks run in order around the MAIN sequence's
-  generation, with a fixture.
-- [ ] **GEN-20 (S): Seed the joint sibling solve per attempt.** The joint
+  generation, with a fixture. Wave 31: the MAIN sequence's generation in
+  `src/interp.rs` calls `pre_generate()`, generates the object, then
+  calls `post_generate()`; hooks of struct fields generated with it run
+  after the solve. Fixture: `tests/fixtures/object-gen/main_sequence_hooks.*`.
+- [x] **GEN-20 (S): Seed the joint sibling solve per attempt.** The joint
   sibling solve uses the fixed run seed rather than `next_solve_seed`, so
   its retries under `solver-pumpkin` repeat the same draw (found by GEN-14,
   confirmed by GEN-15). **Depends:** GEN-14. **Done when:** joint solves
   after the first use per-solve seeds, with a `solver-pumpkin` fixture.
+  Wave 31: `solve_active_siblings` draws one `next_solve_seed()` per call.
+  Fixture:
+  `tests/fixtures/execution-integration/dynamic-when-joint-retry-seeds.e`
+  (test `whole_object_retries_reseed_the_joint_sibling_solve`). No
+  existing expected output changed. The joint solve is still declined when
+  `when` determinants are generated rather than fixed `!` fields (GEN-04)
+  and when parent constraints reach child-unit paths (GEN-21).
+- [ ] **GEN-21 (S): Rebase child-unit paths in the joint sibling solve.**
+  The joint sibling solve is declined when a parent constraint references
+  a child-unit path, because those paths are not rebased or stripped as
+  `gen_unit_tree` does for GEN-13 (found by GEN-20). **Depends:** GEN-13,
+  GEN-15. **Done when:** such constraints are rebased onto the child or
+  left to the unit-tree pass so the joint solve proceeds, with a fixture.
 
 ## 4. Execution and scheduler
 
@@ -594,12 +627,26 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   the statement bodies plus `embedded_bodies` (the bodies of
   `Expr::Evaluate` and `Expr::New`), each visited once. Fixture:
   `tests/fixtures/on_embedded_bodies.e`. Remaining: EX-10.
-- [ ] **EX-10 (S): Check `select` arms and temporal expressions for
+- [x] **EX-10 (S): Check `select` arms and temporal expressions for
   E0210/E0228.** The walkers keep `select` choices as raw tokens and do
   not descend into temporal expressions, so an action body reached through
   either is not checked (found by EX-09). **Depends:** EX-09. **Done
   when:** both forms are walked or shown to hold no action bodies, with a
-  fixture for each form that can.
+  fixture for each form that can. Wave 31: `src/check.rs` visits bodies
+  through `for_each_nested_body`/`for_each_embedded_body`, and
+  `temporal_operands` collects the operands of `wait`/`sync` temporal
+  expressions. `select_choice_operands` in `src/interp.rs` parses choices
+  with the runtime's `parse_select_choice`, so the walkers see the same
+  bodies the run evaluates. A parser panic on a truncated `evaluate` is
+  fixed. Fixtures: `tests/fixtures/on_select_choice_bodies.*`,
+  `on_temporal_bodies.*`; tests in `tests/atomic_boundaries.rs`.
+  Remaining: EX-11.
+- [ ] **EX-11 (S): Finish static checks of choice and `expect` bodies.**
+  A `wait` or `sync` in an `evaluate` body inside a `select` choice is not
+  reported as E0123 at check time (the choice reports E0426 only when it
+  is drawn), and the temporal expressions of `expect` members are not
+  walked for embedded bodies (found by EX-10). **Depends:** EX-10. **Done
+  when:** both report statically, with a fixture for each.
 
 ## 5. Temporal and event semantics
 
@@ -737,12 +784,27 @@ plan deferred list.
   Replace the `get_ucd_path()` empty-string stub and define read/write
   behavior. **Done when:** a database round-trip is tested without
   committing proprietary artifacts.
-- [ ] **COV-12 (S): Decide multi-interval `range()` parameters.** A
+- [x] **COV-12 (S): Decide multi-interval `range()` parameters.** A
   coverage `range()` parameter written as a mixed set literal, such as
   `range([0, 3 .. 5], "", 1)`, reports E0224 because a bucket holds a
   single interval (found by LANG-21). **Depends:** LANG-21. **Done when:**
   such a bucket covers the union of its parts, or a clause 14 rule for
-  rejecting it is cited in the diagnostic, with a fixture.
+  rejecting it is cited in the diagnostic, with a fixture. Wave 31
+  implements the union: a range bucket in `src/coverage.rs` keeps its
+  intervals (`intervals()`) with a `lo`/`hi` envelope and a bracketed
+  label, and a width splits each part separately. `ignore`/`illegal`
+  apply per part (`src/interp.rs`), the CLI prints every interval, and
+  sandbox JSON adds an `intervals` array (docs/BROWSER_SANDBOX.md). This
+  is an implementation decision awaiting qualification. Tests:
+  `tests/coverage_ranges.rs`, `tests/fixtures/coverage-ranges/multi-interval*`,
+  `tests/fixtures/coverage-effects/multi-interval.*`, `tests/sandbox.rs`.
+  Remaining: real items (COV-13).
+- [ ] **COV-13 (S): Support multi-interval ranges on real items.** A
+  multi-interval `range()` on a real coverage item still reports E0224
+  because real buckets hold one interval, and the coverage-effects
+  harness prints only the bucket envelope (found by COV-12). **Depends:**
+  COV-12. **Done when:** real-item buckets cover the union of their parts
+  and the harness prints each interval, with a fixture.
 
 ## 7. HDL bridge and simulator integration
 

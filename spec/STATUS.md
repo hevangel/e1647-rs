@@ -160,8 +160,9 @@ weights and unsupported field types report E0426 (GEN-06). `min`, `max`
 and `others` do not consider constraints that relate several fields.
 Mixed set literals such as `x in [3, 7 .. 9]` also parse and evaluate in
 `keep` and action expressions, in solver membership and in coverage
-filters (LANG-21); cross-type enumerand unions are not rejected at runtime
-and list-size constraints do not narrow through them (LANG-24).
+filters (LANG-21). A set literal that mixes enumerands of two enumerated
+types reports E0223, and list-size constraints narrow through mixed sets
+(LANG-24); member-path parts such as `x.c` are not type-checked (LANG-25).
 
 An inline `do ... keeping` block constrains the item through `it.f`, `.f`
 or a bare field name and reads outer names as snapshots; a constraint on
@@ -174,8 +175,9 @@ different HDL paths in a set, or an event port bound into a simple port's
 set, report E0427, and a bound event-port set occurs once per sampled
 edge (LANG-20). These rules are implementation decisions awaiting
 qualification. Port direction and element type are not kept by
-elaboration (LANG-22), and event-port sampling ignores
-`remap_hdl_path()` (LANG-23).
+elaboration (LANG-22). Event-port sampling reads the path set by
+`remap_hdl_path()`, an implementation decision awaiting qualification
+(LANG-23).
 
 Every `keep` is a value constraint, a recorded binding/attribute (port
 `hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
@@ -189,12 +191,14 @@ inline` fields and the MAIN sequence started for a driver are generated as
 well; an Unsat MAIN sequence reports E0407 and its body does not start
 (GEN-17). View unit fields without `is instance` get no storage and their
 view methods are skipped, and deactivated views keep their child units
-(GEN-18); the MAIN sequence's generation hooks are not called (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+(GEN-18). The MAIN sequence's `pre_generate()` and `post_generate()` run
+around its generation (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
 co-constraints apply the instance's active `when` views' constraints
 (GEN-10). Under `solver-pumpkin`, solves after the first in a run use
 per-solve seeds, so sub-object retries reach enclosing constraints
 (GEN-14). The joint sibling solve includes the keeps of active nested
-views (GEN-15) and still uses the run seed (GEN-20).
+views (GEN-15) and draws a per-solve seed on each call (GEN-20); it is
+declined when parent constraints reach child-unit paths (GEN-21).
 
 ## List queries
 
@@ -265,6 +269,11 @@ Integral ranges support a bucket width and per-range goal, for example
 with goal 2. A named range uses `UNDEF` for its width. Zero-goal buckets
 retain counts but do not contribute to bucket grades or show holes.
 Explicit range construction is limited to 65536 buckets per item.
+An integral `range()` written as a mixed set literal, such as
+`range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
+width splits each part separately and `ignore`/`illegal` apply per part
+(COV-12, an implementation decision awaiting qualification). Real items
+still accept one interval per range and report E0224 otherwise (COV-13).
 Enumeral ranges use declaration order, including aliases and inline
 field types. Real items accept finite constant bounds and positive
 widths, including supported arithmetic over initialized const fields.

@@ -493,7 +493,11 @@ disposable workers (see
   global defaults. Zero-goal buckets retain counts but leave the bucket-grade
   denominator; they do not report holes. Checked i128 constant arithmetic
   rejects overflow/division errors, and construction is capped at 65536
-  buckets per item. Named enumeral ranges use declaration order and
+  buckets per item. A range written as a mixed set literal keeps its
+  parts as one bucket's `intervals()` with a `lo`/`hi` envelope and a
+  bracketed label; widths split each part, and `ignore`/`illegal` apply
+  per part (COV-12, an implementation decision; real items stay single
+  interval, COV-13). Named enumeral ranges use declaration order and
   concrete enumeral evaluation for bucket masks. Real intervals retain
   floating-point endpoints and accept supported constant arithmetic.
   Positive widths subdivide them into
@@ -644,7 +648,9 @@ disposable workers (see
   storage slot and is generated in the declaring view's frame
   (`declaring_active_view`); `is inline` fields generate like struct
   fields, and the MAIN sequence started for a driver is generated before
-  `body()` (GEN-17).
+  `body()` (GEN-17), between its `pre_generate()` and `post_generate()`
+  (GEN-19). `solve_active_siblings` draws one `next_solve_seed()` per
+  call (GEN-20).
   The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
@@ -884,8 +890,11 @@ Two diagnostics explain most of the current boundary behavior:
   port direction and element type, which elaboration does not keep
   (LANG-22). Bound simple ports share one value source
   (`simple_port_source`) and a bound event-port set occurs once per
-  sampling pass; both rules are implementation decisions (LANG-20). Mixed
-  set literals are `InSetExpr::Union` (LANG-21). Inline `do ... keeping` blocks and bound event-port occurrences are
+  sampling pass; both rules are implementation decisions (LANG-20).
+  `collect_bound_event_ports` samples through `instance_hdl_path`, so a
+  `remap_hdl_path()` applies (LANG-23). Mixed set literals are
+  `InSetExpr::Union` (LANG-21); `check_set_enum_types` reports E0223 for
+  cross-type enumerands (LANG-24). Inline `do ... keeping` blocks and bound event-port occurrences are
   enforced, and event-port edges sample 9-state MVL values whose edge rules
   are an implementation decision (LANG-13).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names

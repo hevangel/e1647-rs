@@ -142,8 +142,11 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   Scoped evaluate/constructor actions, list callbacks, static methods and
   on blocks remain atomic; `E0210` checks every statement depth of an
   `on` block, including `repeat ... until` bodies (EX-08) and the bodies
-  of `evaluate { .. }` and `new ... with { .. }` (EX-09); `select` arms and
-  temporal expressions are not walked (EX-10). Generation, coverage observation and
+  of `evaluate { .. }` and `new ... with { .. }` (EX-09), including those
+  reached through `select` choices and the operands of temporal
+  expressions (EX-10). A `wait` in a choice's `evaluate` body reports
+  `E0426` only when drawn, and `expect` member expressions are not walked
+  (EX-11). Generation, coverage observation and
   check/expect failure actions are permanently atomic: a `wait` or `sync`
   reached there is `E0425` (`E0228` when written directly in a failure
   action) (EX-04); the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
@@ -220,9 +223,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   to 32 tree attempts before `E0407` (GEN-13). `is instance` units
   declared only in a `when` view, `is inline` fields and the MAIN sequence
   started for a driver are generated too; an Unsat MAIN sequence reports
-  `E0407` and its body does not start (GEN-17). View unit fields without
-  `is instance`, deactivated views' child units (GEN-18) and the MAIN
-  sequence's `pre_generate()`/`post_generate()` (GEN-19) are open. `select` choices cover values, range lists, `min`, `max`,
+  `E0407` and its body does not start (GEN-17). The MAIN sequence's
+  `pre_generate()` and `post_generate()` run around its generation
+  (GEN-19). View unit fields without `is instance` and deactivated views'
+  child units are open (GEN-18). `select` choices cover values, range lists, `min`, `max`,
   `edges`, `others`, `normal` and `pass` within the legal range, rank below
   other soft constraints, and evaluate in action position; unevaluable
   choices report `E0426` (GEN-06). Explicit
@@ -231,9 +235,13 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   the first in a run use per-solve seeds derived from the run seed, so a
   sub-object retry can reach an enclosing constraint (GEN-14). The joint
   sibling solve includes the keeps of active nested `when` views (GEN-15)
-  but still uses the run seed (GEN-20). Mixed set literals such as
-  `x in [3, 7 .. 9]` parse and evaluate in `keep` and action expressions,
-  the solver and coverage filters (LANG-21).
+  and draws a per-solve seed on each call (GEN-20); it is declined when
+  parent constraints reach child-unit paths (GEN-21). Mixed set literals
+  such as `x in [3, 7 .. 9]` parse and evaluate in `keep` and action
+  expressions, the solver and coverage filters (LANG-21). A set literal
+  that mixes enumerands of two enumerated types reports `E0223`, and
+  list-size constraints narrow through mixed sets (LANG-24); member-path
+  parts are not type-checked (LANG-25).
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -254,7 +262,11 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   group or item in reports. Hidden items remain available to crosses and
   transitions; filtered-out sources do not reuse stale cross values.
   Integral range widths subdivide inclusive bounds and preserve short
-  final buckets. Hit goals resolve range → item → group → global;
+  final buckets. A `range()` written as a mixed set literal, such as
+  `range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
+  width splits each part, and `ignore`/`illegal` apply per part (COV-12,
+  an implementation decision). Real items still accept one interval per
+  range (COV-13). Hit goals resolve range → item → group → global;
   zero-goal buckets retain counts without contributing to bucket grades.
   `set_config(cover, at_least, N)` configures the default before sampling.
   `set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
@@ -370,8 +382,9 @@ every member. Two different `hdl_path()`s in one bound set, or an event
 port bound into a simple port's set, report `E0427` on access. A bound
 event-port set occurs once per sampled edge (LANG-20). These rules are
 implementation decisions awaiting qualification. Port direction and
-element type are not kept by elaboration (LANG-22), and event-port
-sampling ignores `remap_hdl_path()` (LANG-23).
+element type are not kept by elaboration (LANG-22). Event-port sampling
+reads the path set by `remap_hdl_path()` (LANG-23, an implementation
+decision).
 
 ## Differential qualification
 
@@ -482,8 +495,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 30,
-48 of its 118 tasks (41%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 31,
+54 of its 122 tasks (44%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

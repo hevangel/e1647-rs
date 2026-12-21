@@ -336,11 +336,13 @@ in the same pull request that lands the work.
       restriction holds — wait/sync/start/compute inside an `on`
       action block report `E0210`, at any statement depth including
       `repeat ... until` bodies (EX-08) and `evaluate`/`new ... with`
-      bodies (EX-09). Event ports joined by `keep bind` share
+      bodies (EX-09), including bodies in `select` choices and temporal
+      operands (EX-10). Event ports joined by `keep bind` share
       occurrences, once per sampled edge, and event-port edges sample
       9-state MVL values (LANG-13). Bound simple ports share one value;
       conflicting HDL paths or an event port in a simple port's bound
-      set report `E0427` (LANG-20).
+      set report `E0427` (LANG-20). Event-port sampling honors
+      `remap_hdl_path()` (LANG-23).
       `when` subtypes (6.7) resolve:
       each block (`when BUSY'kind`, the corpus's `when NO_CONSTRAINT
       env` space form, or a chained `when LO'kind HI'sel`) synthesizes
@@ -431,7 +433,8 @@ in the same pull request that lands the work.
       their types' constraints, with parent constraints rebased into the
       child and up to 32 tree attempts (GEN-13); `is instance` units in
       `when` views, `is inline` fields and the MAIN sequence started for a
-      driver are generated too (GEN-17).
+      driver are generated too (GEN-17), with its `pre_generate()` and
+      `post_generate()` hooks (GEN-19).
       `keep` predicates resolve literal defines, integer constant
       expressions in defines, and predefined integer constants. The solver
       folds named integer operands before translation.
@@ -445,8 +448,10 @@ in the same pull request that lands the work.
       views' constraints (GEN-10). Under `solver-pumpkin`, later solves use
       per-solve seeds so sub-object retries reach enclosing constraints
       (GEN-14); the joint sibling solve includes active nested views'
-      keeps (GEN-15). Mixed set literals (`[3, 7 .. 9]`) work in `keep`
-      and action expressions (LANG-21). Exhaustive small-domain tests compare the translated
+      keeps (GEN-15) and is reseeded per call (GEN-20). Mixed set
+      literals (`[3, 7 .. 9]`) work in `keep` and action expressions
+      (LANG-21); cross-type enumerands report `E0223` and list sizes
+      narrow through them (LANG-24). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.
@@ -676,6 +681,8 @@ in the same pull request that lands the work.
       const fields, including aliases and qualified static references.
       Positive widths subdivide real ranges with exclusive upper bounds
       until the final bucket, which includes the range endpoint.
+      An integral `range()` given as a mixed set literal makes one bucket
+      over the union of its parts (COV-12).
       Direct constant comparisons and Boolean combinations classify basic
       real buckets, including their open endpoints.
       Cross and transition predicates compare direct real sources using
