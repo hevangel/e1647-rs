@@ -12,10 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 31, 54 of 122 tasks (44%) are checked. Wave 31
-completed LANG-23, LANG-24, GEN-19, GEN-20, EX-10 and COV-12, and added
-LANG-25, GEN-21, EX-11 and COV-13 for the gaps it found. After wave 30 the
-count was 48 of 118 (41%).
+**Progress.** After wave 32, 58 of 124 tasks (47%) are checked. Wave 32
+completed LANG-25, GEN-21, EX-11 and COV-13, landed the injected-history
+half of TMP-08, and added GEN-22 and EX-12 for the gaps it found. After
+wave 31 the count was 54 of 122 (44%).
 
 ## How to use this plan
 
@@ -345,12 +345,17 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   set literal, and `list_length_candidates` replaces `intersect_domain`.
   Fixtures: `tests/fixtures/mixed-sets/cross-enum.*` and `list-size.*`.
   Remaining: member-path values (LANG-25).
-- [ ] **LANG-25 (S): Check enumerated member paths in set literals.**
+- [x] **LANG-25 (S): Check enumerated member paths in set literals.**
   `check_set_enum_types` checks only bare enumerand names, so a set
   literal that mixes a member path such as `x.c` of one enumerated type
   with enumerands of another is not rejected (found by LANG-24).
   **Depends:** LANG-24. **Done when:** set parts typed by member paths
-  join the enumerated-type check, with a fixture.
+  join the enumerated-type check, with a fixture. Wave 32:
+  `check_set_enum_types` in `src/typing.rs` also uses the declared types
+  of field, qualified, list-item and method-call paths, rolling back any
+  duplicate diagnostics from the trial typing. Fixture:
+  `tests/fixtures/mixed-sets/cross-enum.*` (extended). Compound parts
+  (ternary, `as` casts) are deliberately skipped.
 
 ## 3. Constraints and generation
 
@@ -542,14 +547,30 @@ limits.
   `tests/fixtures/execution-integration/dynamic-when-joint-retry-seeds.e`
   (test `whole_object_retries_reseed_the_joint_sibling_solve`). No
   existing expected output changed. The joint solve is still declined when
-  `when` determinants are generated rather than fixed `!` fields (GEN-04)
-  and when parent constraints reach child-unit paths (GEN-21).
-- [ ] **GEN-21 (S): Rebase child-unit paths in the joint sibling solve.**
+  `when` determinants are generated rather than fixed `!` fields (GEN-04);
+  child-unit paths no longer make it decline (GEN-21).
+- [x] **GEN-21 (S): Rebase child-unit paths in the joint sibling solve.**
   The joint sibling solve is declined when a parent constraint references
   a child-unit path, because those paths are not rebased or stripped as
   `gen_unit_tree` does for GEN-13 (found by GEN-20). **Depends:** GEN-13,
   GEN-15. **Done when:** such constraints are rebased onto the child or
   left to the unit-tree pass so the joint solve proceeds, with a fixture.
+  Wave 32: when `deferred_children_of(index)` is set,
+  `solve_active_siblings` in `src/interp.rs` strips the child-unit-path
+  conjuncts with `strip_path_conjuncts`, and `gen_unit_tree` rebases and
+  checks them after the children are generated. Fixtures:
+  `tests/fixtures/execution-integration/dynamic-when-joint-child-unit.e`
+  and `-unsat.e` (test `joint_sibling_solve_defers_child_unit_constraints`).
+  Not covered: the single-view `gen_selected_view` path with child
+  constraints, and the per-view fallback when the joint solve still
+  declines, which does not strip. Remaining: GEN-22.
+- [ ] **GEN-22 (S): Stop the run when a child unit's generation fails.**
+  When a child unit's constraints are unsatisfiable, `gen_unit_tree`
+  reports E0407 but leaves the child with a value that violates them and
+  the run continues (found by GEN-21). **Depends:** GEN-13. **Done when:**
+  a failed child generation either stops the run like other E0407
+  failures or the continued behavior is documented as an implementation
+  decision, with an Unsat fixture that pins it.
 
 ## 4. Execution and scheduler
 
@@ -641,12 +662,32 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   fixed. Fixtures: `tests/fixtures/on_select_choice_bodies.*`,
   `on_temporal_bodies.*`; tests in `tests/atomic_boundaries.rs`.
   Remaining: EX-11.
-- [ ] **EX-11 (S): Finish static checks of choice and `expect` bodies.**
+- [x] **EX-11 (S): Finish static checks of choice and `expect` bodies.**
   A `wait` or `sync` in an `evaluate` body inside a `select` choice is not
   reported as E0123 at check time (the choice reports E0426 only when it
   is drawn), and the temporal expressions of `expect` members are not
   walked for embedded bodies (found by EX-10). **Depends:** EX-10. **Done
-  when:** both report statically, with a fixture for each.
+  when:** both report statically, with a fixture for each. Wave 32:
+  `src/check.rs` reports E0123 for `wait`, `sync` or `return` in a
+  `select` choice's `evaluate` body (`check_select_choice_evaluate_bodies`,
+  using `parse_select_choice_with` and `select_choice_evaluate_errors` in
+  `src/interp.rs` and `parse_expression_tokens_lenient` in
+  `src/parser.rs`). The new E0229 rejects `wait`/`sync` in action bodies
+  inside the operands of `expect`/`assume` temporal expressions and
+  `event` definitions (`check_sampled_operand_bodies`, sharing
+  `reject_atomic_waits`). Fixtures:
+  `tests/fixtures/select_choice_evaluate_waits.*` and
+  `sampled_operand_bodies.*`; `unparsable_select_choice_bodies_never_run`
+  in `tests/atomic_boundaries.rs` is updated. Diagnostics are emitted in
+  walk order. Remaining: EX-12.
+- [ ] **EX-12 (M): Keep temporal sampling atomic through method calls.**
+  E0229 catches a `wait` or `sync` written in a sampled operand's body,
+  but a sampled operand that calls a time-consuming method is neither
+  rejected statically nor stopped at runtime, because temporal sampling
+  has no atomic boundary like the one EX-04 gives generation and coverage
+  observation (found by EX-11). **Depends:** EX-11, EX-04. **Done when:**
+  a suspension reached through a call while sampling a temporal
+  expression reports a diagnostic (E0425 or a new code), with a fixture.
 
 ## 5. Temporal and event semantics
 
@@ -699,6 +740,18 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   triggers, `cycle`, grouped guards and simulator-sampling-point
   `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
   **Done when:** each trigger form has injected-history and live-HDL tests.
+  Wave 32 (partial): `@sim`-only triggers are wired in `src/interp.rs`
+  (`SimTrigger`/`SimTriggerItem`, `sample_sim_events`): `or` lists,
+  `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped `and`/`or`
+  guards. A group that mixes `and` and `or` records `group_op = "mixed"`
+  and reports E0402. Injected-history tests are in `tests/interp.rs`
+  (`sim_*`) and `tests/parser.rs`; the live-HDL fixture
+  `tests/fixtures/hdl-profile/sim-triggers.*` runs through
+  `scripts/qualify_hdl.py` and has an injected twin
+  (`sim_trigger_profile_matches_its_injected_history` in
+  `tests/hdl_profile.rs`). The injected half is met. Remaining: a passing
+  CI `check-hdl-profile` run of `sim-triggers`, triggers that combine
+  `@sim` items with non-`@sim` items, and mixed `and`/`or` groups.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
@@ -798,13 +851,20 @@ plan deferred list.
   is an implementation decision awaiting qualification. Tests:
   `tests/coverage_ranges.rs`, `tests/fixtures/coverage-ranges/multi-interval*`,
   `tests/fixtures/coverage-effects/multi-interval.*`, `tests/sandbox.rs`.
-  Remaining: real items (COV-13).
-- [ ] **COV-13 (S): Support multi-interval ranges on real items.** A
+  Real items followed in COV-13.
+- [x] **COV-13 (S): Support multi-interval ranges on real items.** A
   multi-interval `range()` on a real coverage item still reports E0224
   because real buckets hold one interval, and the coverage-effects
   harness prints only the bucket envelope (found by COV-12). **Depends:**
   COV-12. **Done when:** real-item buckets cover the union of their parts
-  and the harness prints each interval, with a fixture.
+  and the harness prints each interval, with a fixture. Wave 32: real
+  buckets in `src/coverage.rs` keep their parts (`real_parts`,
+  `contains_real`, `real_effect_interval`, `parse_ranges`), and
+  `interval_texts()` gives the printed intervals used by `print_buckets`
+  in `src/main.rs` and by `src/sandbox.rs` (docs/BROWSER_SANDBOX.md). The
+  coverage-effects harness prints `bounds_text` and the parts. Fixtures:
+  `tests/fixtures/coverage-ranges/multi-interval-real*` and
+  `tests/fixtures/coverage-effects/multi-interval-real.*`.
 
 ## 7. HDL bridge and simulator integration
 

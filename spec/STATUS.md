@@ -65,6 +65,11 @@ paths (TMP-04), full event-specific and per-instance compound timelines
 (TMP-01), and multiple distinct samples within one cycle (TMP-03) remain gaps.
 `detach(te)` evaluates on that single global timeline; `delay` and `exec`
 parse and report specific E0120 diagnostics until TMP-01 lands (TMP-06).
+Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
+edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
+`and`/`or` guards. A group that mixes `and` and `or` reports E0402, and
+triggers that combine `@sim` items with other items are not wired. The
+injected-history tests pass; the live-HDL fixture awaits CI (TMP-08).
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
@@ -74,7 +79,12 @@ Scoped `evaluate`/constructor actions, list callbacks, static methods and
 `on` blocks remain atomic and are outside this scheduled value-call support.
 Generation, coverage observation and check/expect failure actions are
 permanently atomic: a `wait` or `sync` reached there reports E0425, and one
-written directly in a failure action reports E0228 at check time (EX-04). The
+written directly in a failure action reports E0228 at check time (EX-04).
+A `wait`, `sync` or `return` in a `select` choice's `evaluate` body reports
+E0123 at check time, and a `wait` or `sync` in an action body inside an
+`expect`/`assume` temporal expression or an `event` definition reports
+E0229; a time-consuming method called from such an operand is not caught
+(EX-11, EX-12). The
 [suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
 classifies each boundary. Static methods are not TCMs, and on actions
 prohibit time-consuming actions. Compute arguments
@@ -162,7 +172,9 @@ Mixed set literals such as `x in [3, 7 .. 9]` also parse and evaluate in
 `keep` and action expressions, in solver membership and in coverage
 filters (LANG-21). A set literal that mixes enumerands of two enumerated
 types reports E0223, and list-size constraints narrow through mixed sets
-(LANG-24); member-path parts such as `x.c` are not type-checked (LANG-25).
+(LANG-24). Parts typed by field, qualified, list-item and method-call
+paths such as `x.c` join that check; compound parts such as ternaries and
+`as` casts are skipped (LANG-25).
 
 An inline `do ... keeping` block constrains the item through `it.f`, `.f`
 or a bare field name and reads outer names as snapshots; a constraint on
@@ -197,8 +209,11 @@ co-constraints apply the instance's active `when` views' constraints
 (GEN-10). Under `solver-pumpkin`, solves after the first in a run use
 per-solve seeds, so sub-object retries reach enclosing constraints
 (GEN-14). The joint sibling solve includes the keeps of active nested
-views (GEN-15) and draws a per-solve seed on each call (GEN-20); it is
-declined when parent constraints reach child-unit paths (GEN-21).
+views (GEN-15) and draws a per-solve seed on each call (GEN-20).
+Conjuncts over child-unit paths are left out of the joint solve and
+checked after the children are generated (GEN-21). A child unit whose
+generation fails reports E0407 but keeps a violating value, and the run
+continues (GEN-22).
 
 ## List queries
 
@@ -273,7 +288,7 @@ An integral `range()` written as a mixed set literal, such as
 `range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
 width splits each part separately and `ignore`/`illegal` apply per part
 (COV-12, an implementation decision awaiting qualification). Real items
-still accept one interval per range and report E0224 otherwise (COV-13).
+take the same union form, and reports print each interval (COV-13).
 Enumeral ranges use declaration order, including aliases and inline
 field types. Real items accept finite constant bounds and positive
 widths, including supported arithmetic over initialized const fields.

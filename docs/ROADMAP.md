@@ -218,7 +218,9 @@ in the same pull request that lands the work.
       TCM invocation gates the entry on the declared sampling event's
       occurrence (17.1.2), and `@sim`/event-port edge sampling
       (11.1.4.2, 9.7.3) fires at the scheduler's cycle boundaries
-      through a real session or the injected signal-history test seam —
+      through a real session or the injected signal-history test seam,
+      including `@sim`-only `or` lists, `cycle`, `true(exp)` and grouped
+      guards (TMP-08, live-HDL check pending) —
       suspension re-entry reaches every compound statement now (waits
       inside `if`/`case`/`for`/`for each`/`repeat until` bodies suspend
       and resume through the statement-path cursor), while re-entry
@@ -337,7 +339,9 @@ in the same pull request that lands the work.
       action block report `E0210`, at any statement depth including
       `repeat ... until` bodies (EX-08) and `evaluate`/`new ... with`
       bodies (EX-09), including bodies in `select` choices and temporal
-      operands (EX-10). Event ports joined by `keep bind` share
+      operands (EX-10); `select` choice `evaluate` bodies report
+      `E0123` and waits in sampled temporal operands report `E0229` at
+      check time (EX-11). Event ports joined by `keep bind` share
       occurrences, once per sampled edge, and event-port edges sample
       9-state MVL values (LANG-13). Bound simple ports share one value;
       conflicting HDL paths or an event port in a simple port's bound
@@ -448,10 +452,12 @@ in the same pull request that lands the work.
       views' constraints (GEN-10). Under `solver-pumpkin`, later solves use
       per-solve seeds so sub-object retries reach enclosing constraints
       (GEN-14); the joint sibling solve includes active nested views'
-      keeps (GEN-15) and is reseeded per call (GEN-20). Mixed set
+      keeps (GEN-15), is reseeded per call (GEN-20) and leaves
+      child-unit-path conjuncts to the unit-tree pass (GEN-21). Mixed set
       literals (`[3, 7 .. 9]`) work in `keep` and action expressions
       (LANG-21); cross-type enumerands report `E0223` and list sizes
-      narrow through them (LANG-24). Exhaustive small-domain tests compare the translated
+      narrow through them (LANG-24), including member-path parts
+      (LANG-25). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.
@@ -682,7 +688,7 @@ in the same pull request that lands the work.
       Positive widths subdivide real ranges with exclusive upper bounds
       until the final bucket, which includes the range endpoint.
       An integral `range()` given as a mixed set literal makes one bucket
-      over the union of its parts (COV-12).
+      over the union of its parts (COV-12); real items too (COV-13).
       Direct constant comparisons and Boolean combinations classify basic
       real buckets, including their open endpoints.
       Cross and transition predicates compare direct real sources using

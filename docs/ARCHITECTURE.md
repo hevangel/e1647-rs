@@ -496,8 +496,8 @@ disposable workers (see
   buckets per item. A range written as a mixed set literal keeps its
   parts as one bucket's `intervals()` with a `lo`/`hi` envelope and a
   bracketed label; widths split each part, and `ignore`/`illegal` apply
-  per part (COV-12, an implementation decision; real items stay single
-  interval, COV-13). Named enumeral ranges use declaration order and
+  per part (COV-12, an implementation decision); real buckets keep their
+  parts too, and `interval_texts()` prints each one (COV-13). Named enumeral ranges use declaration order and
   concrete enumeral evaluation for bucket masks. Real intervals retain
   floating-point endpoints and accept supported constant arithmetic.
   Positive widths subdivide them into
@@ -537,7 +537,13 @@ disposable workers (see
   and `hdl_path()`-bound event ports (9.5, 9.7.3) are edge-sampled
   every virtual cycle while an HDL source is loaded — a live session or
   the injected signal-history test seam (`hdl::SignalSource::Injected`;
-  without one they never fire). The clause
+  without one they never fire). `@sim`-only triggers are parsed into a
+  `SimTrigger` of `SimTriggerItem`s and sampled by
+  `sample_sim_events(baseline)`: `or` lists, `cycle @sim`, bare `@sim`,
+  `true(exp) @sim` levels and grouped `and`/`or` guards, where a group
+  occurs once per sampling point. A group mixing `and` and `or` records
+  `group_op = "mixed"` and reports `E0402`; triggers that combine `@sim`
+  items with other items are not wired (TMP-08). The clause
   13.2.2 scheduler runs concurrent TCMs: the `run()` bodies are the
   main coroutine and every `start`ed TCM joins the queue with the
   implicit sync cycle before it commences (a TCM declared `@event` with
@@ -650,7 +656,8 @@ disposable workers (see
   fields, and the MAIN sequence started for a driver is generated before
   `body()` (GEN-17), between its `pre_generate()` and `post_generate()`
   (GEN-19). `solve_active_siblings` draws one `next_solve_seed()` per
-  call (GEN-20).
+  call (GEN-20) and strips child-unit-path conjuncts with
+  `strip_path_conjuncts`, leaving them to `gen_unit_tree` (GEN-21).
   The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
@@ -812,7 +819,13 @@ Two diagnostics explain most of the current boundary behavior:
   list callbacks, static calls) a direct `wait`/`sync` still advances the
   shared cycle counter inline. That inline spin is an approximation, not
   evidence that the enclosing action is legal.
-- `E0123`, `E0210`, `E0228`, `E0425` and the `E0402` static-scheduling
+- `E0229` rejects a `wait` or `sync` in an action body embedded in an
+  operand of an `expect`/`assume` temporal expression or an `event`
+  definition, which are sampled atomically outside any TCM (EX-11). A
+  time-consuming method called from such an operand is not caught yet
+  (EX-12). `E0123` also covers `wait`, `sync` and `return` in a `select`
+  choice's `evaluate` body at check time.
+- `E0123`, `E0210`, `E0228`, `E0229`, `E0425` and the `E0402` static-scheduling
   rejection are
   enforced rules. They must stay even when the legal rows above gain
   continuations. A continuation must not replay completed operands,
@@ -894,7 +907,8 @@ Two diagnostics explain most of the current boundary behavior:
   `collect_bound_event_ports` samples through `instance_hdl_path`, so a
   `remap_hdl_path()` applies (LANG-23). Mixed set literals are
   `InSetExpr::Union` (LANG-21); `check_set_enum_types` reports E0223 for
-  cross-type enumerands (LANG-24). Inline `do ... keeping` blocks and bound event-port occurrences are
+  cross-type enumerands (LANG-24), including parts typed by member paths
+  (LANG-25). Inline `do ... keeping` blocks and bound event-port occurrences are
   enforced, and event-port edges sample 9-state MVL values whose edge rules
   are an implementation decision (LANG-13).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names

@@ -144,9 +144,11 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   `on` block, including `repeat ... until` bodies (EX-08) and the bodies
   of `evaluate { .. }` and `new ... with { .. }` (EX-09), including those
   reached through `select` choices and the operands of temporal
-  expressions (EX-10). A `wait` in a choice's `evaluate` body reports
-  `E0426` only when drawn, and `expect` member expressions are not walked
-  (EX-11). Generation, coverage observation and
+  expressions (EX-10). A `wait`, `sync` or `return` in a choice's
+  `evaluate` body reports `E0123` at check time, and a `wait` or `sync` in
+  an action body inside an `expect`/`assume` temporal expression or an
+  `event` definition reports `E0229` (EX-11). A time-consuming method
+  called from such an operand is not caught (EX-12). Generation, coverage observation and
   check/expect failure actions are permanently atomic: a `wait` or `sync`
   reached there is `E0425` (`E0228` when written directly in a failure
   action) (EX-04); the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
@@ -235,13 +237,15 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   the first in a run use per-solve seeds derived from the run seed, so a
   sub-object retry can reach an enclosing constraint (GEN-14). The joint
   sibling solve includes the keeps of active nested `when` views (GEN-15)
-  and draws a per-solve seed on each call (GEN-20); it is declined when
-  parent constraints reach child-unit paths (GEN-21). Mixed set literals
+  and draws a per-solve seed on each call (GEN-20); constraints over
+  child-unit paths are left to the unit-tree pass (GEN-21). When a child
+  unit's generation fails, `E0407` is reported but the child keeps a
+  violating value and the run continues (GEN-22). Mixed set literals
   such as `x in [3, 7 .. 9]` parse and evaluate in `keep` and action
   expressions, the solver and coverage filters (LANG-21). A set literal
   that mixes enumerands of two enumerated types reports `E0223`, and
-  list-size constraints narrow through mixed sets (LANG-24); member-path
-  parts are not type-checked (LANG-25).
+  list-size constraints narrow through mixed sets (LANG-24), including
+  parts typed by field, list-item and method-call paths (LANG-25).
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -265,8 +269,8 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   final buckets. A `range()` written as a mixed set literal, such as
   `range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
   width splits each part, and `ignore`/`illegal` apply per part (COV-12,
-  an implementation decision). Real items still accept one interval per
-  range (COV-13). Hit goals resolve range → item → group → global;
+  an implementation decision); real items take the same union form
+  (COV-13). Hit goals resolve range → item → group → global;
   zero-goal buckets retain counts without contributing to bucket grades.
   `set_config(cover, at_least, N)` configures the default before sampling.
   `set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
@@ -366,7 +370,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | `semaphore` / `rdv_semaphore` / `locker`, the resource-sharing TCMs | 33 | blocking `up()`/`down()`/`lock()` park on a FIFO wake pass; `try_up()`/`try_down()` never switch; `set_value`/`set_max_value` rules enforced |
 | Reflection catalogue + `instance_iterator` | 32.1–32.2 | catalogue in [REFLECTION_2019.md](REFLECTION_2019.md); the base iterator walks the instance tree |
 | Set/list pseudo-method subsets, `set_of_values` | 5.10.5–6, 28.5, 27 | `set_of_values` reflects constant integer subtype bounds, including through aliases. `full_set_of_values` uses the representation bounds. List numeric aggregates, keyed extrema, filters and Boolean reductions support per-item expressions |
-| Simulator side | 23 | `rise/fall/change(HDL expression) @sim` events and `hdl_path()`-bound event ports sample each virtual cycle (a live xezim session, or an injected history); TCMs declared `@event` commence on the event |
+| Simulator side | 23 | `rise/fall/change(HDL expression) @sim` events and `hdl_path()`-bound event ports sample each virtual cycle (a live xezim session, or an injected history); `@sim`-only `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped `and`/`or` guards are wired, and a group mixing `and` and `or` reports `E0402` (TMP-08, live-HDL fixture pending CI); TCMs declared `@event` commence on the event |
 
 Recognised-but-unimplemented 2019 library names (the full list sits in
 `UNIMPLEMENTED_2019` in `src/interp.rs`) parse, arity-check, and report
@@ -495,8 +499,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 31,
-54 of its 122 tasks (44%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 32,
+58 of its 124 tasks (47%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
