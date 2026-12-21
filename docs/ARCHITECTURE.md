@@ -822,8 +822,10 @@ Two diagnostics explain most of the current boundary behavior:
 - `E0229` rejects a `wait` or `sync` in an action body embedded in an
   operand of an `expect`/`assume` temporal expression or an `event`
   definition, which are sampled atomically outside any TCM (EX-11). A
-  time-consuming method called from such an operand is not caught yet
-  (EX-12). `E0123` also covers `wait`, `sync` and `return` in a `select`
+  time-consuming method called from such an operand reports `E0425` or
+  `E0421` through `AtomicBoundary::TemporalSampling` (EX-12); other
+  evaluation errors there are swallowed and `E0229` does not follow calls
+  (EX-13). `E0123` also covers `wait`, `sync` and `return` in a `select`
   choice's `evaluate` body at check time.
 - `E0123`, `E0210`, `E0228`, `E0229`, `E0425` and the `E0402` static-scheduling
   rejection are
@@ -900,8 +902,12 @@ Two diagnostics explain most of the current boundary behavior:
   membership and full set-domain validation also remain unsupported.
 - `delay`/`exec` temporal expressions (they report specific `E0120`
   diagnostics; `detach` evaluates on the single global timeline only);
-  port direction and element type, which elaboration does not keep
-  (LANG-22). Bound simple ports share one value source
+  port direction and element type are kept by elaboration (`PortInfo`);
+  a write to an `in` port or a second `out` port in a bound set reports
+  `E0428`, element-type mismatches and wrongly typed writes `E0429`
+  (LANG-22). Method ports report `E0430` (declaration, elaboration) and
+  `E0431` (connection and call, run time) (LANG-19), and `is inline` on a
+  unit-typed field reports `E0230` (GEN-18). Bound simple ports share one value source
   (`simple_port_source`) and a bound event-port set occurs once per
   sampling pass; both rules are implementation decisions (LANG-20).
   `collect_bound_event_ports` samples through `instance_hdl_path`, so a

@@ -148,7 +148,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   `evaluate` body reports `E0123` at check time, and a `wait` or `sync` in
   an action body inside an `expect`/`assume` temporal expression or an
   `event` definition reports `E0229` (EX-11). A time-consuming method
-  called from such an operand is not caught (EX-12). Generation, coverage observation and
+  called from such an operand reports `E0425`/`E0421` (EX-12). Generation, coverage observation and
   check/expect failure actions are permanently atomic: a `wait` or `sync`
   reached there is `E0425` (`E0228` when written directly in a failure
   action) (EX-04); the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
@@ -227,8 +227,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   started for a driver are generated too; an Unsat MAIN sequence reports
   `E0407` and its body does not start (GEN-17). The MAIN sequence's
   `pre_generate()` and `post_generate()` run around its generation
-  (GEN-19). View unit fields without `is instance` and deactivated views'
-  child units are open (GEN-18). `select` choices cover values, range lists, `min`, `max`,
+  (GEN-19). View unit fields without `is instance` get a default unit
+  object that is never generated, and deactivated views release their
+  child units (GEN-18); `is inline` on a unit field reports `E0230`. `select` choices cover values, range lists, `min`, `max`,
   `edges`, `others`, `normal` and `pass` within the legal range, rank below
   other soft constraints, and evaluate in action position; unevaluable
   choices report `E0426` (GEN-06). Explicit
@@ -240,7 +241,8 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   and draws a per-solve seed on each call (GEN-20); constraints over
   child-unit paths are left to the unit-tree pass (GEN-21). When a child
   unit's generation fails, `E0407` is reported but the child keeps a
-  violating value and the run continues (GEN-22). Mixed set literals
+  violating value and the run continues, an implementation decision
+  awaiting qualification (GEN-22; stopping the run is GEN-23). Mixed set literals
   such as `x in [3, 7 .. 9]` parse and evaluate in `keep` and action
   expressions, the solver and coverage filters (LANG-21). A set literal
   that mixes enumerands of two enumerated types reports `E0223`, and
@@ -377,18 +379,31 @@ Recognised-but-unimplemented 2019 library names (the full list sits in
 **E0419** with their clause at run time instead of failing as unknown
 names. `rerun()`, `do_bind_unit()` and `remap_hdl_path()` are
 implemented; binding/lifecycle routines outside their legal phase report
-`E0420`, and `connect()` reports `E0402` because method ports are not
-modelled (LANG-14, LANG-19).
+`E0420`, and `connect()` joins method ports (below, LANG-14, LANG-19).
 
 Simple ports joined by `keep bind` share one value: the set's single
 `hdl_path()` if it has one, else an interpreter-held value written to
 every member. Two different `hdl_path()`s in one bound set, or an event
 port bound into a simple port's set, report `E0427` on access. A bound
 event-port set occurs once per sampled edge (LANG-20). These rules are
-implementation decisions awaiting qualification. Port direction and
-element type are not kept by elaboration (LANG-22). Event-port sampling
+implementation decisions awaiting qualification. Elaboration keeps port direction and element type: a write to an `in`
+port or a second `out` port in a bound set reports `E0428`, and
+mismatched element types or a wrongly typed write report `E0429`
+(LANG-22, implementation decisions awaiting qualification; checks at
+`keep bind` elaboration are LANG-26). Event-port sampling
 reads the path set by `remap_hdl_path()` (LANG-23, an implementation
 decision).
+
+Method ports (9.13): `method_type` and `method_port` declarations parse
+and are checked at elaboration (`E0430`: unknown `method_type`, an `in`
+port without a matching `port$` method, an `out` port with one).
+`p.connect(q)` joins an `out` port to an `in` port of the same
+`method_type`, and `p$(args)` calls through the connection; direction,
+type and target conflicts and calls through an unconnected `out` port
+report `E0431`, and `do_bind_unit()` rejects method ports with `E0402`.
+These rules are implementation decisions awaiting qualification.
+`keep bind` on method ports, static argument type checks and
+`method_type` annotations are open (LANG-27).
 
 ## Differential qualification
 
@@ -487,8 +502,7 @@ reading, nothing else.
   and bounded-enumerable non-linear subsets — polynomial products of
   total degree ≤ 4 over capped domain products; wide domains, division
   and modulo still defer to rejection sampling; `chosen_from` and the
-  rgf reduced sets are the sampling-side exceptions). Unit fields in
-  `when` views without `is instance` (GEN-18) and some small
+  rgf reduced sets are the sampling-side exceptions). Reactivated view units regenerate only on the next generation (GEN-23) and some small
   relation/list-size shapes that still fall back to `E0407` (GEN-16) are
   open.
 - General testbench execution, including scheduled sequences, automatic
@@ -499,8 +513,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 32,
-59 of its 125 tasks (47%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 33,
+64 of its 129 tasks (49.6%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

@@ -84,8 +84,9 @@ written directly in a failure action reports E0228 at check time (EX-04).
 A `wait`, `sync` or `return` in a `select` choice's `evaluate` body reports
 E0123 at check time, and a `wait` or `sync` in an action body inside an
 `expect`/`assume` temporal expression or an `event` definition reports
-E0229; a time-consuming method called from such an operand is not caught
-(EX-11, EX-12). The
+E0229; a time-consuming method called from such an operand reports E0425 or
+E0421 at run time (EX-11, EX-12); other evaluation errors there are
+still swallowed and E0229 does not follow calls (EX-13). The
 [suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
 classifies each boundary. Static methods are not TCMs, and on actions
 prohibit time-consuming actions. Compute arguments
@@ -187,8 +188,14 @@ one value, the set's single `hdl_path()` or an interpreter-held value; two
 different HDL paths in a set, or an event port bound into a simple port's
 set, report E0427, and a bound event-port set occurs once per sampled
 edge (LANG-20). These rules are implementation decisions awaiting
-qualification. Port direction and element type are not kept by
-elaboration (LANG-22). Event-port sampling reads the path set by
+qualification. Elaboration keeps port direction and element type: a
+write to an `in` port or a second `out` port in a bound set reports
+E0428, and mismatched element types or a wrongly typed write report
+E0429 (LANG-22, implementation decisions awaiting qualification;
+elaboration-time checks are LANG-26). Method ports are modelled:
+declaration errors report E0430, connection and call conflicts E0431
+(LANG-19, implementation decisions awaiting qualification; gaps are
+LANG-27). Event-port sampling reads the path set by
 `remap_hdl_path()`, an implementation decision awaiting qualification
 (LANG-23).
 
@@ -202,9 +209,10 @@ the child and re-checked, and the tree retries up to 32 times before E0407
 (GEN-13). `is instance` units declared only in `when` subtypes, `is
 inline` fields and the MAIN sequence started for a driver are generated as
 well; an Unsat MAIN sequence reports E0407 and its body does not start
-(GEN-17). View unit fields without `is instance` get no storage and their
-view methods are skipped, and deactivated views keep their child units
-(GEN-18). The MAIN sequence's `pre_generate()` and `post_generate()` run
+(GEN-17). View unit fields without `is instance` get a default unit object that is
+never generated, deactivated views release their child units, and `is
+inline` on a unit-typed field reports E0230 (GEN-18; reactivated child
+regeneration is GEN-23). The MAIN sequence's `pre_generate()` and `post_generate()` run
 around its generation (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
 co-constraints apply the instance's active `when` views' constraints
 (GEN-10). Under `solver-pumpkin`, solves after the first in a run use
@@ -214,7 +222,8 @@ views (GEN-15) and draws a per-solve seed on each call (GEN-20).
 Conjuncts over child-unit paths are left out of the joint solve and
 checked after the children are generated (GEN-21). A child unit whose
 generation fails reports E0407 but keeps a violating value, and the run
-continues (GEN-22).
+continues, an implementation decision awaiting qualification (GEN-22;
+stopping the run is GEN-23).
 
 ## List queries
 
