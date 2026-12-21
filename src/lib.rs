@@ -38,6 +38,7 @@ pub mod preproc;
 pub mod resolve;
 pub mod sandbox;
 pub mod solve;
+mod string_match;
 pub mod tables;
 pub mod temporal;
 pub mod timeline;
