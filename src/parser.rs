@@ -3735,16 +3735,23 @@ impl Parser {
         // sample.
         if self.eat_punct("(") {
             let mut items = Vec::new();
-            let mut group_op = None;
+            let mut group_op: Option<String> = None;
             loop {
                 items.push(self.parse_edge_sample()?);
-                if self.eat_keyword("and") {
-                    group_op = Some("and".to_owned());
+                let op = if self.eat_keyword("and") {
+                    "and"
                 } else if self.eat_keyword("or") {
-                    group_op = Some("or".to_owned());
+                    "or"
                 } else {
                     break;
-                }
+                };
+                // A group joining with both operators keeps no structure
+                // in the item list; it is recorded as `mixed` so no
+                // consumer reads it as a uniform `and`/`or`.
+                group_op = Some(match group_op.as_deref() {
+                    Some(previous) if previous != op => "mixed".to_owned(),
+                    _ => op.to_owned(),
+                });
             }
             self.expect_punct(")", "E0110", "expected ')' to close the trigger group")?;
             self.expect_punct("@", "E0108", "expected '@' in the event trigger")?;

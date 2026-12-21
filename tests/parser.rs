@@ -1082,6 +1082,29 @@ fn event_trigger_forms_parse() {
 }
 
 #[test]
+fn grouped_trigger_records_its_join_operator() {
+    // TMP-08: a group joined by one operator records it; a group joining
+    // with both records `mixed` rather than the last operator seen.
+    let declarations = expect_clean(
+        "unit u {\n    event a is (rise(x$) and true(y$ == 1)) @sim;\n    \
+         event o is (fall(x$) or true(y$) or rise(y$)) @sim;\n    \
+         event m is (rise(x$) and true(y$) or fall(x$)) @sim;\n    \
+         event n is (rise(x$) or true(y$) and fall(x$)) @sim;\n};\n",
+    );
+    let ops: Vec<Option<&str>> = declarations[0]
+        .members
+        .iter()
+        .map(|member| {
+            let Member::Event(event) = member else {
+                panic!("expected an event member");
+            };
+            event.trigger.as_ref().unwrap().group_op.as_deref()
+        })
+        .collect();
+    assert_eq!(ops, [Some("and"), Some("or"), Some("mixed"), Some("mixed")]);
+}
+
+#[test]
 fn keep_bind_constraints_parse() {
     let declarations = expect_clean(
         "unit u {\n    keep bind (sig_clk, external);\n    keep bind bfm0 to ~/dut/u0;\n};\n",

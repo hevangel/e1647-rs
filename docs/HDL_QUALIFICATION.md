@@ -19,6 +19,12 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
   edge driven by e triggers both immediate and one-tick-delayed nonblocking
   assignments in SystemVerilog. The trace checks the edge's simulation tick
   as well as the values seen by e.
+- Every wired `@sim` trigger form sampled from a live session at the
+  virtual cycle boundaries (`sim-triggers`, TMP-08): an `or` list of edge
+  items, `cycle @sim`, a `true(exp)` level on a simulated counter, and
+  grouped `and`/`or` guards, with exact per-step output. The same fixture
+  runs against an injected history in tests/hdl_profile.rs and must print
+  the same `.out`.
 - Both repository counter examples, including simple_port access, with exact
   five-cycle output. A printed MISMATCH cannot pass just because exit was zero.
 - Missing signals, X/Z reads, wide signals, out-of-range writes and whitespace/

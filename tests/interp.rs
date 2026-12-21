@@ -4760,6 +4760,199 @@ fn sim_events_never_fire_without_a_simulator() {
     assert_eq!(result.output, "END\n");
 }
 
+/// A `sys` program declaring `event` (as written) whose `on` block prints
+/// `E`, and a run phase printing `C <i>` after each of `cycles` cycle
+/// boundaries. A `@sim` fire at a boundary runs before the resumed turn,
+/// so each `E` line precedes the `C` line of its cycle.
+fn sim_trigger_program(event: &str, cycles: u32) -> String {
+    format!(
+        "extend sys {{\n    {event}\n    on e {{\n        out(\"E\\n\");\n    }};\n    \
+         run() is also {{\n        for i from 1 to {cycles} {{\n            wait cycle;\n            \
+         out(\"C \", i, \"\\n\");\n        }};\n    }};\n}};\n"
+    )
+}
+
+#[test]
+fn sim_or_trigger_occurs_once_when_any_item_holds() {
+    // TMP-08: a multi-item `@sim` trigger joined by `or` samples every
+    // item at the same sampling point. `a` rises in cycles 1 and 4, `b`
+    // falls in cycles 2 and 4; cycle 3 has only the opposite edges, and
+    // cycle 4's two holding items are one occurrence.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(0, 1), (1, 1), (1, 0), (0, 1), (1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is rise('top.a') @sim or fall('top.b') @sim;", 4),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "E\nC 1\nE\nC 2\nC 3\nE\nC 4\n");
+}
+
+#[test]
+fn sim_cycle_and_bare_triggers_occur_at_every_sampling_point() {
+    // TMP-08: `cycle @sim` and a bare `@sim` item hold at every
+    // simulator sampling point (each virtual cycle boundary while an HDL
+    // source is loaded), but not on the cycle-0 baseline pass.
+    for event in ["event e is cycle @sim;", "event e is @sim;"] {
+        let result = run_source_with_signals(
+            &sim_trigger_program(event, 3),
+            1,
+            e1647::hdl::InjectedSignals::new(),
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "E\nC 1\nE\nC 2\nE\nC 3\n", "{event}");
+        // Without an HDL source there is no sampling point at all.
+        let result = run_source(&sim_trigger_program(event, 3), 1);
+        assert_eq!(result.output, "C 1\nC 2\nC 3\n", "{event}");
+    }
+}
+
+#[test]
+fn sim_true_trigger_samples_the_level_at_each_sampling_point() {
+    // TMP-08: `true(exp) @sim` occurs at every sampling point at which
+    // the expression is true, repeating while it stays true (cycles 1, 2
+    // and 4) unlike `change`.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, value) in [2, 2, 2, 0, 2].into_iter().enumerate() {
+        signals.at("top.v", cycle as u64, value);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is true('top.v' == 2) @sim;", 4),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    // The value is already true at the cycle-0 baseline; that pass fires
+    // nothing.
+    assert_eq!(result.output, "E\nC 1\nE\nC 2\nC 3\nE\nC 4\n");
+}
+
+#[test]
+fn sim_grouped_and_guard_requires_every_item_at_one_sampling_point() {
+    // TMP-08: `(rise(clk) and true(en)) @sim` occurs only when both hold
+    // at the same sampling point. `clk` rises in cycles 1, 3 and 5; `en`
+    // is 1 from cycle 3. The edge baseline advances in cycle 1 although
+    // the guard fails there, so cycle 2's fall is no rise.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (clk, en)) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1), (1, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        signals
+            .at("top.clk", cycle as u64, clk)
+            .at("top.en", cycle as u64, en);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program(
+            "event e is (rise('top.clk') and true('top.en' == 1)) @sim;",
+            5,
+        ),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "C 1\nC 2\nE\nC 3\nC 4\nE\nC 5\n");
+}
+
+#[test]
+fn sim_grouped_or_guard_occurs_once_when_any_item_holds() {
+    // TMP-08: `(fall(a) or true(b)) @sim` — `a` falls in cycle 1, `b` is
+    // true in cycles 1 and 3; cycle 1's two holding items are one
+    // occurrence.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(1, 0), (0, 1), (0, 0), (0, 1)].into_iter().enumerate() {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is (fall('top.a') or true('top.b' == 1)) @sim;", 3),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "E\nC 1\nC 2\nE\nC 3\n");
+}
+
+#[test]
+fn sim_multi_item_trigger_wakes_a_waiting_tcm() {
+    // TMP-08: a multi-item trigger's occurrence takes the `emit` path, so
+    // a TCM waiting on the event resumes in the occurrence's cycle.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(0, 0), (0, 0), (0, 1)].into_iter().enumerate() {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        "extend sys {\n    event e is rise('top.a') @sim or rise('top.b') @sim;\n    \
+         waiter() @sys.any is {\n        wait @e;\n        out(\"WOKE\\n\");\n    };\n    \
+         run() is also {\n        start waiter();\n        for i from 1 to 3 {\n            \
+         wait cycle;\n            out(\"C \", i, \"\\n\");\n        };\n    };\n};\n",
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    // `b` rises in cycle 2: the waiter resumes after cycle 1's turn and
+    // before cycle 3's (same-cycle turn order is the scheduler's queue).
+    let output = &result.output;
+    let woke = output.find("WOKE").expect("the waiter resumes");
+    assert!(output.find("C 1").unwrap() < woke, "{output}");
+    assert!(woke < output.find("C 3").unwrap(), "{output}");
+    assert_eq!(output.matches("WOKE").count(), 1, "{output}");
+}
+
+#[test]
+fn sim_trigger_mixing_and_or_in_one_group_is_reported() {
+    // TMP-08: a grouped guard joining its items with both `and` and `or`
+    // keeps no structure in the parsed item list, so it is reported
+    // (E0402) instead of being read as either operator, and never fires.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals.at("top.a", 0, 0).at("top.a", 1, 1);
+    let result = run_source_with_signals(
+        &sim_trigger_program(
+            "event e is (rise('top.a') and true('top.a' == 1) or fall('top.a')) @sim;",
+            2,
+        ),
+        1,
+        signals,
+    );
+    assert_eq!(result.output, "C 1\nC 2\n");
+    let rendered: Vec<String> = result.diagnostics.iter().map(|d| d.render()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(
+        rendered[0].contains("E0402") && rendered[0].contains("both 'and' and 'or'"),
+        "{rendered:?}"
+    );
+}
+
+#[test]
+fn sim_trigger_with_a_non_sim_item_is_not_wired() {
+    // A trigger mixing `@sim` with another sampling event stays unwired:
+    // event-to-event triggers are not sampled here, and firing only the
+    // `@sim` half would under-report the event.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals.at("top.a", 0, 0).at("top.a", 1, 1);
+    let result = run_source_with_signals(
+        &format!(
+            "extend sys {{ event other; }};\n{}",
+            sim_trigger_program("event e is rise('top.a') @sim or @other;", 2)
+        ),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "C 1\nC 2\n");
+}
+
 #[test]
 fn started_tcm_commences_when_its_sampling_event_occurs() {
     // 17.1.2: a TCM implicitly synchronizes on its designated sampling

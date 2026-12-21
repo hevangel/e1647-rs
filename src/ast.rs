@@ -354,7 +354,8 @@ pub struct EventTrigger {
     pub items: Vec<EventTriggerItem>,
     /// A Boolean combination guarding the whole trigger (`is
     /// (fall(a) and true(b)) @clk`) — the joined sample conditions are
-    /// stored in the items, the combination operator here.
+    /// stored in the items, the combination operator here: `and`, `or`,
+    /// or `mixed` when the group joins its items with both.
     pub group_op: Option<String>,
 }
 
