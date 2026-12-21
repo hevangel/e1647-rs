@@ -367,34 +367,51 @@ fn translate_bool(
     {
         return translate_bool(inner, bounds).and_then(negate_node);
     }
-    // `x in [lo..hi]` is the conjunction `x >= lo && x <= hi`.
-    if let Expr::InSet {
-        element,
-        set: crate::ast::InSetExpr::Range(low, high),
-        ..
-    } = expr
+    if let Expr::InSet { element, set, .. } = expr
+        && let Some(node) = translate_membership(element, set, bounds)
     {
-        return Ok(BoolNode::All(vec![
-            BoolNode::Atom(linear_comparison(Cmp::Ge, element, low, bounds)?),
-            BoolNode::Atom(linear_comparison(Cmp::Le, element, high, bounds)?),
-        ]));
-    }
-    // `x in [a, b, c]` is the disjunction `x == a || x == b || x == c`;
-    // each item goes through the same affine translation as a comparison
-    // side, so affine item expressions translate too.
-    if let Expr::InSet {
-        element,
-        set: crate::ast::InSetExpr::Items(items),
-        ..
-    } = expr
-    {
-        let branches = items
-            .iter()
-            .map(|item| linear_comparison(Cmp::Eq, element, item, bounds).map(BoolNode::Atom))
-            .collect::<Result<Vec<_>, TranslationError>>()?;
-        return Ok(BoolNode::Any(branches));
+        return node;
     }
     translate_comparison(expr, bounds)
+}
+
+/// A bracket-literal membership `element in [...]`; `None` for a general
+/// set expression, which the comparison translation then rejects.
+fn translate_membership(
+    element: &Expr,
+    set: &crate::ast::InSetExpr,
+    bounds: &BTreeMap<String, (i64, i64)>,
+) -> Option<Result<BoolNode, TranslationError>> {
+    use crate::ast::InSetExpr;
+    Some(match set {
+        // `x in [lo..hi]` is the conjunction `x >= lo && x <= hi`.
+        InSetExpr::Range(low, high) => {
+            linear_comparison(Cmp::Ge, element, low, bounds).and_then(|at_least| {
+                linear_comparison(Cmp::Le, element, high, bounds).map(|at_most| {
+                    BoolNode::All(vec![BoolNode::Atom(at_least), BoolNode::Atom(at_most)])
+                })
+            })
+        }
+        // `x in [a, b, c]` is the disjunction `x == a || x == b || x == c`;
+        // each item goes through the same affine translation as a
+        // comparison side, so affine item expressions translate too.
+        InSetExpr::Items(items) => items
+            .iter()
+            .map(|item| linear_comparison(Cmp::Eq, element, item, bounds).map(BoolNode::Atom))
+            .collect::<Result<Vec<_>, TranslationError>>()
+            .map(BoolNode::Any),
+        // `x in [3, 7 .. 9]` is the disjunction of its parts.
+        InSetExpr::Union(parts) => parts
+            .iter()
+            .map(|part| {
+                translate_membership(element, part, bounds).unwrap_or(Err(
+                    TranslationError::Unsupported("a set expression inside a set literal"),
+                ))
+            })
+            .collect::<Result<Vec<_>, TranslationError>>()
+            .map(BoolNode::Any),
+        InSetExpr::Expr(_) => return None,
+    })
 }
 
 /// One comparison atom: the affine translation first (it subsumes every

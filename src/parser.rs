@@ -5235,19 +5235,9 @@ impl Parser {
             }
             let set = if self.at_punct("[") {
                 self.bump();
-                let first_item = self.parse_expr()?;
-                if self.eat_punct("..") {
-                    let high = self.parse_expr()?;
-                    self.expect_punct("]", "E0107", "expected ']' to close the range")?;
-                    crate::ast::InSetExpr::Range(Box::new(first_item), Box::new(high))
-                } else {
-                    let mut items = vec![first_item];
-                    while self.eat_punct(",") {
-                        items.push(self.parse_expr()?);
-                    }
-                    self.expect_punct("]", "E0107", "expected ']' to close the set")?;
-                    crate::ast::InSetExpr::Items(items)
-                }
+                let set = self.parse_set_items()?;
+                self.expect_set_close(&set)?;
+                set
             } else {
                 // A general set expression (`x in rgf_get_range(f.a)`,
                 // 4.11.6's set-exp) — evaluated to a set value. It parses
@@ -5855,17 +5845,7 @@ impl Parser {
                 let items = if self.at_punct("]") {
                     crate::ast::InSetExpr::Items(Vec::new())
                 } else {
-                    let first = self.parse_expr()?;
-                    if self.eat_punct("..") {
-                        let high = self.parse_expr()?;
-                        crate::ast::InSetExpr::Range(Box::new(first), Box::new(high))
-                    } else {
-                        let mut items = vec![first];
-                        while self.eat_punct(",") {
-                            items.push(self.parse_expr()?);
-                        }
-                        crate::ast::InSetExpr::Items(items)
-                    }
+                    self.parse_set_items()?
                 };
                 self.expect_punct("]", "E0107", "expected ']' to close the set literal")?;
                 let end = self.last_end();
@@ -6168,25 +6148,55 @@ impl Parser {
     fn parse_table_row_element(&mut self) -> Option<TableElem> {
         if self.at_punct("[") {
             self.bump();
-            let first = self.parse_expr()?;
-            let set = if self.eat_punct("..") {
-                let high = self.parse_expr()?;
-                self.expect_punct("]", "E0107", "expected ']' to close the range")?;
-                InSetExpr::Range(Box::new(first), Box::new(high))
-            } else {
-                let mut items = vec![first];
-                while self.eat_punct(",") {
-                    items.push(self.parse_expr()?);
-                }
-                self.expect_punct("]", "E0107", "expected ']' to close the set")?;
-                InSetExpr::Items(items)
-            };
+            let set = self.parse_set_items()?;
+            self.expect_set_close(&set)?;
             return Some(TableElem::Set(set));
         }
         match self.parse_expr()? {
             Expr::SetOfValues { ty, full, .. } => Some(TableElem::TypeSet { ty, full }),
             other => Some(TableElem::Scalar(other)),
         }
+    }
+
+    /// The items of a non-empty bracket set literal (clause 5.2.12),
+    /// with the opening `[` consumed and the closing `]` left for the
+    /// caller: a comma-separated list whose items are single values or
+    /// inclusive `low .. high` ranges. A pure value list is
+    /// [`InSetExpr::Items`], a lone range is [`InSetExpr::Range`], and a
+    /// list that mixes the two (`[3, 7 .. 9]`, LANG-21) is
+    /// [`InSetExpr::Union`] of value runs and ranges in source order.
+    fn parse_set_items(&mut self) -> Option<InSetExpr> {
+        let mut parts: Vec<InSetExpr> = Vec::new();
+        loop {
+            let first = self.parse_expr()?;
+            if self.eat_punct("..") {
+                let high = self.parse_expr()?;
+                parts.push(InSetExpr::Range(Box::new(first), Box::new(high)));
+            } else if let Some(InSetExpr::Items(run)) = parts.last_mut() {
+                run.push(first);
+            } else {
+                parts.push(InSetExpr::Items(vec![first]));
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        Some(if parts.len() == 1 {
+            parts.pop().expect("one part")
+        } else {
+            InSetExpr::Union(parts)
+        })
+    }
+
+    /// Expect the `]` closing a set literal parsed by
+    /// [`Self::parse_set_items`].
+    fn expect_set_close(&mut self, set: &InSetExpr) -> Option<()> {
+        let message = if matches!(set, InSetExpr::Range(..)) {
+            "expected ']' to close the range"
+        } else {
+            "expected ']' to close the set"
+        };
+        self.expect_punct("]", "E0107", message)
     }
 
     /// Try to parse `evaluate [type] [(var)] { action; ... }` (clause

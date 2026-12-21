@@ -3414,6 +3414,11 @@ fn substitute_in_set_expr(set: &mut crate::ast::InSetExpr, ctx: &mut Subst) {
             substitute_expr(low, ctx);
             substitute_expr(high, ctx);
         }
+        crate::ast::InSetExpr::Union(parts) => {
+            for part in parts {
+                substitute_in_set_expr(part, ctx);
+            }
+        }
         crate::ast::InSetExpr::Expr(expr) => substitute_expr(expr, ctx),
     }
 }

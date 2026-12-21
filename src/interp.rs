@@ -4503,6 +4503,12 @@ impl<'a> Interp<'a> {
                         self.resolve_keeping_expr(low, item, frame, me_index)?;
                         self.resolve_keeping_expr(high, item, frame, me_index)
                     }
+                    crate::ast::InSetExpr::Union(_) => {
+                        for entry in set.sub_exprs_mut() {
+                            self.resolve_keeping_expr(entry, item, frame, me_index)?;
+                        }
+                        Ok(())
+                    }
                     crate::ast::InSetExpr::Expr(inner) => {
                         self.resolve_keeping_expr(inner, item, frame, me_index)
                     }
@@ -5567,6 +5573,33 @@ impl<'a> Interp<'a> {
                     crate::ast::InSetExpr::Range(low, high) => {
                         crate::ast::InSetExpr::Range(rebase(self, low)?, rebase(self, high)?)
                     }
+                    // A mixed literal's parts are value runs and ranges.
+                    crate::ast::InSetExpr::Union(parts) => crate::ast::InSetExpr::Union(
+                        parts
+                            .iter()
+                            .map(|part| match part {
+                                crate::ast::InSetExpr::Items(items) => {
+                                    Some(crate::ast::InSetExpr::Items(
+                                        items
+                                            .iter()
+                                            .map(|item| {
+                                                self.rebase_unit_constraint(
+                                                    parent, item, child, children,
+                                                )
+                                            })
+                                            .collect::<Option<_>>()?,
+                                    ))
+                                }
+                                crate::ast::InSetExpr::Range(low, high) => {
+                                    Some(crate::ast::InSetExpr::Range(
+                                        rebase(self, low)?,
+                                        rebase(self, high)?,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Option<_>>()?,
+                    ),
                     crate::ast::InSetExpr::Expr(inner) => {
                         crate::ast::InSetExpr::Expr(rebase(self, inner)?)
                     }
@@ -7643,6 +7676,13 @@ impl<'a> Interp<'a> {
                 }
                 Ok(canonical_set(intervals))
             }
+            crate::ast::InSetExpr::Union(parts) => {
+                let mut intervals = Vec::new();
+                for part in parts {
+                    intervals.extend(self.rgf_set_contribution(part, index, span, frame)?);
+                }
+                Ok(canonical_set(intervals))
+            }
             crate::ast::InSetExpr::Expr(expr) => {
                 let value = self.eval(expr, frame, Some(index))?;
                 let Value::Set(intervals) = value else {
@@ -8146,6 +8186,13 @@ impl<'a> Interp<'a> {
                 .iter()
                 .map(|item| self.const_int_eval(item).map(|value| (value, value)))
                 .collect(),
+            InSetExpr::Union(parts) => {
+                let mut intervals = Vec::new();
+                for part in parts {
+                    intervals.extend(self.constant_integer_set_intervals(part)?);
+                }
+                Some(intervals)
+            }
             InSetExpr::Expr(_) => None,
         }
     }
@@ -14839,6 +14886,16 @@ impl<'a> Interp<'a> {
                 let high = self.set_literal_bound(high, frame, me, span)?;
                 intervals.push((low, high));
             }
+            // A mixed literal (`[3, 7 .. 9]`): the union of its parts.
+            crate::ast::InSetExpr::Union(parts) => {
+                for part in parts {
+                    if let Value::Set(part_intervals) =
+                        self.eval_set_literal(part, span, frame, me)?
+                    {
+                        intervals.extend(part_intervals);
+                    }
+                }
+            }
             // A general set expression (clause 4.11.6's set-exp) records
             // no literal bounds: it evaluates to a set value whose
             // canonical intervals are the result.
@@ -14964,6 +15021,14 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 Ok((low..=high).map(Value::Int).collect())
+            }
+            // A mixed literal iterates its parts in source order.
+            crate::ast::InSetExpr::Union(parts) => {
+                let mut values = Vec::new();
+                for part in parts {
+                    values.extend(self.set_literal_iteration_items(part, frame, me, span)?);
+                }
+                Ok(values)
             }
             // A general set expression: its set value's elements in order
             // (intervals expanded; the iteration cap of the range arm
@@ -19408,6 +19473,16 @@ impl<'a> Interp<'a> {
                         let high = self.set_literal_bound(high, frame, me, *span)?;
                         self.set_membership(&value, &[(low, high)], *span)?
                     }
+                    // A mixed literal (`[3, 7 .. 9]`): membership in the
+                    // union of its parts' intervals (a list on the left
+                    // is contained when each of its values is).
+                    crate::ast::InSetExpr::Union(_) => {
+                        let Value::Set(intervals) = self.eval_set_literal(set, *span, frame, me)?
+                        else {
+                            unreachable!("a set literal evaluates to a set");
+                        };
+                        self.set_membership(&value, &intervals, *span)?
+                    }
                     crate::ast::InSetExpr::Expr(set_expr) => {
                         let container = self.eval_with_hint(None, set_expr, frame, me)?;
                         match container {
@@ -20465,6 +20540,16 @@ impl<'a> Interp<'a> {
                     return Err(self.error("E0402", "range bound must be an integer", span));
                 };
                 Ok(low <= *v && *v <= high)
+            }
+            // A mixed literal matches when any of its parts does.
+            crate::ast::TableElem::Set(crate::ast::InSetExpr::Union(parts)) => {
+                for part in parts {
+                    let part = crate::ast::TableElem::Set(part.clone());
+                    if self.row_element_matches(&part, value, frame, me, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
             // A general set expression: evaluate it to a set and test the
             // membership over its intervals (the item-wise shape's set
@@ -22490,21 +22575,10 @@ fn rgf_field_refs(expr: &Expr, rgf: &BTreeSet<String>) -> Vec<String> {
 /// The rgf references of an `in` right side (bounds, items or a general
 /// set expression).
 fn rgf_inset_refs(set: &crate::ast::InSetExpr, rgf: &BTreeSet<String>) -> Vec<String> {
-    match set {
-        crate::ast::InSetExpr::Items(items) => {
-            let mut refs = Vec::new();
-            for item in items {
-                refs.extend(rgf_field_refs(item, rgf));
-            }
-            refs
-        }
-        crate::ast::InSetExpr::Range(low, high) => {
-            let mut refs = rgf_field_refs(low, rgf);
-            refs.extend(rgf_field_refs(high, rgf));
-            refs
-        }
-        crate::ast::InSetExpr::Expr(expr) => rgf_field_refs(expr, rgf),
-    }
+    set.sub_exprs()
+        .into_iter()
+        .flat_map(|expr| rgf_field_refs(expr, rgf))
+        .collect()
 }
 
 /// Whether the expression is a bare reference to rgf field `field`: the
@@ -22573,14 +22647,7 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
                 || rgf_exp_generative(else_expr)
         }
         Expr::InSet { element, set, .. } => {
-            rgf_exp_generative(element)
-                || match set {
-                    crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-                    crate::ast::InSetExpr::Range(low, high) => {
-                        rgf_exp_generative(low) || rgf_exp_generative(high)
-                    }
-                    crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-                }
+            rgf_exp_generative(element) || set.sub_exprs().into_iter().any(rgf_exp_generative)
         }
         Expr::Call { callee, args, .. } => {
             rgf_exp_generative(callee) || args.iter().any(rgf_exp_generative)
@@ -22591,13 +22658,7 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
             base, high, low, ..
         } => rgf_exp_generative(base) || rgf_exp_generative(high) || rgf_exp_generative(low),
         Expr::ListConcat { items, .. } => items.iter().any(rgf_exp_generative),
-        Expr::SetLiteral { items, .. } => match items {
-            crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-            crate::ast::InSetExpr::Range(low, high) => {
-                rgf_exp_generative(low) || rgf_exp_generative(high)
-            }
-            crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-        },
+        Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(rgf_exp_generative),
         _ => false,
     }
 }
@@ -22785,13 +22846,7 @@ fn rgf_shape_node(
 /// The generative check over an `in` right side (bounds, items or a
 /// general set expression).
 fn rgf_exp_generative_expr(set: &crate::ast::InSetExpr) -> bool {
-    match set {
-        crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-        crate::ast::InSetExpr::Range(low, high) => {
-            rgf_exp_generative(low) || rgf_exp_generative(high)
-        }
-        crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-    }
+    set.sub_exprs().into_iter().any(rgf_exp_generative)
 }
 
 /// One comparison atom of the shape walk: the rgf side must be a single
@@ -22963,15 +23018,10 @@ fn expr_extends_path(expr: &Expr, prefix: &[String]) -> bool {
         }
         Expr::CastAs { expr: inner, .. } => expr_extends_path(inner, prefix),
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    items.iter().any(|item| expr_extends_path(item, prefix))
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_extends_path(low, prefix) || expr_extends_path(high, prefix)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_extends_path(expr, prefix),
-            };
+            let set_has = set
+                .sub_exprs()
+                .into_iter()
+                .any(|sub| expr_extends_path(sub, prefix));
             expr_extends_path(element, prefix) || set_has
         }
         Expr::IsA { expr: inner, .. } => expr_extends_path(inner, prefix),
@@ -23586,6 +23636,11 @@ fn scope_generation_expr(
                     crate::ast::InSetExpr::Items(items) => items
                         .iter_mut()
                         .all(|item| scope_generation_expr(item, false, required, bind)),
+                    // A mixed literal's parts are value runs and ranges.
+                    crate::ast::InSetExpr::Union(_) => set
+                        .sub_exprs_mut()
+                        .into_iter()
+                        .all(|item| scope_generation_expr(item, false, required, bind)),
                     crate::ast::InSetExpr::Expr(_) => false,
                 };
         }
@@ -23802,6 +23857,11 @@ fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<
                 }
                 crate::ast::InSetExpr::Items(items) => {
                     for item in items {
+                        fold_generation_integers(item, constant);
+                    }
+                }
+                crate::ast::InSetExpr::Union(_) => {
+                    for item in set.sub_exprs_mut() {
                         fold_generation_integers(item, constant);
                     }
                 }
@@ -24080,6 +24140,10 @@ fn single_field_predicate(expr: &Expr, field: &str, is_constant: &impl Fn(&str) 
                         crate::ast::InSetExpr::Items(items) => items
                             .iter()
                             .all(|item| pure(item, field, is_constant, mentions)),
+                        crate::ast::InSetExpr::Union(_) => set
+                            .sub_exprs()
+                            .into_iter()
+                            .all(|item| pure(item, field, is_constant, mentions)),
                         crate::ast::InSetExpr::Expr(_) => false,
                     }
             }
@@ -24318,17 +24382,8 @@ fn walk_keep_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
         }
         Expr::InSet { element, set, .. } => {
             walk_keep_expr(element, visit);
-            match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    for item in items {
-                        walk_keep_expr(item, visit);
-                    }
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    walk_keep_expr(low, visit);
-                    walk_keep_expr(high, visit);
-                }
-                crate::ast::InSetExpr::Expr(inner) => walk_keep_expr(inner, visit),
+            for sub in set.sub_exprs() {
+                walk_keep_expr(sub, visit);
             }
         }
         Expr::ChosenFrom { target, list, .. } => {
@@ -24544,15 +24599,10 @@ pub(crate) fn expr_calls_any(expr: &Expr, names: &[&str]) -> bool {
             expr_calls_any(base, names) || expr_calls_any(index, names)
         }
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    items.iter().any(|item| expr_calls_any(item, names))
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_calls_any(low, names) || expr_calls_any(high, names)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_calls_any(expr, names),
-            };
+            let set_has = set
+                .sub_exprs()
+                .into_iter()
+                .any(|sub| expr_calls_any(sub, names));
             expr_calls_any(element, names) || set_has
         }
         Expr::ChosenFrom { target, list, .. } => {
@@ -24637,13 +24687,7 @@ fn expr_needs_context(expr: &Expr) -> bool {
             expr_needs_context(callee) || args.iter().any(expr_needs_context)
         }
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => items.iter().any(expr_needs_context),
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_needs_context(low) || expr_needs_context(high)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_needs_context(expr),
-            };
+            let set_has = set.sub_exprs().into_iter().any(expr_needs_context);
             expr_needs_context(element) || set_has
         }
         Expr::InTable { tuple, rows, .. } => {
@@ -24651,27 +24695,15 @@ fn expr_needs_context(expr: &Expr) -> bool {
                 || rows.iter().any(|row| {
                     row.iter().any(|element| match element {
                         crate::ast::TableElem::Scalar(expr) => expr_needs_context(expr),
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            items.iter().any(expr_needs_context)
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            expr_needs_context(low) || expr_needs_context(high)
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            expr_needs_context(expr)
+                        crate::ast::TableElem::Set(set) => {
+                            set.sub_exprs().into_iter().any(expr_needs_context)
                         }
                         crate::ast::TableElem::TypeSet { .. } => false,
                     })
                 })
         }
         Expr::ListConcat { items, .. } => items.iter().any(expr_needs_context),
-        Expr::SetLiteral { items, .. } => match items {
-            crate::ast::InSetExpr::Items(items) => items.iter().any(expr_needs_context),
-            crate::ast::InSetExpr::Range(low, high) => {
-                expr_needs_context(low) || expr_needs_context(high)
-            }
-            crate::ast::InSetExpr::Expr(expr) => expr_needs_context(expr),
-        },
+        Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(expr_needs_context),
         _ => false,
     }
 }

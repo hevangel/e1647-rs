@@ -2469,3 +2469,47 @@ fn annotation_body_takes_fields_and_methods_only() {
         ]
     );
 }
+
+#[test]
+fn mixed_set_literals_parse_as_unions() {
+    // LANG-21: a bracket literal mixing single values and inclusive
+    // ranges is a union of value runs and ranges in source order; a pure
+    // value list stays `Items` and a lone range stays `Range`.
+    use e1647::ast::InSetExpr;
+    let declarations = expect_clean(
+        "struct s {\n    x: uint;\n    \
+         keep x in [3, 4, 7 .. 9, 12];\n    \
+         keep x in [1, 2];\n    \
+         keep x in [1 .. 2];\n};\n",
+    );
+    let set_of = |index: usize| {
+        let Member::Constraint(keep) = &declarations[0].members[index] else {
+            panic!("expected a keep");
+        };
+        let Expr::InSet { set, .. } = &keep.expr else {
+            panic!("expected a membership: {:?}", keep.expr);
+        };
+        set.clone()
+    };
+    let InSetExpr::Union(parts) = set_of(1) else {
+        panic!("expected a union: {:?}", set_of(1));
+    };
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert!(matches!(&parts[0], InSetExpr::Items(items) if items.len() == 2));
+    assert!(matches!(&parts[1], InSetExpr::Range(_, _)));
+    assert!(matches!(&parts[2], InSetExpr::Items(items) if items.len() == 1));
+    assert!(matches!(set_of(2), InSetExpr::Items(items) if items.len() == 2));
+    assert!(matches!(set_of(3), InSetExpr::Range(_, _)));
+
+    // The same form is a set value and an in_table row element.
+    let declarations = expect_clean(
+        "extend sys {\n    run() is also {\n        \
+         for each (v) in [1, 4 .. 6] { out(v); };\n        \
+         var hit: bool = (2) in_table { [1 .. 2, 5]; };\n    };\n};\n",
+    );
+    let Member::Method(method) = &declarations[0].members[0] else {
+        panic!("expected run()");
+    };
+    let rendered = format!("{:?}", method.body);
+    assert_eq!(rendered.matches("Union(").count(), 2, "{rendered}");
+}
