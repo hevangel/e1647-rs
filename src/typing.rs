@@ -1213,6 +1213,10 @@ impl<'a> TypeChecker<'a> {
         if name.ends_with('$') {
             return Ty::Unknown;
         }
+        // `$0`-`$N`, the string-match captures (clause 4.12).
+        if crate::string_match::capture_variable(name).is_some() {
+            return Ty::Str;
+        }
         if let Some(expr) = self.defines.get(name) {
             return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
                 Some(crate::elab::Const::Int(_)) => Ty::Int,
