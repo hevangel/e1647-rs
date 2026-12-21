@@ -1170,8 +1170,8 @@ fn is_instance_suffix_is_recorded() {
     // GEN-13: generation reaches only the unit instances of the tree.
     let declarations = expect_clean(
         "unit v_u {};\nunit leaf {};\nunit u {\n    a: v_u is instance;\n    b: v_u;\n    \
-         c: list of v_u is instance;\n    leaf is instance;\n    d: v_u is inline;\n    \
-         inl is inline;\n};\nstruct inl {};\n",
+         c: list of v_u is instance;\n    leaf is instance;\n    d: s_t is inline;\n    \
+         inl is inline;\n};\nstruct inl {};\nstruct s_t {};\n",
     );
     let flags: Vec<bool> = declarations[2]
         .members

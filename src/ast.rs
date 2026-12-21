@@ -416,6 +416,9 @@ pub struct Field {
     /// generates below its parent (GEN-13); without it the field is a
     /// unit reference.
     pub is_instance: bool,
+    /// `is inline` suffix (clause 6.9.8): a struct field generated in place;
+    /// a unit-typed field may not carry it (GEN-18, `E0230`).
+    pub is_inline: bool,
     /// `= init-value` suffix (clause 6.9.1/6.9.2), as written. Allowed
     /// only where a value is not generated (a `!` or `const` field, or
     /// a `static` field, whose value is created at declaration) and

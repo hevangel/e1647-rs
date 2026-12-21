@@ -91,3 +91,20 @@ fn unit_references_are_not_generated() {
     assert!(run.diagnostics.is_empty(), "{:?}", run.diagnostics);
     assert_eq!(run.output, "5 0\n");
 }
+
+/// GEN-18: `is inline` marks a struct field; on a unit-typed field it
+/// is E0230, and on a struct-typed field it stays legal.
+#[test]
+fn inline_unit_field_is_rejected() {
+    let source = "unit lane_u {\n    width: uint;\n};\nstruct pkt_s {\n    len: uint;\n};\n\
+                  extend sys {\n    lane: lane_u is inline;\n    pkt: pkt_s is inline;\n};\n";
+    let parsed = e1647::parser::parse(source);
+    let codes: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.message.clone()))
+        .collect();
+    assert_eq!(codes.len(), 1, "{codes:?}");
+    assert_eq!(codes[0].0, "E0230");
+    assert!(codes[0].1.contains("lane"), "{codes:?}");
+}

@@ -122,6 +122,7 @@
 //! - `E0305` a static field declared physical (`%`) or
 //!   range-generated (`~`) (clause 6.9.3: a static field's one value
 //!   is neither packed nor generated per instance)
+//! - `E0230` an `is inline` field of unit type (use `is instance`)
 //! - `E0306` a static field of unit-instance type, or a list of unit
 //!   instances (clauses 6.9.3, 7.2.2, 7.2.4: a unit instance belongs
 //!   to its parent instance)
@@ -1577,6 +1578,7 @@ fn check_fields(
         check_range_gen_field(field, kinds, diagnostics);
         if !annotation_body {
             check_unit_instance_static_field(field, kinds, diagnostics);
+            check_unit_inline_field(field, kinds, diagnostics);
             check_keyed_list_key(&field.ty, decl_ctx.declarations, diagnostics);
         }
         if let Some(init) = &field.init {
@@ -1756,6 +1758,29 @@ fn check_unit_instance_static_field(
             format!(
                 "static field '{}' of unit-instance type '{}' is not allowed (clause 6.9.3; 7.2.2, 7.2.4)",
                 field.name, unit_name
+            ),
+            field.name_span.0,
+            field.name_span.1,
+        ));
+    }
+}
+
+/// `is inline` marks a struct field generated in place; a unit-typed
+/// field is a unit instance or reference and may not carry it (`E0230`).
+fn check_unit_inline_field(
+    field: &Field,
+    kinds: &BTreeMap<&str, DeclarationKind>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !field.is_inline {
+        return;
+    }
+    if let Some(unit_name) = unit_instance_type(&field.ty, kinds) {
+        diagnostics.push(Diagnostic::new(
+            "E0230",
+            format!(
+                "field '{}' of unit type '{unit_name}' cannot be 'is inline' (use 'is instance')",
+                field.name
             ),
             field.name_span.0,
             field.name_span.1,

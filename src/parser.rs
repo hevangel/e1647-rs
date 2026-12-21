@@ -3349,7 +3349,8 @@ impl Parser {
             self.bump(); // 'is'
             // `inline` is an ordinary word to the lexer, not a keyword.
             let is_instance = self.eat_keyword("instance");
-            if !is_instance && !self.eat_word("inline") {
+            let is_inline = !is_instance && self.eat_word("inline");
+            if !is_instance && !is_inline {
                 self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
                 return None;
             }
@@ -3374,6 +3375,7 @@ impl Parser {
                             is_const: false,
                             is_static: self.member_static,
                             is_instance,
+                            is_inline,
                             init: None,
                             visibility: self.member_visibility.clone(),
                             annotations: Vec::new(),
@@ -3398,10 +3400,13 @@ impl Parser {
         // GEN-13); `is inline` (an ordinary word to the lexer) marks a
         // struct field that is generated like any other (GEN-17).
         let mut is_instance = false;
+        let mut is_inline = false;
         if self.eat_keyword("is") {
             if self.eat_keyword("instance") {
                 is_instance = true;
-            } else if !self.eat_word("inline") {
+            } else if self.eat_word("inline") {
+                is_inline = true;
+            } else {
                 self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
                 return None;
             }
@@ -3425,6 +3430,7 @@ impl Parser {
                         is_const,
                         is_static: self.member_static,
                         is_instance,
+                        is_inline,
                         init: init.clone(),
                         visibility: self.member_visibility.clone(),
                         annotations: Vec::new(),
