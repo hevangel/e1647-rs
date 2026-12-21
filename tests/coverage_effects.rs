@@ -72,9 +72,22 @@ fn coverage_effect_fixtures() {
                         if item.buckets.len() > 8 && index >= 2 && index < item.buckets.len() - 2 {
                             continue;
                         }
+                        // The envelope, then every part of a union bucket.
+                        let (lo, hi) = bucket.bounds_text();
+                        let end = if bucket.upper_inclusive() { ']' } else { ')' };
+                        let intervals = bucket.interval_texts();
+                        let parts = if intervals.len() > 1 {
+                            let parts: Vec<_> = intervals
+                                .iter()
+                                .map(|(lo, hi)| format!("{lo}..{hi}"))
+                                .collect();
+                            format!(" parts={}", parts.join(","))
+                        } else {
+                            String::new()
+                        };
                         report.push_str(&format!(
-                            "{} [{}..{}] goal={} hits={}\n",
-                            bucket.label, bucket.lo, bucket.hi, bucket.goal, bucket.hits
+                            "{} [{lo}..{hi}{end}{parts} goal={} hits={}\n",
+                            bucket.label, bucket.goal, bucket.hits
                         ));
                     }
                 }

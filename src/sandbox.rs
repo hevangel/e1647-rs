@@ -111,18 +111,21 @@ impl Response {
             let items = group.items.iter().map(|item| {
                 let buckets = item.buckets.iter().map(|bucket| {
                     let (lo, hi) = bucket.bounds_text();
-                    let intervals = bucket.intervals();
-                    let upper_bound = if bucket.real_bounds().is_some() {
+                    let intervals = bucket.interval_texts();
+                    let upper_inclusive = if bucket.real_bounds().is_some() {
                         format!(",\"upperInclusive\":{}", bucket.upper_inclusive())
-                    } else if intervals.len() > 1 {
+                    } else {
+                        String::new()
+                    };
+                    let upper_bound = if intervals.len() > 1 {
                         // lo/hi are the envelope; the bucket covers only these parts.
                         let parts = intervals.iter().map(|(lo, hi)| format!(
                             "{{\"lo\":{},\"hi\":{}}}",
-                            json_string(&lo.to_string()), json_string(&hi.to_string()),
+                            json_string(lo), json_string(hi),
                         )).collect::<Vec<_>>().join(",");
-                        format!(",\"intervals\":[{parts}]")
+                        format!("{upper_inclusive},\"intervals\":[{parts}]")
                     } else {
-                        String::new()
+                        upper_inclusive
                     };
                     format!(
                         "{{\"lo\":{},\"hi\":{},\"label\":{},\"hits\":{},\"goal\":{},\"excluded\":{}{upper_bound}}}",

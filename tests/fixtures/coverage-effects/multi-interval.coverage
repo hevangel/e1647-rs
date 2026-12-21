@@ -1,7 +1,7 @@
 sys.cg samples=10 grade=0.833
 n buckets=2 grade=1.000 samples=6
-one_or_six [1..7] goal=1 hits=2
-[2, 8] [2..8] goal=1 hits=2
+one_or_six [1..7] parts=1..1,6..7 goal=1 hits=2
+[2, 8] [2..8] parts=2..2,8..8 goal=1 hits=2
 flag buckets=2 grade=0.500 samples=10
 FALSE [0..0] goal=1 hits=10
 TRUE [1..1] goal=1 hits=0
