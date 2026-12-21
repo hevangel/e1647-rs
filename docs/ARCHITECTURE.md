@@ -158,9 +158,11 @@ disposable workers (see
   `normal(center, stddev)` map the choice to a value that narrows the
   field to a point. Choice arguments evaluate as constant integer
   expressions over the recorded tokens (literals, `MAX_UINT`/`MAX_INT`,
-  `+`/`-`/`*`/`/`, parentheses); unevaluable choices leave the field
-  unwidened. In action position the select still reports the honest
-  not-evaluated diagnostic. Predefined
+  `+`/`-`/`*`/`/`, parentheses), and choices may also be values, range
+  lists or `pass`. Draws stay within the field's legal range and repeat
+  on each attempt; a `select` ranks below the other soft constraints.
+  Unevaluable choices report `E0426`, and an action-position select is
+  evaluated by `eval_action_select` (GEN-06). Predefined
   non-scalar types `file` and `event` are accepted in type positions;
   `for each <type> (v) in list` records the element type filter.
   `package`/`private` member prefixes are recorded on fields.
@@ -633,7 +635,13 @@ disposable workers (see
   generated field determines (GEN-10). Before setup, keep-form
   classification reports `E0424` for each `keep` that neither gates
   generation nor is consumed as a recorded binding/attribute (GEN-07).
-  Unit instances below `sys` are instantiated, not generated (GEN-13).
+  `gen_object` generates `is instance` unit fields through
+  `gen_unit_tree`: the parent first, then each child, with parent
+  constraints that reach into a child rebased by
+  `rebase_unit_constraint` and re-checked, up to `UNIT_TREE_ATTEMPTS`
+  (32) before `E0407` (GEN-13). The solve is one-way, parent to child;
+  `when`-only child units, `is inline` fields and the MAIN sequence are
+  not generated (GEN-17).
   The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
@@ -818,8 +826,9 @@ Two diagnostics explain most of the current boundary behavior:
   constraints exceed the bounded linear/polynomial solvers. Soft
   constraints relax by priority (later-declared wins; exact up to five per
   generation site, earlier ones grouped beyond that), a policy still
-  awaiting reference confirmation. Full connected field sets and select
-  soft-order interactions remain incomplete.
+  awaiting reference confirmation. Full connected field sets remain
+  incomplete; `select` ranks below the other soft constraints, also an
+  implementation decision awaiting qualification.
 - Further scoped callback handling, preserving static/on/evaluate restrictions.
   Scheduled instance value calls now retain expression/callee continuations,
   including runtime-resolved receivers. Temporal histories still share one
@@ -869,10 +878,12 @@ Two diagnostics explain most of the current boundary behavior:
   membership and full set-domain validation also remain unsupported.
 - `delay`/`exec` temporal expressions (they report specific `E0120`
   diagnostics; `detach` evaluates on the single global timeline only);
-  select choice grammar beyond the
-  evaluated constant-expression subset; inline sequence execution without
-  enforcing do-keeping blocks; event-port behavior beyond hdl_path-bound edge
-  sampling (MVL edge spellings and bind connections remain unmodeled).
+  mixed set literals such as `[3, 7 .. 9]` outside `select` (LANG-21);
+  value sharing between bound simple ports without `hdl_path()` and a
+  double occurrence when both bound event ports have HDL paths (LANG-20).
+  Inline `do ... keeping` blocks and bound event-port occurrences are
+  enforced, and event-port edges sample 9-state MVL values whose edge rules
+  are an implementation decision (LANG-13).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names
   and cross-import include-order visibility are implemented: replacement
   tokens rescan with cycle/depth bounds, backtick names normalize to plain

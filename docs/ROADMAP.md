@@ -178,8 +178,11 @@ in the same pull request that lands the work.
       evaluate constant integer expressions over the recorded tokens,
       including `define` names and predefined integers. Weight totals
       use checked arithmetic and support draws beyond 64 bits.
-      Unevaluable choices leave the field unwidened. In action position (`var x = select ...`)
-      the select still reports the honest not-evaluated diagnostic.
+      Choices also accept values, range lists and `pass`, draw within
+      the field's legal range and redraw on each attempt; a `select`
+      ranks below the other soft constraints. Unevaluable choices
+      report `E0426`, and an action-position select (`var x = select
+      ...`) evaluates at runtime (GEN-06).
       Preprocessor directives (clause 21): `#ifdef` / `#ifndef` /
       `#define` / `#undef` / `#else` in statement, struct-member and
       action positions — `#define` records the flag and applies the
@@ -331,7 +334,11 @@ in the same pull request that lands the work.
       [is instance];` (9.5), the `$` access operator names the port's
       event (9.5.2), `emit p$;` triggers the port, and the 11.3
       restriction holds — wait/sync/start/compute inside an `on`
-      action block report `E0210`. `when` subtypes (6.7) resolve:
+      action block report `E0210`, at any statement depth including
+      `repeat ... until` bodies (EX-08; bodies embedded in expressions
+      are EX-09). Event ports joined by `keep bind` share occurrences,
+      and event-port edges sample 9-state MVL values (LANG-13).
+      `when` subtypes (6.7) resolve:
       each block (`when BUSY'kind`, the corpus's `when NO_CONSTRAINT
       env` space form, or a chained `when LO'kind HI'sel`) synthesizes
       a subtype view named with its values space-joined before the
@@ -417,8 +424,10 @@ in the same pull request that lands the work.
       unit's own ports (or to `empty`) are recorded bindings/attributes;
       any other `keep bind`, `delayed()`, unit `hdl_path()`, non-event
       `edge()` and mixed attribute expressions report `E0424` at run start.
-      Value constraints on unit types below `sys` gate nothing yet because
-      child units are not generated (GEN-13).
+      `is instance` child units are generated after their parent under
+      their types' constraints, with parent constraints rebased into the
+      child and up to 32 tree attempts (GEN-13); `when`-only child units,
+      `is inline` fields and the MAIN sequence remain GEN-17.
       `keep` predicates resolve literal defines, integer constant
       expressions in defines, and predefined integer constants. The solver
       folds named integer operands before translation.
@@ -516,7 +525,8 @@ in the same pull request that lands the work.
       list containment with duplicate counts (4.11.6), scalar/list membership
       in integer/Boolean/enumeral sets, and
       struct instances, sequence `do` (generates the struct item in place
-      with optional `keeping` predicates in its field scope), and `gen`. The optional `do`
+      with optional `keeping` predicates over `it.f`, `.f` and bare item
+      fields, LANG-13), and `gen`. The optional `do`
       sugar on `if`/`while` — including the one-statement
       `if cond do <statement>;` form — parses and runs. Entry point is
       the built-in `sys` unit's `run()` methods, and implicit

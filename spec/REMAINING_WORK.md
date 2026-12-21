@@ -12,10 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 28, 38 of 106 tasks (36%) are checked. Wave 28
-completed GEN-14, EX-04, COV-07 and LANG-14, landed part of COV-01, and
-added LANG-19 and EX-08 for the gaps it found. Before wave 28 the count was
-34 of 104 (33%).
+**Progress.** After wave 29, 43 of 110 tasks (39%) are checked. Wave 29
+completed GEN-13, EX-08, LANG-16, LANG-13 and GEN-06, and added EX-09,
+LANG-20, LANG-21 and GEN-17 for the gaps it found. Before wave 29 the count
+was 38 of 106 (36%).
 
 ## How to use this plan
 
@@ -207,10 +207,22 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   remaining range-modifier forms used by type and `set_of_values` paths.
   **Depends:** TS-02. **Done when:** declared ranges affect typing,
   generation and membership consistently.
-- [ ] **LANG-13 (M) — Complete inline sequence and event-port behavior.**
+- [x] **LANG-13 (M) — Complete inline sequence and event-port behavior.**
   Enforce `keeping` blocks for inline `do`, and model event-port MVL edges
   and bind connections beyond `hdl_path` sampling. **Done when:** sequence
   constraints and event-port bindings have positive and negative fixtures.
+  Wave 29: an inline `do ... keeping` block resolves `it.f`, `.f` (parsed
+  as `it.f`) and bare item fields, and snapshots outer names; constraining
+  the whole `it` reports E0402. Event ports joined by `keep bind` share
+  occurrences. Event-port edges sample a 9-state MVL value with
+  rise/fall/change/any_change rules, and an integer read of X reports
+  E0408; both rules are implementation decisions, not reference-checked.
+  A port named without `$` now fires `p$`. Tests:
+  `tests/inline_do_and_event_ports.rs`,
+  `tests/fixtures/inline-do-keeping/` and
+  `tests/fixtures/event-port-binding/`. Remaining: simple-port value
+  sharing and double occurrences (LANG-20), MVL reads through the real
+  xezim bridge (HDL-03), and fields of the started MAIN sequence (GEN-17).
 - [x] **LANG-14 (M) — Implement unit/port binding routines.** Cover
   `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
   and error behavior. **Done when:** no listed name remains an unexplained
@@ -235,11 +247,19 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   reports E0419; per-unit objection counters and drain time are not
   modelled; a flush is recorded only in `RunResult::log_flushes`; expect-rule
   and coverage `illegal` failures are not routed through `set_check` rules.
-- [ ] **LANG-16 (M) — Implement remaining coverage/configuration routines.**
+- [x] **LANG-16 (M) — Implement remaining coverage/configuration routines.**
   Cover `set_per_inst_for_struct`, `set_unicov_hier`,
   `set_cross_instance_collection` and `get_top_size_items`. **Depends:**
   COV-07. **Done when:** hierarchy configuration is stored, queried and
-  reflected in reports.
+  reflected in reports. Wave 29: the four `covers.*` routines store
+  `CoverageHierarchy` on `RunResult::runtime_config.coverage_hierarchy`,
+  cross-instance aggregates appear in `TypeCoverage::cross_instance`, and
+  `run --coverage` prints them. All four left `UNIMPLEMENTED_2019`. The
+  semantics are implementation decisions documented in
+  [../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md), not
+  reference-checked; aggregates cover basic items only and the browser
+  JSON does not carry them. Tests: `tests/coverage_hierarchy.rs`,
+  `tests/fixtures/coverage-hierarchy/`.
 - [ ] **LANG-17 (S) — Implement `swap` and annotation element/definition
   calls.** Cover `swap`, `get_attached_annotation`,
   `get_attached_annotations_list`, `get_definition_element` and
@@ -264,6 +284,17 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   LANG-14. **Done when:** method-port declarations parse and type-check,
   `connect()` binds compatible ports with lifecycle checks, and calls
   through a bound port have positive and negative fixtures.
+- [ ] **LANG-20 (M): Share values across bound simple ports.** Simple
+  ports joined by `keep bind` without an `hdl_path()` do not share values,
+  and two bound event ports that both have HDL paths fire twice per edge
+  (found by LANG-13). **Depends:** LANG-13. **Done when:** a write through
+  one bound simple port is read through the other, a bound event-port pair
+  with two HDL paths fires once per edge, and both have fixtures.
+- [ ] **LANG-21 (S): Parse mixed set literals outside `select`.** A set
+  literal that mixes values and ranges, such as `x in [3, 7 .. 9]`, reports
+  E0107 in `keep` and action expressions, although `select` choices accept
+  the form (found by GEN-06). **Done when:** mixed set literals parse and
+  evaluate in membership tests and constraints, with fixtures for both.
 
 ## 3. Constraints and generation
 
@@ -305,11 +336,21 @@ limits.
   together (bound: 33 passes per site, 32 subsets plus a hard-only pass).
   The priority rule is an assumption pending reference-simulator
   confirmation.
-- [ ] **GEN-06 (M) — Complete `select` generation semantics.** Parse and
+- [x] **GEN-06 (M) — Complete `select` generation semantics.** Parse and
   evaluate the full choice-expression grammar, action-position `select`,
   and soft-order interactions. **Depends:** GEN-05. **Done when:**
   unevaluable choices no longer leave fields silently unwidened and action
-  `select` has defined runtime behavior.
+  `select` has defined runtime behavior. Wave 29: choices accept values,
+  range lists, `min`, `max`, `edges`, `others`, `normal` and `pass`, draw
+  within the field's legal range and redraw on each attempt. A `select`
+  ranks below the other soft constraints, and an action-position `select`
+  evaluates at runtime. Unevaluable choices, bad weights and unsupported
+  field types report E0426. The ranking is an implementation decision
+  awaiting reference qualification. Tests: `tests/select_generation.rs`,
+  `tests/fixtures/select-generation/`. Remaining: `min`/`max`/`others`
+  ignore constraints that relate several fields (GEN-04), fields with more
+  than 4096 legal ranges skip the predicate scan (a resource bound under
+  GEN-02), and mixed set literals outside `select` (LANG-21).
 - [x] **GEN-07 (M) — Make all constraint forms gate generation.** Enforce
   `keep bind`, `hdl_path()` and `delayed()` constraints or explicitly
   diagnose why a form cannot participate. **Done when:** no parsed `keep`
@@ -352,11 +393,18 @@ limits.
   and solve temporal `keep` obligations instead of leaving them outside the
   solver. **Depends:** TMP-01, GEN-02. **Done when:** temporal obligations
   participate in generation or produce a precise unsupported diagnostic.
-- [ ] **GEN-13 (M): Generate unit instances below `sys`.** Child units are
+- [x] **GEN-13 (M): Generate unit instances below `sys`.** Child units are
   instantiated but not generated, so the value constraints of their unit
   types gate nothing (found by GEN-07). **Done when:** child-unit fields are
   generated under their type's constraints, or each ignored constraint
-  reports a diagnostic, with positive and Unsat fixtures.
+  reports a diagnostic, with positive and Unsat fixtures. Wave 29:
+  `gen_object` detects `is instance` fields (`Field::is_instance`) and
+  `gen_unit_tree` generates the parent, then each child. Parent constraints
+  that reach into a child are rebased onto the child and re-checked; the
+  tree retries up to 32 times (`UNIT_TREE_ATTEMPTS`) before E0407. Tests:
+  `tests/unit_generation.rs`, `tests/fixtures/unit-gen/`. The parent is
+  solved before its children, so a child cannot constrain its parent
+  (GEN-04); other residual gaps moved to GEN-17.
 - [x] **GEN-14 (S): Seed Pumpkin sub-object solves per attempt.** Under
   `solver-pumpkin`, an enclosing `keep p.v == 3` on a sub-object field gives
   E0407, likely because `try_solve_fields` reuses the fixed run seed, so a
@@ -383,6 +431,15 @@ limits.
   **Done when:** these shapes solve for every seed in a fixture sweep or
   report a documented resource bound, and the qualification summary cases
   no longer need to avoid them.
+- [ ] **GEN-17 (M): Generate the remaining instantiated objects.** Unit
+  generation skips child units and fields declared only in `when`
+  subtypes, rebased parent constraints do not turn enumerated parent
+  values into literals, `is inline` fields still report E0104 (found by
+  GEN-13), and the MAIN sequence started for a driver is instantiated
+  rather than generated, so its `keep` constraints gate nothing (found by
+  LANG-13). **Depends:** GEN-13. **Done when:** each of these objects is
+  generated under its type's constraints or reports a diagnostic, with
+  positive and Unsat fixtures.
 
 ## 4. Execution and scheduler
 
@@ -442,11 +499,21 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   behavior against a reference simulator. **Depends:** EX-02 through EX-05,
   QUAL-01. **Done when:** reference evidence covers the claims currently
   limited to native tests.
-- [ ] **EX-08 (S): Descend into `repeat ... until` for E0210.** The
+- [x] **EX-08 (S): Descend into `repeat ... until` for E0210.** The
   `on`-block time-consumption check does not walk `repeat ... until`
   bodies, so a `wait` there escapes E0210 (found by EX-04). **Done when:**
   every nested statement body is checked, with a fixture for a `wait`
-  inside `repeat ... until` in an `on` block.
+  inside `repeat ... until` in an `on` block. Wave 29: the E0210 walker in
+  `src/check.rs` uses `nested_bodies`, which now matches every statement
+  kind exhaustively. Fixture: `tests/fixtures/on_repeat_until_wait.e`.
+  Bodies embedded in expressions moved to EX-09.
+- [ ] **EX-09 (S): Check bodies embedded in expressions for E0210/E0228.**
+  The E0210 and E0228 walkers do not descend into action bodies inside
+  expressions, such as `evaluate { .. }` and `new ... with { .. }`, so a
+  forbidden `wait`, `sync`, `start` or `compute` there escapes the check
+  (found by EX-08). **Done
+  when:** both walkers visit expression-embedded bodies, with fixtures for
+  each embedding form.
 
 ## 5. Temporal and event semantics
 
@@ -602,7 +669,9 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
 - [ ] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
-  unknown values have transport and diagnostic fixtures.
+  unknown values have transport and diagnostic fixtures. Wave 29 (LANG-13)
+  samples event-port edges as 9-state MVL values on the injected-history
+  path; the real xezim bridge still transports integers only.
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

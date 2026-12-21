@@ -151,12 +151,34 @@ Soft constraints relax by priority: later-declared soft constraints win and
 each generation site keeps the best satisfiable subset, exact up to five
 soft constraints. This rule awaits reference-simulator confirmation.
 
+`select` choices accept values, range lists, `min`, `max`, `edges`,
+`others`, `normal` and `pass`. Each draw stays within the field's legal
+range and repeats on every attempt, and a `select` ranks below the other
+soft constraints (an implementation decision awaiting qualification). An
+action-position `select` evaluates at runtime. Unevaluable choices, bad
+weights and unsupported field types report E0426 (GEN-06). `min`, `max`
+and `others` do not consider constraints that relate several fields, and
+mixed set literals such as `[3, 7 .. 9]` parse only inside `select`
+(LANG-21).
+
+An inline `do ... keeping` block constrains the item through `it.f`, `.f`
+or a bare field name and reads outer names as snapshots; a constraint on
+the whole `it` reports E0402. Event ports joined by `keep bind` share
+occurrences, and event-port edges sample 9-state MVL values; an integer
+read of an X value reports E0408 (LANG-13). The MVL edge rules are an
+implementation decision, not reference-checked. Bound simple ports
+without `hdl_path()` do not share values (LANG-20).
+
 Every `keep` is a value constraint, a recorded binding/attribute (port
 `hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
 `keep bind` between the unit's own ports or to `empty`), or an unsupported
-form that reports E0424 at run start (GEN-07). Unit instances below `sys`
-are not generated, so their types' value constraints gate nothing yet
-(GEN-13). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+form that reports E0424 at run start (GEN-07). `is instance` unit fields
+below `sys` are generated after their parent under their types'
+constraints. A parent constraint that reaches into a child is rebased onto
+the child and re-checked, and the tree retries up to 32 times before E0407
+(GEN-13). Child units declared only in `when` subtypes, `is inline` fields
+(E0104) and the MAIN sequence started for a driver are not generated
+(GEN-17). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
 co-constraints apply the instance's active `when` views' constraints
 (GEN-10). Under `solver-pumpkin`, solves after the first in a run use
 per-solve seeds, so sub-object retries reach enclosing constraints
@@ -214,6 +236,14 @@ categories/options report E0419 (COV-07,
 transition `using also` overrides in `cover ... is also` extensions
 replace the earlier item's options, with `prev` composing its filters;
 `never` and parenthesised `using also (...)` remain unsupported (COV-01).
+`covers.set_per_inst_for_struct`, `covers.set_unicov_hier`,
+`covers.set_cross_instance_collection` and `covers.get_top_size_items`
+store and query a coverage hierarchy (`RunResult::runtime_config`), and
+`run --coverage` prints cross-instance aggregates of basic items. These
+semantics are implementation decisions documented in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md), not
+reference-checked; the browser JSON does not include the aggregates
+(LANG-16).
 `set_config(cover, at_least, N)` sets the default hit goal before sampling.
 `set_config_max(cover, ...)` raises `max_int_buckets` and `at_least`
 before sampling and accepts a lower or equal request as a no-op.
