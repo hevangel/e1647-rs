@@ -1555,6 +1555,9 @@ enum AtomicBoundary {
     CheckFailure,
     /// The `else` body of a failed `expect`/`assume` rule (11.4).
     RuleFailure,
+    /// A temporal expression's sampled operands (`true(...)`, `rise(...)`,
+    /// numeric repeat bounds; 12.1.1) at a sampling point (EX-12).
+    TemporalSampling,
 }
 
 impl AtomicBoundary {
@@ -1564,6 +1567,7 @@ impl AtomicBoundary {
             AtomicBoundary::CoverageObservation => "coverage observation (clause 14)",
             AtomicBoundary::CheckFailure => "a 'check that' failure action (16.3.2.1)",
             AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
+            AtomicBoundary::TemporalSampling => "temporal sampling (12.1)",
         }
     }
 }
@@ -15721,7 +15725,7 @@ impl<'a> Interp<'a> {
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Option<bool> {
-        let value = self.eval(expr, frame, me).ok()?;
+        let value = self.eval_sampled_operand(expr, frame, me).ok()?;
         let current = match value {
             Value::Int(value) => TemporalEdgeValue::Integer(value),
             Value::Bool(value) => TemporalEdgeValue::Integer(i128::from(value)),
@@ -18272,6 +18276,29 @@ impl<'a> Interp<'a> {
         Ok(best)
     }
 
+    /// Evaluate one sampled operand inside the permanently atomic temporal
+    /// sampling boundary (EX-12). Sampling has no continuation, so a
+    /// synchronization action reached through a call is `E0425` (a
+    /// blocking clause 33 call `E0421`). The sample itself stays unknown,
+    /// and the diagnostic is kept for the run's report.
+    fn eval_sampled_operand(
+        &mut self,
+        expr: &Expr,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Value, ExecError> {
+        let result = self.within_boundary(AtomicBoundary::TemporalSampling, |this| {
+            this.eval(expr, frame, me)
+        });
+        if let Err(diagnostic @ ExecError::Diagnostic(inner)) = &result
+            && matches!(inner.code, "E0425" | "E0421")
+            && !self.pending_diagnostics.contains(diagnostic)
+        {
+            self.pending_diagnostics.push(diagnostic.clone());
+        }
+        result
+    }
+
     /// Evaluate a temporal expression's propositions (`true(exp)` —
     /// `TRUE` or non-zero numeric, 12.1.1.1) and numeric repeat bounds
     /// once at this sampling point. The results are stored in the
@@ -18288,7 +18315,7 @@ impl<'a> Interp<'a> {
         let booleans = propositions
             .into_iter()
             .map(|expr| {
-                let value = match self.eval(expr, frame, me) {
+                let value = match self.eval_sampled_operand(expr, frame, me) {
                     Ok(Value::Bool(value)) => Some(value),
                     Ok(Value::Int(value)) => Some(value != 0),
                     _ => None,
@@ -18299,7 +18326,7 @@ impl<'a> Interp<'a> {
         let numerics = bounds
             .into_iter()
             .map(|expr| {
-                let value = match self.eval(expr, frame, me) {
+                let value = match self.eval_sampled_operand(expr, frame, me) {
                     Ok(Value::Int(value)) => Some(value),
                     _ => None,
                 };
