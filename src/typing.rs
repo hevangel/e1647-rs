@@ -272,6 +272,10 @@ const PREDEFINED_MEMBERS: &[&str] = &[
     "edge",
     "pack_options",
     "per_inst_cover",
+    // The objection methods; the interpreter routes them to the builtin
+    // table whatever the receiver.
+    "raise_objection",
+    "drop_objection",
 ];
 
 /// The statement/expression checker for one method body.
@@ -1449,7 +1453,8 @@ impl<'a> TypeChecker<'a> {
             return match name.as_str() {
                 "append" => Ty::Str,
                 "out" | "outf" | "dut_error" | "error" | "message" | "stop_run"
-                | "raise_objection" | "drop_objection" | "set_check" | "do_bind" => Ty::Void,
+                | "raise_objection" | "drop_objection" | "set_check" | "set_check_by_name"
+                | "do_bind" => Ty::Void,
                 "pack" | "swap" | "hdl_get" => Ty::Int,
                 _ => Ty::Unknown,
             };

@@ -5345,16 +5345,17 @@ fn get_ports_and_get_ports_recursively_return_port_handles() {
 }
 
 #[test]
-fn set_check_accepts_name_and_effect_and_optional_root_unit() {
-    // T8.5 (16.3.6): set_check(name, severity|effect [, root_unit])
-    // parses and arity-checks; the check-effect model is a later
-    // milestone so the accepted call has no effect. set_check_by_name
-    // (16.3.7) is an E0419 stub.
+fn set_check_accepts_match_and_effect_and_optional_root_unit() {
+    // T8.5 (16.3.6/16.3.7): set_check(match, effect [, root_unit]) and
+    // set_check_by_name(name, effect [, root_unit]) take a check effect;
+    // a message verbosity such as LOW is not one (E0402). The effect
+    // semantics are pinned in tests/check_effects.rs.
     let output = clean_output(
         "extend sys {\n    \
          run() is also {\n            \
-         set_check(\"chk\", LOW);\n            \
-         set_check(\"chk\", LOW, sys);\n            \
+         set_check(\"chk\", WARNING);\n            \
+         set_check(\"chk\", IGNORE, sys);\n            \
+         set_check_by_name(\"c\", ERROR_CONTINUE, sys);\n            \
          out(\"checked\\n\");\n        };\n};\n",
         1,
     );
@@ -5363,11 +5364,11 @@ fn set_check_accepts_name_and_effect_and_optional_root_unit() {
         "extend sys {\n    run() is also { set_check_by_name(\"c\", LOW); };\n};\n",
         1,
     );
-    assert_eq!(result.diagnostics[0].code, "E0419");
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("'set_check_by_name()' is recognised (clause 16.3.7)")
+            .contains("'set_check_by_name' expects a check effect")
     );
 }
 
@@ -5461,21 +5462,27 @@ fn deep_copy_of_a_struct_is_a_fresh_instance() {
 }
 
 #[test]
-fn files_flush_log_file_is_e0419() {
+fn files_flush_log_file_records_the_flushed_log_prefix() {
     // T8.8 (30.5.16): the files singleton is reachable as a method
-    // receiver; flush_log_file() is recognised but not implemented.
+    // receiver; flush_log_file() records the output length at the call
+    // (the run's log is its captured output).
     let result = run_source(
-        "extend sys {\n    run() is also { files.flush_log_file(); };\n};\n",
+        "extend sys {\n    run() is also { out(\"ab\"); files.flush_log_file(); \
+         out(\"cd\"); files.flush_log_file(); };\n};\n",
         1,
     );
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0419");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "abcd");
+    assert_eq!(result.log_flushes, vec![2, 4]);
+    let result = run_source(
+        "extend sys {\n    run() is also { files.flush_log_file(1); };\n};\n",
+        1,
+    );
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
-        diagnostic
+        result.diagnostics[0]
             .render()
-            .contains("'flush_log_file()' is recognised (clause 30.5.16)"),
-        "rendered: {}",
-        diagnostic.render()
+            .contains("'flush_log_file' expects 0 argument(s), got 1")
     );
 }
 

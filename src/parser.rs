@@ -4471,9 +4471,18 @@ impl Parser {
                 })
             }
             Some(TokenKind::Keyword(k)) if k == "check" => {
-                // `check that <cond> else <stmt-or-block>;` — the `that`
-                // keyword is optional in the reference grammar.
+                // `check [<name>] that <cond> else <stmt-or-block>;`: the
+                // `that` keyword is optional in the reference grammar; a
+                // check name is an identifier directly before `that`.
                 self.bump();
+                let name = match self.peek_kind() {
+                    Some(TokenKind::Identifier(name)) if self.peek_second_is_word("that") => {
+                        let name = name.clone();
+                        self.bump();
+                        Some(name)
+                    }
+                    _ => None,
+                };
                 self.eat_keyword("that");
                 let condition = self.parse_expr()?;
                 let else_body = if self.eat_keyword("else") {
@@ -4493,6 +4502,7 @@ impl Parser {
                 };
                 let end = self.last_end();
                 Some(Stmt::Check {
+                    name,
                     condition,
                     else_body,
                     span: (start, end),
