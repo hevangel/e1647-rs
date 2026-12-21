@@ -13,13 +13,13 @@ conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
 
-- Last commit that changed any scanned source file: `c32e1be4693d3e3f5030174d2658fa2b5f3f02cd`.
+- Last commit that changed any scanned source file: `3d76d9918614442315a59e73f0ab8dfd00cd43e9`.
   Documentation-only commits after this basis do not change the
   inventory; a source change requires a deliberate regeneration.
 - The generator verifies that the working tree copies of the scanned
   files still match that basis; otherwise it stops and asks for an
   updated inventory rather than silently mixing revisions.
-- `src/interp.rs` blob at this basis: `e78f9874600726da831d522380b91dec7c050df4`.
+- `src/interp.rs` blob at this basis: `955d48cf53938319e04e4b7b3bd55fbfe2a078ed`.
 - `src/builtins.rs` blob at this basis: `59270a98492d241f3a6b88c67bbd334b7f36ef64`.
 - `src/tables.rs` blob at this basis: `df6f2f80070f56acb1661650877bb033c61cbc2e`.
 - Regenerate exactly with: `python3 scripts/unsupported_names.py --write`.
@@ -32,10 +32,10 @@ conformance or runtime-exhaustive coverage.
 The scan reads string literals and the two registries in the current
 source files. It proves:
 
-- `UNIMPLEMENTED_2019` contains 66 names (66 expected at this
+- `UNIMPLEMENTED_2019` contains 62 names (62 expected at this
   basis), each with its clause and, where the plan states a signature,
   an arity check. `n..*` means no upper arity is claimed.
-  They map to LANG-16 (4), LANG-17 (1), STD-04 (61).
+  They map to LANG-17 (1), STD-04 (61).
 - `RECOGNIZED_REFLECTION_TYPES` contains 43 construction
   stubs: 39 clause 32.1 names mapped to STD-04 and four clause 32.2
   iterator names mapped to STD-05.
@@ -59,27 +59,27 @@ treat every open fallback as reachable with an arbitrary name.
 
 | Line | Code | Function | Surface | Owner / classification |
 | --- | --- | --- | --- | --- |
-| 8614 | E0405 | `call_builtin` | A recognized builtin with neither an implementation nor a table entry | Non-goal/defensive: every current BUILTIN_ROUTINES name is implemented, handled before call_builtin, or in UNIMPLEMENTED_2019. Reaching this is a dispatch defect, not a standard-name backlog item. |
-| 8713 | E0405 | `call_annotation_type_method` | Any method on @T outside the clause 35.4 API names | Non-goal for arbitrary unknown names; LANG-17 replaced the four recognized clause 35.4 stubs with values or E0402 diagnostics. |
-| 8823 | E0419 | `unimplemented_2019` | Every name in UNIMPLEMENTED_2019 with compatible arity | Mapped per entry in the table below |
-| 9465 | E0419 | `set_runtime_config` | Any set_config/set_config_max category other than cover, print or memory | Non-goal/defensive: COV-07 implemented print and memory and keeps other categories diagnosed; LANG-16 owns the four named coverage-configuration routines |
-| 9566 | E0419 | `set_runtime_config` | Any unsupported cover option keyword | Non-goal/defensive: COV-07 keeps unknown options diagnosed; LANG-16 owns the four named coverage-configuration routines |
-| 9679 | E0419 | `set_auxiliary_config` | Any print option other than radix or memory option other than gc_threshold | Non-goal/defensive: COV-07 implemented print radix and memory gc_threshold and keeps other options diagnosed |
-| 9755 | E0405 | `call_covers_method` | Any covers.* method outside the implemented sampling/grade subset | LANG-16 for the remaining standard coverage surface (with COV-07); non-goal for arbitrary unknown names. |
-| 9877 | E0405 | `call_files_method` | Any files.* method other than the E0419-dispatched names | LANG-11 for the remaining Part 2 library (flush_log_file is implemented); non-goal for arbitrary unknown names. |
-| 9968 | E0419 | `call_set_check` | The ERROR_AUTOMATIC check effect | LANG-15 |
-| 10303 | E0419 | `call_instance_iterator_method` | skip_field / skip_instance / with_ports | STD-05 |
-| 10308 | E0405 | `call_instance_iterator_method` | Any instance_iterator method outside the implemented 32.2 subset | STD-05 for the remaining standard iterator surface; non-goal for arbitrary unknown names. |
-| 10554 | E0405 | `call_instance_path_item_method` | Any instance_path_item method outside the implemented accessors | STD-05; non-goal for arbitrary unknown names. |
-| 10687 | E0405 | `call_sync_method` | Any unknown method on semaphore, rdv_semaphore or locker | Non-goal: the implemented clause 33 surface is a deliberate scope boundary (semaphores are not deferred work). |
-| 11246 | E0419 | `call_table_manager_method` | read_table_from_excel / read_all_tables_from_excel | STD-02 |
-| 11281 | E0405 | `call_table_manager_method` | Any table_manager method outside the implemented 32.3 subset | LANG-11; the two Excel readers are STD-02; non-goal for arbitrary unknown names. |
-| 11576 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 11665 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 16673 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
-| 17388 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | LANG-11 for remaining standard list names; non-goal for arbitrary unknown names. EX-06 verified the expression-taking forms and implicit index bindings present in the current subset. |
-| 17399 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 17974 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
+| 9713 | E0405 | `call_builtin` | A recognized builtin with neither an implementation nor a table entry | Non-goal/defensive: every current BUILTIN_ROUTINES name is implemented, handled before call_builtin, or in UNIMPLEMENTED_2019. Reaching this is a dispatch defect, not a standard-name backlog item. |
+| 9812 | E0405 | `call_annotation_type_method` | Any method on @T outside the clause 35.4 API names | Non-goal for arbitrary unknown names; LANG-17 replaced the four recognized clause 35.4 stubs with values or E0402 diagnostics. |
+| 9922 | E0419 | `unimplemented_2019` | Every name in UNIMPLEMENTED_2019 with compatible arity | Mapped per entry in the table below |
+| 10564 | E0419 | `set_runtime_config` | Any set_config/set_config_max category other than cover, print or memory | Non-goal/defensive: COV-07 implemented print and memory and keeps other categories diagnosed; the LANG-16 coverage-configuration routines are separate covers.* calls |
+| 10665 | E0419 | `set_runtime_config` | Any unsupported cover option keyword | Non-goal/defensive: COV-07 keeps unknown options diagnosed; the LANG-16 coverage-configuration routines are separate covers.* calls |
+| 10779 | E0419 | `set_auxiliary_config` | Any print option other than radix or memory option other than gc_threshold | Non-goal/defensive: COV-07 implemented print radix and memory gc_threshold and keeps other options diagnosed |
+| 10904 | E0405 | `call_covers_method` | Any covers.* method outside the implemented sampling, grade and hierarchy-configuration subset | Non-goal for arbitrary unknown names; LANG-16 implemented the four named 14.9.15-14.9.17 coverage-configuration routines. |
+| 11337 | E0405 | `call_files_method` | Any files.* method other than the E0419-dispatched names | LANG-11 for the remaining Part 2 library (flush_log_file is implemented); non-goal for arbitrary unknown names. |
+| 11428 | E0419 | `call_set_check` | The ERROR_AUTOMATIC check effect | LANG-15 |
+| 11763 | E0419 | `call_instance_iterator_method` | skip_field / skip_instance / with_ports | STD-05 |
+| 11768 | E0405 | `call_instance_iterator_method` | Any instance_iterator method outside the implemented 32.2 subset | STD-05 for the remaining standard iterator surface; non-goal for arbitrary unknown names. |
+| 12014 | E0405 | `call_instance_path_item_method` | Any instance_path_item method outside the implemented accessors | STD-05; non-goal for arbitrary unknown names. |
+| 12147 | E0405 | `call_sync_method` | Any unknown method on semaphore, rdv_semaphore or locker | Non-goal: the implemented clause 33 surface is a deliberate scope boundary (semaphores are not deferred work). |
+| 12706 | E0419 | `call_table_manager_method` | read_table_from_excel / read_all_tables_from_excel | STD-02 |
+| 12741 | E0405 | `call_table_manager_method` | Any table_manager method outside the implemented 32.3 subset | LANG-11; the two Excel readers are STD-02; non-goal for arbitrary unknown names. |
+| 13036 | E0405 | `call_table_value_method` | Any table method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 13125 | E0405 | `call_table_row_value_method` | Any table_row method outside the implemented 32.3 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 18192 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
+| 18907 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | LANG-11 for remaining standard list names; non-goal for arbitrary unknown names. EX-06 verified the expression-taking forms and implicit index bindings present in the current subset. |
+| 18918 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
+| 19489 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
 
 ### `src/tables.rs`
 
@@ -93,12 +93,12 @@ These names have direct E0419 arms outside the table.
 
 | Name | Clause | Site | Task |
 | --- | --- | --- | --- |
-| `ERROR_AUTOMATIC` | 16.3.6 | `src/interp.rs:9968` | LANG-15 |
-| `skip_field` | 32.2 | `src/interp.rs:10303` | STD-05 |
-| `skip_instance` | 32.2 | `src/interp.rs:10303` | STD-05 |
-| `with_ports` | 32.2 | `src/interp.rs:10303` | STD-05 |
-| `read_table_from_excel` | 32.3 | `src/interp.rs:11246` | STD-02 |
-| `read_all_tables_from_excel` | 32.3 | `src/interp.rs:11246` | STD-02 |
+| `ERROR_AUTOMATIC` | 16.3.6 | `src/interp.rs:11428` | LANG-15 |
+| `skip_field` | 32.2 | `src/interp.rs:11763` | STD-05 |
+| `skip_instance` | 32.2 | `src/interp.rs:11763` | STD-05 |
+| `with_ports` | 32.2 | `src/interp.rs:11763` | STD-05 |
+| `read_table_from_excel` | 32.3 | `src/interp.rs:12706` | STD-02 |
+| `read_all_tables_from_excel` | 32.3 | `src/interp.rs:12706` | STD-02 |
 | `excel_to_table` | 26.3 | `src/tables.rs:1267` | STD-02 |
 
 ## `UNIMPLEMENTED_2019` entries
@@ -109,72 +109,68 @@ method of the same name takes precedence.
 
 | Name | Clause | Arity | Site | Task |
 | --- | --- | --- | --- | --- |
-| `set_per_inst_for_struct` | 14.9.15-14.9.17 | 2 | `src/interp.rs:1504` | LANG-16 |
-| `set_unicov_hier` | 14.9.15-14.9.17 | 2 | `src/interp.rs:1505` | LANG-16 |
-| `set_cross_instance_collection` | 14.9.15-14.9.17 | 3 | `src/interp.rs:1506` | LANG-16 |
-| `get_top_size_items` | 14.9.15-14.9.17 | 1 | `src/interp.rs:1507` | LANG-16 |
-| `swap` | 19.1 | 1 | `src/interp.rs:1510` | LANG-17 |
-| `is_contained_in` | 32.1.2.3 | 0..* | `src/interp.rs:1523` | STD-04 |
-| `is_instance_of_me` | 32.1.2.3 | 0..* | `src/interp.rs:1524` | STD-04 |
-| `is_static` | 32.1.2.5.2 | 0..* | `src/interp.rs:1526` | STD-04 |
-| `was_generated` | 32.1.2.5.4 | 0..* | `src/interp.rs:1530` | STD-04 |
-| `was_reduced` | 32.1.2.5.4 | 0..* | `src/interp.rs:1531` | STD-04 |
-| `get_range` | 32.1.2.5.4 | 0..* | `src/interp.rs:1532` | STD-04 |
-| `rgf_assign_value` | 32.1.2.5.4 | 0..* | `src/interp.rs:1533` | STD-04 |
-| `rgf_assign_value_unsafe` | 32.1.2.5.4 | 0..* | `src/interp.rs:1534` | STD-04 |
-| `get_triggering_event` | 32.1.2.5.8-32.1.2.5.10 | 0..* | `src/interp.rs:1536` | STD-04 |
-| `get_triggering_event_string` | 32.1.2.5.8-32.1.2.5.10 | 0..* | `src/interp.rs:1541` | STD-04 |
-| `on_method` | 32.1.2.5.11 | 0..* | `src/interp.rs:1547` | STD-04 |
-| `get_check_actions` | 32.1.2.5.13 | 0..* | `src/interp.rs:1550` | STD-04 |
-| `get_relevant_check_actions` | 32.1.2.5.13 | 0..* | `src/interp.rs:1551` | STD-04 |
-| `get_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1558` | STD-04 |
-| `get_declared_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1559` | STD-04 |
-| `get_method` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1564` | STD-04 |
-| `get_base_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1565` | STD-04 |
-| `get_direct_sub_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1570` | STD-04 |
-| `get_all_sub_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1575` | STD-04 |
-| `get_implementors` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1580` | STD-04 |
-| `get_declaring_interface` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1581` | STD-04 |
-| `get_result_type` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1586` | STD-04 |
-| `get_parameters` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1587` | STD-04 |
-| `get_implementing_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1588` | STD-04 |
-| `invoke` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1593` | STD-04 |
-| `invoke_unsafe` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1594` | STD-04 |
-| `get_interfaces` | 32.1.2.8.5 | 0..* | `src/interp.rs:1596` | STD-04 |
-| `get_set_of_values` | 32.1.2.10 | 0..* | `src/interp.rs:1600` | STD-04 |
-| `get_full_set_of_values` | 32.1.2.10 | 0..* | `src/interp.rs:1601` | STD-04 |
-| `get_bit_size_modified` | 32.1.2.10 | 1 | `src/interp.rs:1602` | STD-04 |
-| `get_range_string` | 32.1.2.10 | 0..* | `src/interp.rs:1603` | STD-04 |
-| `is_longint` | 32.1.2.10 | 0..* | `src/interp.rs:1604` | STD-04 |
-| `get_implementing_struct` | 32.1.2.10 | 0..* | `src/interp.rs:1605` | STD-04 |
-| `get_type` | 32.1.2.14 | 0..* | `src/interp.rs:1607` | STD-04 |
-| `get_template_parameter` | 32.1.2.14 | 0..* | `src/interp.rs:1608` | STD-04 |
-| `get_value` | 32.1.2.14 | 0..* | `src/interp.rs:1609` | STD-04 |
-| `get_annotation_type_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1612` | STD-04 |
-| `get_template_type_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1617` | STD-04 |
-| `get_template_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1618` | STD-04 |
-| `get_template_interface_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1619` | STD-04 |
-| `get_user_template_types` | 32.1.2.17 | 0..* | `src/interp.rs:1624` | STD-04 |
-| `get_user_templates` | 32.1.2.17 | 0..* | `src/interp.rs:1625` | STD-04 |
-| `get_source_lines_count` | 32.1.3 | 0..* | `src/interp.rs:1627` | STD-04 |
-| `get_added_interfaces` | 32.1.3 | 0..* | `src/interp.rs:1628` | STD-04 |
-| `get_exact_subtype` | 32.1.3 | 0..* | `src/interp.rs:1629` | STD-04 |
-| `get_instance_layers` | 32.1.3 | 0..* | `src/interp.rs:1630` | STD-04 |
-| `get_layers` | 32.1.3 | 0..* | `src/interp.rs:1631` | STD-04 |
-| `get_template_layer` | 32.1.3 | 0..* | `src/interp.rs:1632` | STD-04 |
-| `get_actual_importer` | 32.1.3 | 0..* | `src/interp.rs:1633` | STD-04 |
-| `is_top_module` | 32.1.3 | 0..* | `src/interp.rs:1634` | STD-04 |
-| `get_full_file_name` | 32.1.3 | 0..* | `src/interp.rs:1635` | STD-04 |
-| `get_file_age` | 32.1.3 | 0..* | `src/interp.rs:1636` | STD-04 |
-| `value_to_type` | 32.1.4 | 2 | `src/interp.rs:1638` | STD-04 |
-| `eval_exp_string` | 32.1.4 | 1 | `src/interp.rs:1639` | STD-04 |
-| `insert_list_element` | 32.1.4 | 0..* | `src/interp.rs:1640` | STD-04 |
-| `insert_list_element_unsafe` | 32.1.4 | 0..* | `src/interp.rs:1641` | STD-04 |
-| `delete_list_element` | 32.1.4 | 0..* | `src/interp.rs:1642` | STD-04 |
-| `delete_list_element_unsafe` | 32.1.4 | 0..* | `src/interp.rs:1643` | STD-04 |
-| `get_field_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1644` | STD-04 |
-| `get_list_indices_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1645` | STD-04 |
-| `get_list_index_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1646` | STD-04 |
+| `swap` | 19.1 | 1 | `src/interp.rs:1588` | LANG-17 |
+| `is_contained_in` | 32.1.2.3 | 0..* | `src/interp.rs:1601` | STD-04 |
+| `is_instance_of_me` | 32.1.2.3 | 0..* | `src/interp.rs:1602` | STD-04 |
+| `is_static` | 32.1.2.5.2 | 0..* | `src/interp.rs:1604` | STD-04 |
+| `was_generated` | 32.1.2.5.4 | 0..* | `src/interp.rs:1608` | STD-04 |
+| `was_reduced` | 32.1.2.5.4 | 0..* | `src/interp.rs:1609` | STD-04 |
+| `get_range` | 32.1.2.5.4 | 0..* | `src/interp.rs:1610` | STD-04 |
+| `rgf_assign_value` | 32.1.2.5.4 | 0..* | `src/interp.rs:1611` | STD-04 |
+| `rgf_assign_value_unsafe` | 32.1.2.5.4 | 0..* | `src/interp.rs:1612` | STD-04 |
+| `get_triggering_event` | 32.1.2.5.8-32.1.2.5.10 | 0..* | `src/interp.rs:1614` | STD-04 |
+| `get_triggering_event_string` | 32.1.2.5.8-32.1.2.5.10 | 0..* | `src/interp.rs:1619` | STD-04 |
+| `on_method` | 32.1.2.5.11 | 0..* | `src/interp.rs:1625` | STD-04 |
+| `get_check_actions` | 32.1.2.5.13 | 0..* | `src/interp.rs:1628` | STD-04 |
+| `get_relevant_check_actions` | 32.1.2.5.13 | 0..* | `src/interp.rs:1629` | STD-04 |
+| `get_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1636` | STD-04 |
+| `get_declared_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1637` | STD-04 |
+| `get_method` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1642` | STD-04 |
+| `get_base_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1643` | STD-04 |
+| `get_direct_sub_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1648` | STD-04 |
+| `get_all_sub_interfaces` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1653` | STD-04 |
+| `get_implementors` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1658` | STD-04 |
+| `get_declaring_interface` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1659` | STD-04 |
+| `get_result_type` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1664` | STD-04 |
+| `get_parameters` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1665` | STD-04 |
+| `get_implementing_methods` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1666` | STD-04 |
+| `invoke` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1671` | STD-04 |
+| `invoke_unsafe` | 32.1.2.6-32.1.2.7 | 0..* | `src/interp.rs:1672` | STD-04 |
+| `get_interfaces` | 32.1.2.8.5 | 0..* | `src/interp.rs:1674` | STD-04 |
+| `get_set_of_values` | 32.1.2.10 | 0..* | `src/interp.rs:1678` | STD-04 |
+| `get_full_set_of_values` | 32.1.2.10 | 0..* | `src/interp.rs:1679` | STD-04 |
+| `get_bit_size_modified` | 32.1.2.10 | 1 | `src/interp.rs:1680` | STD-04 |
+| `get_range_string` | 32.1.2.10 | 0..* | `src/interp.rs:1681` | STD-04 |
+| `is_longint` | 32.1.2.10 | 0..* | `src/interp.rs:1682` | STD-04 |
+| `get_implementing_struct` | 32.1.2.10 | 0..* | `src/interp.rs:1683` | STD-04 |
+| `get_type` | 32.1.2.14 | 0..* | `src/interp.rs:1685` | STD-04 |
+| `get_template_parameter` | 32.1.2.14 | 0..* | `src/interp.rs:1686` | STD-04 |
+| `get_value` | 32.1.2.14 | 0..* | `src/interp.rs:1687` | STD-04 |
+| `get_annotation_type_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1690` | STD-04 |
+| `get_template_type_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1695` | STD-04 |
+| `get_template_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1696` | STD-04 |
+| `get_template_interface_by_name` | 32.1.2.17 | 0..* | `src/interp.rs:1697` | STD-04 |
+| `get_user_template_types` | 32.1.2.17 | 0..* | `src/interp.rs:1702` | STD-04 |
+| `get_user_templates` | 32.1.2.17 | 0..* | `src/interp.rs:1703` | STD-04 |
+| `get_source_lines_count` | 32.1.3 | 0..* | `src/interp.rs:1705` | STD-04 |
+| `get_added_interfaces` | 32.1.3 | 0..* | `src/interp.rs:1706` | STD-04 |
+| `get_exact_subtype` | 32.1.3 | 0..* | `src/interp.rs:1707` | STD-04 |
+| `get_instance_layers` | 32.1.3 | 0..* | `src/interp.rs:1708` | STD-04 |
+| `get_layers` | 32.1.3 | 0..* | `src/interp.rs:1709` | STD-04 |
+| `get_template_layer` | 32.1.3 | 0..* | `src/interp.rs:1710` | STD-04 |
+| `get_actual_importer` | 32.1.3 | 0..* | `src/interp.rs:1711` | STD-04 |
+| `is_top_module` | 32.1.3 | 0..* | `src/interp.rs:1712` | STD-04 |
+| `get_full_file_name` | 32.1.3 | 0..* | `src/interp.rs:1713` | STD-04 |
+| `get_file_age` | 32.1.3 | 0..* | `src/interp.rs:1714` | STD-04 |
+| `value_to_type` | 32.1.4 | 2 | `src/interp.rs:1716` | STD-04 |
+| `eval_exp_string` | 32.1.4 | 1 | `src/interp.rs:1717` | STD-04 |
+| `insert_list_element` | 32.1.4 | 0..* | `src/interp.rs:1718` | STD-04 |
+| `insert_list_element_unsafe` | 32.1.4 | 0..* | `src/interp.rs:1719` | STD-04 |
+| `delete_list_element` | 32.1.4 | 0..* | `src/interp.rs:1720` | STD-04 |
+| `delete_list_element_unsafe` | 32.1.4 | 0..* | `src/interp.rs:1721` | STD-04 |
+| `get_field_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1722` | STD-04 |
+| `get_list_indices_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1723` | STD-04 |
+| `get_list_index_of_unit_instance` | 32.1.4.6 | 1 | `src/interp.rs:1724` | STD-04 |
 
 ## Recognized reflection-type construction stubs
 
