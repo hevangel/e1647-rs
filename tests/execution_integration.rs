@@ -259,11 +259,6 @@ fn explicit_gen_cannot_bypass_an_active_when_view_constraint() {
     assert_eq!(result.diagnostics[0].code, "E0407");
 }
 
-// The Pumpkin backend solves a sub-object's own problem with the run seed,
-// so a whole-object `gen` cannot reach an enclosing constraint on one of
-// its sub-object fields by retrying (a pre-existing limitation, outside
-// GEN-10). The view-declared struct fields here need that path.
-#[cfg(not(feature = "solver-pumpkin"))]
 #[test]
 fn sibling_view_struct_fields_keep_their_own_enclosing_constraints() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
