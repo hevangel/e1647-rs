@@ -1,0 +1,5 @@
+12:21: error[E0223]: the set literal mixes enumerals of 'color_t' and 'size_t'
+13:23: error[E0223]: the set literal mixes enumerals of 'color_t' and 'size_t'
+14:21: error[E0223]: the set literal mixes enumerals of 'color_t' and 'size_t'
+19:40: error[E0223]: the set literal mixes enumerals of 'color_t' and 'size_t'
+21:33: error[E0223]: the set literal mixes enumerals of 'color_t' and 'size_t'
