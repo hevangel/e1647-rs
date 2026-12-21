@@ -3722,7 +3722,8 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             };
-            let other = self.chosen_from_other_constraints(instance, &remaining, true);
+            let other =
+                self.chosen_from_other_constraints(instance, &remaining, &SoftSelection::default());
             self.gen_chosen_from(instance, &remaining, &list, &other, true, span)?;
             return Ok(Flow::Normal);
         }
@@ -3877,7 +3878,11 @@ impl<'a> Interp<'a> {
         if let Some((instance, remaining, list)) =
             self.find_governing_chosen_from(walk_instance, &walk_remaining)?
         {
-            let other = self.chosen_from_other_constraints(walk_instance, &walk_remaining, true);
+            let other = self.chosen_from_other_constraints(
+                walk_instance,
+                &walk_remaining,
+                &SoftSelection::default(),
+            );
             self.gen_chosen_from(instance, &remaining, &list, &other, true, span)?;
             return Ok(());
         }
@@ -3973,7 +3978,7 @@ impl<'a> Interp<'a> {
         &self,
         start_instance: usize,
         start_remaining: &[String],
-        include_soft: bool,
+        soft: &SoftSelection,
     ) -> Vec<(usize, KeepConstraint)> {
         let mut other = Vec::new();
         let mut instance = start_instance;
@@ -3983,7 +3988,7 @@ impl<'a> Interp<'a> {
             if let Some(ty) = self.types.iter().find(|t| t.name == type_name) {
                 for constraint in &ty.constraints {
                     if constraint.is_bind
-                        || (!include_soft && constraint.is_soft)
+                        || !soft.admits(constraint)
                         || matches!(constraint.expr, Expr::ChosenFrom { .. })
                     {
                         continue;
@@ -4052,14 +4057,23 @@ impl<'a> Interp<'a> {
             .get(target_field)
             .cloned()
             .ok_or_else(|| self.error("E0401", format!("unknown field '{target_text}'"), span))?;
-        let can_relax = retry_without_soft && other.iter().any(|(_, keep)| keep.is_soft);
+        // Explicit generation relaxes the soft co-constraints by the
+        // GEN-05 priority policy (see `SoftSelection`); filtering the list
+        // has no side effects, so the first subset with a satisfying
+        // element is the greatest one by priority.
+        let selections = if retry_without_soft {
+            let ranked: Vec<_> = other.iter().map(|(_, keep)| keep).collect();
+            soft_subsets(&ranked)
+        } else {
+            vec![SoftSelection::default()]
+        };
         let selection = (|| {
-            for include_soft in std::iter::once(true).chain(can_relax.then_some(false)) {
+            for soft in &selections {
                 let mut satisfying = Vec::new();
                 'candidate: for candidate in &items {
                     self.instances[target_instance].set(target_field, candidate.clone());
                     for (instance, keep) in other {
-                        if !include_soft && keep.is_soft {
+                        if !soft.admits(keep) {
                             continue;
                         }
                         match self.eval(&keep.expr, &mut Frame::default(), Some(*instance))? {
@@ -4501,7 +4515,7 @@ impl<'a> Interp<'a> {
         let checkpoint =
             (!ty.whens.is_empty()).then(|| (self.instances.len(), self.instances[index].clone()));
         let mut passes = generation_constraint_passes(&constraints).peekable();
-        while let Some((include_soft, constraints)) = passes.next() {
+        while let Some((soft, constraints)) = passes.next() {
             let retry_determinants = ty.fields.iter().any(|field| {
                 !field.is_const
                     && !field.no_gen
@@ -4518,13 +4532,12 @@ impl<'a> Interp<'a> {
                     ty,
                     enclosing,
                     &constraints,
-                    include_soft,
+                    &soft,
                     &[],
                 );
                 let base_succeeded = base.is_ok();
-                let outcome = base.and_then(|()| {
-                    self.gen_active_subtypes(index, ty, enclosing, include_soft, &[])
-                });
+                let outcome =
+                    base.and_then(|()| self.gen_active_subtypes(index, ty, enclosing, &soft, &[]));
                 if outcome.is_err()
                     && let Some(checkpoint) = &checkpoint
                 {
@@ -4557,7 +4570,7 @@ impl<'a> Interp<'a> {
         index: usize,
         parent: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         if parent.whens.is_empty() {
@@ -4578,7 +4591,7 @@ impl<'a> Interp<'a> {
             .map(|field| field.name.clone())
             .collect();
         let solved = if active.len() > 1 {
-            self.solve_active_siblings(index, parent, &active, enclosing, include_soft, fixed)?
+            self.solve_active_siblings(index, parent, &active, enclosing, soft, fixed)?
         } else {
             None
         };
@@ -4606,7 +4619,7 @@ impl<'a> Interp<'a> {
                     .iter()
                     .chain(enclosing)
                     .chain(&shared)
-                    .filter(|keep| include_soft || !keep.is_soft)
+                    .filter(|keep| soft.admits(keep))
                     .collect::<Vec<_>>();
                 let mut held = fixed.to_vec();
                 // Every child selector is fixed by the branch selection already made.
@@ -4646,14 +4659,14 @@ impl<'a> Interp<'a> {
                     .constraints
                     .iter()
                     .chain(enclosing)
-                    .filter(|keep| include_soft || !keep.is_soft)
+                    .filter(|keep| soft.admits(keep))
                     .collect::<Vec<_>>();
                 self.gen_selected_view(index, view, enclosing, &constraints, fixed)?;
             } else if !fields.is_empty() || !constraints.is_empty() {
                 let held = solved.as_ref().map(|scopes| &scopes[branch + 1]);
                 self.gen_subtype_fields(index, view, fields, constraints, true, held)?;
             }
-            self.gen_active_subtypes(index, view, enclosing, include_soft, descendant_fixed)?;
+            self.gen_active_subtypes(index, view, enclosing, soft, descendant_fixed)?;
         }
         Ok(())
     }
@@ -4759,7 +4772,7 @@ impl<'a> Interp<'a> {
         parent: &'a crate::elab::ElaboratedType,
         siblings: &[&'a crate::elab::ElaboratedType],
         enclosing: &[KeepConstraint],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
         let views: Vec<_> = std::iter::once(parent)
@@ -4803,14 +4816,21 @@ impl<'a> Interp<'a> {
                 }
             })
             .collect();
-        let has_soft = include_soft
-            && constraint_sets
-                .iter()
-                .flatten()
-                .any(|keep| keep.is_soft && !keep.is_bind);
+        // The soft subsets of the joint problem in GEN-05 priority order
+        // (see `SoftSelection`), each narrowing the caller's selection. The
+        // last subset drops every soft constraint of the joint problem.
+        let admitted: Vec<&KeepConstraint> = constraint_sets
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|keep| soft.admits(keep))
+            .collect();
+        let mut selections = soft_subsets(&admitted)
+            .into_iter()
+            .map(|inner| soft.narrowed(&inner));
         // Split only when a guard blocks the ordinary translation.
         // Prove every supported choice before relaxing soft constraints.
-        let mut with_soft = include_soft;
+        let mut joint_soft = selections.next().expect("at least one soft subset");
         let mut pending = vec![BTreeMap::new()];
         let mut declined = false;
         'attempt: loop {
@@ -4818,8 +4838,8 @@ impl<'a> Interp<'a> {
                 if declined {
                     return Ok(None);
                 }
-                if with_soft && has_soft {
-                    with_soft = false;
+                if let Some(next) = selections.next() {
+                    joint_soft = next;
                     pending.push(BTreeMap::new());
                     continue;
                 }
@@ -4843,7 +4863,7 @@ impl<'a> Interp<'a> {
             for (scope, (view, keeps)) in views.iter().zip(&constraint_sets).enumerate() {
                 let constraints = keeps
                     .iter()
-                    .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
+                    .filter(|keep| !keep.is_bind && joint_soft.admits(keep))
                     .map(|keep| keep.expr.clone())
                     .collect::<Vec<_>>();
                 let visible_ranges = if scope == 0 {
@@ -5591,13 +5611,13 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let checkpoint = (self.instances.len(), self.instances[index].clone());
         let mut passes = generation_constraint_passes(constraints).peekable();
-        while let Some((with_soft, expressions)) = passes.next() {
+        while let Some((soft, expressions)) = passes.next() {
             match self.gen_object_with_constraints(
                 index,
                 view,
                 enclosing,
                 &expressions,
-                with_soft,
+                &soft,
                 fixed,
             ) {
                 Err(ExecError::Diagnostic(Diagnostic {
@@ -5756,7 +5776,7 @@ impl<'a> Interp<'a> {
         ty: &crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         constraints: &[Expr],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         let type_name = &ty.name;
@@ -5909,16 +5929,13 @@ impl<'a> Interp<'a> {
                 }
             }
             for (field, list_expr) in &chosen_specs {
-                let other = self.chosen_from_other_constraints(
-                    index,
-                    std::slice::from_ref(field),
-                    include_soft,
-                );
+                let other =
+                    self.chosen_from_other_constraints(index, std::slice::from_ref(field), soft);
                 let mut other = other;
                 other.extend(
                     enclosing
                         .iter()
-                        .filter(|keep| include_soft || !keep.is_soft)
+                        .filter(|keep| soft.admits(keep))
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
@@ -5983,16 +6000,13 @@ impl<'a> Interp<'a> {
             // co-constraining paths through the target and another field
             // evaluate meaningfully.
             for (field, list_expr) in &chosen_specs {
-                let other = self.chosen_from_other_constraints(
-                    index,
-                    std::slice::from_ref(field),
-                    include_soft,
-                );
+                let other =
+                    self.chosen_from_other_constraints(index, std::slice::from_ref(field), soft);
                 let mut other = other;
                 other.extend(
                     enclosing
                         .iter()
-                        .filter(|keep| include_soft || !keep.is_soft)
+                        .filter(|keep| soft.admits(keep))
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
@@ -20185,22 +20199,129 @@ fn natural_range(ty: &TypeExpr) -> Option<(i128, i128)> {
     scalar_range(*base, width)
 }
 
-/// Try the preferences together first. If that pass finds no solution,
-/// generation can retry with the required constraints alone.
+/// The number of independently ranked soft groups one generation site
+/// enumerates. With `n` ranked soft constraints, `n <= SOFT_RANK_GROUPS`
+/// gives each constraint its own group. Otherwise the
+/// `SOFT_RANK_GROUPS - 1` highest-priority constraints keep their own
+/// groups and the remaining lower-priority constraints form one group that
+/// is kept or dropped together. A site therefore tries at most
+/// `2^SOFT_RANK_GROUPS` (32) soft subsets, plus one final hard-only pass.
+const SOFT_RANK_GROUPS: usize = 5;
+
+/// The `keep soft` constraints one generation pass honours.
+///
+/// Soft policy (GEN-05). This follows the common reading of e soft
+/// constraints; no reference text in this repository states it, so it
+/// still needs reference-simulator confirmation:
+///
+/// - A later-declared soft constraint has higher priority than an earlier
+///   one. Declaration order is the order of the type's elaborated
+///   constraint list (base type, then extensions in load order), followed
+///   by enclosing (`keeping` or parent) constraints.
+/// - Soft constraints are dropped individually. The kept set is the
+///   lexicographically greatest satisfiable subset by priority: a
+///   higher-priority soft constraint is kept in preference to any number of
+///   lower-priority ones, which matches considering the soft constraints
+///   from highest priority down and keeping each one that is still
+///   compatible with the hard constraints and the soft constraints already
+///   kept.
+///
+/// Generation sites commit to the first pass that succeeds, so the subsets
+/// are tried in descending lexicographic priority order (see
+/// [`soft_subsets`]), bounded by [`SOFT_RANK_GROUPS`].
+///
+/// A selection only ranks the soft constraints of the site that built it.
+/// Soft constraints outside that list (for example those added by an
+/// active `when` subtype, or declared on another struct along a
+/// `chosen_from` path) stay in force until the site's final hard-only pass.
+#[derive(Debug, Clone, Default)]
+struct SoftSelection {
+    /// Ranked soft constraints this pass leaves out.
+    dropped: Vec<KeepConstraint>,
+    /// Leave out every soft constraint.
+    hard_only: bool,
+}
+
+impl SoftSelection {
+    fn hard_only() -> Self {
+        Self {
+            dropped: Vec::new(),
+            hard_only: true,
+        }
+    }
+
+    fn admits(&self, keep: &KeepConstraint) -> bool {
+        !keep.is_soft || (!self.hard_only && !self.dropped.contains(keep))
+    }
+
+    /// This selection with the soft constraints `inner` leaves out also
+    /// left out.
+    fn narrowed(&self, inner: &SoftSelection) -> Self {
+        Self {
+            dropped: self.dropped.iter().chain(&inner.dropped).cloned().collect(),
+            hard_only: self.hard_only || inner.hard_only,
+        }
+    }
+}
+
+/// The soft subsets of `constraints` in the order generation tries them:
+/// every subset of the ranked groups in descending lexicographic priority
+/// order, the highest-priority group being the most significant. The first
+/// satisfiable subset in this order is the greatest one by priority. The
+/// last entry drops every ranked soft constraint. Without soft constraints
+/// the only entry keeps everything.
+fn soft_subsets(constraints: &[&KeepConstraint]) -> Vec<SoftSelection> {
+    let mut ranked: Vec<&KeepConstraint> = Vec::new();
+    for keep in constraints {
+        if keep.is_soft && !keep.is_bind && !ranked.contains(keep) {
+            ranked.push(keep);
+        }
+    }
+    if ranked.is_empty() {
+        return vec![SoftSelection::default()];
+    }
+    // Lowest priority first: `groups[bit]` is kept when `bit` is set.
+    let groups: Vec<&[&KeepConstraint]> = if ranked.len() <= SOFT_RANK_GROUPS {
+        ranked.chunks(1).collect()
+    } else {
+        let tail = ranked.len() - (SOFT_RANK_GROUPS - 1);
+        std::iter::once(&ranked[..tail])
+            .chain(ranked[tail..].chunks(1))
+            .collect()
+    };
+    (0..1u32 << groups.len())
+        .rev()
+        .map(|kept| SoftSelection {
+            dropped: groups
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| kept & (1 << bit) == 0)
+                .flat_map(|(_, group)| group.iter().map(|keep| (*keep).clone()))
+                .collect(),
+            hard_only: false,
+        })
+        .collect()
+}
+
+/// The generation passes over `constraints`: the soft subsets of
+/// [`soft_subsets`], then (when there are soft constraints) one pass with
+/// the hard constraints alone. Each pass carries its selection and the
+/// admitted constraint expressions.
 fn generation_constraint_passes<'a>(
     constraints: &'a [&KeepConstraint],
-) -> impl Iterator<Item = (bool, Vec<Expr>)> + 'a {
-    let has_soft = constraints.iter().any(|keep| keep.is_soft && !keep.is_bind);
-    std::iter::once(true)
-        .chain(has_soft.then_some(false))
-        .map(|include_soft| {
-            let expressions = constraints
-                .iter()
-                .filter(|keep| !keep.is_bind && (include_soft || !keep.is_soft))
-                .map(|keep| keep.expr.clone())
-                .collect();
-            (include_soft, expressions)
-        })
+) -> impl Iterator<Item = (SoftSelection, Vec<Expr>)> + 'a {
+    let mut selections = soft_subsets(constraints);
+    if constraints.iter().any(|keep| keep.is_soft && !keep.is_bind) {
+        selections.push(SoftSelection::hard_only());
+    }
+    selections.into_iter().map(move |selection| {
+        let expressions = constraints
+            .iter()
+            .filter(|keep| !keep.is_bind && selection.admits(keep))
+            .map(|keep| keep.expr.clone())
+            .collect();
+        (selection, expressions)
+    })
 }
 
 /// Keep value predicates in source order. Distributions and binding
@@ -21503,5 +21624,84 @@ mod simulator_cleanup_tests {
             event_timeline.samples()[0].id,
             event_timeline.samples()[1].id
         );
+    }
+}
+
+#[cfg(test)]
+mod soft_policy_tests {
+    use super::*;
+    use crate::lexer::Position;
+
+    fn keep(text: &str, is_soft: bool) -> KeepConstraint {
+        let at = Position {
+            byte: 0,
+            line: 1,
+            column: 1,
+        };
+        KeepConstraint {
+            expr: Expr::IntLiteral {
+                text: text.to_owned(),
+                span: (at, at),
+            },
+            is_soft,
+            is_bind: false,
+            annotations: Vec::new(),
+            span: (at, at),
+        }
+    }
+
+    fn kept(selection: &SoftSelection, keeps: &[KeepConstraint]) -> String {
+        keeps
+            .iter()
+            .filter(|keep| keep.is_soft && selection.admits(keep))
+            .map(|keep| expr_text(&keep.expr))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn soft_subsets_prefer_later_constraints_in_lexicographic_order() {
+        let keeps = [
+            keep("0", false),
+            keep("1", true),
+            keep("2", true),
+            keep("3", true),
+        ];
+        let refs: Vec<_> = keeps.iter().collect();
+        let order: Vec<_> = generation_constraint_passes(&refs)
+            .map(|(selection, _)| {
+                if selection.hard_only {
+                    "hard".to_owned()
+                } else {
+                    kept(&selection, &keeps)
+                }
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["1,2,3", "2,3", "1,3", "3", "1,2", "2", "1", "", "hard"]
+        );
+    }
+
+    #[test]
+    fn soft_subsets_group_low_priority_constraints_beyond_the_bound() {
+        let keeps: Vec<_> = (1..=8).map(|n| keep(&n.to_string(), true)).collect();
+        let refs: Vec<_> = keeps.iter().collect();
+        let subsets = soft_subsets(&refs);
+        assert_eq!(subsets.len(), 1 << SOFT_RANK_GROUPS);
+        assert_eq!(kept(&subsets[0], &keeps), "1,2,3,4,5,6,7,8");
+        // The four latest constraints are ranked individually; the four
+        // earliest are kept or dropped together.
+        assert_eq!(kept(&subsets[1], &keeps), "5,6,7,8");
+        assert_eq!(kept(&subsets[2], &keeps), "1,2,3,4,6,7,8");
+        assert_eq!(kept(subsets.last().unwrap(), &keeps), "");
+        assert_eq!(generation_constraint_passes(&refs).count(), 33);
+    }
+
+    #[test]
+    fn hard_constraints_have_a_single_pass() {
+        let keeps = [keep("1", false)];
+        let refs: Vec<_> = keeps.iter().collect();
+        assert_eq!(generation_constraint_passes(&refs).count(), 1);
     }
 }
