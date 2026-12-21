@@ -99,8 +99,8 @@
 //!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`]), and
 //!   the recognised but unmodeled `ERROR_AUTOMATIC` check effect
 //! - `E0420` a binding or lifecycle routine called outside the phase it
-//!   is legal in: `do_bind()`, `do_bind_unit()` or `remap_hdl_path()`
-//!   outside the connect_ports() generation sub-phase (9.13.3), and
+//!   is legal in: `do_bind()`, `do_bind_unit()`, `connect()` or
+//!   `remap_hdl_path()` outside the connect_ports() generation sub-phase (9.13.3), and
 //!   `rerun()` outside the run phase (28.3.5.1)
 //! - `E0421` a blocking clause 33 call (`up()`/`down()`/`lock()`) that
 //!   must suspend but runs in a non-suspendable context (an atomic
@@ -127,6 +127,32 @@
 //!   (9.13) has no single value source: two or more different
 //!   `hdl_path()` bindings among its members, or an event port bound
 //!   into it (LANG-20, see "Bound port values" below)
+//! - `E0428` a bound-port direction violation (LANG-22): an e write
+//!   to an `in` port, or more than one `out` port in a bound set
+//! - `E0429` a bound-port element type problem (LANG-22): the members of
+//!   a bound set declare different element types, or a written value
+//!   does not convert to the port's element type
+//! - `E0430` a method-port declaration problem found at elaboration
+//!   (LANG-19): an unknown `method_type`, an `in` method
+//!   port without a matching `port$` implementing method, or an `out`
+//!   method port that has one
+//! - `E0431` a method-port connection or call conflict at run time
+//!   (LANG-19): wrong directions, different `method_type`s, a method
+//!   port joined to another port kind, a second target for an `out`
+//!   port, `keep bind(p, empty)`, or a call through an unconnected `out`
+//!   port
+//!
+//! Method ports (LANG-19, 9.13). `method_type NAME(params) [: type];`
+//! declares a signature; `p: in|out method_port of NAME is instance;`
+//! declares a port. These rules are implementation decisions that
+//! await qualification (no public source gives the exact semantics): an
+//! `in` port is implemented by a method of the same unit named `p$`
+//! (`p$(x: int): int is { .. }`); an `out` port is called as `p$(args)`
+//! (bare, or `unit.p$(args)`) and runs the `in` port's method on the
+//! connected unit; `out.connect(in)` needs identical method types, runs
+//! only in connect_ports() and joins one `out` port to one `in` port
+//! (an `in` port takes many); `disconnect()` removes the connection.
+//! `keep bind` and `do_bind_unit()` do not bind method ports.
 //!
 //! ## Bound port values (LANG-20, 9.13)
 //!
@@ -1393,6 +1419,8 @@ struct Interp<'a> {
     /// `repeatable` flag: `new` of one is rejected (E0402) and the
     /// clause 35.4 API dispatch resolves against it.
     annotation_types: &'a BTreeMap<String, bool>,
+    /// The `method_type` signatures (9.13) by name.
+    method_types: &'a BTreeMap<String, crate::ast::MethodDecl>,
     /// The attached annotations (clause 35.3) by annotation type name —
     /// the clause 35.4 `get_all_annotations()` reads this registry.
     attached_annotations: &'a BTreeMap<String, Vec<crate::elab::AttachedAnnotation>>,
@@ -1998,6 +2026,7 @@ fn run_inner(
         static_events: &elaborated.static_events,
         static_ons: &elaborated.static_ons,
         annotation_types: &elaborated.annotation_types,
+        method_types: &elaborated.method_types,
         attached_annotations: &elaborated.attached_annotations,
         static_context: None,
         expected_type: None,
@@ -10530,18 +10559,7 @@ impl<'a> Interp<'a> {
                 self.disconnected_ports.insert(node);
                 Ok(Value::Void)
             }
-            ("connect", [_]) => {
-                let kind = self.port_kind_name(owner, port);
-                Err(self.error(
-                    "E0402",
-                    format!(
-                        "'connect()' connects method ports (9.13); '{port}' is {kind}, which binds \
-                         through keep bind() or do_bind_unit(); method ports are not modelled in \
-                         this stage"
-                    ),
-                    span,
-                ))
-            }
+            ("connect", [target]) => self.connect_method_ports(owner, port, target, span),
             ("connect", _) => Err(self.error(
                 "E0402",
                 format!("'connect' expects 1 argument(s), got {}", values.len()),
@@ -10625,15 +10643,214 @@ impl<'a> Interp<'a> {
 
     /// The port's declared kind, for diagnostics.
     fn port_kind_name(&self, owner: usize, port: &str) -> &'static str {
-        let is_event = self
+        let info = self
             .instance_port_declarations(owner)
             .find(|(_, info)| info.name == port)
-            .is_some_and(|(_, info)| info.is_event);
-        if is_event {
+            .map(|(_, info)| info);
+        if info.is_some_and(|info| info.method.is_some()) {
+            "a method_port"
+        } else if info.is_some_and(|info| info.is_event) {
             "an event_port"
         } else {
             "a simple_port"
         }
+    }
+
+    /// The method-port declaration of `port` on `owner`: its
+    /// `method_type` name and whether it is an `in` port.
+    fn method_port_info(&self, owner: usize, port: &str) -> Option<(String, bool)> {
+        self.instance_port_declarations(owner)
+            .find(|(_, info)| info.name == port)
+            .and_then(|(_, info)| info.method.as_ref())
+            .map(|method| (method.type_name.clone(), method.is_in))
+    }
+
+    /// `out_port.connect(in_port)` (9.13): the directed method-port
+    /// connection. Implementation decisions (no public source states
+    /// them):
+    /// - the receiver must be an `out` method port and the argument an
+    ///   `in` method port of the identical `method_type` (`E0431`
+    ///   otherwise); a non-method receiver or a non-port argument is an
+    ///   operand error (`E0402`);
+    /// - legal only in the connect_ports() sub-phase (`E0420`);
+    /// - an `out` port connects to at most one `in` port (a second,
+    ///   different target is `E0431`; repeating the same connection is
+    ///   a no-op), while an `in` port accepts any number of `out`
+    ///   ports;
+    /// - a port declared `keep bind(p, empty)` cannot be connected.
+    ///
+    /// The connection is a directed edge in `unit_port_binds` (out
+    /// first), so `get_bound_set()`, `is_connected()` and the
+    /// `disconnect*()` routines see it.
+    fn connect_method_ports(
+        &mut self,
+        owner: usize,
+        port: &str,
+        target: &Value,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let Some((type_name, is_in)) = self.method_port_info(owner, port) else {
+            let kind = self.port_kind_name(owner, port);
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'connect()' connects method ports (9.13); '{port}' is {kind}, which binds \
+                     through keep bind() or do_bind_unit()"
+                ),
+                span,
+            ));
+        };
+        let Value::Port {
+            owner: target_owner,
+            name: target_name,
+        } = target
+        else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'connect()' expects a method port argument, got {}",
+                    self.value_kind(target)
+                ),
+                span,
+            ));
+        };
+        let Some((target_type, target_is_in)) = self.method_port_info(*target_owner, target_name)
+        else {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' cannot connect to '{target_name}', which is {}",
+                    self.port_kind_name(*target_owner, target_name)
+                ),
+                span,
+            ));
+        };
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "connect() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        if is_in || !target_is_in {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "connect() joins an out method port to an in method port; '{port}' is {} and \
+                     '{target_name}' is {}",
+                    if is_in { "in" } else { "out" },
+                    if target_is_in { "in" } else { "out" },
+                ),
+                span,
+            ));
+        }
+        if type_name != target_type {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' is of method_type '{type_name}' but '{target_name}' is \
+                     of method_type '{target_type}'"
+                ),
+                span,
+            ));
+        }
+        for (node_owner, node_port) in [(owner, port), (*target_owner, target_name.as_str())] {
+            let node_type = &self.instances[node_owner].type_name;
+            if self
+                .type_port_unbound
+                .get(node_type)
+                .is_some_and(|ports| ports.iter().any(|name| name == node_port))
+            {
+                return Err(self.error(
+                    "E0431",
+                    format!(
+                        "method port '{node_port}' of '{node_type}' is declared \
+                         keep bind({node_port}, empty)"
+                    ),
+                    span,
+                ));
+            }
+        }
+        let source = (owner, port.to_owned());
+        let sink = (*target_owner, target_name.clone());
+        match self
+            .unit_port_binds
+            .iter()
+            .find(|(first, _)| *first == source)
+        {
+            Some((_, existing)) if *existing == sink => {}
+            Some((_, existing)) => {
+                return Err(self.error(
+                    "E0431",
+                    format!(
+                        "out method port '{port}' of '{}' is already connected to '{}' of '{}'; \
+                         disconnect() it before connecting it to '{target_name}' of '{}'",
+                        self.instances[owner].type_name,
+                        existing.1,
+                        self.instances[existing.0].type_name,
+                        self.instances[*target_owner].type_name
+                    ),
+                    span,
+                ));
+            }
+            None => self.unit_port_binds.push((source, sink)),
+        }
+        Ok(Value::Void)
+    }
+
+    /// Whether `name` (`port$`) on `owner` is a call through an `out`
+    /// method port. A call to an `in` port's `port$` is the ordinary
+    /// call of its implementing method.
+    fn is_out_method_port_call(&self, owner: usize, name: &str) -> bool {
+        name.strip_suffix('$')
+            .and_then(|port| self.method_port_info(owner, port))
+            .is_some_and(|(_, is_in)| !is_in)
+    }
+
+    /// `port$(args)` on an `out` method port (9.13): call the
+    /// implementing method of the `in` port it is connected to, with the
+    /// arguments as written, and yield its result. An unconnected port
+    /// is `E0431`; the argument count is checked against the
+    /// `method_type` (`E0402`).
+    fn call_method_port(
+        &mut self,
+        owner: usize,
+        name: &str,
+        args: Vec<Value>,
+        span: crate::ast::Span,
+        caller: &Frame,
+    ) -> Result<Value, ExecError> {
+        let port = name.strip_suffix('$').unwrap_or(name);
+        let (type_name, _) = self
+            .method_port_info(owner, port)
+            .expect("caller checked the method port");
+        if let Some(signature) = self.method_types.get(&type_name)
+            && signature.params.len() != args.len()
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "method port '{port}' (method_type '{type_name}') expects {} argument(s), got {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let source = (owner, port.to_owned());
+        let Some((_, (target_owner, target_port))) = self
+            .unit_port_binds
+            .iter()
+            .find(|(first, _)| *first == source)
+            .cloned()
+        else {
+            return Err(self.error(
+                "E0431",
+                format!("call through method port '{port}', which is not connected"),
+                span,
+            ));
+        };
+        self.call_value_method(target_owner, &format!("{target_port}$"), args, span, caller)
     }
 
     /// `rerun()` (28.3.5.1) on any struct: deactivate it at the end of
@@ -10747,6 +10964,18 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             };
+            if self.method_port_info(source, &name).is_some()
+                || self.method_port_info(target, &name).is_some()
+            {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' is a method port; method ports connect \
+                         through connect()"
+                    ),
+                    span,
+                ));
+            }
             if *target_event != is_event {
                 return Err(self.error(
                     "E0402",
@@ -19256,6 +19485,9 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         };
+                        if self.is_out_method_port_call(index, name) {
+                            return self.call_method_port(index, name, values, *span, frame);
+                        }
                         self.call_value_method(index, name, values, *span, frame)
                     }
                     Expr::MemberAccess { object, name, .. } => {
@@ -19357,6 +19589,9 @@ impl<'a> Interp<'a> {
                                             ));
                                         }
                                     }
+                                }
+                                if self.is_out_method_port_call(index, name) {
+                                    return self.call_method_port(index, name, values, *span, frame);
                                 }
                                 self.call_value_method(index, name, values, *span, frame)
                             }

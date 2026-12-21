@@ -1,7 +1,7 @@
--- connect() (9.13) is the directed method-port connection. Method
--- ports are not modelled, so on a simple or event port it is an E0402
--- operand error that names the binding forms that do apply; a wrong
--- argument count is the arity error.
+-- connect() (9.13) is the directed method-port connection (see
+-- tests/fixtures/method-ports/). On a simple or event port it is an
+-- E0402 operand error that names the binding forms that do apply; a
+-- wrong argument count is the arity error.
 extend sys {
     p: inout simple_port of bit is instance;
     q: inout simple_port of bit is instance;

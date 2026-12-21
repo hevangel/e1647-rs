@@ -1065,7 +1065,8 @@ fn struct_interface_sets(declarations: &[Declaration]) -> BTreeMap<&str, Vec<Str
                 DeclarationKind::Extend => declaration.template_extend.is_none(),
                 DeclarationKind::Type
                 | DeclarationKind::Interface
-                | DeclarationKind::NumericType => false,
+                | DeclarationKind::NumericType
+                | DeclarationKind::MethodType => false,
                 // An annotation type composes through neither `like`
                 // nor `implementing` (clause 35.2: it cannot be
                 // inherited from — E0320).

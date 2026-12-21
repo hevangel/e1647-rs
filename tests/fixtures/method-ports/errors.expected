@@ -1,0 +1,11 @@
+25:31: error[E0431]: connect() joins an out method port to an in method port; 'o' is out and 'o2' is out
+30:31: error[E0431]: connect() joins an out method port to an in method port; 't' is in and 'o' is out
+35:31: error[E0431]: method port 'o' is of method_type 'one_t' but 'u' is of method_type 'two_t'
+40:31: error[E0431]: method port 'o' cannot connect to 'sp', which is a simple_port
+45:31: error[E0402]: 'connect()' connects method ports (9.13); 'sp' is a simple_port, which binds through keep bind() or do_bind_unit()
+49:31: error[E0402]: 'connect()' expects a method port argument, got a number
+55:49: error[E0431]: out method port 'o' of 'source_u' is already connected to 't' of 'target_u'; disconnect() it before connecting it to 't' of 'target_u'
+60:31: error[E0431]: method port 't' of 'empty_u' is declared keep bind(t, empty)
+64:34: error[E0431]: call through method port 'o', which is not connected
+70:34: error[E0402]: method port 'o' (method_type 'one_t') expects 1 argument(s), got 2
+75:21: error[E0420]: connect() may only be called in the connect_ports() sub-phase (9.13.3)
