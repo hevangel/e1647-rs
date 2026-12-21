@@ -279,6 +279,46 @@ pub struct RunResult {
     /// `files.flush_log_file()` call (30.5.16) records the output length
     /// at the call, the prefix committed by that flush.
     pub log_flushes: Vec<usize>,
+    /// The `set_config`/`set_config_max` state at the end of the run
+    /// (29.9). See `docs/RUNTIME_CONFIG.md` for the accepted surface.
+    pub runtime_config: RuntimeConfig,
+}
+
+/// The radix the `print` action uses for integer values, selected by
+/// `set_config(print, radix, dec|hex|bin)`. Decimal is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrintRadix {
+    #[default]
+    Dec,
+    Hex,
+    Bin,
+}
+
+/// Accepted runtime configuration (29.9). Configuration values are
+/// implementation-defined; this is the implementation's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    /// The `cover` category. Runtime collection starts disabled.
+    pub cover: crate::coverage::CoverageConfig,
+    /// The `print` category's `radix` option.
+    pub print_radix: PrintRadix,
+    /// The `memory` category's `gc_threshold` option. The interpreter
+    /// has no garbage collector, so the value is validated and recorded
+    /// without further effect. `None` until a call sets it.
+    pub memory_gc_threshold: Option<u64>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            cover: crate::coverage::CoverageConfig {
+                mode: false,
+                ..Default::default()
+            },
+            print_radix: PrintRadix::Dec,
+            memory_gc_threshold: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1125,6 +1165,12 @@ struct Interp<'a> {
     evaluating_coverage: bool,
     coverage_was_enabled: bool,
     coverage_illegal_pending: Vec<String>,
+    /// The non-coverage `set_config` categories (29.9).
+    print_radix: PrintRadix,
+    memory_gc_threshold: Option<u64>,
+    /// The radix `format_value` applies to integers while a `print`
+    /// action renders a value; `None` (decimal) everywhere else.
+    active_print_radix: Option<PrintRadix>,
     /// Set by `stop_run()`; unwinds the whole run.
     stop_requested: bool,
     /// Failed checks (`check that`, `dut_error`) reported under an
@@ -1700,6 +1746,9 @@ fn run_inner(
         evaluating_coverage: false,
         coverage_was_enabled: false,
         coverage_illegal_pending: Vec::new(),
+        print_radix: PrintRadix::Dec,
+        memory_gc_threshold: None,
+        active_print_radix: None,
         stop_requested: false,
         dut_errors: 0,
         dut_warnings: 0,
@@ -1782,6 +1831,7 @@ fn run_inner(
         // No `sys`: a declarations-only program runs to completion with no
         // output.
         return RunResult {
+            runtime_config: interp.runtime_config(),
             dut_errors: interp.dut_errors,
             dut_warnings: interp.dut_warnings,
             log_flushes: interp.log_flushes,
@@ -2046,6 +2096,7 @@ fn run_inner(
     // (clause 6.9.1/6.9.4) join the run's diagnostics.
     diagnostics.append(&mut interp.pending_diagnostics);
     RunResult {
+        runtime_config: interp.runtime_config(),
         dut_errors: interp.dut_errors,
         dut_warnings: interp.dut_warnings,
         log_flushes: interp.log_flushes,
@@ -3406,12 +3457,20 @@ impl<'a> Interp<'a> {
                     let value = self.eval(expr, frame, me)?;
                     // A custom numeric value renders through
                     // numeric_to_string(dec) (T7.3); the absence of the
-                    // method is the checked E0418.
+                    // method is the checked E0418. Other values render
+                    // infallibly, with integers in the configured print
+                    // radix (29.9).
+                    let rendered = if matches!(value, Value::Custom { .. }) {
+                        self.format_value_checked(&value, *span)?
+                    } else {
+                        self.active_print_radix = Some(self.print_radix);
+                        let rendered = self.format_value(&value);
+                        self.active_print_radix = None;
+                        rendered
+                    };
                     let text = match expr {
-                        Expr::Ident { name, .. } => {
-                            format!("{name} = {}", self.format_value_checked(&value, *span)?)
-                        }
-                        _ => self.format_value_checked(&value, *span)?,
+                        Expr::Ident { name, .. } => format!("{name} = {rendered}"),
+                        _ => rendered,
                     };
                     parts.push(text);
                 }
@@ -8967,12 +9026,18 @@ impl<'a> Interp<'a> {
                 span,
             ));
         };
-        if category != "cover" {
-            return Err(self.error(
-                "E0419",
-                format!("{routine} category '{category}' is not implemented (29.9)"),
-                span,
-            ));
+        match category.as_str() {
+            "cover" => {}
+            "print" | "memory" => {
+                return self.set_auxiliary_config(routine, category, args, frame, me);
+            }
+            _ => {
+                return Err(self.error(
+                    "E0419",
+                    format!("{routine} category '{category}' is not implemented (29.9)"),
+                    span,
+                ));
+            }
         }
         let mut config = self.coverage_config.clone();
         for pair in args[1..].as_chunks::<2>().0 {
@@ -9112,6 +9177,97 @@ impl<'a> Interp<'a> {
         self.coverage_was_enabled |= config.mode;
         self.coverage_config = config;
         Ok(Value::Void)
+    }
+
+    /// The `print` and `memory` configuration categories (29.9). Every
+    /// pair is validated before any value commits, as for `cover`.
+    /// `print radix` takes `dec`, `hex` or `bin` and affects `print`
+    /// actions executed after the call. `memory gc_threshold` takes a
+    /// nonnegative integer; with no garbage collector it is recorded only.
+    fn set_auxiliary_config(
+        &mut self,
+        routine: &str,
+        category: &str,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Value, ExecError> {
+        let maximum = routine == "set_config_max";
+        let mut radix = self.print_radix;
+        let mut gc_threshold = self.memory_gc_threshold;
+        for pair in args[1..].as_chunks::<2>().0 {
+            let Expr::Ident { name: option, .. } = &pair[0] else {
+                return Err(self.error(
+                    "E0402",
+                    format!("{routine} option must be a keyword"),
+                    pair[0].span(),
+                ));
+            };
+            match (category, option.as_str()) {
+                ("print", "radix") if maximum => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("set_config_max expects a numeric option, got '{option}'"),
+                        pair[0].span(),
+                    ));
+                }
+                ("print", "radix") => {
+                    radix = match &pair[1] {
+                        Expr::Ident { name, .. } if name == "dec" => PrintRadix::Dec,
+                        Expr::Ident { name, .. } if name == "hex" => PrintRadix::Hex,
+                        Expr::Ident { name, .. } if name == "bin" => PrintRadix::Bin,
+                        expr => {
+                            return Err(self.error(
+                                "E0402",
+                                "print radix expects dec, hex or bin",
+                                expr.span(),
+                            ));
+                        }
+                    };
+                }
+                ("memory", "gc_threshold") => {
+                    let Value::Int(bytes) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            "gc_threshold expects an integer",
+                            pair[1].span(),
+                        ));
+                    };
+                    let bytes = u64::try_from(bytes).map_err(|_| {
+                        self.error(
+                            "E0402",
+                            "gc_threshold must be a nonnegative u64 value",
+                            pair[1].span(),
+                        )
+                    })?;
+                    gc_threshold = Some(match gc_threshold {
+                        Some(current) if maximum => current.max(bytes),
+                        _ => bytes,
+                    });
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0419",
+                        format!(
+                            "{category} configuration option '{option}' is not implemented (29.9)"
+                        ),
+                        pair[0].span(),
+                    ));
+                }
+            }
+        }
+        self.print_radix = radix;
+        self.memory_gc_threshold = gc_threshold;
+        Ok(Value::Void)
+    }
+
+    /// The accepted configuration reported in [`RunResult`].
+    fn runtime_config(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            cover: self.coverage_config.clone(),
+            print_radix: self.print_radix,
+            memory_gc_threshold: self.memory_gc_threshold,
+        }
     }
 
     /// The `covers` singleton methods (14.9): the procedural cover
@@ -19407,7 +19563,14 @@ impl<'a> Interp<'a> {
             return "...".to_owned();
         }
         match value {
-            Value::Int(i) => i.to_string(),
+            Value::Int(i) => {
+                let sign = if *i < 0 { "-" } else { "" };
+                match self.active_print_radix {
+                    Some(PrintRadix::Hex) => format!("{sign}0x{:x}", i.unsigned_abs()),
+                    Some(PrintRadix::Bin) => format!("{sign}0b{:b}", i.unsigned_abs()),
+                    Some(PrintRadix::Dec) | None => i.to_string(),
+                }
+            }
             Value::Real(f) => {
                 if f.is_finite() && f.fract() == 0.0 {
                     format!("{f:.1}")

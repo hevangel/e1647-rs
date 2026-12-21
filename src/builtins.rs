@@ -18,7 +18,8 @@ pub const BUILTIN_UNITS: &[&str] = &["sys"];
 /// path, `hdl_run` advances time, `hdl_finish` ends the simulation.
 pub const BUILTIN_ROUTINES: &[&str] = &[
     // Clause 29.9: keyword category/options are handled before value
-    // dispatch. The implemented category is coverage.
+    // dispatch. The implemented categories are cover, print and memory
+    // (docs/RUNTIME_CONFIG.md).
     "set_config",
     "set_config_max",
     "out",
