@@ -12,9 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 32, 58 of 124 tasks (47%) are checked. Wave 32
-completed LANG-25, GEN-21, EX-11 and COV-13, landed the injected-history
-half of TMP-08, and added GEN-22 and EX-12 for the gaps it found. After
+**Progress.** After wave 32, 59 of 125 tasks (47%) are checked. Wave 32
+completed LANG-25, GEN-21, EX-11, COV-13 and TMP-08 (its live-HDL
+fixture passed in CI run 50752843300), and added GEN-22, EX-12 and TMP-10
+for the gaps it found. After
 wave 31 the count was 54 of 122 (44%).
 
 ## How to use this plan
@@ -736,7 +737,7 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   expansion as sequence items: a zero lower bound is trivially satisfied,
   otherwise the lower-bound number of consecutive copies must hold over
   some prefix. Bounds and impossible ranges are covered by temporal tests.
-- [ ] **TMP-08 (M) — Complete simulator trigger wiring.** Add multi-item
+- [x] **TMP-08 (M) — Complete simulator trigger wiring.** Add multi-item
   triggers, `cycle`, grouped guards and simulator-sampling-point
   `true(exp)` beyond the v1 single-item forms. **Depends:** HDL-04.
   **Done when:** each trigger form has injected-history and live-HDL tests.
@@ -749,9 +750,18 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   `tests/fixtures/hdl-profile/sim-triggers.*` runs through
   `scripts/qualify_hdl.py` and has an injected twin
   (`sim_trigger_profile_matches_its_injected_history` in
-  `tests/hdl_profile.rs`). The injected half is met. Remaining: a passing
-  CI `check-hdl-profile` run of `sim-triggers`, triggers that combine
-  `@sim` items with non-`@sim` items, and mixed `and`/`or` groups.
+  `tests/hdl_profile.rs`). The live half passed in CI: GitHub Actions run
+  50752843300 for commit b0dc697, whose `check-hdl-profile` job ran
+  `sim-triggers` against xezim 0.11.3 with exact output, diagnostics and
+  exit code. Remaining: TMP-10.
+- [ ] **TMP-10 (M): Wire mixed simulator triggers.** Sample triggers that
+  combine `@sim` items with non-`@sim` items, and groups that mix `and`
+  and `or`. Today a mixed `and`/`or` group records `group_op = "mixed"`,
+  reports E0402 and is not sampled, and non-`@sim` items in a `@sim`
+  trigger are not wired (found by TMP-08). **Depends:** TMP-08, TMP-01.
+  **Done when:** each form has injected-history tests and a live-HDL
+  fixture under `tests/fixtures/hdl-profile/`, or a precise documented
+  rejection with a pinned diagnostic.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
@@ -893,7 +903,7 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   documents the post-NBA checkpoint contract, and `event-ordering.e` pins
   immediate reads, zero-delay steps, one-tick advances, delayed NBA updates
   and multiple signals per snapshot. General IEEE 1647/1800 ordering remains
-  out of scope; multi-item temporal trigger wiring is TMP-08.
+  out of scope; mixed temporal trigger wiring is TMP-10.
 - [x] **HDL-05 (M) — Qualify large delays.** Test delays beyond the current
   0/1-step profile, including simulator maximum-time behavior and 64-bit
   boundaries. **Done when:** supported delay ranges and failures are

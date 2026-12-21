@@ -69,7 +69,8 @@ Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
 edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
 `and`/`or` guards. A group that mixes `and` and `or` reports E0402, and
 triggers that combine `@sim` items with other items are not wired. The
-injected-history tests pass; the live-HDL fixture awaits CI (TMP-08).
+injected-history tests pass and the live-HDL fixture passed in CI
+(TMP-08); mixed triggers are tracked as TMP-10.
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,

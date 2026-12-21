@@ -543,7 +543,7 @@ disposable workers (see
   `true(exp) @sim` levels and grouped `and`/`or` guards, where a group
   occurs once per sampling point. A group mixing `and` and `or` records
   `group_op = "mixed"` and reports `E0402`; triggers that combine `@sim`
-  items with other items are not wired (TMP-08). The clause
+  items with other items are not wired (TMP-10). The clause
   13.2.2 scheduler runs concurrent TCMs: the `run()` bodies are the
   main coroutine and every `start`ed TCM joins the queue with the
   implicit sync cycle before it commences (a TCM declared `@event` with

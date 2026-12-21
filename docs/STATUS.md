@@ -370,7 +370,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | `semaphore` / `rdv_semaphore` / `locker`, the resource-sharing TCMs | 33 | blocking `up()`/`down()`/`lock()` park on a FIFO wake pass; `try_up()`/`try_down()` never switch; `set_value`/`set_max_value` rules enforced |
 | Reflection catalogue + `instance_iterator` | 32.1–32.2 | catalogue in [REFLECTION_2019.md](REFLECTION_2019.md); the base iterator walks the instance tree |
 | Set/list pseudo-method subsets, `set_of_values` | 5.10.5–6, 28.5, 27 | `set_of_values` reflects constant integer subtype bounds, including through aliases. `full_set_of_values` uses the representation bounds. List numeric aggregates, keyed extrema, filters and Boolean reductions support per-item expressions |
-| Simulator side | 23 | `rise/fall/change(HDL expression) @sim` events and `hdl_path()`-bound event ports sample each virtual cycle (a live xezim session, or an injected history); `@sim`-only `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped `and`/`or` guards are wired, and a group mixing `and` and `or` reports `E0402` (TMP-08, live-HDL fixture pending CI); TCMs declared `@event` commence on the event |
+| Simulator side | 23 | `rise/fall/change(HDL expression) @sim` events and `hdl_path()`-bound event ports sample each virtual cycle (a live xezim session, or an injected history); `@sim`-only `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped `and`/`or` guards are wired, and a group mixing `and` and `or` reports `E0402` (TMP-08, live-HDL fixture passed in CI; mixed triggers are TMP-10); TCMs declared `@event` commence on the event |
 
 Recognised-but-unimplemented 2019 library names (the full list sits in
 `UNIMPLEMENTED_2019` in `src/interp.rs`) parse, arity-check, and report
@@ -500,7 +500,7 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 32,
-58 of its 124 tasks (47%) are checked.
+59 of its 125 tasks (47%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

@@ -180,8 +180,8 @@ signals in one snapshot:
   values at the same post-NBA checkpoint.
 
 The fixture is part of the real xezim profile. It does not claim general
-IEEE 1647/1800 event ordering, and multi-item temporal trigger wiring remains
-tracked separately as TMP-08.
+IEEE 1647/1800 event ordering, and mixed temporal trigger wiring remains
+tracked separately as TMP-10.
 
 Signal paths contain 1..511 printable ASCII bytes without whitespace. The
 bridge transports vpiIntVal, explicitly rejecting signals outside 1..32 bits,

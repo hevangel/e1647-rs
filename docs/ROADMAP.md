@@ -220,7 +220,7 @@ in the same pull request that lands the work.
       (11.1.4.2, 9.7.3) fires at the scheduler's cycle boundaries
       through a real session or the injected signal-history test seam,
       including `@sim`-only `or` lists, `cycle`, `true(exp)` and grouped
-      guards (TMP-08, live-HDL check pending) —
+      guards (TMP-08, live-HDL check passed in CI) —
       suspension re-entry reaches every compound statement now (waits
       inside `if`/`case`/`for`/`for each`/`repeat until` bodies suspend
       and resume through the statement-path cursor), while re-entry
