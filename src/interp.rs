@@ -24250,11 +24250,22 @@ enum SelectChoiceSyntax {
 }
 
 fn parse_select_choice(tokens: &[Token]) -> Result<SelectChoiceSyntax, String> {
-    let parse = |tokens: &[Token]| {
+    parse_select_choice_with(tokens, &mut |operand| {
+        crate::parser::parse_expression_tokens(operand).ok()
+    })
+}
+
+/// [`parse_select_choice`] with each operand's tokens parsed by
+/// `parse_operand` (`None` when the operand is not an expression).
+fn parse_select_choice_with(
+    tokens: &[Token],
+    parse_operand: &mut dyn FnMut(&[Token]) -> Option<Expr>,
+) -> Result<SelectChoiceSyntax, String> {
+    let mut parse = |tokens: &[Token]| {
         if tokens.is_empty() {
             return Err("an empty operand".to_owned());
         }
-        crate::parser::parse_expression_tokens(tokens).map_err(|_| {
+        parse_operand(tokens).ok_or_else(|| {
             format!(
                 "'{}' is not an expression",
                 crate::macros::render_tokens_text(tokens)
@@ -24333,6 +24344,31 @@ pub(crate) fn select_choice_operands(tokens: &[Token]) -> Vec<Expr> {
             .collect(),
         Ok(SelectChoiceSyntax::Value(value)) => vec![value],
     }
+}
+
+/// The `E0123` diagnostics of a recorded select choice: a `return`,
+/// `wait` or `sync` in an `evaluate` body of one of its operands
+/// (clause 4.17.7). Such a choice does not parse, so the run rejects it
+/// (`E0426`) only when it is drawn; the check reports it statically
+/// (EX-11). Every operand is parsed despite its errors, so each
+/// offending action reports; the parsed operands are returned with the
+/// errors so the nested choices in them can be checked the same way.
+pub(crate) fn select_choice_evaluate_errors(tokens: &[Token]) -> (Vec<Expr>, Vec<Diagnostic>) {
+    let mut operands = Vec::new();
+    let mut errors = Vec::new();
+    // The choice's form is all that matters here; its other errors stay
+    // with the run's E0426.
+    let _ = parse_select_choice_with(tokens, &mut |operand| {
+        let (expr, diagnostics) = crate::parser::parse_expression_tokens_lenient(operand);
+        errors.extend(
+            diagnostics
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == "E0123"),
+        );
+        operands.extend(expr.clone());
+        expr
+    });
+    (operands, errors)
 }
 
 /// The index of the bracket closing the one at `open` (`(`/`[`/`{`).

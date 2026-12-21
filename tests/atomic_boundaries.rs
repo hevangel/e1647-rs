@@ -50,11 +50,11 @@ fn atomic_boundary_fixtures() {
     }
 }
 
-/// EX-10: the `select` choice bodies the static walk cannot see never
-/// run. A `wait` or `sync` in an `evaluate` body makes the choice fail
-/// to parse (`E0123`), so the walk has nothing to visit and the run
-/// rejects the drawn choice (`E0426`) before evaluating any of it. The
-/// parsed choice bodies are walked; see
+/// EX-10/EX-11: a `wait` or `sync` in an `evaluate` body makes a
+/// `select` choice fail to parse. The check reports it statically
+/// (`E0123`, EX-11; see `tests/fixtures/select_choice_evaluate_waits.e`);
+/// a run that goes ahead anyway rejects the drawn choice (`E0426`)
+/// before evaluating any of it. The parsed choice bodies are walked; see
 /// `tests/fixtures/on_select_choice_bodies.e`.
 #[test]
 fn unparsable_select_choice_bodies_never_run() {
@@ -63,7 +63,18 @@ fn unparsable_select_choice_bodies_never_run() {
          var a: int = select { 1: (evaluate int { out(\"body ran\"); sync; value = 7; }); };\n            \
          out(a);\n        };\n    };\n};\n",
     );
-    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let found: Vec<_> = parsed
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic.code,
+                diagnostic.start.line,
+                diagnostic.start.column,
+            )
+        })
+        .collect();
+    assert_eq!(found, vec![("E0123", 4, 71)], "{:?}", parsed.diagnostics);
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
     assert!(
         elaborated.diagnostics.is_empty(),
