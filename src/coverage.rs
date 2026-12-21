@@ -26,6 +26,25 @@
 //! proofs, iterative splitting and bounded concrete checks. Composite operands remain unsupported. Derived histories
 //! retain bucket identities across mask changes.
 //!
+//! Multi-interval range parameters (COV-12). A `range()` bound list may
+//! join values and intervals with commas, as in `range([0, 3..5], "", 1)`,
+//! the same mixed set literal the general parser accepts (LANG-21). The
+//! decision is to implement it rather than reject it: the lawful references
+//! this project uses state no clause 14 rule limiting a range to one
+//! interval, and a set literal denotes a union elsewhere in the language
+//! (`in` membership, ignore predicates). The parts are
+//! sorted and overlapping/adjacent parts merged. Without a width the bucket
+//! covers the whole union: membership tests every part, `lo`/`hi` hold the
+//! envelope, `intervals()` the parts, and an unnamed bucket's label is the
+//! bracketed union (`[7, 9..10]`, `[RED, BLUE..BLACK]`) so cross and
+//! transition labels stay unambiguous. With a width each part is
+//! subdivided separately, so every resulting bucket is one interval. Hit
+//! goals and at_least defaults apply per bucket as for one interval. An
+//! ignore/illegal predicate excludes the bucket only when it excludes every
+//! part, and derived (cross/transition) classification checks each part as
+//! a region of the same bucket identity. Real items keep one interval: a
+//! multi-interval real range reports E0224.
+//!
 //! Structural option/scope errors report E0224 after composition. The
 //! interpreter evaluates Boolean filters and per-unit visibility. The
 //! conservative type pass checks supported Boolean option expressions in
@@ -87,14 +106,47 @@ pub struct CoverBucket {
     real_bounds_bits: Option<(u64, u64, bool)>,
     pub label: String,
     /// Integral bounds, or the declaration-order indexes for an enumeral.
-    /// Use `real_bounds` for a real bucket.
+    /// Use `real_bounds` for a real bucket. For a multi-interval bucket
+    /// these are the envelope of `intervals()`; membership uses the parts.
     pub lo: i128,
     pub hi: i128,
     pub goal: u64,
     pub hits: u64,
+    /// Sorted, disjoint, nonadjacent parts of a multi-interval bucket
+    /// (`range([0, 3..5])`); empty for a single interval.
+    parts: Vec<(i128, i128)>,
 }
 
 impl CoverBucket {
+    /// The bucket's inclusive integral (or enumeral ordinal) intervals in
+    /// ascending order. A real bucket reports its `lo`/`hi` placeholder.
+    pub fn intervals(&self) -> Vec<(i128, i128)> {
+        if self.parts.is_empty() {
+            vec![(self.lo, self.hi)]
+        } else {
+            self.parts.clone()
+        }
+    }
+
+    fn contains(&self, value: i128) -> bool {
+        if self.parts.is_empty() {
+            (self.lo..=self.hi).contains(&value)
+        } else {
+            self.parts
+                .iter()
+                .any(|(lo, hi)| (*lo..=*hi).contains(&value))
+        }
+    }
+
+    /// Interval set used for ignore/illegal classification.
+    pub(crate) fn effect_intervals(&self) -> Vec<(i128, i128)> {
+        if self.real_bounds_bits.is_some() {
+            vec![self.effect_bounds()]
+        } else {
+            self.intervals()
+        }
+    }
+
     pub fn real_bounds(&self) -> Option<(f64, f64)> {
         self.real_bounds_bits
             .map(|(lo, hi, _)| (f64::from_bits(lo), f64::from_bits(hi)))
@@ -278,7 +330,7 @@ impl ScalarSample {
 struct Observation {
     scalar: Option<ScalarSample>,
     label: String,
-    numeric_label_bounds: Option<(i128, i128)>,
+    numeric_label_bounds: Option<Vec<(i128, i128)>>,
     bucket: BucketIdentity,
 }
 
@@ -596,7 +648,7 @@ impl CoverGroupData {
                 };
                 number >= lo && (number < hi || (number == hi && bucket.upper_inclusive()))
             } else {
-                as_int.is_some_and(|value| (bucket.lo..=bucket.hi).contains(&value))
+                as_int.is_some_and(|value| bucket.contains(value))
             }
         });
         let bucket = if item.buckets.is_empty() {
@@ -609,9 +661,9 @@ impl CoverGroupData {
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| render_value(value));
         let numeric_label_bounds = match index.map(|index| &item.buckets[index]) {
-            Some(bucket) if bucket.numeric_label => Some((bucket.lo, bucket.hi)),
+            Some(bucket) if bucket.numeric_label => Some(bucket.intervals()),
             None if matches!(value, crate::interp::Value::Int(_)) => {
-                as_int.map(|value| (value, value))
+                as_int.map(|value| vec![(value, value)])
             }
             _ => None,
         };
@@ -743,8 +795,8 @@ impl CoverGroupData {
         let item = &mut self.derived[index];
         let labels: Vec<_> = observations
             .iter()
-            .map(|value| match (item.radix, value.numeric_label_bounds) {
-                (Some(radix), Some((lo, hi))) => radix.format_range(lo, hi),
+            .map(|value| match (item.radix, &value.numeric_label_bounds) {
+                (Some(radix), Some(parts)) => radix.format_intervals(parts),
                 _ => value.label.clone(),
             })
             .collect();
@@ -1373,6 +1425,7 @@ fn build_item(
                         hi: ordinal as i128,
                         goal: 1,
                         hits: 0,
+                        parts: Vec::new(),
                     })
                     .collect::<Vec<_>>();
                 (buckets, None)
@@ -1478,6 +1531,7 @@ fn bool_buckets() -> Vec<CoverBucket> {
             hi: 0,
             goal: 1,
             hits: 0,
+            parts: Vec::new(),
         },
         CoverBucket {
             excluded: false,
@@ -1489,6 +1543,7 @@ fn bool_buckets() -> Vec<CoverBucket> {
             hi: 1,
             goal: 1,
             hits: 0,
+            parts: Vec::new(),
         },
     ]
 }
@@ -1511,6 +1566,18 @@ impl CoverageRadix {
         } else {
             format!("{}..{}", self.format(lo), self.format(hi))
         }
+    }
+
+    /// One interval keeps the plain `lo..hi` label. A union is bracketed
+    /// like its source (`[0, 3..5]`) so cross and transition labels, which
+    /// join source labels with commas, stay unambiguous.
+    fn format_intervals(self, parts: &[(i128, i128)]) -> String {
+        bracket_union(
+            parts
+                .iter()
+                .map(|(lo, hi)| self.format_range(*lo, *hi))
+                .collect(),
+        )
     }
 
     fn format(self, value: i128) -> String {
@@ -1557,6 +1624,7 @@ fn default_int_buckets(max: u64, radix: CoverageRadix) -> Vec<CoverBucket> {
             hi: value as i128,
             goal: 1,
             hits: 0,
+            parts: Vec::new(),
         })
         .collect()
 }
@@ -1789,13 +1857,28 @@ fn parse_ranges(
                 "coverage range bounds must use brackets (14.3)",
             ));
         }
-        let bounds = split_parameters(&bounds[1..bounds.len() - 1], "..");
-        if bounds.len() > 2 || bounds.iter().any(|bound| bound.is_empty()) {
+        // A bracketed bound list may join several values or intervals with
+        // commas (`[0, 3..5]`); the bucket covers their union (COV-12).
+        let pieces: Vec<Vec<&[Token]>> = split_parameters(&bounds[1..bounds.len() - 1], ",")
+            .into_iter()
+            .map(|piece| split_parameters(piece, ".."))
+            .collect();
+        if pieces
+            .iter()
+            .any(|piece| piece.len() > 2 || piece.iter().any(|bound| bound.is_empty()))
+        {
             return Err(option_error(
                 parameters[0],
                 "coverage ranges require one value or two finite bounds (14.3)",
             ));
         }
+        if real && pieces.len() > 1 {
+            return Err(option_error(
+                parameters[0],
+                "multi-interval coverage ranges are not supported for real items (14.3)",
+            ));
+        }
+        let bounds = &pieces[0];
         let name = parameters
             .get(1)
             .map(|tokens| {
@@ -1880,6 +1963,7 @@ fn parse_ranges(
                     hi: 0,
                     goal: goal.unwrap_or(1),
                     hits: 0,
+                    parts: Vec::new(),
                 });
                 if inclusive {
                     break;
@@ -1892,17 +1976,33 @@ fn parse_ranges(
             Some(domain) => domain.bound(tokens),
             None => constant_integer(tokens),
         };
-        let lo = bound(bounds[0])?;
-        let hi = if bounds.len() == 2 {
-            bound(bounds[1])?
-        } else {
-            lo
-        };
-        if lo > hi {
-            return Err(option_error(
-                parameters[0],
-                "coverage range lower bound exceeds upper bound (14.3)",
-            ));
+        let mut parts = Vec::with_capacity(pieces.len());
+        for piece in &pieces {
+            let lo = bound(piece[0])?;
+            let hi = if piece.len() == 2 {
+                bound(piece[1])?
+            } else {
+                lo
+            };
+            if lo > hi {
+                return Err(option_error(
+                    parameters[0],
+                    "coverage range lower bound exceeds upper bound (14.3)",
+                ));
+            }
+            parts.push((lo, hi));
+        }
+        // Canonical union: ascending, with overlapping or adjacent parts
+        // merged, so membership and labels do not depend on source order.
+        parts.sort_unstable();
+        let mut merged: Vec<(i128, i128)> = Vec::with_capacity(parts.len());
+        for (lo, hi) in parts {
+            match merged.last_mut() {
+                Some(last) if last.1.checked_add(1).is_none_or(|next| lo <= next) => {
+                    last.1 = last.1.max(hi);
+                }
+                _ => merged.push((lo, hi)),
+            }
         }
         let width = match parameters.get(2) {
             None => None,
@@ -1924,32 +2024,25 @@ fn parse_ranges(
                 Some(width)
             }
         };
-        let count = match width {
-            None => Some(1),
-            Some(width) => hi
-                .abs_diff(lo)
-                .checked_div(width as u128)
-                .and_then(|count| count.checked_add(1)),
-        };
-        let Some(count) =
-            count.filter(|count| *count <= 65_536 && *count + buckets.len() as u128 <= 65_536)
-        else {
-            return Err(option_error(
-                entry,
-                "coverage ranges exceed the 65536 bucket construction limit (14.3)",
-            ));
-        };
-        let mut start = lo;
-        for _ in 0..count {
-            let end = width.map_or(hi, |width| {
-                start.checked_add(width - 1).unwrap_or(i128::MAX).min(hi)
-            });
+        let Some(width) = width else {
+            // One bucket covering the whole union.
+            if buckets.len() >= 65_536 {
+                return Err(option_error(
+                    entry,
+                    "coverage ranges exceed the 65536 bucket construction limit (14.3)",
+                ));
+            }
             let label = if !name.is_empty() {
                 name.clone()
             } else if let Some(domain) = enum_domain {
-                domain.label(start, end)
+                bracket_union(
+                    merged
+                        .iter()
+                        .map(|(lo, hi)| domain.label(*lo, *hi))
+                        .collect(),
+                )
             } else {
-                radix.format_range(start, end)
+                radix.format_intervals(&merged)
             };
             buckets.push(CoverBucket {
                 excluded: false,
@@ -1957,15 +2050,53 @@ fn parse_ranges(
                 numeric_label: name.is_empty() && enum_domain.is_none(),
                 real_bounds_bits: None,
                 label,
-                lo: start,
-                hi: end,
+                lo: merged[0].0,
+                hi: merged[merged.len() - 1].1,
                 goal: goal.unwrap_or(1),
                 hits: 0,
+                parts: if merged.len() > 1 { merged } else { Vec::new() },
             });
-            if end == hi {
-                break;
+            continue;
+        };
+        // A width subdivides each part of the union separately, so every
+        // subdivided bucket stays a single interval.
+        for (lo, hi) in merged {
+            let count = hi
+                .abs_diff(lo)
+                .checked_div(width as u128)
+                .and_then(|count| count.checked_add(1));
+            let Some(count) =
+                count.filter(|count| *count <= 65_536 && *count + buckets.len() as u128 <= 65_536)
+            else {
+                return Err(option_error(
+                    entry,
+                    "coverage ranges exceed the 65536 bucket construction limit (14.3)",
+                ));
+            };
+            let mut start = lo;
+            for _ in 0..count {
+                let end = start.checked_add(width - 1).unwrap_or(i128::MAX).min(hi);
+                let label = match enum_domain {
+                    Some(domain) => domain.label(start, end),
+                    None => radix.format_range(start, end),
+                };
+                buckets.push(CoverBucket {
+                    excluded: false,
+                    explicit_goal: goal.is_some(),
+                    numeric_label: enum_domain.is_none(),
+                    real_bounds_bits: None,
+                    label,
+                    lo: start,
+                    hi: end,
+                    goal: goal.unwrap_or(1),
+                    hits: 0,
+                    parts: Vec::new(),
+                });
+                if end == hi {
+                    break;
+                }
+                start = end + 1;
             }
-            start = end + 1;
         }
     }
     if buckets.is_empty() {
@@ -1975,6 +2106,13 @@ fn parse_ranges(
         ));
     }
     Ok(buckets)
+}
+
+fn bracket_union(parts: Vec<String>) -> String {
+    match <[String; 1]>::try_from(parts) {
+        Ok([single]) => single,
+        Err(parts) => format!("[{}]", parts.join(", ")),
+    }
 }
 
 fn split_parameters<'a>(tokens: &'a [Token], separator: &str) -> Vec<&'a [Token]> {
