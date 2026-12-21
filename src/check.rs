@@ -2364,34 +2364,17 @@ fn check_on_body_time_consumption(
                 span.1,
             ));
         }
-        match statement {
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                check_on_body_time_consumption(then_body, on_path, diagnostics);
-                if let Some(else_body) = else_body {
-                    check_on_body_time_consumption(else_body, on_path, diagnostics);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::ForEach { body, .. } | Stmt::ForTo { body, .. } => {
-                check_on_body_time_consumption(body, on_path, diagnostics);
-            }
-            Stmt::Case { arms, default, .. } => {
-                for (_, body) in arms {
-                    check_on_body_time_consumption(body, on_path, diagnostics);
-                }
-                if let Some(default) = default {
-                    check_on_body_time_consumption(default, on_path, diagnostics);
-                }
-            }
-            _ => {}
+        // Every nested statement body (if/else, while, repeat..until,
+        // for, case arms, check failure bodies) is part of the block.
+        for body in nested_bodies(statement) {
+            check_on_body_time_consumption(body, on_path, diagnostics);
         }
     }
 }
 
-/// The statement bodies nested directly in `statement`.
+/// The statement bodies nested directly in `statement`: every `Stmt`
+/// variant that carries a statement list. Keep this exhaustive so the
+/// depth walkers (`E0210`, `E0228`) see every nested action.
 fn nested_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
     match statement {
         Stmt::If {
@@ -2417,7 +2400,25 @@ fn nested_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
             bodies
         }
         Stmt::Check { else_body, .. } => vec![else_body.as_slice()],
-        _ => Vec::new(),
+        // Listed rather than `_`, so a new statement kind with a body
+        // cannot silently escape the walkers.
+        Stmt::VarDecl { .. }
+        | Stmt::Assign { .. }
+        | Stmt::RgfAssign { .. }
+        | Stmt::ExprStmt { .. }
+        | Stmt::Return { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Print { .. }
+        | Stmt::Gen { .. }
+        | Stmt::StopRun { .. }
+        | Stmt::SeqDo { .. }
+        | Stmt::Wait { .. }
+        | Stmt::WaitTemporal { .. }
+        | Stmt::Sync { .. }
+        | Stmt::Emit { .. }
+        | Stmt::Start { .. }
+        | Stmt::Compute { .. } => Vec::new(),
     }
 }
 
