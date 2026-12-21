@@ -58,7 +58,9 @@
 //!   same restriction applies in the static `on` forms)
 //! - `E0228` a `wait`, temporal `wait` or `sync` at any depth of a
 //!   `check that` failure action (16.3.2.1) or an `expect`/`assume`
-//!   failure action (11.4). The failure forms are a `dut_error` report;
+//!   failure action (11.4), including bodies embedded in its expressions
+//!   (`evaluate { .. }`, `new .. with { .. }`). The failure forms are a
+//!   `dut_error` report;
 //!   general action bodies are accepted, but they run atomically with no
 //!   continuation (EX-04), so a time-consuming action in one is rejected.
 //!   A suspension reached through a called method is `E0425` at run time
@@ -2339,7 +2341,8 @@ fn keyed_list_key_field(key: &Expr) -> Option<&str> {
 /// nested `if` bodies — they are treated as one flat scope for now.
 /// 11.3's restriction: an `on` action block shall not contain any
 /// time-consuming actions or TCMs — `wait`, temporal `wait`, `sync`,
-/// `start` and `compute` at any depth of the block are rejected.
+/// `start` and `compute` at any depth of the block are rejected,
+/// including inside `evaluate { .. }` and `new .. with { .. }` bodies.
 fn check_on_body_time_consumption(
     statements: &[Stmt],
     on_path: &str,
@@ -2365,7 +2368,8 @@ fn check_on_body_time_consumption(
             ));
         }
         // Every nested statement body (if/else, while, repeat..until,
-        // for, case arms, check failure bodies) is part of the block.
+        // for, case arms, check failure bodies, evaluate and new..with
+        // bodies) is part of the block.
         for body in nested_bodies(statement) {
             check_on_body_time_consumption(body, on_path, diagnostics);
         }
@@ -2373,9 +2377,44 @@ fn check_on_body_time_consumption(
 }
 
 /// The statement bodies nested directly in `statement`: every `Stmt`
-/// variant that carries a statement list. Keep this exhaustive so the
-/// depth walkers (`E0210`, `E0228`) see every nested action.
+/// variant that carries a statement list, then the action bodies
+/// embedded in its own expressions (`evaluate { .. }`, `new .. with
+/// { .. }`). Keep this exhaustive so the depth walkers (`E0210`,
+/// `E0228`) see every nested action.
 fn nested_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
+    let mut bodies = statement_bodies(statement);
+    let embedded = embedded_bodies(statement, &bodies);
+    bodies.extend(embedded);
+    bodies
+}
+
+/// The action bodies of the expression-embedded forms (`evaluate`,
+/// `new .. with`) that occur in `statement`'s own expressions, outside
+/// its statement bodies and outside other embedded bodies. Those deeper
+/// bodies are reached when the walker descends into their container, so
+/// each body is visited exactly once.
+fn embedded_bodies<'a>(statement: &'a Stmt, statement_bodies: &[&'a [Stmt]]) -> Vec<&'a [Stmt]> {
+    fn body_of(expr: &Expr) -> Option<&[Stmt]> {
+        match expr {
+            Expr::Evaluate { body, .. } => Some(body),
+            Expr::New { inits, .. } => Some(inits),
+            _ => None,
+        }
+    }
+    let mut found: Vec<&[Stmt]> = Vec::new();
+    for_each_stmt_expr(statement, &mut |expr| found.extend(body_of(expr)));
+    let mut deeper: Vec<&[Stmt]> = Vec::new();
+    for container in statement_bodies.iter().chain(found.iter()) {
+        for_each_stmt_exprs(container, &mut |expr| deeper.extend(body_of(expr)));
+    }
+    found
+        .into_iter()
+        .filter(|body| !deeper.iter().any(|inner| std::ptr::eq(*inner, *body)))
+        .collect()
+}
+
+/// The statement lists a `Stmt` variant carries directly.
+fn statement_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
     match statement {
         Stmt::If {
             then_body,
