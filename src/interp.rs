@@ -2087,9 +2087,28 @@ fn run_inner(
         // GEN-17: the started MAIN sequence is generated, not just
         // created, so its fields hold values under the sequence type's
         // `keep` constraints when body() starts. Without a solution
-        // the body does not start.
+        // the body does not start. GEN-19: the sequence's
+        // `pre_generate()` runs before its fields are generated and
+        // `post_generate()` after (9.13). Struct objects generated under
+        // the sequence get both hooks after the solve, as the sys tree
+        // does; units already in the sys tree (the driver) are not
+        // revisited.
         let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
-            interp.gen_object(sequence_index, &[])
+            interp.call_phase_method(sequence_index, "pre_generate", &mut diagnostics);
+            interp.gen_object(sequence_index, &[])?;
+            let sys_tree: BTreeSet<usize> = interp.field_tree(sys_index).into_iter().collect();
+            let tree: Vec<usize> = interp
+                .field_tree(sequence_index)
+                .into_iter()
+                .filter(|&index| index == sequence_index || !sys_tree.contains(&index))
+                .collect();
+            for &index in tree.iter().filter(|&&index| index != sequence_index) {
+                interp.call_phase_method(index, "pre_generate", &mut diagnostics);
+            }
+            for &index in &tree {
+                interp.call_phase_method(index, "post_generate", &mut diagnostics);
+            }
+            Ok::<(), ExecError>(())
         });
         if let Err(diagnostic) = generated {
             interp.output.push_str(&format!(
@@ -6129,6 +6148,12 @@ impl<'a> Interp<'a> {
         let mut joint_soft = selections.next().expect("at least one soft subset");
         let mut pending = vec![BTreeMap::new()];
         let mut declined = false;
+        // GEN-20: one backend seed per joint solve, drawn from the
+        // per-solve sequence on first use (the run seed for the run's
+        // first solve), so a whole-object retry draws a different joint
+        // assignment and guard preference. The guard search and the soft
+        // relaxation inside this call share the seed.
+        let joint_seed = std::cell::OnceCell::new();
         'attempt: loop {
             let Some(guards) = pending.pop() else {
                 if declined {
@@ -6737,7 +6762,8 @@ impl<'a> Interp<'a> {
                         match next_guard.take() {
                             Some(key) if guards.len() < MAX_JOINT_GUARDS => {
                                 let mut alternate = guards.clone();
-                                let preferred = (self.seed >> guards.len()) & 1 != 0;
+                                let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+                                let preferred = (seed >> guards.len()) & 1 != 0;
                                 alternate.insert(key.clone(), !preferred);
                                 pending.push(alternate);
                                 let mut first = guards;
@@ -6782,9 +6808,10 @@ impl<'a> Interp<'a> {
                 continue 'attempt;
             };
             problem.constraints.extend(indexed_choices.into_values());
-            let assignment = match self.solver.solve(&problem, self.seed) {
+            let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+            let assignment = match self.solver.solve(&problem, seed) {
                 crate::solve::SolveOutcome::Unsupported => {
-                    crate::solve::solve_with_linear_bounds(&problem, self.seed)
+                    crate::solve::solve_with_linear_bounds(&problem, seed)
                 }
                 outcome => outcome,
             };
@@ -7913,7 +7940,8 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// The backend seed for the next `try_solve_fields` solve: the run
+    /// The backend seed for the next `try_solve_fields` or joint sibling
+    /// (`solve_active_siblings`) solve: the run
     /// seed for the first solve, then a deterministic splitmix64 mix of
     /// the run seed and the solve count, so each attempt differs while the
     /// run stays reproducible per seed.

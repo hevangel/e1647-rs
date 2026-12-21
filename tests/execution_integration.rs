@@ -241,6 +241,43 @@ fn incompatible_coupled_siblings_restore_the_previous_assignment() {
 }
 
 #[test]
+fn whole_object_retries_reseed_the_joint_sibling_solve() {
+    // GEN-20: before per-solve seeds, seeds 1, 2, 5, 6, 7 and 10 repeated
+    // a rejected joint pick on every unit-tree retry and reported E0407.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-joint-retry-seeds.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let mut solvers = vec![e1647::solve::Solver::Auto, e1647::solve::Solver::Enumerate];
+    if cfg!(feature = "solver-pumpkin") {
+        solvers.push(e1647::solve::Solver::Pumpkin);
+    }
+    for solver in solvers {
+        for seed in 1..=16 {
+            let result = e1647::interp::run_with_solver(&elaborated, seed, &solver);
+            assert_eq!(
+                result.output, "11 11 12 11\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.diagnostics.is_empty(),
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_view_keeps_make_the_joint_sibling_problem_unsat() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/execution-integration/dynamic-when-nested-sibling-keeps-unsat.e");
