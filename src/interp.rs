@@ -2085,9 +2085,28 @@ fn run_inner(
         // GEN-17: the started MAIN sequence is generated, not just
         // created, so its fields hold values under the sequence type's
         // `keep` constraints when body() starts. Without a solution
-        // the body does not start.
+        // the body does not start. GEN-19: the sequence's
+        // `pre_generate()` runs before its fields are generated and
+        // `post_generate()` after (9.13). Struct objects generated under
+        // the sequence get both hooks after the solve, as the sys tree
+        // does; units already in the sys tree (the driver) are not
+        // revisited.
         let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
-            interp.gen_object(sequence_index, &[])
+            interp.call_phase_method(sequence_index, "pre_generate", &mut diagnostics);
+            interp.gen_object(sequence_index, &[])?;
+            let sys_tree: BTreeSet<usize> = interp.field_tree(sys_index).into_iter().collect();
+            let tree: Vec<usize> = interp
+                .field_tree(sequence_index)
+                .into_iter()
+                .filter(|&index| index == sequence_index || !sys_tree.contains(&index))
+                .collect();
+            for &index in tree.iter().filter(|&&index| index != sequence_index) {
+                interp.call_phase_method(index, "pre_generate", &mut diagnostics);
+            }
+            for &index in &tree {
+                interp.call_phase_method(index, "post_generate", &mut diagnostics);
+            }
+            Ok::<(), ExecError>(())
         });
         if let Err(diagnostic) = generated {
             interp.output.push_str(&format!(
