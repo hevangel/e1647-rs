@@ -67,6 +67,8 @@ if backend == "native":
         value = "7" if nested_ok(source) else "0"
     elif mode == "check_siblings":
         value = "7" if sibling_ok(source) else "0"
+    elif mode == "seed_dependent":
+        value = "7" if sys.argv[4] == "1" else "8"
     else:
         value = "8" if mode == "wrong" else "7"
     print("PRIVATE_BACKEND_TEXT", file=sys.stderr)
@@ -83,6 +85,8 @@ else:
         values = {"answer": "7" if nested_ok(pathlib.Path(request["source"])) else "0"}
     elif mode == "check_siblings":
         values = {"answer": "7" if sibling_ok(pathlib.Path(request["source"])) else "0"}
+    elif mode == "seed_dependent":
+        values = {"answer": "7" if request["seed"] == 1 else "8"}
     else:
         values = {"answer": "8" if mode == "wrong" else "7"}
     response.update(status="passed", values=values,
@@ -93,6 +97,7 @@ else:
         (pathlib.Path(request["source"]).parent / "lib/a.e").write_text("mutated\n", encoding="utf-8")
     if mode == "delete_dependency":
         (pathlib.Path(request["source"]).parent / "lib/a.e").unlink()
+    if mode == "tool_drift" and request["seed"] != 1: response["tool"]["version"] = "other"
     if mode == "wrong_hash": response["source_sha256"] = "0" * 64
     if mode == "wrong_seed": response["seed"] += 1
     if mode == "wrong_case": response["case_id"] = "different"
@@ -391,6 +396,85 @@ class QualificationRunnerTests(unittest.TestCase):
             result["reference_launcher_sha256"],
             runner.launcher_fingerprint(reference),
         )
+
+    def summary_case(self, seeds=(2, 1647)):
+        return {**self.case, "observation": "generation_summary", "summary_seeds": list(seeds)}
+
+    def write_manifest(self, case):
+        case = {key: value for key, value in case.items() if key != "source_path"}
+        manifest = self.root / "summary-manifest.json"
+        manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}), encoding="utf-8")
+        return manifest
+
+    def test_generation_summary_repeats_every_seed_on_both_backends(self):
+        self.case = self.summary_case()
+        result = self.run_case()
+        self.assertEqual(result["observation"], "generation_summary")
+        self.assertEqual(result["comparison"], "matched")
+        for backend in ("native", "reference"):
+            with self.subTest(backend=backend):
+                self.assertEqual(result["summary_runs"][backend],
+                                 [{"seed": seed, "status": "ok"} for seed in (1, 2, 1647)])
+        self.assertNotIn("PRIVATE_BACKEND_TEXT", json.dumps(result))
+
+    def test_seed_dependent_summary_fails_on_either_backend(self):
+        self.case = self.summary_case()
+        for backend in ("native", "reference"):
+            with self.subTest(backend=backend):
+                result = self.run_case(**{backend: "seed_dependent"})
+                self.assertEqual(result[backend]["status"], "summary_unstable")
+                self.assertEqual(result["comparison"], "failed")
+                runs = result["summary_runs"][backend]
+                self.assertEqual(runs[0], {"seed": 1, "status": "ok"})
+                self.assertEqual(runs[1], {"seed": 2, "status": "value_mismatch", "values": {"answer": "8"}})
+
+    def test_seed_dependent_values_pass_a_deterministic_case_at_its_own_seed(self):
+        result = self.run_case(native="seed_dependent", reference="seed_dependent")
+        self.assertEqual(result["observation"], "deterministic")
+        self.assertNotIn("summary_runs", result)
+        self.assertEqual(result["comparison"], "matched")
+
+    def test_reference_summary_runs_must_report_the_same_tool(self):
+        self.case = self.summary_case()
+        result = self.run_case(reference="tool_drift")
+        self.assertEqual(result["reference"]["status"], "summary_unstable")
+        self.assertEqual(result["summary_runs"]["reference"][1]["status"], "tool_changed")
+
+    def test_native_only_summary_records_reference_not_requested(self):
+        self.case = self.summary_case()
+        result = self.run_case(reference=None)
+        self.assertEqual(result["native"]["status"], "ok")
+        self.assertEqual(result["summary_runs"]["reference"], "not_requested")
+        self.assertEqual(len(result["summary_runs"]["native"]), 3)
+
+    def test_manifest_validates_generation_summary_seeds(self):
+        self.assertEqual(runner.load_cases(self.write_manifest(self.summary_case()))[0]["summary_seeds"], [2, 1647])
+        invalid = [
+            {**self.case, "observation": "random_dump"},
+            {**self.case, "summary_seeds": [2]},
+            {**self.case, "observation": "deterministic", "summary_seeds": [2]},
+            {**self.case, "observation": "generation_summary"},
+            self.summary_case(()),
+            self.summary_case((2, 2)),
+            self.summary_case((1, 2)),
+            self.summary_case((2**64,)),
+            self.summary_case((-1,)),
+            self.summary_case((True,)),
+            self.summary_case(range(2, 2 + runner.SUMMARY_SEED_LIMIT + 1)),
+        ]
+        for case in invalid:
+            with self.subTest(case={key: case.get(key) for key in ("observation", "summary_seeds")}):
+                with self.assertRaises(runner.ConfigurationError):
+                    runner.load_cases(self.write_manifest(case))
+
+    def test_repository_generation_cases_are_seed_repeated_summaries(self):
+        cases = runner.load_cases(ROOT / "qualification/cases.json")
+        summaries = [case for case in cases if case.get("observation") == "generation_summary"]
+        self.assertTrue(summaries)
+        for case in summaries:
+            with self.subTest(case=case["id"]):
+                self.assertTrue(case["summary_seeds"])
+                self.assertIn("10", case["clauses"])
 
     def test_cli_requires_an_explicit_reference_or_native_only_mode(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:

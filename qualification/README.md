@@ -3,8 +3,10 @@
 The runner compares independently authored observable values for a selected
 case corpus. It is not a conformance suite. The seven initial candidates
 cover instance-event ownership, list multiplicity, contextual values, list
-queries, method composition, interface dispatch and static members. They pass natively; no new Specman reference
-run has been recorded for them.
+queries, method composition, interface dispatch and static members. Two
+generation-summary candidates cover hard and soft constraint properties of
+generated objects (see [Generation summaries](#generation-summaries)). All
+nine pass natively; no new Specman reference run has been recorded for them.
 
 Requires Python 3.10+ and a native e1647 binary. From the repository root:
 
@@ -38,7 +40,8 @@ python3 scripts/check_recorded_reference.py
 This command runs the native side on a staged copy. It checks all 16
 deterministic lines of the first example and the literal and completion
 observations from the second. The generation example's random object dump
-is outside the comparison. Its final two calls to `out()` appear
+is outside the comparison; the generation-summary cases below replace such
+dumps with comparable observations. Its final two calls to `out()` appear
 adjacent in the native output. The comparison checks the source hash and
 fails on changed source, execution failures or differing observations.
 [Historical run evidence](../docs/VERIFICATION.md#reference-simulator-runs-eda-playground)
@@ -179,13 +182,89 @@ extra or missing result keys, and disagreement with the manifest fail. Native
 and reference values must **both** match the independent expected values;
 two backends agreeing on an unexpected answer do not pass.
 
+## Generation summaries
+
+Two generators that implement the same constraints still draw different
+values, because their random number generators differ. Printing a generated
+object therefore never yields a comparable observation. A generation
+summary instead records properties that the constraints fix for every legal
+result, whatever values a generator picks:
+
+- each hard constraint and field-domain membership holds;
+- relations the constraints imply, such as `next == addr + 1`;
+- sizes and counts the constraints fix, such as `words.size() == 3`;
+- soft constraints: a compatible soft constraint fixes its value, one that
+  contradicts the hard constraints is dropped, and of two conflicting soft
+  constraints the later-declared one wins.
+
+The e program computes these predicates itself. It generates a fixed number
+of samples in a loop and prints, for each property, how many samples
+satisfied it as an ordinary `E1647_RESULT` marker. The expected value of
+each property marker equals the sample count. The same unchanged source run
+on any conforming simulator prints the same markers. The program must not
+print raw generated values, counts of distinct values or any other quantity
+that depends on which legal values were drawn.
+
+A case opts in with `"observation": "generation_summary"` and a
+`summary_seeds` list:
+
+```json
+{
+  "id": "generation-example",
+  "source": "tests/fixtures/qualification/generation-example.e",
+  "seed": 1,
+  "observation": "generation_summary",
+  "summary_seeds": [2, 3, 1647],
+  "clauses": ["10"],
+  "expected": {"samples": "20", "addr_in_range": "20"}
+}
+```
+
+`summary_seeds` holds 1 to 8 distinct unsigned 64-bit seeds that differ
+from `seed`. Cases without `observation` are `deterministic` and must not
+declare summary seeds. For a summary case, each backend first runs at `seed`
+as usual, then again at `seed` (same-seed stability) and at each summary
+seed (seed independence). The bundle is restored and verified around every
+run, and every adapter request is an ordinary schema version 1 request
+carrying that run's seed. Every run must produce exactly the expected
+values. Otherwise that backend's status becomes `summary_unstable`, and the
+report's `summary_runs` lists each seed's status, including the observed
+values for failing runs. A reference run that reports a different tool
+identity from its primary run gets status `tool_changed`. Native-only mode
+records `summary_runs.reference` as `not_requested`.
+
+The corpus has two summary cases. `generation-hard-summary` checks a range
+membership, an implied successor relation, a cross-field upper bound,
+an excluded enumeral, a constrained list size and list items limited by a
+scalar subtype. `generation-soft-summary` checks a kept soft equality, a
+soft equality dropped for a contradicting hard bound, a soft range narrowed
+by a hard bound, and later-declared soft priority. The soft priority rule
+is the native assumption documented for GEN-05; a reference run may disagree
+with it, and that marker would then fail rather than silently pass.
+
+Natively, both cases match for seeds 1 to 200 with the default build, and
+for seeds 1 to 40 with `--solver enumerate`, and with `auto`, `enumerate`
+and `pumpkin` in a `solver-pumpkin` build. Field widths are deliberately
+small, and the enum and list fields live in a separate struct. During
+authoring, native generation fell back to rejection sampling and failed with
+E0407 on some seeds in three shapes: 6-bit integer relations with the
+default build's `auto` solver (which has no Pumpkin backend to try), 8-bit
+relations beyond the enumeration cap without Pumpkin, and a list-size
+constraint (with or without the enum field) in the same struct as the
+6-bit integer relations with every solver selection tried.
+These are native generation gaps, not properties of the summary format.
+No reference
+adapter has run these cases, so live cross-simulator comparison awaits an
+authorized adapter.
+
 Both backends receive the same staged bundle (one source file for a
 self-contained case). The runner verifies the complete bundle after each
 backend and restores it before the reference launch. Request identity fields
 must match the adapter's response, including seed, source hash and case ID.
 
 The JSON report records case IDs, source and bundle fingerprints, seeds,
-clause references, expected/observed owned values, exit/status categories,
+observation kinds, summary runs, clause references, expected/observed owned
+values, exit/status categories,
 command fingerprints, native launcher fingerprint and adapter-reported tool
 metadata. It contains no command arguments or raw subprocess stdout/stderr.
 Temporary staging lives under gitignored `local/qualification-work/`; the

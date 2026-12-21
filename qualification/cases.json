@@ -95,6 +95,52 @@
         "static_total": "5",
         "static_get": "5"
       }
+    },
+    {
+      "id": "generation-hard-summary",
+      "source": "tests/fixtures/qualification/generation-hard-summary.e",
+      "seed": 1,
+      "observation": "generation_summary",
+      "summary_seeds": [
+        2,
+        3,
+        1647,
+        18446744073709551615
+      ],
+      "clauses": [
+        "10"
+      ],
+      "expected": {
+        "samples": "20",
+        "addr_in_range": "20",
+        "next_follows": "20",
+        "data_below_addr": "20",
+        "words_sized": "20",
+        "words_in_range": "20",
+        "kind_allowed": "20"
+      }
+    },
+    {
+      "id": "generation-soft-summary",
+      "source": "tests/fixtures/qualification/generation-soft-summary.e",
+      "seed": 1,
+      "observation": "generation_summary",
+      "summary_seeds": [
+        2,
+        3,
+        1647,
+        18446744073709551615
+      ],
+      "clauses": [
+        "10"
+      ],
+      "expected": {
+        "samples": "20",
+        "soft_kept": "20",
+        "hard_over_soft": "20",
+        "soft_range_narrowed": "20",
+        "later_soft_wins": "20"
+      }
     }
   ]
 }

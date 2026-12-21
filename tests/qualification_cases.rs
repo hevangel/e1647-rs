@@ -9,7 +9,7 @@ fn qualification_candidates_have_independent_native_goldens() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "e"))
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 7);
+    assert_eq!(paths.len(), 9);
     for path in paths {
         let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
