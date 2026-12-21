@@ -639,9 +639,12 @@ disposable workers (see
   `gen_unit_tree`: the parent first, then each child, with parent
   constraints that reach into a child rebased by
   `rebase_unit_constraint` and re-checked, up to `UNIT_TREE_ATTEMPTS`
-  (32) before `E0407` (GEN-13). The solve is one-way, parent to child;
-  `when`-only child units, `is inline` fields and the MAIN sequence are
-  not generated (GEN-17).
+  (32) before `E0407` (GEN-13). The solve is one-way, parent to child.
+  An `is instance` unit declared only in a `when` view has a per-view
+  storage slot and is generated in the declaring view's frame
+  (`declaring_active_view`); `is inline` fields generate like struct
+  fields, and the MAIN sequence started for a driver is generated before
+  `body()` (GEN-17).
   The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
@@ -878,10 +881,11 @@ Two diagnostics explain most of the current boundary behavior:
   membership and full set-domain validation also remain unsupported.
 - `delay`/`exec` temporal expressions (they report specific `E0120`
   diagnostics; `detach` evaluates on the single global timeline only);
-  mixed set literals such as `[3, 7 .. 9]` outside `select` (LANG-21);
-  value sharing between bound simple ports without `hdl_path()` and a
-  double occurrence when both bound event ports have HDL paths (LANG-20).
-  Inline `do ... keeping` blocks and bound event-port occurrences are
+  port direction and element type, which elaboration does not keep
+  (LANG-22). Bound simple ports share one value source
+  (`simple_port_source`) and a bound event-port set occurs once per
+  sampling pass; both rules are implementation decisions (LANG-20). Mixed
+  set literals are `InSetExpr::Union` (LANG-21). Inline `do ... keeping` blocks and bound event-port occurrences are
   enforced, and event-port edges sample 9-state MVL values whose edge rules
   are an implementation decision (LANG-13).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names

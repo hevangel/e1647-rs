@@ -335,9 +335,12 @@ in the same pull request that lands the work.
       event (9.5.2), `emit p$;` triggers the port, and the 11.3
       restriction holds — wait/sync/start/compute inside an `on`
       action block report `E0210`, at any statement depth including
-      `repeat ... until` bodies (EX-08; bodies embedded in expressions
-      are EX-09). Event ports joined by `keep bind` share occurrences,
-      and event-port edges sample 9-state MVL values (LANG-13).
+      `repeat ... until` bodies (EX-08) and `evaluate`/`new ... with`
+      bodies (EX-09). Event ports joined by `keep bind` share
+      occurrences, once per sampled edge, and event-port edges sample
+      9-state MVL values (LANG-13). Bound simple ports share one value;
+      conflicting HDL paths or an event port in a simple port's bound
+      set report `E0427` (LANG-20).
       `when` subtypes (6.7) resolve:
       each block (`when BUSY'kind`, the corpus's `when NO_CONSTRAINT
       env` space form, or a chained `when LO'kind HI'sel`) synthesizes
@@ -426,8 +429,9 @@ in the same pull request that lands the work.
       `edge()` and mixed attribute expressions report `E0424` at run start.
       `is instance` child units are generated after their parent under
       their types' constraints, with parent constraints rebased into the
-      child and up to 32 tree attempts (GEN-13); `when`-only child units,
-      `is inline` fields and the MAIN sequence remain GEN-17.
+      child and up to 32 tree attempts (GEN-13); `is instance` units in
+      `when` views, `is inline` fields and the MAIN sequence started for a
+      driver are generated too (GEN-17).
       `keep` predicates resolve literal defines, integer constant
       expressions in defines, and predefined integer constants. The solver
       folds named integer operands before translation.
@@ -440,7 +444,9 @@ in the same pull request that lands the work.
       `chosen_from` co-constraints also apply the instance's active `when`
       views' constraints (GEN-10). Under `solver-pumpkin`, later solves use
       per-solve seeds so sub-object retries reach enclosing constraints
-      (GEN-14); the joint sibling solve omits nested-view keeps (GEN-15). Exhaustive small-domain tests compare the translated
+      (GEN-14); the joint sibling solve includes active nested views'
+      keeps (GEN-15). Mixed set literals (`[3, 7 .. 9]`) work in `keep`
+      and action expressions (LANG-21). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.

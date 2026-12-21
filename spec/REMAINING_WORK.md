@@ -12,10 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 29, 43 of 110 tasks (39%) are checked. Wave 29
-completed GEN-13, EX-08, LANG-16, LANG-13 and GEN-06, and added EX-09,
-LANG-20, LANG-21 and GEN-17 for the gaps it found. Before wave 29 the count
-was 38 of 106 (36%).
+**Progress.** After wave 30, 48 of 118 tasks (41%) are checked. Wave 30
+completed GEN-17, GEN-15, EX-09, LANG-21 and LANG-20, and added LANG-22,
+LANG-23, LANG-24, GEN-18, GEN-19, GEN-20, EX-10 and COV-12 for the gaps it
+found. After wave 29 the count was 43 of 110 (39%).
 
 ## How to use this plan
 
@@ -284,17 +284,56 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   LANG-14. **Done when:** method-port declarations parse and type-check,
   `connect()` binds compatible ports with lifecycle checks, and calls
   through a bound port have positive and negative fixtures.
-- [ ] **LANG-20 (M): Share values across bound simple ports.** Simple
+- [x] **LANG-20 (M): Share values across bound simple ports.** Simple
   ports joined by `keep bind` without an `hdl_path()` do not share values,
   and two bound event ports that both have HDL paths fire twice per edge
   (found by LANG-13). **Depends:** LANG-13. **Done when:** a write through
   one bound simple port is read through the other, a bound event-port pair
-  with two HDL paths fires once per edge, and both have fixtures.
-- [ ] **LANG-21 (S): Parse mixed set literals outside `select`.** A set
+  with two HDL paths fires once per edge, and both have fixtures. Wave 30:
+  a bound simple-port set reads and writes one value source
+  (`simple_port_source` in `src/interp.rs`): the set's single
+  `hdl_path()` if it has one, else an interpreter-held value shared by
+  every member. A bound event-port set occurs once per sampling pass
+  (`bound_event_partners`). Two different `hdl_path()`s in one bound set,
+  or an event port bound into a simple port's set, report the new E0427
+  on access. These rules are implementation decisions awaiting
+  qualification. Tests: `tests/bound_port_values.rs`,
+  `tests/fixtures/bound-port-values/`. Remaining: port direction and
+  element type (LANG-22) and `remap_hdl_path()` in event-port sampling
+  (LANG-23).
+- [x] **LANG-21 (S): Parse mixed set literals outside `select`.** A set
   literal that mixes values and ranges, such as `x in [3, 7 .. 9]`, reports
   E0107 in `keep` and action expressions, although `select` choices accept
   the form (found by GEN-06). **Done when:** mixed set literals parse and
   evaluate in membership tests and constraints, with fixtures for both.
+  Wave 30: `InSetExpr::Union` in `src/ast.rs` holds the value runs and
+  ranges of a mixed literal, parsed by `Parser::parse_set_items`. Typing,
+  evaluation, `for each`, domain narrowing, range-generated-field sets,
+  solver membership (`translate_membership` in `src/solve.rs`) and
+  coverage ignore/illegal effects handle it. Tests: `tests/mixed_sets.rs`,
+  `tests/fixtures/mixed-sets/`,
+  `tests/fixtures/coverage-effects/mixed-set-ignore.*` and
+  `tests/parser.rs`. Remaining checks and narrowing moved to LANG-24;
+  `select` still has its own choice parser.
+- [ ] **LANG-22 (M): Keep port direction and element type in
+  elaboration.** Elaborated simple ports carry neither their direction
+  (`in`/`out`/`inout`) nor their element type, so bound port sets are not
+  checked for compatible directions or element types and values are not
+  converted on access (found by LANG-20). **Depends:** LANG-20. **Done
+  when:** both properties survive elaboration, bindings and accesses that
+  violate the clause 9 direction or type rules report diagnostics, and
+  each rule has positive and negative fixtures.
+- [ ] **LANG-23 (S): Apply `remap_hdl_path()` to event-port sampling.**
+  Event-port edge sampling reads the declared `hdl_path()` and ignores a
+  path changed by `remap_hdl_path()` (found by LANG-20). **Depends:**
+  LANG-14. **Done when:** a remapped event port samples the new path, with
+  a fixture.
+- [ ] **LANG-24 (S): Finish mixed set literal checks.** A mixed set literal
+  whose parts name enumerands of different enumerated types is not
+  rejected at runtime, and list-size constraints with a mixed set do not
+  narrow the size domain (found by LANG-21). **Depends:** LANG-21. **Done
+  when:** cross-type unions report a diagnostic and mixed-set list-size
+  constraints narrow like a pure range, each with a fixture.
 
 ## 3. Constraints and generation
 
@@ -417,11 +456,20 @@ limits.
   `sibling_view_struct_fields_keep_their_own_enclosing_constraints` in
   `tests/execution_integration.rs` is removed. Pumpkin-build values for
   later solves change; the joint sibling solve still uses the run seed.
-- [ ] **GEN-15 (M): Include nested-view keeps in the joint sibling solve.**
+- [x] **GEN-15 (M): Include nested-view keeps in the joint sibling solve.**
   The joint sibling solve does not collect `keep` constraints from nested
   `when` views (found by GEN-10). **Depends:** GEN-04. **Done when:**
   nested-view constraints join the joint problem, with a fixture where
-  skipping them would produce an illegal value or a missed Unsat.
+  skipping them would produce an illegal value or a missed Unsat. Wave 30:
+  `solve_active_siblings` in `src/interp.rs` adds each active nested view
+  as a joint scope, and the nested views' determinants join the selector
+  set. Fixtures:
+  `tests/fixtures/execution-integration/dynamic-when-nested-sibling-keeps.e`
+  and `-unsat.e` (test
+  `nested_view_keeps_make_the_joint_sibling_problem_unsat`). Remaining:
+  nested views decided by sibling fields and views over range-generated
+  fields (GEN-04), the joint slot/guard caps (GEN-11), and the joint
+  solve's fixed run seed (GEN-20).
 - [ ] **GEN-16 (M): Close native E0407 fallbacks found by generation
   summaries.** QUAL-07 found native rejection-sampling E0407 failures on
   some seeds for 6-bit integer relations with the default build's `auto`
@@ -431,7 +479,7 @@ limits.
   **Done when:** these shapes solve for every seed in a fixture sweep or
   report a documented resource bound, and the qualification summary cases
   no longer need to avoid them.
-- [ ] **GEN-17 (M): Generate the remaining instantiated objects.** Unit
+- [x] **GEN-17 (M): Generate the remaining instantiated objects.** Unit
   generation skips child units and fields declared only in `when`
   subtypes, rebased parent constraints do not turn enumerated parent
   values into literals, `is inline` fields still report E0104 (found by
@@ -439,7 +487,36 @@ limits.
   rather than generated, so its `keep` constraints gate nothing (found by
   LANG-13). **Depends:** GEN-13. **Done when:** each of these objects is
   generated under its type's constraints or reports a diagnostic, with
-  positive and Unsat fixtures.
+  positive and Unsat fixtures. Wave 30: an `is instance` unit declared
+  only in a `when` view gets a per-view storage slot and is generated in
+  `gen_unit_tree` in the declaring view's frame (`declaring_active_view`,
+  `is_unit_instance_field`), and methods of such views dispatch.
+  `rebase_unit_constraint` turns an enumerated parent value into its
+  enumerand when the name is unambiguous in the child. `is inline` parses
+  and the field generates like any struct field. The MAIN sequence
+  started for a driver is generated before `body()` starts; with no
+  solution it reports `E0407` naming the sequence and the body does not
+  start. Tests: `tests/unit_generation.rs`, `tests/fixtures/unit-gen/`,
+  `tests/fixtures/object-gen/` and `tests/parser.rs`. Remaining:
+  GEN-18 and GEN-19.
+- [ ] **GEN-18 (M): Finish `when`-view unit members.** A unit field in a
+  `when` view without `is instance` gets no storage slot, and that view's
+  methods are skipped without a diagnostic. Child units of a view that
+  becomes inactive are not removed, and `is inline` on a unit-typed field
+  is not checked (found by GEN-17). **Depends:** GEN-17. **Done when:**
+  view unit references have storage or a diagnostic, deactivated views
+  release their child units, and `is inline` on a unit-typed field
+  reports a diagnostic, each with a fixture.
+- [ ] **GEN-19 (S): Run the MAIN sequence's generation hooks.** The MAIN
+  sequence is generated before `body()` but its `pre_generate()` and
+  `post_generate()` are not called (found by GEN-17). **Depends:** GEN-17.
+  **Done when:** both hooks run in order around the MAIN sequence's
+  generation, with a fixture.
+- [ ] **GEN-20 (S): Seed the joint sibling solve per attempt.** The joint
+  sibling solve uses the fixed run seed rather than `next_solve_seed`, so
+  its retries under `solver-pumpkin` repeat the same draw (found by GEN-14,
+  confirmed by GEN-15). **Depends:** GEN-14. **Done when:** joint solves
+  after the first use per-solve seeds, with a `solver-pumpkin` fixture.
 
 ## 4. Execution and scheduler
 
@@ -507,13 +584,22 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   `src/check.rs` uses `nested_bodies`, which now matches every statement
   kind exhaustively. Fixture: `tests/fixtures/on_repeat_until_wait.e`.
   Bodies embedded in expressions moved to EX-09.
-- [ ] **EX-09 (S): Check bodies embedded in expressions for E0210/E0228.**
+- [x] **EX-09 (S): Check bodies embedded in expressions for E0210/E0228.**
   The E0210 and E0228 walkers do not descend into action bodies inside
   expressions, such as `evaluate { .. }` and `new ... with { .. }`, so a
   forbidden `wait`, `sync`, `start` or `compute` there escapes the check
   (found by EX-08). **Done
   when:** both walkers visit expression-embedded bodies, with fixtures for
-  each embedding form.
+  each embedding form. Wave 30: `nested_bodies` in `src/check.rs` returns
+  the statement bodies plus `embedded_bodies` (the bodies of
+  `Expr::Evaluate` and `Expr::New`), each visited once. Fixture:
+  `tests/fixtures/on_embedded_bodies.e`. Remaining: EX-10.
+- [ ] **EX-10 (S): Check `select` arms and temporal expressions for
+  E0210/E0228.** The walkers keep `select` choices as raw tokens and do
+  not descend into temporal expressions, so an action body reached through
+  either is not checked (found by EX-09). **Depends:** EX-09. **Done
+  when:** both forms are walked or shown to hold no action bodies, with a
+  fixture for each form that can.
 
 ## 5. Temporal and event semantics
 
@@ -651,6 +737,12 @@ plan deferred list.
   Replace the `get_ucd_path()` empty-string stub and define read/write
   behavior. **Done when:** a database round-trip is tested without
   committing proprietary artifacts.
+- [ ] **COV-12 (S): Decide multi-interval `range()` parameters.** A
+  coverage `range()` parameter written as a mixed set literal, such as
+  `range([0, 3 .. 5], "", 1)`, reports E0224 because a bucket holds a
+  single interval (found by LANG-21). **Depends:** LANG-21. **Done when:**
+  such a bucket covers the union of its parts, or a clause 14 rule for
+  rejecting it is cited in the diagnostic, with a fixture.
 
 ## 7. HDL bridge and simulator integration
 

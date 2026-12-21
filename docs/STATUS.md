@@ -141,8 +141,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   replay. Runtime-resolved instance receivers use the same call engine.
   Scoped evaluate/constructor actions, list callbacks, static methods and
   on blocks remain atomic; `E0210` checks every statement depth of an
-  `on` block, including `repeat ... until` bodies (EX-08), but not bodies
-  embedded in expressions (EX-09). Generation, coverage observation and
+  `on` block, including `repeat ... until` bodies (EX-08) and the bodies
+  of `evaluate { .. }` and `new ... with { .. }` (EX-09); `select` arms and
+  temporal expressions are not walked (EX-10). Generation, coverage observation and
   check/expect failure actions are permanently atomic: a `wait` or `sync`
   reached there is `E0425` (`E0228` when written directly in a failure
   action) (EX-04); the [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)
@@ -216,17 +217,23 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   expressions) (GEN-07). `is instance` unit fields below `sys` are
   generated parent first under their types' constraints; parent
   constraints that reach into a child are rebased and re-checked, with up
-  to 32 tree attempts before `E0407` (GEN-13). `when`-only child units,
-  `is inline` fields and the started MAIN sequence are not generated yet
-  (GEN-17). `select` choices cover values, range lists, `min`, `max`,
+  to 32 tree attempts before `E0407` (GEN-13). `is instance` units
+  declared only in a `when` view, `is inline` fields and the MAIN sequence
+  started for a driver are generated too; an Unsat MAIN sequence reports
+  `E0407` and its body does not start (GEN-17). View unit fields without
+  `is instance`, deactivated views' child units (GEN-18) and the MAIN
+  sequence's `pre_generate()`/`post_generate()` (GEN-19) are open. `select` choices cover values, range lists, `min`, `max`,
   `edges`, `others`, `normal` and `pass` within the legal range, rank below
   other soft constraints, and evaluate in action position; unevaluable
   choices report `E0426` (GEN-06). Explicit
   `gen p`, `gen o.p`, scalar `gen` and `chosen_from` apply the active
   `when` views' constraints (GEN-10). Under `solver-pumpkin`, solves after
   the first in a run use per-solve seeds derived from the run seed, so a
-  sub-object retry can reach an enclosing constraint (GEN-14); nested-view
-  keeps in the joint sibling solve (GEN-15) remain open.
+  sub-object retry can reach an enclosing constraint (GEN-14). The joint
+  sibling solve includes the keeps of active nested `when` views (GEN-15)
+  but still uses the run seed (GEN-20). Mixed set literals such as
+  `x in [3, 7 .. 9]` parse and evaluate in `keep` and action expressions,
+  the solver and coverage filters (LANG-21).
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -357,6 +364,15 @@ implemented; binding/lifecycle routines outside their legal phase report
 `E0420`, and `connect()` reports `E0402` because method ports are not
 modelled (LANG-14, LANG-19).
 
+Simple ports joined by `keep bind` share one value: the set's single
+`hdl_path()` if it has one, else an interpreter-held value written to
+every member. Two different `hdl_path()`s in one bound set, or an event
+port bound into a simple port's set, report `E0427` on access. A bound
+event-port set occurs once per sampled edge (LANG-20). These rules are
+implementation decisions awaiting qualification. Port direction and
+element type are not kept by elaboration (LANG-22), and event-port
+sampling ignores `remap_hdl_path()` (LANG-23).
+
 ## Differential qualification
 
 CI replays two source-pinned examples against observations recorded
@@ -454,10 +470,10 @@ reading, nothing else.
   and bounded-enumerable non-linear subsets — polynomial products of
   total degree ≤ 4 over capped domain products; wide domains, division
   and modulo still defer to rejection sampling; `chosen_from` and the
-  rgf reduced sets are the sampling-side exceptions). Generation of
-  `when`-only child units, `is inline` fields and the MAIN sequence
-  (GEN-17) and some small relation/list-size shapes that still fall back
-  to `E0407` (GEN-16) are open.
+  rgf reduced sets are the sampling-side exceptions). Unit fields in
+  `when` views without `is instance` (GEN-18) and some small
+  relation/list-size shapes that still fall back to `E0407` (GEN-16) are
+  open.
 - General testbench execution, including scheduled sequences, automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
@@ -466,8 +482,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 29,
-43 of its 110 tasks (39%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 30,
+48 of its 118 tasks (41%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

@@ -157,17 +157,25 @@ range and repeats on every attempt, and a `select` ranks below the other
 soft constraints (an implementation decision awaiting qualification). An
 action-position `select` evaluates at runtime. Unevaluable choices, bad
 weights and unsupported field types report E0426 (GEN-06). `min`, `max`
-and `others` do not consider constraints that relate several fields, and
-mixed set literals such as `[3, 7 .. 9]` parse only inside `select`
-(LANG-21).
+and `others` do not consider constraints that relate several fields.
+Mixed set literals such as `x in [3, 7 .. 9]` also parse and evaluate in
+`keep` and action expressions, in solver membership and in coverage
+filters (LANG-21); cross-type enumerand unions are not rejected at runtime
+and list-size constraints do not narrow through them (LANG-24).
 
 An inline `do ... keeping` block constrains the item through `it.f`, `.f`
 or a bare field name and reads outer names as snapshots; a constraint on
 the whole `it` reports E0402. Event ports joined by `keep bind` share
 occurrences, and event-port edges sample 9-state MVL values; an integer
 read of an X value reports E0408 (LANG-13). The MVL edge rules are an
-implementation decision, not reference-checked. Bound simple ports
-without `hdl_path()` do not share values (LANG-20).
+implementation decision, not reference-checked. Bound simple ports share
+one value, the set's single `hdl_path()` or an interpreter-held value; two
+different HDL paths in a set, or an event port bound into a simple port's
+set, report E0427, and a bound event-port set occurs once per sampled
+edge (LANG-20). These rules are implementation decisions awaiting
+qualification. Port direction and element type are not kept by
+elaboration (LANG-22), and event-port sampling ignores
+`remap_hdl_path()` (LANG-23).
 
 Every `keep` is a value constraint, a recorded binding/attribute (port
 `hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
@@ -176,13 +184,17 @@ form that reports E0424 at run start (GEN-07). `is instance` unit fields
 below `sys` are generated after their parent under their types'
 constraints. A parent constraint that reaches into a child is rebased onto
 the child and re-checked, and the tree retries up to 32 times before E0407
-(GEN-13). Child units declared only in `when` subtypes, `is inline` fields
-(E0104) and the MAIN sequence started for a driver are not generated
-(GEN-17). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+(GEN-13). `is instance` units declared only in `when` subtypes, `is
+inline` fields and the MAIN sequence started for a driver are generated as
+well; an Unsat MAIN sequence reports E0407 and its body does not start
+(GEN-17). View unit fields without `is instance` get no storage and their
+view methods are skipped, and deactivated views keep their child units
+(GEN-18); the MAIN sequence's generation hooks are not called (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
 co-constraints apply the instance's active `when` views' constraints
 (GEN-10). Under `solver-pumpkin`, solves after the first in a run use
 per-solve seeds, so sub-object retries reach enclosing constraints
-(GEN-14); GEN-15 tracks the remaining view-constraint gap.
+(GEN-14). The joint sibling solve includes the keeps of active nested
+views (GEN-15) and still uses the run seed (GEN-20).
 
 ## List queries
 
