@@ -1107,8 +1107,11 @@ impl<'a> TypeChecker<'a> {
     /// A bracket set literal's named values (single values and range
     /// bounds, across every part of a mixed literal) are enumerals of
     /// one enumerated type: `[red, small .. large]` mixing `color_t`
-    /// with `size_t` is rejected (4.11.6, 5.2.12). Only names resolve
-    /// here; an enumerand declared by several types names none.
+    /// with `size_t` is rejected (4.11.6, 5.2.12). Names and member
+    /// paths (`x.c`, `x.l[0]`, `x.f()`) take their declared kind; an
+    /// enumerand declared by several types names none, and other
+    /// expressions (whose kind may come from such an enumerand) are
+    /// skipped.
     fn check_set_enum_types(&mut self, set: &crate::ast::InSetExpr) {
         if matches!(set, crate::ast::InSetExpr::Expr(_)) {
             return;
@@ -1119,13 +1122,29 @@ impl<'a> TypeChecker<'a> {
             while let Expr::Paren { expr, .. } = inner {
                 inner = expr;
             }
-            let Expr::Ident { name, .. } = inner else {
-                continue;
+            let kind = match inner {
+                Expr::Ident { name, .. } => {
+                    if self.ambiguous_enumerals.contains(name) {
+                        continue;
+                    }
+                    self.infer_ident(name)
+                }
+                Expr::MemberAccess { .. }
+                | Expr::QualifiedField { .. }
+                | Expr::Index { .. }
+                | Expr::Call { .. } => {
+                    // The set's parts were already checked; re-inference
+                    // is static, so drop its repeated diagnostics.
+                    let before = self.diagnostics.len();
+                    let writes = self.binding_writes.len();
+                    let kind = self.infer_with_hint(None, inner);
+                    self.diagnostics.truncate(before);
+                    self.binding_writes.truncate(writes);
+                    kind
+                }
+                _ => continue,
             };
-            if self.ambiguous_enumerals.contains(name) {
-                continue;
-            }
-            let Ty::Enum(type_name) = self.infer_ident(name) else {
+            let Ty::Enum(type_name) = kind else {
                 continue;
             };
             match &first {
