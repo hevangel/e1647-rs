@@ -346,7 +346,9 @@ in the same pull request that lands the work.
       9-state MVL values (LANG-13). Bound simple ports share one value;
       conflicting HDL paths or an event port in a simple port's bound
       set report `E0427` (LANG-20). Event-port sampling honors
-      `remap_hdl_path()` (LANG-23).
+      `remap_hdl_path()` (LANG-23). Port direction and element type are
+      checked (`E0428`/`E0429`, LANG-22) and method ports connect
+      (`E0430`/`E0431`, LANG-19).
       `when` subtypes (6.7) resolve:
       each block (`when BUSY'kind`, the corpus's `when NO_CONSTRAINT
       env` space form, or a chained `when LO'kind HI'sel`) synthesizes
