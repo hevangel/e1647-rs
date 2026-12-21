@@ -69,7 +69,8 @@
 //! - `E0408` simulator bridge error from the `hdl_*` routines
 //! - `E0409` cycle budget exceeded (runaway TCM)
 //! - `E0410` unsupported string-match pattern shape (`/.../` or a
-//!   native meta-character)
+//!   native meta-character; for `set_check`, `/.../`; for
+//!   `set_check_by_name`, any wildcard)
 //! - `E0411` `list_ptr==` operands must be lists of the same type
 //! - `E0412` `in_table` element type mismatch (clause 4.11.8): a tuple
 //!   element and a row element of incompatible kinds
@@ -85,7 +86,8 @@
 //! - `E0317` a constraint involving a range-generated field whose shape
 //!   the reduced-set pass does not support (10.3.13; raised from `gen`)
 //! - `E0419` a call to a recognised 2019 predefined-library name that
-//!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`])
+//!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`]), and
+//!   the recognised but unmodeled `ERROR_AUTOMATIC` check effect
 //! - `E0420` `do_bind()` outside the connect_ports() generation
 //!   sub-phase (9.13.3)
 //! - `E0421` a blocking clause 33 call (`up()`/`down()`/`lock()`) that
@@ -226,6 +228,12 @@ pub struct RunResult {
     pub shadow_timelines: crate::timeline::TimelineSet,
     /// Failed DUT checks, independent of fatal interpreter diagnostics.
     pub dut_errors: usize,
+    /// Failed DUT checks whose effect was set to WARNING (16.3.6).
+    pub dut_warnings: usize,
+    /// The run's log is its captured `output`; each
+    /// `files.flush_log_file()` call (30.5.16) records the output length
+    /// at the call, the prefix committed by that flush.
+    pub log_flushes: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -1074,9 +1082,24 @@ struct Interp<'a> {
     coverage_illegal_pending: Vec<String>,
     /// Set by `stop_run()`; unwinds the whole run.
     stop_requested: bool,
-    /// Failed `check that` conditions (`dut_error`), reported like
-    /// Specman's DUT-error count.
+    /// Failed checks (`check that`, `dut_error`) reported under an
+    /// error effect, reported like Specman's DUT-error count.
     dut_errors: usize,
+    /// Failed checks reported under the WARNING effect (16.3.6).
+    dut_warnings: usize,
+    /// The check-effect rules installed by `set_check` and
+    /// `set_check_by_name`, in call order; the last matching rule wins.
+    check_rules: Vec<CheckRule>,
+    /// The failing `check` action whose else body is running: its name
+    /// and whether a `dut_error` in the body has reported it yet.
+    active_check: Option<ActiveCheck>,
+    /// The outstanding TEST_DONE objections (raised minus dropped).
+    test_done_objections: usize,
+    /// Set when a drop_objection(TEST_DONE) returns the count to zero:
+    /// the scheduler stops resuming TCMs, the post-run phases still run.
+    objections_ended: bool,
+    /// The output length at each `files.flush_log_file()` call.
+    log_flushes: Vec<usize>,
     /// `define` constants resolved to values.
     defines: std::collections::BTreeMap<String, Value>,
     /// Source definitions for constant expressions parsed from select arms.
@@ -1200,6 +1223,108 @@ const INSTANCE_WALK_MAX_INDICES: usize = 16;
 /// the E0419 message instead of an invented arity check.
 const MAX_STUB_ARGS: usize = usize::MAX;
 
+/// The enum type name carried by the predefined `TEST_DONE` value.
+const OBJECTION_KIND: &str = "objection_kind";
+
+/// The enum type name carried by the predefined check-effect values.
+const CHECK_EFFECT: &str = "check_effect";
+
+/// The predefined check-effect names (16.3.6) that evaluate to
+/// [`CHECK_EFFECT`] values when no declared enumerand shadows them.
+const CHECK_EFFECT_NAMES: &[&str] = &[
+    "ERROR",
+    "ERROR_CONTINUE",
+    "ERROR_BREAK_RUN",
+    "ERROR_AUTOMATIC",
+    "WARNING",
+    "IGNORE",
+];
+
+/// The modeled check effects (see `call_set_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckEffect {
+    Error,
+    ErrorContinue,
+    ErrorBreakRun,
+    Warning,
+    Ignore,
+}
+
+/// One `set_check` (`by_name == false`, message match) or
+/// `set_check_by_name` rule.
+#[derive(Debug, Clone)]
+struct CheckRule {
+    by_name: bool,
+    pattern: String,
+    effect: CheckEffect,
+    root: Option<usize>,
+}
+
+/// The failing check whose else body is running.
+#[derive(Debug, Clone)]
+struct ActiveCheck {
+    name: Option<String>,
+    reported: bool,
+}
+
+/// The `set_check` message match: case-insensitive over the whole
+/// string; `...` matches any characters, `*` any run of non-whitespace
+/// characters, everything else matches itself.
+fn check_message_matches(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Piece {
+        Char(char),
+        Any,
+        Word,
+    }
+    let lowered = pattern.to_lowercase();
+    let mut pieces = Vec::new();
+    let mut rest = lowered.as_str();
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("...") {
+            pieces.push(Piece::Any);
+            rest = after;
+        } else {
+            pieces.push(if c == '*' {
+                Piece::Word
+            } else {
+                Piece::Char(c)
+            });
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    // reachable[j]: the pieces so far can consume exactly text[..j].
+    let mut reachable = vec![false; text.len() + 1];
+    reachable[0] = true;
+    for piece in pieces {
+        let mut next = vec![false; text.len() + 1];
+        for start in 0..=text.len() {
+            if !reachable[start] {
+                continue;
+            }
+            match piece {
+                Piece::Char(c) => {
+                    if text.get(start) == Some(&c) {
+                        next[start + 1] = true;
+                    }
+                }
+                Piece::Any => next[start..].iter_mut().for_each(|slot| *slot = true),
+                Piece::Word => {
+                    next[start] = true;
+                    let mut end = start;
+                    while end < text.len() && !text[end].is_whitespace() {
+                        end += 1;
+                        next[end] = true;
+                    }
+                }
+            }
+        }
+        reachable = next;
+    }
+    reachable[text.len()]
+}
+
 /// The recognised 2019 predefined-library names this stage does not
 /// implement (T8): a call resolves to the table (so the parser accepts
 /// it), the arity is checked where the migration plan states a
@@ -1219,15 +1344,11 @@ const UNIMPLEMENTED_2019: &[(&str, &str, (usize, usize))] = &[
     ("do_bind_unit", "9.13.5-9.13.12", (2, 2)),
     ("connect", "9.13.5-9.13.12", (1, 1)),
     ("remap_hdl_path", "9.13.5-9.13.12", (1, 1)),
-    // 16.3.7: set a named check's severity/effect, rooted at a unit.
-    ("set_check_by_name", "16.3.7", (2, 3)),
     // 14.9.15-14.9.17 coverage-configuration calls.
     ("set_per_inst_for_struct", "14.9.15-14.9.17", (2, 2)),
     ("set_unicov_hier", "14.9.15-14.9.17", (2, 2)),
     ("set_cross_instance_collection", "14.9.15-14.9.17", (3, 3)),
     ("get_top_size_items", "14.9.15-14.9.17", (1, 1)),
-    // 30.5.16: the log-file flush of the predefined files struct.
-    ("flush_log_file", "30.5.16", (0, 0)),
     // 19.1: `swap` is a predefined pack tool name; the byte-order swap
     // itself is not implemented.
     ("swap", "19.1", (1, 1)),
@@ -1537,6 +1658,12 @@ fn run_inner(
         coverage_illegal_pending: Vec::new(),
         stop_requested: false,
         dut_errors: 0,
+        dut_warnings: 0,
+        check_rules: Vec::new(),
+        active_check: None,
+        test_done_objections: 0,
+        objections_ended: false,
+        log_flushes: Vec::new(),
         defines,
         define_expressions: &elaborated.defines,
         statics: BTreeMap::new(),
@@ -1601,6 +1728,8 @@ fn run_inner(
         // output.
         return RunResult {
             dut_errors: interp.dut_errors,
+            dut_warnings: interp.dut_warnings,
+            log_flushes: interp.log_flushes,
             output: interp.output,
             diagnostics: interp
                 .pending_diagnostics
@@ -1714,7 +1843,9 @@ fn run_inner(
     // boundary, over every not-yet-fired rule.
     interp.rules_enabled = true;
     interp.refresh_instance_rules();
-    while !interp.coroutines.is_empty() && !interp.stop_requested {
+    // The last TEST_DONE objection dropped ends the scheduling: the
+    // remaining TCMs are not resumed, the post-run phases still run.
+    while !interp.coroutines.is_empty() && !interp.stop_requested && !interp.objections_ended {
         // The clause 33 wake pass: a blocking call parked a coroutine on
         // a sync object; service the oldest waiter whose condition
         // holds, before the turn pick — a resource produced in one
@@ -1843,7 +1974,12 @@ fn run_inner(
     }
     interp.flush_coverage_illegal();
     // Specman closes every run with a DUT-error count; mirror it.
-    if interp.dut_errors > 0 {
+    if interp.dut_warnings > 0 {
+        interp.output.push_str(&format!(
+            "Checking is complete - {} DUT error(s), {} DUT warning(s).\n",
+            interp.dut_errors, interp.dut_warnings
+        ));
+    } else if interp.dut_errors > 0 {
         interp.output.push_str(&format!(
             "Checking is complete - {} DUT error(s).\n",
             interp.dut_errors
@@ -1856,6 +1992,8 @@ fn run_inner(
     diagnostics.append(&mut interp.pending_diagnostics);
     RunResult {
         dut_errors: interp.dut_errors,
+        dut_warnings: interp.dut_warnings,
+        log_flushes: interp.log_flushes,
         output: interp.output,
         diagnostics: diagnostics
             .into_iter()
@@ -3235,6 +3373,7 @@ impl<'a> Interp<'a> {
                 *span,
             ),
             Stmt::Check {
+                name,
                 condition,
                 else_body,
                 span,
@@ -3247,9 +3386,14 @@ impl<'a> Interp<'a> {
                     ));
                 };
                 if !holds {
-                    // Specman counts DUT errors and keeps running; the
-                    // else body (typically `dut_error(...)`) reports.
-                    self.dut_errors += 1;
+                    // The failure is reported once under the check's
+                    // effect (16.3.6): by the first `dut_error(...)` of
+                    // the else body, or (when the body reports nothing)
+                    // silently with an empty message after it.
+                    let outer = self.active_check.replace(ActiveCheck {
+                        name: name.clone(),
+                        reported: false,
+                    });
                     // The else body continues the same atomic fragment
                     // (the check is a leaf statement; the resume path
                     // does not descend into it) — waits inside keep the
@@ -3257,9 +3401,19 @@ impl<'a> Interp<'a> {
                     self.atomic_depth += 1;
                     let result = self.exec_block(else_body, frame, me);
                     self.atomic_depth -= 1;
+                    let reported = std::mem::replace(&mut self.active_check, outer)
+                        .is_some_and(|check| check.reported);
+                    if !reported {
+                        self.report_check_failure(name.as_deref(), None, "dut_error", me);
+                    }
                     result?;
                 }
-                Ok(Flow::Normal)
+                // An ERROR_BREAK_RUN effect stops the run like stop_run().
+                Ok(if self.stop_requested {
+                    Flow::Stop
+                } else {
+                    Flow::Normal
+                })
             }
             Stmt::ForEach {
                 var,
@@ -8031,9 +8185,17 @@ impl<'a> Interp<'a> {
             return self.call_outf(values, span);
         }
         if name == "dut_error" || name == "error" {
-            self.dut_errors += 1;
             let text = self.format_values_checked(&values, span)?;
-            self.output.push_str(&format!("{name}: {text}\n"));
+            // Inside a failing check's else body the call reports that
+            // check (its name selects set_check_by_name rules).
+            let check_name = match self.active_check.as_mut() {
+                Some(check) => {
+                    check.reported = true;
+                    check.name.clone()
+                }
+                None => None,
+            };
+            self.report_check_failure(check_name.as_deref(), Some(&text), name, me);
             return Ok(Value::Void);
         }
         if name == "message" {
@@ -8066,9 +8228,7 @@ impl<'a> Interp<'a> {
             return Ok(Value::Void);
         }
         if name == "raise_objection" || name == "drop_objection" {
-            // Objections coordinate end-of-test across TCMs; the inline
-            // subset has nothing to wait on, so they are no-ops.
-            return Ok(Value::Void);
+            return self.call_objection(name, &values, span);
         }
         if name == "pack" {
             // pack(NULL, item) packs the item's physical fields,
@@ -8085,27 +8245,8 @@ impl<'a> Interp<'a> {
         if name.starts_with("hdl_") {
             return self.call_hdl(name, values, span);
         }
-        if name == "set_check" {
-            // 16.3.6: `set_check(name, severity|effect [, root_unit])`
-            // sets a named check's reporting effect. The check-effect
-            // model is a later milestone; the call is accepted (the
-            // name carries, the root unit is ignored) and has no
-            // effect in this stage.
-            if values.len() < 2 || values.len() > 3 {
-                return Err(self.error(
-                    "E0402",
-                    format!("'set_check' expects 2 or 3 arguments, got {}", values.len()),
-                    span,
-                ));
-            }
-            if !matches!(&values[0], Value::Str(_)) {
-                return Err(self.error(
-                    "E0402",
-                    "'set_check' expects the check name as a string first",
-                    span,
-                ));
-            }
-            return Ok(Value::Void);
+        if name == "set_check" || name == "set_check_by_name" {
+            return self.call_set_check(name, &values, span);
         }
         if name == "do_bind" {
             // 9.13.3.2: perform the declarative port bindings — legal
@@ -8966,14 +9107,31 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// The `files` singleton methods (30.5): `flush_log_file()` falls
-    /// to the E0419 table; every other member is unsupported.
+    /// The `files` singleton methods (30.5): `flush_log_file()` (30.5.16)
+    /// commits the log written so far. The run's log is its captured
+    /// output (there is no separate log-file sink in this stage), so
+    /// the flush records the output length at the call in
+    /// [`RunResult::log_flushes`]. Every other member is unsupported.
     fn call_files_method(
         &mut self,
         name: &str,
         values: Vec<Value>,
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
+        if name == "flush_log_file" {
+            if !values.is_empty() {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'flush_log_file' expects 0 argument(s), got {}",
+                        values.len()
+                    ),
+                    span,
+                ));
+            }
+            self.log_flushes.push(self.output.len());
+            return Ok(Value::Void);
+        }
         if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
             return Err(diagnostic);
         }
@@ -8982,6 +9140,249 @@ impl<'a> Interp<'a> {
             format!("method 'files.{name}' is not supported"),
             span,
         ))
+    }
+
+    // -----------------------------------------------------------------
+    // Check effects (16.3.6, 16.3.7) and objections. The modeled
+    // subset, documented rather than guessed:
+    // - A check failure is a failing `check [name] that` action or a
+    //   `dut_error()`/`error()` call. A failing check counts once: the
+    //   first `dut_error` of its else body reports it with that
+    //   message; a body that reports nothing reports it silently with an
+    //   empty message.
+    // - `set_check(match, effect [, root_unit])` installs a rule matched
+    //   against the failure's message text: case-insensitive, whole
+    //   string, `...` matches any characters and `*` any run of
+    //   non-whitespace characters; an AWK-style `/.../` pattern reports
+    //   E0410. `set_check_by_name(name, effect [, root_unit])` matches
+    //   the check's name exactly; unnamed checks and bare `dut_error`
+    //   calls never match it.
+    // - With a root unit, a rule applies only to failures raised by an
+    //   instance in that unit's field tree. Rules apply to failures after
+    //   the call; the last matching rule wins.
+    // - Effects: ERROR and ERROR_CONTINUE count a DUT error, print the
+    //   message and continue (the stage default when no rule matches;
+    //   whether ERROR should halt the run is not modeled);
+    //   ERROR_BREAK_RUN counts, prints and then stops the run as
+    //   `stop_run()` does; WARNING counts a DUT warning and prints the
+    //   message as a warning; IGNORE drops the failure. ERROR_AUTOMATIC
+    //   is recognised and reports E0419; other values report E0402.
+    // - Objections: only the TEST_DONE kind, one run-wide count. The
+    //   drop that returns it to zero stops scheduling TCMs; the post-run
+    //   phases still run. Dropping below zero reports E0402. Per-unit
+    //   counters, drain time and the objection query/hook methods are
+    //   not modeled.
+    // Expect-rule failures and coverage `illegal` reports keep their own
+    // counting paths and are not subject to check-effect rules.
+    // -----------------------------------------------------------------
+
+    /// `set_check` / `set_check_by_name`: validate and record one rule.
+    fn call_set_check(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let by_name = name == "set_check_by_name";
+        if values.len() < 2 || values.len() > 3 {
+            return Err(self.error(
+                "E0402",
+                format!("'{name}' expects 2 or 3 arguments, got {}", values.len()),
+                span,
+            ));
+        }
+        let Value::Str(pattern) = &values[0] else {
+            let what = if by_name {
+                "the check name"
+            } else {
+                "the match string"
+            };
+            return Err(self.error(
+                "E0402",
+                format!("'{name}' expects {what} as a string first"),
+                span,
+            ));
+        };
+        if by_name {
+            if pattern.contains('*') || pattern.contains("...") {
+                return Err(self.error(
+                    "E0410",
+                    "'set_check_by_name' matches a check name exactly; wildcard patterns are not supported",
+                    span,
+                ));
+            }
+        } else if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+            return Err(self.error(
+                "E0410",
+                "AWK-style regular expression string matching is not supported",
+                span,
+            ));
+        }
+        let effect = match &values[1] {
+            Value::Enum { name: effect, .. } => match effect.as_str() {
+                "ERROR" => Some(CheckEffect::Error),
+                "ERROR_CONTINUE" => Some(CheckEffect::ErrorContinue),
+                "ERROR_BREAK_RUN" => Some(CheckEffect::ErrorBreakRun),
+                "WARNING" => Some(CheckEffect::Warning),
+                "IGNORE" => Some(CheckEffect::Ignore),
+                "ERROR_AUTOMATIC" => {
+                    return Err(self.error(
+                        "E0419",
+                        "check effect 'ERROR_AUTOMATIC' is recognised (clause 16.3.6) but not implemented in this stage",
+                        span,
+                    ));
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(effect) = effect else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'{name}' expects a check effect (ERROR, ERROR_CONTINUE, ERROR_BREAK_RUN, WARNING or IGNORE) second"
+                ),
+                span,
+            ));
+        };
+        let root = match values.get(2) {
+            None => None,
+            Some(Value::Object(index)) if self.instance_is_unit(*index) => Some(*index),
+            Some(_) => {
+                return Err(self.error(
+                    "E0402",
+                    format!("'{name}' expects a unit instance as the root unit"),
+                    span,
+                ));
+            }
+        };
+        self.check_rules.push(CheckRule {
+            by_name,
+            pattern: pattern.clone(),
+            effect,
+            root,
+        });
+        Ok(Value::Void)
+    }
+
+    fn instance_is_unit(&self, index: usize) -> bool {
+        let type_name = &self.instances[index].type_name;
+        self.types
+            .iter()
+            .any(|t| &t.name == type_name && t.kind == DeclarationKind::Unit)
+    }
+
+    /// The effect of a check failure: the last matching rule's, or the
+    /// stage default (ERROR).
+    fn check_effect(
+        &self,
+        check_name: Option<&str>,
+        message: &str,
+        me: Option<usize>,
+    ) -> CheckEffect {
+        let mut trees: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut effect = CheckEffect::Error;
+        for rule in &self.check_rules {
+            let matched = if rule.by_name {
+                check_name == Some(rule.pattern.as_str())
+            } else {
+                check_message_matches(&rule.pattern, message)
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(root) = rule.root {
+                let inside = *trees
+                    .entry(root)
+                    .or_insert_with(|| me.is_some_and(|me| self.field_tree(root).contains(&me)));
+                if !inside {
+                    continue;
+                }
+            }
+            effect = rule.effect;
+        }
+        effect
+    }
+
+    /// Report one check failure under its effect. `message` is the
+    /// formatted `dut_error` text (`None` for a check whose else body
+    /// reported nothing); `label` prefixes the printed error line.
+    fn report_check_failure(
+        &mut self,
+        check_name: Option<&str>,
+        message: Option<&str>,
+        label: &str,
+        me: Option<usize>,
+    ) {
+        let effect = self.check_effect(check_name, message.unwrap_or(""), me);
+        match effect {
+            CheckEffect::Error | CheckEffect::ErrorContinue | CheckEffect::ErrorBreakRun => {
+                self.dut_errors += 1;
+                if let Some(text) = message {
+                    self.output.push_str(&format!("{label}: {text}\n"));
+                }
+                if effect == CheckEffect::ErrorBreakRun {
+                    self.stop_requested = true;
+                }
+            }
+            CheckEffect::Warning => {
+                self.dut_warnings += 1;
+                if let Some(text) = message {
+                    self.output.push_str(&format!("warning: {text}\n"));
+                }
+            }
+            CheckEffect::Ignore => {}
+        }
+    }
+
+    /// `raise_objection(TEST_DONE)` / `drop_objection(TEST_DONE)`.
+    fn call_objection(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        match values {
+            [
+                Value::Enum {
+                    type_name,
+                    name: kind,
+                },
+            ] if type_name == OBJECTION_KIND && kind == "TEST_DONE" => {}
+            [_] => {
+                return Err(self.error(
+                    "E0402",
+                    format!("'{name}' supports only the TEST_DONE objection kind"),
+                    span,
+                ));
+            }
+            _ => {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'{name}' expects 1 argument (the objection kind), got {}",
+                        values.len()
+                    ),
+                    span,
+                ));
+            }
+        }
+        if name == "raise_objection" {
+            self.test_done_objections += 1;
+            return Ok(Value::Void);
+        }
+        if self.test_done_objections == 0 {
+            return Err(self.error(
+                "E0402",
+                "drop_objection(TEST_DONE) without an outstanding raised objection",
+                span,
+            ));
+        }
+        self.test_done_objections -= 1;
+        if self.test_done_objections == 0 {
+            self.objections_ended = true;
+        }
+        Ok(Value::Void)
     }
 
     // -----------------------------------------------------------------
@@ -15770,10 +16171,12 @@ impl<'a> Interp<'a> {
                 if name == "NULL" {
                     return Ok(Value::Void);
                 }
-                // Objection identifiers: values are irrelevant to the
-                // inline subset.
+                // The objection kind raise/drop_objection count.
                 if name == "TEST_DONE" {
-                    return Ok(Value::Int(0));
+                    return Ok(Value::Enum {
+                        type_name: OBJECTION_KIND.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // The predefined named numeric constants are also
                 // available to the select-choice evaluator.
@@ -15855,6 +16258,14 @@ impl<'a> Interp<'a> {
                         _ => 2,
                     };
                     return Ok(Value::Int(level));
+                }
+                // The predefined check effects (16.3.6), shadowed the
+                // same way by a declared enumerand of the same name.
+                if CHECK_EFFECT_NAMES.contains(&name.as_str()) {
+                    return Ok(Value::Enum {
+                        type_name: CHECK_EFFECT.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // Clause 4.4.5.3 name resolution: for a path-less name,
                 // the resolver checks the literal name `global` (which

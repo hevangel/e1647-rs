@@ -44,14 +44,20 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     // `pack(NULL, item)` concatenates the item's physical fields
     // MSB-first into one integer.
     "pack",
-    // eRM objection protocol: raise/drop coordinate end-of-test; the
-    // inline execution subset treats them as no-ops.
+    // The objection protocol for the TEST_DONE kind: raise/drop keep
+    // one run-wide count; the drop that returns it to zero ends the
+    // scheduling of TCMs (the post-run phases still run). Dropping an
+    // objection that was never raised is a run-time error.
     "raise_objection",
     "drop_objection",
-    // `set_check(name, effect [, root_unit])` (16.3.6): sets the check
-    // effect of a named check action. The check-effect model is a later
-    // milestone; the call is accepted (arity-checked) and ignored.
+    // `set_check(match, effect [, root_unit])` (16.3.6) and
+    // `set_check_by_name(name, effect [, root_unit])` (16.3.7) install
+    // a check-effect rule (ERROR, ERROR_CONTINUE, ERROR_BREAK_RUN,
+    // WARNING or IGNORE) matched against later check failures by
+    // message text or by check name; the interpreter documents the
+    // subset (ERROR_AUTOMATIC reports E0419).
     "set_check",
+    "set_check_by_name",
     // `do_bind()` (9.13.3.2): performs the declarative port bindings.
     // Legal only in the connect_ports() generation sub-phase (9.13.3);
     // elsewhere the interpreter reports E0420.

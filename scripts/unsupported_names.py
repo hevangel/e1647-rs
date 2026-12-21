@@ -28,12 +28,10 @@ TABLE_TASKS = {
     "do_bind_unit": "LANG-14",
     "connect": "LANG-14",
     "remap_hdl_path": "LANG-14",
-    "set_check_by_name": "LANG-15",
     "set_per_inst_for_struct": "LANG-16",
     "set_unicov_hier": "LANG-16",
     "set_cross_instance_collection": "LANG-16",
     "get_top_size_items": "LANG-16",
-    "flush_log_file": "LANG-15",
     "swap": "LANG-17",
     "get_attached_annotation": "LANG-17",
     "get_attached_annotations_list": "LANG-17",
@@ -74,7 +72,8 @@ SITES = {
     ("src/interp.rs", "E0405", 3): (
         "call_files_method",
         "Any files.* method other than the E0419-dispatched names",
-        "LANG-11 for the remaining Part 2 library; flush_log_file is LANG-15; "
+        "LANG-11 for the remaining Part 2 library (flush_log_file is "
+        "implemented); "
         "non-goal for arbitrary unknown names.",
     ),
     ("src/interp.rs", "E0405", 4): (
@@ -159,16 +158,21 @@ SITES = {
         "COV-07; LANG-16 owns the four named coverage-configuration routines",
     ),
     ("src/interp.rs", "E0419", 6): (
+        "call_set_check",
+        "The ERROR_AUTOMATIC check effect",
+        "LANG-15",
+    ),
+    ("src/interp.rs", "E0419", 7): (
         "call_instance_iterator_method",
         "skip_field / skip_instance / with_ports",
         "STD-05",
     ),
-    ("src/interp.rs", "E0419", 7): (
+    ("src/interp.rs", "E0419", 8): (
         "call_table_manager_method",
         "read_table_from_excel / read_all_tables_from_excel",
         "STD-02",
     ),
-    ("src/interp.rs", "E0419", 8): (
+    ("src/interp.rs", "E0419", 9): (
         "eval_inner",
         "Construction of every RECOGNIZED_REFLECTION_TYPES name",
         "STD-04, except the four 32.2 iterator types in STD-05",
@@ -185,11 +189,12 @@ DIRECT_NAMES = [
     ("get_attached_annotations_list", "35.4", "src/interp.rs", "E0419", 0, "LANG-17"),
     ("get_definition_element", "35.4", "src/interp.rs", "E0419", 1, "LANG-17"),
     ("is_applicable", "35.4", "src/interp.rs", "E0419", 2, "LANG-17"),
-    ("skip_field", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("skip_instance", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("with_ports", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 7, "STD-02"),
-    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 7, "STD-02"),
+    ("ERROR_AUTOMATIC", "16.3.6", "src/interp.rs", "E0419", 6, "LANG-15"),
+    ("skip_field", "32.2", "src/interp.rs", "E0419", 7, "STD-05"),
+    ("skip_instance", "32.2", "src/interp.rs", "E0419", 7, "STD-05"),
+    ("with_ports", "32.2", "src/interp.rs", "E0419", 7, "STD-05"),
+    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 8, "STD-02"),
+    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 8, "STD-02"),
     ("excel_to_table", "26.3", "src/tables.rs", "E0419", 0, "STD-02"),
 ]
 
@@ -291,10 +296,10 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
            table: list[dict[str, object]], reflection: list[dict[str, object]]) -> str:
     e0405 = [key for key in sites if key[1] == "E0405"]
     e0419 = [key for key in sites if key[1] == "E0419"]
-    if len(e0405) != 13 or len(e0419) != 10:
+    if len(e0405) != 13 or len(e0419) != 11:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
-    if len(table) != 76:
-        raise SystemExit(f"expected 76 UNIMPLEMENTED_2019 entries, found {len(table)}")
+    if len(table) != 74:
+        raise SystemExit(f"expected 74 UNIMPLEMENTED_2019 entries, found {len(table)}")
 
     out: list[str] = []
     add = out.append
@@ -331,7 +336,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("The scan reads string literals and the two registries in the current")
     add("source files. It proves:")
     add("")
-    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (76 expected at this")
+    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (74 expected at this")
     add("  basis), each with its clause and, where the plan states a signature,")
     add("  an arity check. `n..*` means no upper arity is claimed.")
     task_counts = Counter(entry["task"] for entry in table)
@@ -416,8 +421,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("## Related stubs outside this scan")
     add("")
     add("These are deliberately not counted as E0405/E0419 entries, but they")
-    add("belong to the same completion work: `raise_objection`/`drop_objection`")
-    add("are accepted no-ops and `set_check` is accepted and ignored (LANG-15);")
+    add("belong to the same completion work:")
     add("`covers.get_ucd_path()` returns an empty string (COV-11);")
     add("`table_row.get_excel_file_name()`/`get_excel_sheet_name()` return empty")
     add("strings (STD-02). This inventory does not claim to enumerate every")

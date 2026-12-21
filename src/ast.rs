@@ -698,10 +698,12 @@ pub enum Stmt {
         keeping: Vec<KeepConstraint>,
         span: Span,
     },
-    /// `check that <cond> else { .. }` — on a false condition the else
-    /// body runs (usually a `dut_error` call) and the DUT-error counter
-    /// increments; the run itself continues.
+    /// `check [<name>] that <cond> else { .. }`: on a false condition
+    /// the else body runs (usually a `dut_error` call, which reports the
+    /// failure under the check's effect) and the failure counts once;
+    /// the optional name is the handle `set_check_by_name` matches.
     Check {
+        name: Option<String>,
         condition: Expr,
         else_body: Vec<Stmt>,
         span: Span,
