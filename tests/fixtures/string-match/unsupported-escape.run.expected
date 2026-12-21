@@ -1,0 +1,1 @@
+5:15: error[E0410]: unsupported string-match pattern "/\d+/": the escape '\d' is not supported

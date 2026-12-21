@@ -2019,8 +2019,8 @@ fn is_a_checks_enumeral_types_by_name() {
 
 #[test]
 fn string_match_evaluates_case_insensitive_full_string_literals() {
-    // Native string matching (clause 4.12.1) is case insensitive and
-    // always matches the full string; the literal subset compares
+    // Native string matching (clause 4.12.2) is case insensitive and
+    // always matches the full string; a literal pattern compares
     // equal-ignoring-case.
     let output = clean_output(
         "extend sys {\n    run() is also {\n        \
@@ -2032,39 +2032,21 @@ fn string_match_evaluates_case_insensitive_full_string_literals() {
 }
 
 #[test]
-fn string_match_reports_unsupported_pattern_shapes() {
-    // `/.../` selects AWK-style regular expressions (clause 4.12.2) and
-    // native meta-characters are unimplemented; both report E0410.
-    let result = run(
-        &elaborate(
-            &parse(
-                "extend sys {\n    run() is also {\n        print \"x\" ~ \"/ab+/\";\n    };\n};\n",
-            )
-            .declarations,
-        ),
-        1,
-    );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(
-        result.diagnostics[0].render().contains("E0410"),
-        "expected E0410: {:?}",
-        result.diagnostics[0].render()
-    );
-    let result = run(
-        &elaborate(
-            &parse(
-                "extend sys {\n    run() is also {\n        print \"x\" ~ \"a*b\";\n    };\n};\n",
-            )
-            .declarations,
-        ),
-        1,
-    );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(
-        result.diagnostics[0].render().contains("E0410"),
-        "expected E0410: {:?}",
-        result.diagnostics[0].render()
-    );
+fn string_match_reports_invalid_and_unsupported_patterns() {
+    // A malformed `/.../` expression (clause 4.12.3) and an AWK escape
+    // outside the implemented set both report E0410.
+    for (pattern, kind) in [("/(ab/", "invalid"), ("/\\\\d/", "unsupported")] {
+        let source = format!(
+            "extend sys {{\n    run() is also {{\n        print \"x\" ~ \"{pattern}\";\n    }};\n}};\n"
+        );
+        let result = run(&elaborate(&parse(&source).declarations), 1);
+        assert_eq!(result.diagnostics.len(), 1);
+        let rendered = result.diagnostics[0].render();
+        assert!(
+            rendered.contains("E0410") && rendered.contains(kind),
+            "expected {kind} E0410: {rendered:?}"
+        );
+    }
 }
 
 #[test]

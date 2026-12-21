@@ -68,8 +68,9 @@
 //! - `E0407` no solution found for the constraints (1000 attempts)
 //! - `E0408` simulator bridge error from the `hdl_*` routines
 //! - `E0409` cycle budget exceeded (runaway TCM)
-//! - `E0410` unsupported string-match pattern shape (`/.../` or a
-//!   native meta-character)
+//! - `E0410` invalid or unsupported string-match pattern (a malformed
+//!   `/.../` expression, or a form `crate::string_match` does not
+//!   evaluate)
 //! - `E0411` `list_ptr==` operands must be lists of the same type
 //! - `E0412` `in_table` element type mismatch (clause 4.11.8): a tuple
 //!   element and a row element of incompatible kinds
@@ -17914,31 +17915,25 @@ impl<'a> Interp<'a> {
                 let (Value::Str(text), Value::Str(pattern)) = (&lhs, &rhs) else {
                     return Err(err("string match"));
                 };
-                // `/.../` selects AWK-style regular expression matching
-                // (clause 4.12.3) — not implemented.
-                if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-                    return Err(self.error(
-                        "E0410",
-                        "AWK-style regular expression string matching is not supported",
-                        span,
-                    ));
-                }
-                // Native matching (clause 4.12.2) is case insensitive and
-                // always matches the full string. Only a literal pattern —
-                // letters, digits, underscore and space — is evaluated;
-                // the meta-characters of the native pattern language are
-                // not implemented.
-                if !pattern
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
-                {
-                    return Err(self.error(
-                        "E0410",
-                        "native string matching with meta-characters is not supported",
-                        span,
-                    ));
-                }
-                let matched = text.to_lowercase() == pattern.to_lowercase();
+                // Native patterns (clause 4.12.2) and `/.../` AWK-style
+                // expressions (clause 4.12.3); see `crate::string_match`.
+                let matched = match crate::string_match::string_match(text, pattern) {
+                    Ok(matched) => matched,
+                    Err(crate::string_match::PatternError::Invalid(message)) => {
+                        return Err(self.error(
+                            "E0410",
+                            format!("invalid string-match pattern \"{pattern}\": {message}"),
+                            span,
+                        ));
+                    }
+                    Err(crate::string_match::PatternError::Unsupported(message)) => {
+                        return Err(self.error(
+                            "E0410",
+                            format!("unsupported string-match pattern \"{pattern}\": {message}"),
+                            span,
+                        ));
+                    }
+                };
                 Ok(Value::Bool(if op == Match { matched } else { !matched }))
             }
             LogicalAnd | LogicalOr | Imply => unreachable!("handled with short-circuiting"),
