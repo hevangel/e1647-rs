@@ -12,6 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
+**Progress.** After wave 27, 34 of 104 tasks (33%) are checked. Wave 27
+completed LANG-18, GEN-07, GEN-10, WEB-01 and QUAL-07 and split the gaps it
+found into GEN-13 through GEN-16. Before wave 27 the count was 29 of 100.
+
 ## How to use this plan
 
 - Task IDs are stable. Reference them in branches, pull requests and
@@ -181,8 +185,8 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   independently authored fixtures. Wave 26 implements native and AWK-style
   patterns in `src/string_match.rs` with a linear-time (Thompson NFA)
   matcher; malformed patterns and unpinned forms report E0410. The
-  semantics are independently authored and not reference-qualified. The
-  `$0`–`$N` match captures are not implemented (LANG-18).
+  semantics are independently authored and not reference-qualified. Wave
+  27 adds the `$0`–`$N` match captures (LANG-18).
 - [x] **LANG-09 (S) — Enforce `list_ptr==` type checks.** Remove the current
   fallback that skips the same-type check when an element type is unknown.
   **Done when:** identity comparison is type-checked or rejected, never
@@ -239,9 +243,15 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   others report precise E0402 argument/receiver diagnostics; all four left
   `UNIMPLEMENTED_2019`. `swap` remains E0419 pending a lawful clause 19.1
   signature/semantics source.
-- [ ] **LANG-18 (S) — Implement string-match captures.** Set the `$0`–`$N`
+- [x] **LANG-18 (S) — Implement string-match captures.** Set the `$0`–`$N`
   variables after a successful `~` match (clause 4.12). **Depends:**
-  LANG-08. **Done when:** captures are set and read with fixtures.
+  LANG-08. **Done when:** captures are set and read with fixtures. Wave 27:
+  the lexer reads `$` plus digits as an identifier, the matcher in
+  `src/string_match.rs` records capture groups (Pike VM save slots), and a
+  successful match stores them for later reads; `$N` types as `string` and
+  assigning to it reports E0402. Fixtures:
+  `tests/fixtures/string-match/captures.*` and `assign-capture.*`. The
+  semantics are independently authored and not reference-qualified.
 
 ## 3. Constraints and generation
 
@@ -288,10 +298,19 @@ limits.
   and soft-order interactions. **Depends:** GEN-05. **Done when:**
   unevaluable choices no longer leave fields silently unwidened and action
   `select` has defined runtime behavior.
-- [ ] **GEN-07 (M) — Make all constraint forms gate generation.** Enforce
+- [x] **GEN-07 (M) — Make all constraint forms gate generation.** Enforce
   `keep bind`, `hdl_path()` and `delayed()` constraints or explicitly
   diagnose why a form cannot participate. **Done when:** no parsed `keep`
-  form is silently ignored by `gen`.
+  form is silently ignored by `gen`. Wave 27 classifies every `keep` as a
+  value constraint (gates `gen`), a recorded binding/attribute (port
+  `hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
+  `keep bind` between the unit's own ports or to `empty`) or unsupported.
+  Unsupported forms report E0424 at run start: any other `keep bind`,
+  `delayed()`, unit `hdl_path()`, non-event `edge()` and attribute calls
+  mixed into larger expressions. Harness: `tests/keep_forms.rs`; fixtures:
+  `tests/fixtures/keep-forms/`. Value constraints on unit types below `sys`
+  still gate nothing because those unit instances are not generated; that
+  gap moved to GEN-13.
 - [ ] **GEN-08 (M) — Complete `chosen_from` participation.** Support target
   constraints, including pointer-equality forms currently reporting E0402,
   and integrate the target with the generation field set. **Depends:**
@@ -301,10 +320,17 @@ limits.
   constraint shapes currently rejected with E0317. **Depends:** GEN-02.
   **Done when:** supported reduced-set algebra and fallback behavior are
   explicitly tested.
-- [ ] **GEN-10 (M) — Enforce enclosing `when`-block constraints.** Apply the
+- [x] **GEN-10 (M) — Enforce enclosing `when`-block constraints.** Apply the
   selected view's enclosing constraints in addition to determinant fields.
   **Done when:** branch selection cannot bypass a constraint attached to the
-  enclosing type.
+  enclosing type. Wave 27: `instance_constraints` and
+  `view_field_holds_object` in `src/interp.rs` add the active views'
+  constraints (nested views included) to explicit `gen p`, `gen o.p`,
+  scalar `gen` and `chosen_from` co-constraints; views that the generated
+  field determines are skipped. Fixtures:
+  `tests/fixtures/execution-integration/dynamic-when-enclosing-constraints.*`,
+  `-unsat.e` (E0407) and `dynamic-when-enclosing-view-fields.e` (not run
+  under `solver-pumpkin`, see GEN-14). Remaining gaps: GEN-14 and GEN-15.
 - [ ] **GEN-11 (M) — Generalize joint generation.** Remove or raise the
   current eight-slot/four-guard restrictions where semantics permit, keeping
   resource limits explicit and deterministic. **Depends:** GEN-02,
@@ -314,6 +340,32 @@ limits.
   and solve temporal `keep` obligations instead of leaving them outside the
   solver. **Depends:** TMP-01, GEN-02. **Done when:** temporal obligations
   participate in generation or produce a precise unsupported diagnostic.
+- [ ] **GEN-13 (M): Generate unit instances below `sys`.** Child units are
+  instantiated but not generated, so the value constraints of their unit
+  types gate nothing (found by GEN-07). **Done when:** child-unit fields are
+  generated under their type's constraints, or each ignored constraint
+  reports a diagnostic, with positive and Unsat fixtures.
+- [ ] **GEN-14 (S): Seed Pumpkin sub-object solves per attempt.** Under
+  `solver-pumpkin`, an enclosing `keep p.v == 3` on a sub-object field gives
+  E0407, likely because `try_solve_fields` reuses the fixed run seed, so a
+  whole-object `gen` cannot retry the sub-object (found by GEN-10).
+  **Done when:** `dynamic-when-enclosing-view-fields.e` passes in the
+  `solver-pumpkin` build and its `cfg(not(feature = "solver-pumpkin"))`
+  gate is removed.
+- [ ] **GEN-15 (M): Include nested-view keeps in the joint sibling solve.**
+  The joint sibling solve does not collect `keep` constraints from nested
+  `when` views (found by GEN-10). **Depends:** GEN-04. **Done when:**
+  nested-view constraints join the joint problem, with a fixture where
+  skipping them would produce an illegal value or a missed Unsat.
+- [ ] **GEN-16 (M): Close native E0407 fallbacks found by generation
+  summaries.** QUAL-07 found native rejection-sampling E0407 failures on
+  some seeds for 6-bit integer relations with the default build's `auto`
+  solver (no Pumpkin backend), 8-bit relations beyond the enumeration cap
+  without Pumpkin, and a list-size constraint in the same struct as 6-bit
+  relations with every solver selection. **Depends:** GEN-01, GEN-02.
+  **Done when:** these shapes solve for every seed in a fixture sweep or
+  report a documented resource bound, and the qualification summary cases
+  no longer need to avoid them.
 
 ## 4. Execution and scheduler
 
@@ -544,11 +596,20 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
 Sources: `docs/BROWSER_SANDBOX.md`, `docs/ARCHITECTURE.md` (WASM/browser
 boundaries), `docs/ROADMAP.md` (M4).
 
-- [ ] **WEB-01 (L) — Support imports in the browser API.** Define source
+- [x] **WEB-01 (L) — Support imports in the browser API.** Define source
   bundle resolution, dependency identity and diagnostics, including imports
   nested in `when` members. **Depends:** QUAL-03 for shared staging design.
   **Done when:** multi-file browser runs are deterministic and cannot escape
-  the supplied bundle.
+  the supplied bundle. Wave 27 adds `src/imports.rs`, one import resolver
+  shared by the CLI and `sandbox::evaluate_bundle`. Bundles accept only
+  normalized relative paths, at most 64 files and 256 KiB in total, and
+  resolve imports only against bundle keys. ABI revision 2 adds
+  `e1647_abi_revision`, `e1647_bundle_file_limit` and
+  `e1647_execute_bundle`; the version-1 exports are unchanged. Cyclic
+  imports report E0226 and chains deeper than 64 files E0227; bundle errors
+  are `invalid_path`, `duplicate_path`, `missing_entry`, `bundle_limit`,
+  `input_limit` and `invalid_bundle`. Evidence: `tests/sandbox.rs`,
+  `tests/fixtures/wasm-api/bundle/` and the Chromium browser harness.
 - [x] **WEB-02 (M) — Qualify additional browser engines.** Run the ABI,
   worker, cancellation and demo tests on Firefox and WebKit in addition to
   Chromium. **Done when:** CI records per-engine results and unsupported
@@ -638,10 +699,18 @@ corpus item and Part 2 notes).
   list-query and method-composition candidates; wave 9 adds interface
   dispatch and static members, bringing the manifest to seven cases. Live
   reference comparison still depends on QUAL-01.
-- [ ] **QUAL-07 (M) — Make generation observations comparable.** Define
+- [x] **QUAL-07 (M) — Make generation observations comparable.** Define
   deterministic, owned generation summaries so randomized object dumps do
   not remain outside comparison. **Depends:** GEN-01. **Done when:** the
   same seed and case produce stable comparable summaries on both backends.
+  Wave 27 adds `"observation": "generation_summary"` cases with
+  `summary_seeds`: each backend reruns the case at the same seed and at
+  every summary seed, and any mismatch gives status `summary_unstable`.
+  The e program prints only per-property counts of samples that satisfy
+  constraint-implied properties. New cases `generation-hard-summary` and
+  `generation-soft-summary` bring the manifest to nine. Native runs and the
+  adapter protocol fixture pass; a live reference comparison depends on
+  QUAL-01/QUAL-02. Native E0407 gaps found while authoring moved to GEN-16.
 - [x] **QUAL-08 (M) — Validate adapter provenance.** Move beyond
   adapter-reported tool metadata where the host permits: verify executable
   identity/version/profile and record an owned fingerprint. **Depends:**

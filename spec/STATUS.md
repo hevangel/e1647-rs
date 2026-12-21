@@ -33,10 +33,11 @@ implicit result slots and retained suspension state in the tested subset.
 
 An experimental [browser sandbox](../docs/BROWSER_SANDBOX.md) exposes
 single-source parse/check/run, diagnostics, output and basic/derived coverage
-through a local demo and versioned WASM API. Disposable workers provide
-cancellation and deadlines. Chromium, Firefox and WebKit runtime tests cover
-the shipped default-feature build; imports and native HDL are unavailable in
-the browser.
+through a local demo and versioned WASM API; the API also accepts multi-file
+source bundles. Disposable workers provide cancellation and deadlines. Chromium, Firefox and WebKit runtime tests cover
+the shipped default-feature build. Single-source requests reject imports;
+ABI revision 2 bundles resolve imports only against the bundle's own paths
+(WEB-01). Native HDL is unavailable in the browser.
 Coverage derived names and range labels support grouped/concatenated string
 literals with runtime escape decoding. Supported initialized integer/string
 const fields resolve in coverage schema options and fold to runtime
@@ -132,8 +133,9 @@ chains are rejected by that bound.
 `~` and `!~` evaluate native patterns (case-insensitive whole-string match,
 `...` and `*`) and `/.../` AWK-style regular expressions through a
 linear-time matcher. Malformed or unpinned pattern forms report E0410. The
-semantics are independently authored and not reference-qualified, and the
-`$0`–`$N` match captures are not set (LANG-18).
+semantics are independently authored and not reference-qualified. A
+successful `~` sets the `$0`–`$N` captures, which read as strings;
+assigning to one reports E0402 (LANG-18).
 
 `check <name> that` names a check, and a failing check counts once.
 `set_check` and `set_check_by_name` install effect rules (ERROR,
@@ -146,6 +148,15 @@ through check-effect rules.
 Soft constraints relax by priority: later-declared soft constraints win and
 each generation site keeps the best satisfiable subset, exact up to five
 soft constraints. This rule awaits reference-simulator confirmation.
+
+Every `keep` is a value constraint, a recorded binding/attribute (port
+`hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
+`keep bind` between the unit's own ports or to `empty`), or an unsupported
+form that reports E0424 at run start (GEN-07). Unit instances below `sys`
+are not generated, so their types' value constraints gate nothing yet
+(GEN-13). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+co-constraints apply the instance's active `when` views' constraints
+(GEN-10); GEN-14 and GEN-15 track the remaining view-constraint gaps.
 
 ## List queries
 

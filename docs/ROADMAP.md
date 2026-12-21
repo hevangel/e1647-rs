@@ -411,8 +411,14 @@ in the same pull request that lands the work.
       Implication uses runtime evaluation. The IR models mathematical
       integers. Matching every interpreter precision and signedness rule
       remains open, along with wide domains, general division and modulo,
-      and global constraints. `keep bind` and
-      `hdl_path()` / `delayed()` constraints do not gate `gen`.
+      and global constraints. Every `keep` is classified (GEN-07): value
+      constraints gate `gen`; port `hdl_path()`, event-port `edge()`,
+      `pack_options()`/`per_inst_cover()` and `keep bind` between the
+      unit's own ports (or to `empty`) are recorded bindings/attributes;
+      any other `keep bind`, `delayed()`, unit `hdl_path()`, non-event
+      `edge()` and mixed attribute expressions report `E0424` at run start.
+      Value constraints on unit types below `sys` gate nothing yet because
+      child units are not generated (GEN-13).
       `keep` predicates resolve literal defines, integer constant
       expressions in defines, and predefined integer constants. The solver
       folds named integer operands before translation.
@@ -421,7 +427,11 @@ in the same pull request that lands the work.
       constraints that reference it — `p.v == select { .. }` rebases to
       `v == select { .. }` (depth-two paths; other shapes drop until
       full CFS lands), so when-view distribution policies drive field
-      generation. Exhaustive small-domain tests compare the translated
+      generation. Explicit `gen p`, `gen o.p`, scalar `gen` and
+      `chosen_from` co-constraints also apply the instance's active `when`
+      views' constraints (GEN-10). Under `solver-pumpkin` an enclosing
+      constraint on a sub-object field can still give `E0407` (GEN-14), and
+      the joint sibling solve omits nested-view keeps (GEN-15). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.

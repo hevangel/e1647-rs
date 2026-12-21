@@ -30,21 +30,25 @@ designs behind the claims are [ARCHITECTURE.md](ARCHITECTURE.md).
   conservatively for assignments. Atomic/static calls, suspended inline/started
   calls, lifecycle hooks and inline sequence MAIN share these policies. Full
   language execution and reference-simulator qualification remain incomplete.
-- **Browser sandbox.** An experimental single-source parse/check/run API and
+- **Browser sandbox.** An experimental parse/check/run API (one source or a
+  multi-file bundle) and
   local demo execute the default-feature WASM library in disposable workers.
   Structured diagnostics, output, DUT failure counts and basic/derived coverage
   summaries are tested in Chromium, Firefox and WebKit. Derived crosses/transitions retain source
   names, goals/weights, domain totals, grades and observed combination arrays,
   including duplicate labels and per-unit ownership. The shipped module has zero host imports,
-  a 128 MiB linear-memory cap and host cancellation/deadlines. Imports and
-  native HDL are unavailable; CI runs the browser suite on all three engines.
+  a 128 MiB linear-memory cap and host cancellation/deadlines. Single-source
+  requests reject imports; ABI revision 2 source bundles (WEB-01) resolve
+  imports only against the bundle's own paths. Native HDL is unavailable;
+  CI runs the browser suite on all three engines.
 See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 - **Front end.** A source tokenizer and a recursive-descent parser for a
   declared subset: struct/unit/extend/type/interface/annotation and
   template declarations, fields, scalar/list/named/enumeral types,
   `keep`/`keep soft` constraints, `when` subtype members, ports, events,
   sequences, and methods with statement bodies. `import` loads a sibling
-  file. Member composition folds `like` chains and `extend` blocks into
+  file once; cyclic imports report `E0226` and chains deeper than 64
+  files `E0227`. Member composition folds `like` chains and `extend` blocks into
   per-type member lists. Failures produce spanned diagnostics with
   fixture-tested output (`tests/fixtures/`).
   Glued tick suffixes remain identifiers even when numeric-looking; separate
@@ -169,7 +173,8 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 - **String matching and checks.** `~`/`!~` evaluate native patterns
   (case-insensitive, whole string, `...` and `*`) and `/.../` AWK-style
   regular expressions with a linear-time matcher; malformed or unpinned
-  forms report `E0410`, and the `$0`–`$N` captures are not set (LANG-18).
+  forms report `E0410`. A successful `~` sets the `$0`–`$N` captures,
+  which read as strings; assigning to them reports `E0402` (LANG-18).
   Named `check <name> that` failures count once. `set_check` (message
   match) and `set_check_by_name` (exact name) rules select the
   ERROR/ERROR_CONTINUE/ERROR_BREAK_RUN/WARNING/IGNORE effects; the last
@@ -199,6 +204,17 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   and each generation site keeps the best satisfiable subset, exact up to
   five soft constraints (earlier ones are grouped beyond that). This
   priority rule is an assumption pending reference-simulator confirmation.
+  Every `keep` is either a value constraint that gates `gen`, a recorded
+  binding/attribute (port `hdl_path()`, event-port `edge()`,
+  `pack_options()`/`per_inst_cover()`, `keep bind` between the unit's own
+  ports or to `empty`), or reports `E0424` at run start (other `keep bind`,
+  `delayed()`, unit `hdl_path()`, non-event `edge()`, mixed attribute
+  expressions) (GEN-07). Unit instances below `sys` are not generated, so
+  their types' value constraints gate nothing yet (GEN-13). Explicit
+  `gen p`, `gen o.p`, scalar `gen` and `chosen_from` apply the active
+  `when` views' constraints (GEN-10); a Pumpkin sub-object retry gap
+  (GEN-14) and nested-view keeps in the joint sibling solve (GEN-15)
+  remain open.
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -317,14 +333,18 @@ names.
 
 CI replays two source-pinned examples against observations recorded
 from authorized Specman 2025.03 runs. The replay executes the current
-native interpreter. The seven newer candidates still await live
+native interpreter. The nine newer candidates still await live
 reference comparisons.
 
 `scripts/qualify.py` checks a self-contained manifest corpus against independently
 expected values. It supports native-only checks and a configured reference
 adapter with strict case/source/seed identity and success envelopes. Reports
-retain owned result data and fingerprints, not vendor output dumps. The
-initial seven candidates pass natively and CI verifies the runner protocol. No licensed
+retain owned result data and fingerprints, not vendor output dumps. All nine
+candidates pass natively and CI verifies the runner protocol. Two of them
+use seed-repeated generation summaries (`"observation": "generation_summary"`,
+QUAL-07) so generated objects are compared through constraint-implied
+properties rather than raw values; authoring them exposed native `E0407`
+fallbacks tracked as GEN-16. No licensed
 Specman adapter or actual reference comparison of these candidates is qualified
 yet; native-only reports explicitly record reference-not-run. See
 [qualification/README.md](../qualification/README.md).
@@ -406,7 +426,9 @@ reading, nothing else.
   and bounded-enumerable non-linear subsets — polynomial products of
   total degree ≤ 4 over capped domain products; wide domains, division
   and modulo still defer to rejection sampling; `chosen_from` and the
-  rgf reduced sets are the sampling-side exceptions).
+  rgf reduced sets are the sampling-side exceptions). Generation of unit
+  instances below `sys` (GEN-13) and some small relation/list-size
+  shapes that still fall back to `E0407` (GEN-16) are open.
 - General testbench execution, including scheduled sequences, automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
@@ -415,7 +437,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md).
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 27,
+34 of its 104 tasks (33%) are checked.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

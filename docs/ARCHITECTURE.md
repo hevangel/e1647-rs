@@ -13,7 +13,8 @@ xezim bridge (VHPI among them). Shadow models for name resolution
 (`src/resolve.rs`) and event timelines (`src/timeline.rs`) exist with unit
 tests. The timeline model now records shadow emissions in `RunResult`, but
 neither model drives checking or execution. The library compiles for wasm32; a
-single-source browser sandbox API runs in disposable workers (see
+browser sandbox API for single sources and multi-file bundles runs in
+disposable workers (see
 [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md)).
 
 ## Principles
@@ -511,8 +512,11 @@ single-source browser sandbox API runs in disposable workers (see
   dispatch is a later milestone. String matching (`src/string_match.rs`)
   evaluates native patterns (case-insensitive, whole string, `...` and
   `*`) and `/.../` AWK-style regular expressions with a linear-time
-  Thompson NFA; malformed and unpinned pattern forms report `E0410`, and
-  the `$0`–`$N` captures are not set (LANG-18). `gen` uses the
+  Thompson NFA; malformed and unpinned pattern forms report `E0410`. The
+  matcher records capture groups with Pike VM save slots, and a
+  successful `~` stores them as the `$0`–`$N` string captures; the lexer
+  reads `$` plus digits as an identifier and assigning to a capture
+  reports `E0402` (LANG-18). `gen` uses the
   constraint-solver backend
   when that compiles in, and rejection sampling otherwise — the sampler
   narrows each field's domain to the intersection of the type's constant
@@ -622,8 +626,15 @@ single-source browser sandbox API runs in disposable workers (see
   depth-two paths rebase (`p.v == select { .. }` → `v == select
   { .. }`) so when-view distribution policies drive generation;
   constraints that do not rebase (other roots, deeper paths,
-  whole-object equalities) drop until full CFS scoping lands. The
-  reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
+  whole-object equalities) drop until full CFS scoping lands.
+  `instance_constraints` adds an instance's active `when` views'
+  constraints (nested views included) to explicit `gen p`, `gen o.p`,
+  scalar `gen` and `chosen_from` co-constraints, skipping views the
+  generated field determines (GEN-10). Before setup, keep-form
+  classification reports `E0424` for each `keep` that neither gates
+  generation nor is consumed as a recorded binding/attribute (GEN-07).
+  Unit instances below `sys` are instantiated, not generated (GEN-13).
+  The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
   indices — and the set pseudo-methods (`size`/`uint_size`,
@@ -706,9 +717,14 @@ single-source browser sandbox API runs in disposable workers (see
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
   e/HDL event ordering.
+- `src/imports.rs`: the import resolver shared by the CLI and
+  `sandbox::evaluate_bundle`. Imports, including those nested in `when`
+  members, resolve through a lookup closure; each file loads once and
+  imported declarations precede the importer's. Missing modules report
+  `E0205`, cycles `E0226` and chains deeper than 64 files `E0227`.
 - `src/main.rs` — `e1647 tokens`, `e1647 parse`, `e1647 elab` and
   `e1647 run [--seed N]`. `import a.b` loads `a/b.e` or `a.b.e` next to
-  the source and splices those declarations in front. `parse`, `elab` and
+  the source through `src/imports.rs` and splices those declarations in front. `parse`, `elab` and
   `run` print diagnostics to stderr
   (`path:line:col: error[code]: message`) and their results on success.
 
@@ -872,8 +888,8 @@ Two diagnostics explain most of the current boundary behavior:
   serializes native basic and derived coverage summaries, preserving
   duplicate combination labels and decimal-string counts; detailed bucket
   identities and unsampled combinations are exposed where the schema
-  permits. The single-source WASM ABI and worker runtime have real browser
-  tests on Chromium, Firefox and WebKit; this is an experimental
+  permits. The WASM ABI (single sources and, from revision 2, source
+  bundles) and worker runtime have real browser tests on Chromium, Firefox and WebKit; this is an experimental
   declared-subset API, not a security audit.
 
 ## Qualification runner
@@ -891,7 +907,10 @@ Reports contain owned case values, fingerprints and status categories, not
 raw process output or command arguments. Native-only mode explicitly records
 reference-not-run and has a separate scope. Protocol fixture processes in the
 Python unit tests exercise failure handling; CI separately builds the real
-native executable and checks the seven candidate programs. Qualification
+native executable and checks the nine candidate programs. Two of them are
+generation-summary cases (QUAL-07): each backend reruns them at the case
+seed and at every `summary_seeds` entry, and any differing observation
+gives `summary_unstable`. Qualification
 cases may list explicit dependency bundles: both backends receive identical
 staged files, complete-bundle hashes are checked before/after execution, and
 path escapes, symlinks, mutation, deletion and extra files fail. No qualified

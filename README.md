@@ -31,8 +31,8 @@ backed by tests; the detailed inventory is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Two experimental companions sit beside the CLI: a
-[browser sandbox](docs/BROWSER_SANDBOX.md) (single-source parse/check/run via a
-WASM API, no imports or native HDL) and a native HDL bridge with an
+[browser sandbox](docs/BROWSER_SANDBOX.md) (parse/check/run of one source or an
+in-memory multi-file bundle via a WASM API, no native HDL) and a native HDL bridge with an
 [explicit xezim qualification profile](docs/HDL_QUALIFICATION.md).
 
 ## Goals
