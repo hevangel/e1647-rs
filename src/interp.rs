@@ -5622,11 +5622,7 @@ impl<'a> Interp<'a> {
                                     Some(crate::ast::InSetExpr::Items(
                                         items
                                             .iter()
-                                            .map(|item| {
-                                                self.rebase_unit_constraint(
-                                                    parent, item, child, children,
-                                                )
-                                            })
+                                            .map(|item| self.rebase_unit_constraint(scope, item))
                                             .collect::<Option<_>>()?,
                                     ))
                                 }
