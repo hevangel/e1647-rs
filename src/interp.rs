@@ -6114,11 +6114,16 @@ impl<'a> Interp<'a> {
             .chain(parent.when_of.iter().map(|(name, _)| name.as_str()))
             .chain(nested_selectors)
             .collect();
-        let constraint_sets: Vec<Vec<&KeepConstraint>> = views
+        // GEN-21: while a unit's own fields are generated, the conjuncts
+        // over its child-unit paths wait for the children (GEN-13):
+        // `gen_unit_tree` rebases them onto each child and checks them
+        // after the children are generated.
+        let deferred = self.deferred_children_of(index);
+        let scoped: Vec<Vec<KeepConstraint>> = views
             .iter()
             .enumerate()
             .map(|(scope, view)| {
-                if scope == 0 {
+                let keeps: Vec<&KeepConstraint> = if scope == 0 {
                     parent.constraints.iter().chain(enclosing).collect()
                 } else {
                     let inherited = if scope > siblings.len() {
@@ -6128,9 +6133,25 @@ impl<'a> Interp<'a> {
                         parent.constraints.len()
                     };
                     view.constraints[inherited..].iter().collect()
-                }
+                };
+                keeps
+                    .into_iter()
+                    .filter_map(|keep| match deferred {
+                        Some(children)
+                            if !keep.is_bind && expr_touches_paths(&keep.expr, children) =>
+                        {
+                            Some(KeepConstraint {
+                                expr: strip_path_conjuncts(&keep.expr, children)?,
+                                ..keep.clone()
+                            })
+                        }
+                        _ => Some(keep.clone()),
+                    })
+                    .collect()
             })
             .collect();
+        let constraint_sets: Vec<Vec<&KeepConstraint>> =
+            scoped.iter().map(|keeps| keeps.iter().collect()).collect();
         // The soft subsets of the joint problem in GEN-05 priority order
         // (see `SoftSelection`), each narrowing the caller's selection. The
         // last subset drops every soft constraint of the joint problem.
