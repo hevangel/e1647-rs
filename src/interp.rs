@@ -5427,6 +5427,14 @@ impl<'a> Interp<'a> {
     /// literal form) is enforced only by this check. A failed check, or
     /// a child that has no solution, regenerates the unit and its
     /// children, up to [`UNIT_TREE_ATTEMPTS`] times; then E0407.
+    ///
+    /// GEN-22 (implementation decision): a child whose constraints have
+    /// no solution makes this return E0407 on the last attempt, which
+    /// stops generation of the rest of the tree like every other E0407.
+    /// The implicit generation of `sys` reports it in the run output and
+    /// the run continues; the objects generated so far keep their values
+    /// and the failing child keeps its last rejected candidate. Pinned
+    /// by `tests/fixtures/unit-gen/unsat_child_continues.e`.
     fn gen_unit_tree(
         &mut self,
         index: usize,
