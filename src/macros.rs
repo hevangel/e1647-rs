@@ -795,7 +795,7 @@ enum CompFlow {
 /// ignores whitespace, so the text re-tokenizes to the same tokens, and
 /// the spaces keep adjacent `-`/`/` punctuation from forming a comment.
 /// String literals are re-quoted (their stored value keeps escapes).
-fn render_tokens_text(tokens: &[Token]) -> String {
+pub(crate) fn render_tokens_text(tokens: &[Token]) -> String {
     let parts: Vec<String> = tokens
         .iter()
         .map(|token| match &token.kind {

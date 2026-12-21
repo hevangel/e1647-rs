@@ -155,6 +155,26 @@
 //! `select` distributions (GEN-06) and `chosen_from` (GEN-08) keep their
 //! own paths and are not classified here.
 //!
+//! ## `select` distributions (GEN-06, 10.3.12.3)
+//!
+//! A `<field> == select { <weight> : <choice>; .. }` conjunct (either
+//! operand order) biases the field within its current legal range: the
+//! declared range narrowed by the site's simple domain constraints and,
+//! for ranges of at most 4096 values, by the predicates over the field
+//! alone. Choices are values, `[a, b .. c]` range lists, `min`, `max`,
+//! `edges`, `others` (inside the range and not named by a value arm),
+//! `normal(center, stddev)` and `pass` (no bias). Numeric, bool and
+//! enumerated fields are supported (`min`/`max`/`edges`/`normal` need a
+//! numeric field). Each attempt redraws: arms with no value in the range
+//! are ineligible, later selects on a field draw first and earlier ones
+//! refine within the chosen arm, and a select with no eligible weight
+//! leaves the field unbiased. In the soft order selects rank below every
+//! ordinary soft constraint. A select anywhere else in a constraint, a
+//! non-constant or negative weight, an unevaluable choice and an
+//! unsupported field type report `E0426`. In action position a select is
+//! one weighted draw per evaluation over value, range-list and `normal`
+//! choices; the range keywords report `E0426` there.
+//!
 //! ## Execution phases (Table 1, 28.3; generation sub-phases 9.13)
 //!
 //! A run walks the full phase order: setup (`sys.setup()`, before
@@ -1028,12 +1048,58 @@ fn coverage_midpoint(lo: i128, hi: i128) -> i128 {
     ((lo + (hi - lo) / 2) ^ sign) as i128
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct GenerationDomains {
     integers: IntegerDomains,
     list_lengths: BTreeMap<String, (i128, i128)>,
     integer_alternatives: Vec<Vec<IntegerDomains>>,
+    /// The site's `field == select { .. }` distributions, highest
+    /// priority (latest declared) first. Each generation attempt draws
+    /// them afresh (see [`Interp::draw_selects`]).
+    selects: Vec<SelectPlan>,
+    /// Values a select draw fixed for bool and enum fields.
+    fixed: BTreeMap<String, Value>,
 }
+
+/// One `field == select { .. }` distribution resolved against the
+/// field's type (GEN-06). Values are coded as integers: the value itself
+/// for numeric fields, 0/1 for `FALSE`/`TRUE`, and the declaration index
+/// for enumerals.
+#[derive(Clone)]
+struct SelectPlan {
+    field: String,
+    kind: SelectFieldKind,
+    /// The candidate codes: the declared range narrowed by the site's
+    /// simple domain constraints and single-field predicates.
+    domain: Vec<(i128, i128)>,
+    arms: Vec<(u128, SelectChoice)>,
+}
+
+#[derive(Clone)]
+enum SelectFieldKind {
+    Integer,
+    Bool,
+    Enum {
+        type_name: String,
+        enumerals: Vec<String>,
+    },
+}
+
+/// An evaluated select choice (see [`SelectChoiceSyntax`]).
+#[derive(Clone)]
+enum SelectChoice {
+    Min,
+    Max,
+    Edges,
+    Others,
+    Pass,
+    Normal { center: i128, stddev: i128 },
+    Values(Vec<(i128, i128)>),
+}
+
+/// Domains larger than this are not scanned value by value for the
+/// single-field predicates that bound a select's legal range.
+const SELECT_LEGAL_SCAN_LIMIT: u128 = 4096;
 
 type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
@@ -4241,9 +4307,10 @@ impl<'a> Interp<'a> {
                 }
                 Err(error) => return Err(error),
             }
-            let domains = self.constraint_domains(&constraints, &field_types)?;
+            let base_domains = self.constraint_domains(&constraints, &field_types)?;
             let predicates = generation_predicates(&constraints);
             for _ in 0..1000 {
+                let domains = self.draw_selects(&base_domains);
                 let candidate = self.sample_generation_field(name, declared_ty, &domains)?;
                 self.store(slot_is_local, name, candidate, frame, me_index, span)?;
                 if self.generation_candidate_matches(&predicates, Some(frame), me_index, span)? {
@@ -6169,10 +6236,11 @@ impl<'a> Interp<'a> {
                     }
                 });
             }
-            let domains = self.constraint_domains(&sampling, &field_types)?;
+            let base_domains = self.constraint_domains(&sampling, &field_types)?;
             let predicates = generation_predicates(&plain);
             let attempts = if fields.is_empty() { 1 } else { 1000 };
             for _ in 0..attempts {
+                let domains = self.draw_selects(&base_domains);
                 let len = self.instances.len();
                 let saved = self.instances[index].subtype_fields.clone();
                 let saved_rgf = self.instances[index].subtype_rgf.clone();
@@ -6344,7 +6412,7 @@ impl<'a> Interp<'a> {
             self.split_rgf_constraints(constraints, &rgf_fields, type_span)?;
         // Simple range/equality constraints narrow the per-field sampling
         // domains; everything else is enforced by the rejection predicate.
-        let domains = self.constraint_domains(&plain_constraints, &field_types)?;
+        let base_domains = self.constraint_domains(&plain_constraints, &field_types)?;
         let predicates = generation_predicates(&plain_constraints);
         let checkpoint = joint.then(|| (self.instances.len(), self.instances[index].clone()));
         // Solver-backed path: linear problems go to the backend
@@ -6358,6 +6426,7 @@ impl<'a> Interp<'a> {
             type_span,
             joint,
         )? {
+            let domains = self.draw_selects(&base_domains);
             for (name, field_ty) in &field_types {
                 match assignment.iter().find(|(assigned, _)| assigned == name) {
                     Some((_, value)) => {
@@ -6409,6 +6478,7 @@ impl<'a> Interp<'a> {
             Vec::new()
         };
         for _ in 0..1000 {
+            let domains = self.draw_selects(&base_domains);
             let mut alternative_domains =
                 self.sample_integer_alternatives(&domains.integer_alternatives);
             for (names, natural) in &equalities {
@@ -7108,34 +7178,35 @@ impl<'a> Interp<'a> {
             self.collect_domain_leaves(constraint, &mut domains);
         }
         // 10.3.12.3: a `select` distribution biases the choice within
-        // the current range of legal values — the range already
-        // narrowed by the other constraints. The drawn value narrows
-        // the field to a point; the rejection predicate skips
-        // select-shaped constraints, so this bias is their whole
-        // effect. When no other constraint narrowed the field, the
-        // bias draws over the field type's natural range.
-        for constraint in constraints {
-            for (field, arms) in select_leaves(constraint) {
-                if self.is_generation_constant(&field) {
+        // the current range of legal values. The plans are resolved here
+        // and drawn per attempt by `draw_selects`; the rejection
+        // predicate skips select-shaped conjuncts, so this bias is their
+        // whole effect. Later-declared selects take priority, matching
+        // the GEN-05 soft order.
+        let predicates = generation_predicates(constraints);
+        for constraint in constraints.iter().rev() {
+            let leaves = select_leaves(constraint).map_err(|span| {
+                self.error(
+                    "E0426",
+                    "a select distribution must be one operand of '==' with a generated field path (10.3.12.3)",
+                    span,
+                )
+            })?;
+            for leaf in leaves.iter().rev() {
+                let [field] = leaf.path.as_slice() else {
+                    // A deeper path is rebased when its own struct is
+                    // generated (`p.v == select` gating `gen p`).
+                    continue;
+                };
+                if self.is_generation_constant(field) {
                     continue;
                 }
-                let Some((_, ty)) = field_types.iter().find(|(name, _)| *name == field) else {
+                let Some((_, ty)) = field_types.iter().find(|(name, _)| name == field) else {
+                    // Not generated at this site.
                     continue;
                 };
-                let Some(range) = self.generation_int_range(ty)? else {
-                    continue;
-                };
-                let declared = [range];
-                let narrowed = domains
-                    .integers
-                    .get(&field)
-                    .map(|allowed| intersect_interval_sets(&declared, allowed));
-                let Some(value) =
-                    self.sample_select(arms, narrowed.as_deref().unwrap_or(&declared))
-                else {
-                    continue;
-                };
-                domains.narrow_integers(&field, vec![(value, value)]);
+                let plan = self.select_plan(field, ty, leaf, &domains, &predicates)?;
+                domains.selects.push(plan);
             }
         }
         if !domains.integer_alternatives.is_empty() {
@@ -7429,41 +7500,465 @@ impl<'a> Interp<'a> {
     /// Evaluate an expression expected to be an instance-independent
     /// integer constant (`2*K`, `100`); `None` on anything else.
     fn const_int_eval(&mut self, expr: &Expr) -> Option<i128> {
+        // A select draws a value when evaluated (GEN-06); it is never a
+        // constant.
+        if first_select_span(expr).is_some() {
+            return None;
+        }
         match self.eval(expr, &mut Frame::default(), None) {
             Ok(Value::Int(value)) => Some(value),
             _ => None,
         }
     }
 
-    /// Draw one value from a select distribution over the given range
-    /// (10.3.12.3): an arm is chosen with probability weight/(sum of
-    /// all weights), weights being integers, and the arm's choice maps
-    /// to a value of the range — `min`/`max` take the extremes,
-    /// `edges` picks one of them, `others` draws uniformly strictly
-    /// inside, and `normal(center, stddev)` draws a Box–Muller normal
-    /// clamped to the range (the choice keywords' example figures are
-    /// images in the local copy; these readings follow the corpus
-    /// usage). `None` when an arm's weight or choice cannot be
-    /// evaluated — the field then keeps its unwidened domain.
-    fn sample_select(
+    /// Resolve one `field == select { .. }` leaf against the field's type
+    /// (GEN-06, 10.3.12.3). Weights must be non-negative integer
+    /// constants and every choice must evaluate; anything else reports
+    /// `E0426` instead of leaving the field unbiased.
+    ///
+    /// The plan's domain is the "current range of legal values" the
+    /// choices refer to: the declared range, narrowed by the site's simple
+    /// domain constraints and, for domains of at most
+    /// [`SELECT_LEGAL_SCAN_LIMIT`] values, by every predicate over the
+    /// field alone (`keep x % 2 == 0`). Constraints that relate the field
+    /// to other fields are not part of that range; the rejection predicate
+    /// still enforces them, and each attempt draws again.
+    ///
+    /// Choice readings (the reference figures for the keywords are not
+    /// reproduced here; these follow the corpus usage):
+    ///
+    /// - a value or a `[a, b .. c]` range list takes those values;
+    /// - `min`/`max` take the lowest/highest value of the range and
+    ///   `edges` either of them (numeric fields only);
+    /// - `others` takes the values strictly inside the range that no
+    ///   value or range-list arm of the same select names;
+    /// - `normal(center, stddev)` draws a normal value projected onto the
+    ///   closest value of the range (numeric fields only);
+    /// - `pass` leaves the field to the lower-priority selects and the
+    ///   unbiased sampler.
+    fn select_plan(
+        &mut self,
+        field: &str,
+        ty: &TypeExpr,
+        leaf: &SelectLeaf<'_>,
+        domains: &GenerationDomains,
+        predicates: &[&Expr],
+    ) -> Result<SelectPlan, ExecError> {
+        let span = leaf.span;
+        let resolved = self.resolved_hint_type(ty, 0);
+        let (kind, declared) = if let Some(range) = self.generation_int_range(ty)? {
+            (SelectFieldKind::Integer, range)
+        } else if let Some(TypeExpr::Scalar {
+            base: ScalarBase::Bool,
+            ..
+        }) = &resolved
+        {
+            (SelectFieldKind::Bool, (0, 1))
+        } else if let Some(TypeExpr::Named { name, .. }) = &resolved
+            && let Some(declared) = self.types.iter().find(|entry| {
+                entry.name == *name
+                    && entry.kind == DeclarationKind::Type
+                    && !entry.enumerals.is_empty()
+            })
+        {
+            let enumerals: Vec<String> = declared
+                .enumerals
+                .iter()
+                .map(|enumeral| enumeral.name.clone())
+                .collect();
+            let last = enumerals.len() as i128 - 1;
+            (
+                SelectFieldKind::Enum {
+                    type_name: name.clone(),
+                    enumerals,
+                },
+                (0, last),
+            )
+        } else {
+            return Err(self.error(
+                "E0426",
+                format!(
+                    "select distribution on field '{field}' of type '{}': only numeric, bool and enumerated fields are supported",
+                    ty.render()
+                ),
+                span,
+            ));
+        };
+        let mut domain = vec![declared];
+        if matches!(kind, SelectFieldKind::Integer) {
+            if let Some(allowed) = domains.integers.get(field) {
+                domain = intersect_interval_sets(&domain, allowed);
+            }
+            domain = self.select_legal_codes(field, domain, predicates);
+        }
+        let mut arms = Vec::with_capacity(leaf.arms.len());
+        for arm in leaf.arms {
+            let weight = self
+                .const_int_eval(&arm.weight)
+                .and_then(|weight| u128::try_from(weight).ok())
+                .ok_or_else(|| {
+                    self.error(
+                        "E0426",
+                        format!(
+                            "select weight '{}' is not a non-negative integer constant",
+                            crate::ast::render_expr_compact(&arm.weight)
+                        ),
+                        arm.weight.span(),
+                    )
+                })?;
+            let choice = self.select_choice(&arm.choice, &kind).map_err(|reason| {
+                self.error(
+                    "E0426",
+                    format!(
+                        "select choice '{}' cannot be evaluated: {reason}",
+                        crate::macros::render_tokens_text(&arm.choice)
+                    ),
+                    span,
+                )
+            })?;
+            arms.push((weight, choice));
+        }
+        if arms
+            .iter()
+            .try_fold(0u128, |total, (weight, _)| total.checked_add(*weight))
+            .is_none()
+        {
+            return Err(self.error(
+                "E0426",
+                "the select weights overflow their 128-bit sum",
+                span,
+            ));
+        }
+        Ok(SelectPlan {
+            field: field.to_owned(),
+            kind,
+            domain,
+            arms,
+        })
+    }
+
+    /// Evaluate one choice of a generation select for a field of `kind`;
+    /// the error is the reason it cannot be evaluated.
+    fn select_choice(
+        &mut self,
+        tokens: &[Token],
+        kind: &SelectFieldKind,
+    ) -> Result<SelectChoice, String> {
+        let numeric = |keyword: &str| match kind {
+            SelectFieldKind::Integer => Ok(()),
+            _ => Err(format!("'{keyword}' needs a numeric field")),
+        };
+        match parse_select_choice(tokens)? {
+            SelectChoiceSyntax::Keyword("min") => numeric("min").map(|()| SelectChoice::Min),
+            SelectChoiceSyntax::Keyword("max") => numeric("max").map(|()| SelectChoice::Max),
+            SelectChoiceSyntax::Keyword("edges") => numeric("edges").map(|()| SelectChoice::Edges),
+            SelectChoiceSyntax::Keyword("others") => Ok(SelectChoice::Others),
+            SelectChoiceSyntax::Keyword(_) => Ok(SelectChoice::Pass),
+            SelectChoiceSyntax::Normal(center, stddev) => {
+                numeric("normal")?;
+                let center = self.select_value_code(&center, kind)?;
+                let stddev = self.select_value_code(&stddev, kind)?;
+                Ok(SelectChoice::Normal { center, stddev })
+            }
+            SelectChoiceSyntax::Set(items) => {
+                let mut ranges = Vec::with_capacity(items.len());
+                for (low, high) in &items {
+                    let low = self.select_value_code(low, kind)?;
+                    let high = match high {
+                        Some(high) => self.select_value_code(high, kind)?,
+                        None => low,
+                    };
+                    if low <= high {
+                        ranges.push((low, high));
+                    }
+                }
+                Ok(SelectChoice::Values(canonical_set(ranges)))
+            }
+            SelectChoiceSyntax::Value(value) => {
+                let code = self.select_value_code(&value, kind)?;
+                Ok(SelectChoice::Values(vec![(code, code)]))
+            }
+        }
+    }
+
+    /// The code of one constant select value for a field of `kind` (see
+    /// [`SelectPlan`]). Integer arithmetic is checked like declaration
+    /// bounds.
+    fn select_value_code(&mut self, expr: &Expr, kind: &SelectFieldKind) -> Result<i128, String> {
+        let text = crate::ast::render_expr_compact(expr);
+        match kind {
+            SelectFieldKind::Integer => match eval_choice_const(expr, self.define_expressions) {
+                Some(crate::elab::Const::Int(value)) => Ok(value),
+                _ => Err(format!("'{text}' is not an integer constant")),
+            },
+            SelectFieldKind::Bool => match eval_choice_const(expr, self.define_expressions) {
+                Some(crate::elab::Const::Bool(value)) => Ok(i128::from(value)),
+                _ => Err(format!("'{text}' is not a boolean constant")),
+            },
+            SelectFieldKind::Enum {
+                type_name,
+                enumerals,
+            } => {
+                let name = match expr {
+                    Expr::Ident { name, .. } => Some(name.clone()),
+                    _ => match self.eval(expr, &mut Frame::default(), None) {
+                        Ok(Value::Enum {
+                            type_name: found,
+                            name,
+                        }) if found == *type_name => Some(name),
+                        _ => None,
+                    },
+                };
+                name.and_then(|name| enumerals.iter().position(|item| *item == name))
+                    .map(|index| index as i128)
+                    .ok_or_else(|| format!("'{text}' is not an enumeral of '{type_name}'"))
+            }
+        }
+    }
+
+    /// Narrow a select's numeric domain by the predicates over its field
+    /// alone, scanning at most [`SELECT_LEGAL_SCAN_LIMIT`] values. A
+    /// predicate that does not evaluate for a value keeps the value.
+    fn select_legal_codes(
+        &mut self,
+        field: &str,
+        domain: Vec<(i128, i128)>,
+        predicates: &[&Expr],
+    ) -> Vec<(i128, i128)> {
+        let size = domain.iter().try_fold(0u128, |total, &(low, high)| {
+            total.checked_add(high.abs_diff(low).checked_add(1)?)
+        });
+        if size.is_none_or(|size| size > SELECT_LEGAL_SCAN_LIMIT) {
+            return domain;
+        }
+        let relevant: Vec<Expr> = predicates
+            .iter()
+            .filter(|predicate| {
+                single_field_predicate(predicate, field, &|name| self.is_generation_constant(name))
+            })
+            .map(|predicate| (*predicate).clone())
+            .collect();
+        if relevant.is_empty() {
+            return domain;
+        }
+        let mut legal = Vec::new();
+        for &(low, high) in &domain {
+            for value in low..=high {
+                let rejected = relevant.iter().any(|predicate| {
+                    let mut candidate = predicate.clone();
+                    fold_generation_integers(&mut candidate, &|name| {
+                        (name == field).then_some(value)
+                    });
+                    matches!(
+                        self.eval(&candidate, &mut Frame::default(), None),
+                        Ok(Value::Bool(false))
+                    )
+                });
+                if !rejected {
+                    legal.push((value, value));
+                }
+            }
+        }
+        canonical_set(legal)
+    }
+
+    /// Draw the site's select distributions for one generation attempt
+    /// (GEN-06): highest priority first, each select picks an arm with
+    /// probability weight/(sum of the eligible weights) and narrows its
+    /// field to the arm's values. An arm is eligible when it names at
+    /// least one value of the field's current range — the plan's domain
+    /// as already narrowed by higher-priority selects — and `pass` is
+    /// always eligible. A select with no eligible weight cannot be
+    /// satisfied in that range and leaves the field unbiased, like a
+    /// dropped soft constraint.
+    fn draw_selects(&mut self, base: &GenerationDomains) -> GenerationDomains {
+        let mut domains = base.clone();
+        if base.selects.is_empty() {
+            return domains;
+        }
+        let mut discrete: BTreeMap<String, Vec<(i128, i128)>> = BTreeMap::new();
+        for plan in &base.selects {
+            let integer = matches!(plan.kind, SelectFieldKind::Integer);
+            let current = if integer {
+                domains.integers.get(&plan.field)
+            } else {
+                discrete.get(&plan.field)
+            }
+            .map_or_else(
+                || plan.domain.clone(),
+                |held| intersect_interval_sets(&plan.domain, held),
+            );
+            let (Some(&(lo, _)), Some(&(_, hi))) = (current.first(), current.last()) else {
+                continue;
+            };
+            let named = canonical_set(
+                plan.arms
+                    .iter()
+                    .flat_map(|(_, choice)| match choice {
+                        SelectChoice::Values(values) => values.clone(),
+                        _ => Vec::new(),
+                    })
+                    .collect(),
+            );
+            // Each arm's values in the current range; `None` for `pass`.
+            let sets: Vec<Option<Vec<(i128, i128)>>> = plan
+                .arms
+                .iter()
+                .map(|(_, choice)| match choice {
+                    SelectChoice::Min => Some(vec![(lo, lo)]),
+                    SelectChoice::Max => Some(vec![(hi, hi)]),
+                    SelectChoice::Edges => Some(canonical_set(vec![(lo, lo), (hi, hi)])),
+                    SelectChoice::Others => {
+                        let inside = if hi - lo >= 2 {
+                            intersect_interval_sets(&current, &[(lo + 1, hi - 1)])
+                        } else {
+                            Vec::new()
+                        };
+                        Some(intersect_interval_sets(
+                            &inside,
+                            &complement_interval_set(&named, (i128::MIN, i128::MAX)),
+                        ))
+                    }
+                    SelectChoice::Normal { .. } => Some(current.clone()),
+                    SelectChoice::Values(values) => Some(intersect_interval_sets(&current, values)),
+                    SelectChoice::Pass => None,
+                })
+                .collect();
+            let weights: Vec<u128> = plan
+                .arms
+                .iter()
+                .zip(&sets)
+                .map(|((weight, _), set)| match set {
+                    Some(set) if set.is_empty() => 0,
+                    _ => *weight,
+                })
+                .collect();
+            // The plan checked that the weights' sum fits.
+            let total: u128 = weights.iter().sum();
+            if total == 0 {
+                continue;
+            }
+            let mut pick = self.rng.below(total);
+            let mut chosen = 0;
+            for (index, weight) in weights.iter().enumerate() {
+                if pick < *weight {
+                    chosen = index;
+                    break;
+                }
+                pick -= weight;
+            }
+            let allowed = match (&plan.arms[chosen].1, &sets[chosen]) {
+                (SelectChoice::Pass, _) | (_, None) => continue,
+                (SelectChoice::Normal { center, stddev }, _) => {
+                    let value = self.draw_normal(*center, *stddev);
+                    let Some(nearest) = current
+                        .iter()
+                        .map(|&(low, high)| value.clamp(low, high))
+                        .min_by_key(|candidate| value.abs_diff(*candidate))
+                    else {
+                        continue;
+                    };
+                    vec![(nearest, nearest)]
+                }
+                (_, Some(set)) => set.clone(),
+            };
+            if integer {
+                for alternatives in &mut domains.integer_alternatives {
+                    for alternative in alternatives.iter_mut() {
+                        if let Some(held) = alternative.get_mut(&plan.field) {
+                            *held = intersect_interval_sets(held, &allowed);
+                        }
+                    }
+                    alternatives
+                        .retain(|alternative| alternative.values().all(|held| !held.is_empty()));
+                }
+                domains.narrow_integers(&plan.field, allowed);
+            } else {
+                discrete.insert(plan.field.clone(), allowed);
+            }
+        }
+        for (field, allowed) in discrete {
+            let Some(code) = self.draw_integer_domain(&allowed) else {
+                continue;
+            };
+            let Some(plan) = base.selects.iter().find(|plan| plan.field == field) else {
+                continue;
+            };
+            let value = match &plan.kind {
+                SelectFieldKind::Bool => Value::Bool(code != 0),
+                SelectFieldKind::Enum {
+                    type_name,
+                    enumerals,
+                } => Value::Enum {
+                    type_name: type_name.clone(),
+                    name: enumerals[code as usize].clone(),
+                },
+                SelectFieldKind::Integer => continue,
+            };
+            domains.fixed.insert(field, value);
+        }
+        domains
+    }
+
+    /// A Box–Muller normal draw from the seeded RNG, rounded to an
+    /// integer (saturating at the i128 range).
+    fn draw_normal(&mut self, center: i128, stddev: i128) -> i128 {
+        let u1 = self.rng.unit_f64().max(f64::EPSILON);
+        let u2 = self.rng.unit_f64();
+        let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+        (center as f64 + stddev as f64 * z).round() as i128
+    }
+
+    /// A `select { .. }` in action position (GEN-06): one weighted draw
+    /// with the seeded RNG each time the expression is evaluated. Weights
+    /// and choices evaluate in the current scope. A value choice yields
+    /// its value, a `[a, b .. c]` range list a uniform draw from its
+    /// integers and `normal(center, stddev)` a rounded normal draw. The
+    /// range keywords (`min`, `max`, `edges`, `others`, `pass`) refer to
+    /// a generated field's legal range, which an action has not got; they
+    /// report `E0426`, as do negative weights and an all-zero total.
+    fn eval_action_select(
         &mut self,
         arms: &[crate::ast::SelectArm],
-        domain: &[(i128, i128)],
-    ) -> Option<i128> {
-        let lo = domain.first()?.0;
-        let hi = domain.last()?.1;
-        let mut weights = Vec::new();
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let mut weights = Vec::with_capacity(arms.len());
         let mut total = 0u128;
         for arm in arms {
-            let weight = u128::try_from(self.const_int_eval(&arm.weight)?).ok()?;
-            total = total.checked_add(weight)?;
+            let weight = match self.eval(&arm.weight, frame, me)? {
+                Value::Int(weight) => u128::try_from(weight).ok(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                self.error(
+                    "E0426",
+                    format!(
+                        "select weight '{}' is not a non-negative integer",
+                        crate::ast::render_expr_compact(&arm.weight)
+                    ),
+                    arm.weight.span(),
+                )
+            })?;
+            total = total.checked_add(weight).ok_or_else(|| {
+                self.error(
+                    "E0426",
+                    "the select weights overflow their 128-bit sum",
+                    span,
+                )
+            })?;
             weights.push(weight);
         }
         if total == 0 {
-            return None;
+            return Err(self.error(
+                "E0426",
+                "every weight of the select is zero, so no choice can be drawn",
+                span,
+            ));
         }
         let mut pick = self.rng.below(total);
-        let mut chosen = arms.len() - 1;
+        let mut chosen = 0;
         for (index, weight) in weights.iter().enumerate() {
             if pick < *weight {
                 chosen = index;
@@ -7471,37 +7966,64 @@ impl<'a> Interp<'a> {
             }
             pick -= weight;
         }
-        let (kind, args) = select_choice(&arms[chosen].choice, self.define_expressions)?;
-        let drawn = match kind {
-            "min" => lo,
-            "max" => hi,
-            "edges" => {
-                if self.rng.below(2) == 0 {
-                    lo
-                } else {
-                    hi
+        let tokens = &arms[chosen].choice;
+        let text = crate::macros::render_tokens_text(tokens);
+        let syntax = parse_select_choice(tokens).map_err(|reason| {
+            self.error(
+                "E0426",
+                format!("select choice '{text}' cannot be evaluated: {reason}"),
+                span,
+            )
+        })?;
+        let integer =
+            |this: &mut Self, expr: &Expr, frame: &mut Frame| match this.eval(expr, frame, me)? {
+                Value::Int(value) => Ok(value),
+                _ => Err(this.error(
+                    "E0426",
+                    format!(
+                        "select choice '{text}': '{}' is not an integer",
+                        crate::ast::render_expr_compact(expr)
+                    ),
+                    span,
+                )),
+            };
+        match syntax {
+            SelectChoiceSyntax::Keyword(keyword) => Err(self.error(
+                "E0426",
+                format!(
+                    "select choice '{keyword}' refers to a generated field's legal range; in an action, use values, range lists or normal()"
+                ),
+                span,
+            )),
+            SelectChoiceSyntax::Normal(center, stddev) => {
+                let center = integer(self, &center, frame)?;
+                let stddev = integer(self, &stddev, frame)?;
+                Ok(Value::Int(self.draw_normal(center, stddev)))
+            }
+            SelectChoiceSyntax::Set(items) => {
+                let mut ranges = Vec::with_capacity(items.len());
+                for (low, high) in &items {
+                    let low = integer(self, low, frame)?;
+                    let high = match high {
+                        Some(high) => integer(self, high, frame)?,
+                        None => low,
+                    };
+                    if low <= high {
+                        ranges.push((low, high));
+                    }
+                }
+                let ranges = canonical_set(ranges);
+                match self.draw_integer_domain(&ranges) {
+                    Some(value) => Ok(Value::Int(value)),
+                    None => Err(self.error(
+                        "E0426",
+                        format!("select choice '{text}' names no value"),
+                        span,
+                    )),
                 }
             }
-            "others" => self
-                .draw_integer_domain(&intersect_interval_sets(domain, &[(lo + 1, hi - 1)]))
-                .unwrap_or(lo),
-            "normal" => {
-                let (center, stddev) = args?;
-                // Box–Muller from the seeded RNG, projected onto the
-                // closest allowed value, including at gaps in the domain.
-                let u1 = self.rng.unit_f64().max(f64::EPSILON);
-                let u2 = self.rng.unit_f64();
-                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                let value = center as f64 + stddev as f64 * z;
-                let rounded = value.round() as i128;
-                domain
-                    .iter()
-                    .map(|&(low, high)| rounded.clamp(low, high))
-                    .min_by_key(|value| rounded.abs_diff(*value))?
-            }
-            _ => return None,
-        };
-        Some(drawn)
+            SelectChoiceSyntax::Value(value) => self.eval(&value, frame, me),
+        }
     }
 
     /// Sample an integer-valued scalar inside the declared bounds
@@ -7604,6 +8126,9 @@ impl<'a> Interp<'a> {
                 std::cmp::Ordering::Greater => 0,
             };
             return self.sample_list(&element, length as usize);
+        }
+        if let Some(value) = domains.fixed.get(field) {
+            return Ok(value.clone());
         }
         if let Some(range) = domains.integers.get(field) {
             return self.sample_int_in(ty, range);
@@ -17891,11 +18416,7 @@ impl<'a> Interp<'a> {
                 flow?;
                 Ok(value.unwrap_or(Value::Void))
             }
-            Expr::Select { span, .. } => Err(self.error(
-                "E0402",
-                "select distribution expressions are not evaluated yet",
-                *span,
-            )),
+            Expr::Select { arms, span } => self.eval_action_select(arms, frame, me, *span),
             Expr::AnnotationTypeRef { name, span } => {
                 // A bare `@name` has no value (clause 35.4): the
                 // annotation type exists as the receiver of its API
@@ -19671,9 +20192,10 @@ impl<'a> Interp<'a> {
         let field_types = [(field.to_owned(), ty)];
         let ty = &field_types[0].1;
         for (_, constraints) in generation_constraint_passes(&constraints) {
-            let domains = self.constraint_domains(&constraints, &field_types)?;
+            let base_domains = self.constraint_domains(&constraints, &field_types)?;
             let predicates = generation_predicates(&constraints);
             for _ in 0..1000 {
+                let domains = self.draw_selects(&base_domains);
                 let value = self.sample_generation_field(field, ty, &domains)?;
                 self.instances[index].set(field, value);
                 let mut pass = true;
@@ -21522,6 +22044,10 @@ const SOFT_RANK_GROUPS: usize = 5;
 ///   from highest priority down and keeping each one that is still
 ///   compatible with the hard constraints and the soft constraints already
 ///   kept.
+/// - A soft `select` distribution (GEN-06) ranks below every ordinary soft
+///   constraint: it biases within the range the kept constraints leave, so
+///   it never displaces a value preference. Among themselves, later
+///   selects win (see [`Interp::draw_selects`]).
 ///
 /// Generation sites commit to the first pass that succeeds, so the subsets
 /// are tried in descending lexicographic priority order (see
@@ -21574,6 +22100,11 @@ fn soft_subsets(constraints: &[&KeepConstraint]) -> Vec<SoftSelection> {
             ranked.push(keep);
         }
     }
+    // GEN-06: a select distribution biases within the range the other
+    // constraints leave, so it ranks below every ordinary soft
+    // constraint (keeping declaration order among the selects): when a
+    // pass fails, the selects are dropped before any value preference.
+    ranked.sort_by_key(|keep| first_select_span(&keep.expr).is_none());
     if ranked.is_empty() {
         return vec![SoftSelection::default()];
     }
@@ -22100,9 +22631,20 @@ fn generation_metadata(expr: &Expr) -> bool {
     )
 }
 
-/// The `field == select { .. }` leaves of a constraint conjunction, as
-/// (field name, arms) pairs — either operand may carry the select.
-fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
+/// One `<path> == select { .. }` leaf of a constraint conjunction
+/// (GEN-06): the constrained path (`me`/`self`-normalized), the arms and
+/// the select's span. Either operand may carry the select.
+struct SelectLeaf<'a> {
+    path: Vec<String>,
+    arms: &'a [crate::ast::SelectArm],
+    span: crate::ast::Span,
+}
+
+/// The select leaves of one constraint, or the span of a `select` in a
+/// position no generation rule gives a meaning (under `or`, `=>`, `not`,
+/// a comparison other than `==`, arithmetic, or compared with something
+/// other than a field path).
+fn select_leaves(expr: &Expr) -> Result<Vec<SelectLeaf<'_>>, crate::ast::Span> {
     match expr {
         Expr::Binary {
             op: BinaryOp::LogicalAnd,
@@ -22110,9 +22652,9 @@ fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
             rhs,
             ..
         } => {
-            let mut leaves = select_leaves(lhs);
-            leaves.extend(select_leaves(rhs));
-            leaves
+            let mut leaves = select_leaves(lhs)?;
+            leaves.extend(select_leaves(rhs)?);
+            Ok(leaves)
         }
         Expr::Paren { expr: inner, .. } => select_leaves(inner),
         Expr::Binary {
@@ -22120,78 +22662,217 @@ fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
             lhs,
             rhs,
             ..
-        } => {
-            for (side, other) in [(lhs, rhs), (rhs, lhs)] {
-                if let (Expr::Ident { name, .. }, Expr::Select { arms, .. }) =
-                    (side.as_ref(), other.as_ref())
-                {
-                    return vec![(name.clone(), arms)];
+        } if let Some(leaf) = [(lhs, rhs), (rhs, lhs)]
+            .into_iter()
+            .find_map(|(side, other)| {
+                let mut other = other.as_ref();
+                while let Expr::Paren { expr: inner, .. } = other {
+                    other = inner;
                 }
-            }
-            Vec::new()
+                let Expr::Select { arms, span } = other else {
+                    return None;
+                };
+                let path = constraint_path_segments(side)?;
+                (!path.is_empty() && first_select_span(side).is_none()).then(|| SelectLeaf {
+                    path,
+                    arms,
+                    span: *span,
+                })
+            }) =>
+        {
+            Ok(vec![leaf])
         }
-        _ => Vec::new(),
+        _ => match first_select_span(expr) {
+            Some(span) => Err(span),
+            None => Ok(Vec::new()),
+        },
     }
 }
 
-/// The choice keyword of a select arm's recorded tokens and, for
-/// `normal(center, stddev)`, its two evaluated arguments.
-fn select_choice(
-    tokens: &[Token],
-    defines: &BTreeMap<String, Expr>,
-) -> Option<(&'static str, Option<(i128, i128)>)> {
-    let word = match &tokens.first()?.kind {
-        TokenKind::Identifier(word) | TokenKind::Keyword(word) => word.as_str(),
-        _ => return None,
+/// The span of the first `select` distribution anywhere in `expr`.
+fn first_select_span(expr: &Expr) -> Option<crate::ast::Span> {
+    let mut found = None;
+    crate::check::for_each_sub_expr(expr, &mut |sub| {
+        if found.is_none()
+            && let Expr::Select { span, .. } = sub
+        {
+            found = Some(*span);
+        }
+    });
+    found
+}
+
+/// The syntactic form of one select arm's choice (GEN-06), parsed from
+/// the arm's recorded tokens:
+///
+/// - `min`, `max`, `edges`, `others` and `pass` (a single keyword);
+/// - `normal(center, stddev)`;
+/// - a bracketed range list `[a, b .. c, ..]`, whose items are single
+///   values or inclusive `low .. high` ranges;
+/// - any other expression, read as a single value.
+enum SelectChoiceSyntax {
+    Keyword(&'static str),
+    Normal(Expr, Expr),
+    Set(Vec<(Expr, Option<Expr>)>),
+    Value(Expr),
+}
+
+fn parse_select_choice(tokens: &[Token]) -> Result<SelectChoiceSyntax, String> {
+    let parse = |tokens: &[Token]| {
+        if tokens.is_empty() {
+            return Err("an empty operand".to_owned());
+        }
+        crate::parser::parse_expression_tokens(tokens).map_err(|_| {
+            format!(
+                "'{}' is not an expression",
+                crate::macros::render_tokens_text(tokens)
+            )
+        })
     };
-    // The literals keep the return kind 'static (no borrow of tokens).
-    let kind: &'static str = match word {
-        "min" => "min",
-        "max" => "max",
-        "others" => "others",
-        "edges" => "edges",
-        "normal" => "normal",
-        _ => return None,
-    };
-    if kind != "normal" {
-        return Some((kind, None));
+    if let [token] = tokens
+        && let TokenKind::Identifier(word) | TokenKind::Keyword(word) = &token.kind
+    {
+        // The literals keep the keyword 'static (no borrow of tokens).
+        let keyword = match word.as_str() {
+            "min" => Some("min"),
+            "max" => Some("max"),
+            "edges" => Some("edges"),
+            "others" => Some("others"),
+            "pass" => Some("pass"),
+            _ => None,
+        };
+        if let Some(keyword) = keyword {
+            return Ok(SelectChoiceSyntax::Keyword(keyword));
+        }
     }
-    // `normal(center, stddev)` — two comma-separated constant integer
-    // expressions over the recorded tokens.
-    if !token_kind_is_punct(tokens.get(1), "(") || !token_kind_is_punct(tokens.last(), ")") {
-        return None;
+    if let Some(TokenKind::Identifier(word) | TokenKind::Keyword(word)) =
+        tokens.first().map(|token| &token.kind)
+        && word == "normal"
+        && token_kind_is_punct(tokens.get(1), "(")
+    {
+        if tokens.len() < 3
+            || !token_kind_is_punct(tokens.last(), ")")
+            || closing_bracket(tokens, 1) != Some(tokens.len() - 1)
+        {
+            return Err("normal() takes '(center, stddev)'".to_owned());
+        }
+        let parts = split_top_level(&tokens[2..tokens.len() - 1], ",");
+        let [center, stddev] = parts.as_slice() else {
+            return Err("normal() takes two arguments, center and stddev".to_owned());
+        };
+        return Ok(SelectChoiceSyntax::Normal(parse(center)?, parse(stddev)?));
     }
-    let mut parts: Vec<&[Token]> = Vec::new();
-    let mut start = 2;
+    if token_kind_is_punct(tokens.first(), "[")
+        && closing_bracket(tokens, 0) == Some(tokens.len() - 1)
+    {
+        let mut items = Vec::new();
+        for item in split_top_level(&tokens[1..tokens.len() - 1], ",") {
+            match split_top_level(item, "..").as_slice() {
+                [value] => items.push((parse(value)?, None)),
+                [low, high] => items.push((parse(low)?, Some(parse(high)?))),
+                _ => {
+                    return Err(format!(
+                        "'{}' is not a value or a 'low .. high' range",
+                        crate::macros::render_tokens_text(item)
+                    ));
+                }
+            }
+        }
+        if items.is_empty() {
+            return Err("an empty range list".to_owned());
+        }
+        return Ok(SelectChoiceSyntax::Set(items));
+    }
+    Ok(SelectChoiceSyntax::Value(parse(tokens)?))
+}
+
+/// The index of the bracket closing the one at `open` (`(`/`[`/`{`).
+fn closing_bracket(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (index, token) in tokens[2..tokens.len() - 1].iter().enumerate() {
+    for (index, token) in tokens.iter().enumerate().skip(open) {
         match &token.kind {
-            TokenKind::Punctuation(p) if p == "(" => depth += 1,
-            TokenKind::Punctuation(p) if p == ")" => depth = depth.saturating_sub(1),
-            TokenKind::Punctuation(p) if p == "," && depth == 0 => {
-                parts.push(&tokens[start..2 + index]);
-                start = 3 + index;
+            TokenKind::Punctuation(p) if matches!(p.as_str(), "(" | "[" | "{") => depth += 1,
+            TokenKind::Punctuation(p) if matches!(p.as_str(), ")" | "]" | "}") => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
             }
             _ => {}
         }
     }
-    parts.push(&tokens[start..tokens.len() - 1]);
-    if parts.len() != 2 {
-        return None;
+    None
+}
+
+/// Split `tokens` at the `separator` punctuation outside any brackets.
+fn split_top_level<'t>(tokens: &'t [Token], separator: &str) -> Vec<&'t [Token]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            TokenKind::Punctuation(p) if matches!(p.as_str(), "(" | "[" | "{") => depth += 1,
+            TokenKind::Punctuation(p) if matches!(p.as_str(), ")" | "]" | "}") => {
+                depth = depth.saturating_sub(1)
+            }
+            TokenKind::Punctuation(p) if p == separator && depth == 0 => {
+                parts.push(&tokens[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
     }
-    let center = eval_choice_int(parts[0], defines)?;
-    let stddev = eval_choice_int(parts[1], defines)?;
-    Some((kind, Some((center, stddev))))
+    parts.push(&tokens[start..]);
+    parts
 }
 
 /// Evaluate a select argument using the language's expression precedence
 /// and the same checked constant arithmetic as declaration bounds.
-fn eval_choice_int(tokens: &[Token], defines: &BTreeMap<String, Expr>) -> Option<i128> {
-    let expr = crate::parser::parse_expression_tokens(tokens).ok()?;
-    match crate::elab::eval_const_expr(&expr, &BTreeMap::new(), defines, 0)? {
-        crate::elab::Const::Int(value) => Some(value),
-        _ => None,
+fn eval_choice_const(expr: &Expr, defines: &BTreeMap<String, Expr>) -> Option<crate::elab::Const> {
+    crate::elab::eval_const_expr(expr, &BTreeMap::new(), defines, 0)
+}
+
+/// Whether `expr` is a predicate over `field` alone (with constants):
+/// literals, the field, named constants, operators and bracketed `in`
+/// sets — the nodes [`fold_generation_integers`] substitutes through.
+fn single_field_predicate(expr: &Expr, field: &str, is_constant: &impl Fn(&str) -> bool) -> bool {
+    fn pure(
+        expr: &Expr,
+        field: &str,
+        is_constant: &impl Fn(&str) -> bool,
+        mentions: &mut bool,
+    ) -> bool {
+        match expr {
+            Expr::IntLiteral { .. } | Expr::BoolLiteral { .. } => true,
+            Expr::Ident { name, .. } if name == field => {
+                *mentions = true;
+                true
+            }
+            Expr::Ident { name, .. } => is_constant(name),
+            Expr::Binary { lhs, rhs, .. } => {
+                pure(lhs, field, is_constant, mentions) && pure(rhs, field, is_constant, mentions)
+            }
+            Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+                pure(expr, field, is_constant, mentions)
+            }
+            Expr::InSet { element, set, .. } => {
+                pure(element, field, is_constant, mentions)
+                    && match set {
+                        crate::ast::InSetExpr::Range(low, high) => {
+                            pure(low, field, is_constant, mentions)
+                                && pure(high, field, is_constant, mentions)
+                        }
+                        crate::ast::InSetExpr::Items(items) => items
+                            .iter()
+                            .all(|item| pure(item, field, is_constant, mentions)),
+                        crate::ast::InSetExpr::Expr(_) => false,
+                    }
+            }
+            _ => false,
+        }
     }
+    let mut mentions = false;
+    pure(expr, field, is_constant, &mut mentions) && mentions
 }
 
 fn token_kind_is_punct(token: Option<&Token>, symbol: &str) -> bool {
