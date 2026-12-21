@@ -23,7 +23,7 @@ extend sys {
         b.q$ = 9;
         out(a.p$, " ", b.p$, " ", b.q$, "\n");
         a.p.disconnect();
-        b.p$ = 3;
+        b.q$ = 3;
         out(a.p$, " ", b.p$, " ", b.q$, "\n");
         a.p$ = 4;
         out(a.p$, " ", b.p$, " ", b.q$, "\n");
