@@ -3188,6 +3188,7 @@ fn substitute_temporal(te: &mut crate::ast::TemporalExpr, ctx: &mut Subst) {
         TemporalExpr::Not(inner)
         | TemporalExpr::Fail(inner)
         | TemporalExpr::Eventually(inner)
+        | TemporalExpr::Detach(inner)
         | TemporalExpr::Group(inner) => substitute_temporal(inner, ctx),
         TemporalExpr::Repeat { low, high, te, .. } => {
             for bound in low.iter_mut().chain(high.iter_mut()) {

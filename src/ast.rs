@@ -1507,6 +1507,11 @@ pub enum TemporalExpr {
     },
     /// `( te )` — grouping.
     Group(Box<TemporalExpr>),
+    /// `detach(te)` — the operand is evaluated as an independent attempt
+    /// stream that starts with the enclosing expression's attempt, not at
+    /// the position where the enclosing sequence reaches it. The operand
+    /// inherits the context sampling like any other sub-expression.
+    Detach(Box<TemporalExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

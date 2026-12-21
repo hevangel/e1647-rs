@@ -12484,6 +12484,7 @@ impl<'a> Interp<'a> {
                 TemporalExpr::Not(te)
                 | TemporalExpr::Fail(te)
                 | TemporalExpr::Eventually(te)
+                | TemporalExpr::Detach(te)
                 | TemporalExpr::Repeat { te, .. }
                 | TemporalExpr::Group(te) => bind(interp, te, frame, me)?,
                 TemporalExpr::Sampled { te, event } => {
