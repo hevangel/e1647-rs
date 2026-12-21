@@ -3371,6 +3371,7 @@ impl Parser {
                             range_gen: false,
                             is_const: false,
                             is_static: self.member_static,
+                            is_instance: true,
                             init: None,
                             visibility: self.member_visibility.clone(),
                             annotations: Vec::new(),
@@ -3391,11 +3392,16 @@ impl Parser {
         } else {
             None
         };
-        // `is instance` / `is inline` suffixes are syntactic in this
-        // subset.
-        if self.eat_keyword("is") && !self.eat_keyword("instance") && !self.eat_keyword("inline") {
-            self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
-            return None;
+        // `is instance` marks a unit instance (recorded for generation,
+        // GEN-13); `is inline` is syntactic in this subset.
+        let mut is_instance = false;
+        if self.eat_keyword("is") {
+            if self.eat_keyword("instance") {
+                is_instance = true;
+            } else if !self.eat_keyword("inline") {
+                self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
+                return None;
+            }
         }
         // The final member of a body may omit the `;` (Specman accepts
         // both spellings).
@@ -3415,6 +3421,7 @@ impl Parser {
                         range_gen,
                         is_const,
                         is_static: self.member_static,
+                        is_instance,
                         init: init.clone(),
                         visibility: self.member_visibility.clone(),
                         annotations: Vec::new(),

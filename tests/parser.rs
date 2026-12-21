@@ -1143,6 +1143,24 @@ fn prefixed_field_declarations_parse() {
 }
 
 #[test]
+fn is_instance_suffix_is_recorded() {
+    // GEN-13: generation reaches only the unit instances of the tree.
+    let declarations = expect_clean(
+        "unit v_u {};\nunit leaf {};\nunit u {\n    a: v_u is instance;\n    b: v_u;\n    \
+         c: list of v_u is instance;\n    leaf is instance;\n};\n",
+    );
+    let flags: Vec<bool> = declarations[2]
+        .members
+        .iter()
+        .map(|member| match member {
+            Member::Field(field) => field.is_instance,
+            _ => panic!("expected a field"),
+        })
+        .collect();
+    assert_eq!(flags, [true, false, true, true]);
+}
+
+#[test]
 fn clause_4_6_places_string_match_between_identity_and_in() {
     let declarations = expect_clean(
         "struct s {\n    a: string;\n    b: string;\n    c: string;\n    \

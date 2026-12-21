@@ -232,7 +232,7 @@ fn unsupported_set_check_arguments_report_honest_diagnostics() {
     }
 }
 
-const CLOCKED: &str = "unit driver_u {\n    ticks: uint;\n    \
+const CLOCKED: &str = "unit driver_u {\n    !ticks: uint;\n    \
      clock() @sys.any is {\n        while TRUE {\n            \
      ticks = ticks + 1;\n            wait cycle;\n        };\n    };\n};\n";
 

@@ -410,6 +410,11 @@ pub struct Field {
     /// (T2.1): the value lives in the interpreter's per-type static
     /// store, never in an instance.
     pub is_static: bool,
+    /// `is instance` suffix (clause 9.2): a unit-typed field written
+    /// with it is a unit instance of the tree, which generation
+    /// generates below its parent (GEN-13); without it the field is a
+    /// unit reference.
+    pub is_instance: bool,
     /// `= init-value` suffix (clause 6.9.1/6.9.2), as written. Allowed
     /// only where a value is not generated (a `!` or `const` field, or
     /// a `static` field, whose value is created at declaration) and
