@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-/// LANG-21/LANG-24 mixed set literal fixtures: every
+/// LANG-21/LANG-24/LANG-25 mixed set literal fixtures: every
 /// `tests/fixtures/mixed-sets/*.e` passes parsing, elaboration and typing
 /// as its `.expected` says. A fixture that checks clean (`OK`) then runs
 /// (seed 1) with no run diagnostics and exactly the output of its `.out`
