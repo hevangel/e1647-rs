@@ -34,6 +34,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-three-generated-index-operands",
         "dynamic-when-generated-index-stride",
         "dynamic-when-enclosing-constraints",
+        "dynamic-when-nested-sibling-keeps",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -237,6 +238,40 @@ fn incompatible_coupled_siblings_restore_the_previous_assignment() {
             .message
             .contains("active when subtypes")
     );
+}
+
+#[test]
+fn nested_view_keeps_make_the_joint_sibling_problem_unsat() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-nested-sibling-keeps-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    for seed in 1..=4 {
+        let result = e1647::interp::run(&elaborated, seed);
+        let lines: Vec<_> = result.output.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", result.output);
+        assert_eq!(
+            lines[0], lines[1],
+            "the failed gen keeps the previous values"
+        );
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0407");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes of 'packet_s'"),
+            "{}",
+            result.diagnostics[0].message
+        );
+    }
 }
 
 #[test]
