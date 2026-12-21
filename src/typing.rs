@@ -808,9 +808,17 @@ impl<'a> TypeChecker<'a> {
                 if let Ty::Object(owner) = self.infer_ident(item)
                     && let Some(ty) = self.find_type(&owner)
                 {
-                    let original_owner = self.me_type.replace(&ty.name);
-                    let original_scopes =
-                        std::mem::replace(&mut self.locals, vec![BTreeMap::new()]);
+                    // The interpreter's keeping scope: `it` is the item,
+                    // a bare item field names the item's field, and the
+                    // `do`'s own scope (body locals, `me` and its fields)
+                    // stays visible underneath for generation inputs.
+                    let mut scope = BTreeMap::new();
+                    for field in &ty.fields {
+                        scope.insert(field.name.clone(), self.type_of(&field.ty));
+                    }
+                    scope.insert("it".to_owned(), Ty::Object(ty.name.clone()));
+                    let original_scopes = self.locals.clone();
+                    self.locals.push(scope);
                     for constraint in keeping {
                         let kind = self.infer(&constraint.expr);
                         self.check_assignable(
@@ -821,7 +829,6 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     self.locals = original_scopes;
-                    self.me_type = original_owner;
                 }
             }
             Stmt::StopRun { .. }

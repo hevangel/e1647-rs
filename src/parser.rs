@@ -5706,6 +5706,23 @@ impl Parser {
             };
             return self.parse_postfix_chain(formal, start);
         }
+        // `.field` — the implicit-`it` shorthand for `it.field` (an
+        // inline `do ... keeping { .f == 1 }` constraint, a list
+        // pseudo-method's per-item expression).
+        if self.at_punct(".") {
+            self.bump();
+            let (name, name_span) = self.expect_word("E0102", "expected a field name after '.'")?;
+            let member = Expr::MemberAccess {
+                object: Box::new(Expr::Ident {
+                    name: "it".to_owned(),
+                    span: (start, end),
+                }),
+                name,
+                name_span,
+                span: (start, name_span.1),
+            };
+            return self.parse_postfix_chain(member, start);
+        }
         // `new [<type>] [with { assignments }]` — instance creation
         // (clause 6.3). The type is optional (`var p: packet = new;`).
         // Evaluation is staged: instances come from declared fields and

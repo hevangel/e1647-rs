@@ -733,8 +733,24 @@ impl SignalSource {
     /// the interpreter's sampling clock; a real session ignores it (the
     /// backend reads the current simulated value).
     pub fn get(&mut self, path: &str, cycle: u64) -> Result<i128, String> {
+        match self.sample(path, cycle)? {
+            Sample::Int(value) => Ok(value),
+            Sample::Mvl(value) => value.level().map(i128::from).ok_or_else(|| {
+                format!(
+                    "'{path}' holds the MVL value {} at cycle {cycle}, which has no \
+                     integer value",
+                    value.name()
+                )
+            }),
+        }
+    }
+
+    /// Read a signal's sample as of the given virtual cycle, keeping an
+    /// MVL value as such (the event-port edge sampler's read). A real
+    /// session reads integers only: the bridge rejects MVL signals.
+    pub fn sample(&mut self, path: &str, cycle: u64) -> Result<Sample, String> {
         match self {
-            SignalSource::Real(session) => session.get(path),
+            SignalSource::Real(session) => session.get(path).map(Sample::Int),
             SignalSource::Injected(signals) => signals.get(path, cycle).ok_or_else(|| {
                 format!(
                     "no value injected for '{path}' at cycle {cycle} (an unsampleable \
@@ -750,7 +766,7 @@ impl SignalSource {
         match self {
             SignalSource::Real(session) => session.set(path, value),
             SignalSource::Injected(signals) => {
-                signals.record(path, cycle, i128::from(value));
+                signals.record(path, cycle, Sample::Int(i128::from(value)));
                 Ok(())
             }
         }
@@ -783,7 +799,60 @@ impl SignalSource {
 /// counterpart of an uninitialized signal).
 #[derive(Debug, Clone, Default)]
 pub struct InjectedSignals {
-    records: BTreeMap<String, Vec<(u64, i128)>>,
+    records: BTreeMap<String, Vec<(u64, Sample)>>,
+}
+
+/// A multi-value-logic (MVL) bit value: the nine states of e's `mvl`
+/// type (`MVL_U`, `MVL_X`, `MVL_0`, `MVL_1`, `MVL_Z`, `MVL_W`, `MVL_L`,
+/// `MVL_H`, `MVL_N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mvl {
+    U,
+    X,
+    Zero,
+    One,
+    Z,
+    W,
+    L,
+    H,
+    N,
+}
+
+impl Mvl {
+    /// The two-state logic level the value stands for: `0` for the
+    /// strong and weak zeros (`MVL_0`, `MVL_L`), `1` for the strong and
+    /// weak ones (`MVL_1`, `MVL_H`), and none for the unknown,
+    /// high-impedance and uninitialized states.
+    pub fn level(self) -> Option<u8> {
+        match self {
+            Mvl::Zero | Mvl::L => Some(0),
+            Mvl::One | Mvl::H => Some(1),
+            Mvl::U | Mvl::X | Mvl::Z | Mvl::W | Mvl::N => None,
+        }
+    }
+
+    /// The value's `mvl` enumeral name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mvl::U => "MVL_U",
+            Mvl::X => "MVL_X",
+            Mvl::Zero => "MVL_0",
+            Mvl::One => "MVL_1",
+            Mvl::Z => "MVL_Z",
+            Mvl::W => "MVL_W",
+            Mvl::L => "MVL_L",
+            Mvl::H => "MVL_H",
+            Mvl::N => "MVL_N",
+        }
+    }
+}
+
+/// One sampled signal value: an integer, or (single-bit, injected
+/// histories only) an MVL state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sample {
+    Int(i128),
+    Mvl(Mvl),
 }
 
 impl InjectedSignals {
@@ -795,11 +864,20 @@ impl InjectedSignals {
     /// same path stay sorted by cycle; recording at an already-recorded
     /// cycle overrides that record.
     pub fn at(&mut self, path: &str, cycle: u64, value: i128) -> &mut Self {
-        self.record(path, cycle, value);
+        self.record(path, cycle, Sample::Int(value));
         self
     }
 
-    fn record(&mut self, path: &str, cycle: u64, value: i128) {
+    /// Record the MVL state `value` for the single-bit signal `path` from
+    /// virtual `cycle` on (see [`InjectedSignals::at`]). An integer read
+    /// of the signal sees the state's two-state level and fails for the
+    /// states without one.
+    pub fn at_mvl(&mut self, path: &str, cycle: u64, value: Mvl) -> &mut Self {
+        self.record(path, cycle, Sample::Mvl(value));
+        self
+    }
+
+    fn record(&mut self, path: &str, cycle: u64, value: Sample) {
         let entries = self.records.entry(path.to_owned()).or_default();
         match entries.binary_search_by_key(&cycle, |(recorded, _)| *recorded) {
             Ok(index) => entries[index].1 = value,
@@ -807,7 +885,7 @@ impl InjectedSignals {
         }
     }
 
-    fn get(&self, path: &str, cycle: u64) -> Option<i128> {
+    fn get(&self, path: &str, cycle: u64) -> Option<Sample> {
         let entries = self.records.get(path)?;
         let index = match entries.binary_search_by_key(&cycle, |(recorded, _)| *recorded) {
             Ok(index) => index,
