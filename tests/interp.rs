@@ -5783,29 +5783,110 @@ fn annotation_api_get_all_annotations_lists_recorded_attachments() {
     );
 }
 
-#[test]
-fn annotation_api_element_surface_is_e0419_stubs() {
-    // The element-taking calls and the definition-element surface are
-    // recognised and arity-checked but report E0419 at run time: there
-    // is no rf_definition_element model in this stage.
-    let imported = "<'\nannotation @development { developer: string; };\n'>";
-    let source = "<'\nimport ann;\n\
-                  @development struct packet_s { x: uint; };\n\
-                  extend sys {\n    run() is {\n        \
-                  out(@development.get_attached_annotation(NULL));\n    \
-                  };\n};\n'>";
-    let result = run_two_modules(imported, source, 1);
+/// Run one statement of the clause 35.4 API against a non-repeatable
+/// `@development` and a repeatable `@reviewed` annotation type and
+/// return the rendered diagnostics and the output.
+fn run_annotation_api_statement(statement: &str) -> (Vec<String>, String) {
+    let imported = "<'\nannotation @development { developer: string; };\n\
+                    repeatable annotation @reviewed { by: string; };\n'>";
+    let source = format!(
+        "<'\nimport ann;\n\
+         @development struct packet_s {{ x: uint; }};\n\
+         extend sys {{\n    run() is {{\n        \
+         var e: rf_definition_element;\n        \
+         {statement}\n    \
+         }};\n}};\n'>"
+    );
+    let result = run_two_modules(imported, &source, 1);
     let rendered = result
         .diagnostics
         .iter()
         .map(|d| d.render())
         .collect::<Vec<_>>();
-    assert_eq!(
-        rendered,
-        vec![
-            "6:13: error[E0419]: 'get_attached_annotation()' is recognised (clause 35.4) but not implemented in this stage"
-        ]
+    (rendered, result.output)
+}
+
+#[test]
+fn annotation_api_is_applicable_returns_the_default_hook_result() {
+    // LANG-17 (clause 35.4): the default is_applicable() hook answers
+    // TRUE; annotation types cannot be extended or declare methods, so
+    // no restricting hook exists.
+    let (diagnostics, output) = run_annotation_api_statement(
+        "out(@development.is_applicable(e), \" \", @reviewed.is_applicable(e));",
     );
+    assert!(diagnostics.is_empty(), "run diagnostics: {diagnostics:?}");
+    assert_eq!(output, "TRUE TRUE");
+}
+
+#[test]
+fn annotation_api_element_lookups_report_precise_diagnostics() {
+    // LANG-17 (clause 35.4): without an rf_definition_element model the
+    // only element value is NULL, which has no attachments to look up;
+    // a non-reflection argument, a wrong arity and the non-repeatable
+    // rule are E0402 argument/type diagnostics, never E0419.
+    let cases = [
+        (
+            "out(@development.get_attached_annotation(e));",
+            "7:13: error[E0402]: '@development.get_attached_annotation()' got a NULL element: there is no definition element to look up (clause 35.4)",
+        ),
+        (
+            "out(@reviewed.get_attached_annotations_list(e).size());",
+            "7:13: error[E0402]: '@reviewed.get_attached_annotations_list()' got a NULL element: there is no definition element to look up (clause 35.4)",
+        ),
+        (
+            "out(@development.get_attached_annotations_list(5));",
+            "7:13: error[E0402]: '@development.get_attached_annotations_list()' expects an rf_definition_element argument, got a number",
+        ),
+        (
+            "out(@development.is_applicable(\"packet_s\"));",
+            "7:13: error[E0402]: '@development.is_applicable()' expects an rf_definition_element argument, got a string",
+        ),
+        (
+            "out(@development.get_attached_annotation());",
+            "7:13: error[E0402]: 'get_attached_annotation()' expects one argument, got 0",
+        ),
+        (
+            "out(@reviewed.get_attached_annotation(e));",
+            "7:13: error[E0402]: 'get_attached_annotation()' is defined only for non-repeatable annotation types (clause 35.4); '@reviewed' is repeatable; use 'get_attached_annotations_list()'",
+        ),
+        (
+            "out(@development.get_definition_element());",
+            "7:13: error[E0402]: 'get_definition_element()' is an instance method of an annotation (clause 35.4) and cannot be called on the annotation type '@development'; this stage records annotations as metadata, not instance values",
+        ),
+        (
+            "out(is_applicable(e));",
+            "7:13: error[E0402]: 'is_applicable()' is a method of an annotation type (clause 35.4); call it on the type, as '@name.is_applicable(element)'",
+        ),
+        (
+            "out(get_definition_element());",
+            "7:13: error[E0402]: 'get_definition_element()' is an instance method of an annotation (clause 35.4) and needs an annotation receiver; this stage records annotations as metadata, not instance values",
+        ),
+    ];
+    for (statement, expected) in cases {
+        let (diagnostics, _) = run_annotation_api_statement(statement);
+        assert_eq!(diagnostics, vec![expected.to_owned()], "{statement}");
+    }
+}
+
+#[test]
+fn user_method_named_like_the_annotation_api_wins() {
+    // LANG-17: the clause 35.4 names are builtins only for `@T.name()`
+    // and the bare-call diagnostic; a struct's own method of the same
+    // name is an ordinary method, bare or through a receiver.
+    let source = "<'\nstruct s {\n    is_applicable(x: int): bool is { result = x > 1; };\n    \
+                  check() is also { out(is_applicable(0)); };\n};\n\
+                  extend sys {\n    o: s;\n    run() is also { out(o.is_applicable(3)); };\n};\n'>";
+    let result = run_source(source, 1);
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.output, "TRUEFALSE");
 }
 
 #[test]

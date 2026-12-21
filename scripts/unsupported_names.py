@@ -35,10 +35,6 @@ TABLE_TASKS = {
     "get_top_size_items": "LANG-16",
     "flush_log_file": "LANG-15",
     "swap": "LANG-17",
-    "get_attached_annotation": "LANG-17",
-    "get_attached_annotations_list": "LANG-17",
-    "get_definition_element": "LANG-17",
-    "is_applicable": "LANG-17",
 }
 
 ITERATOR_32_2 = {
@@ -61,9 +57,9 @@ SITES = {
     ),
     ("src/interp.rs", "E0405", 1): (
         "call_annotation_type_method",
-        "Any method on @T other than get_all_annotations and the four recognized stubs",
-        "Non-goal for arbitrary unknown names; LANG-17 owns the four recognized "
-        "clause 35.4 stubs.",
+        "Any method on @T outside the clause 35.4 API names",
+        "Non-goal for arbitrary unknown names; LANG-17 replaced the four "
+        "recognized clause 35.4 stubs with values or E0402 diagnostics.",
     ),
     ("src/interp.rs", "E0405", 2): (
         "call_covers_method",
@@ -129,46 +125,31 @@ SITES = {
         "LANG-11; non-goal for arbitrary unknown names.",
     ),
     ("src/interp.rs", "E0419", 0): (
-        "call_annotation_type_method",
-        "get_attached_annotation / get_attached_annotations_list",
-        "LANG-17",
-    ),
-    ("src/interp.rs", "E0419", 1): (
-        "call_annotation_type_method",
-        "get_definition_element",
-        "LANG-17",
-    ),
-    ("src/interp.rs", "E0419", 2): (
-        "call_annotation_type_method",
-        "is_applicable",
-        "LANG-17",
-    ),
-    ("src/interp.rs", "E0419", 3): (
         "unimplemented_2019",
         "Every name in UNIMPLEMENTED_2019 with compatible arity",
         "Mapped per entry in the table below",
     ),
-    ("src/interp.rs", "E0419", 4): (
+    ("src/interp.rs", "E0419", 1): (
         "set_runtime_config",
         "Any set_config/set_config_max category other than cover",
         "COV-07; LANG-16 owns the four named coverage-configuration routines",
     ),
-    ("src/interp.rs", "E0419", 5): (
+    ("src/interp.rs", "E0419", 2): (
         "set_runtime_config",
         "Any unsupported cover option keyword",
         "COV-07; LANG-16 owns the four named coverage-configuration routines",
     ),
-    ("src/interp.rs", "E0419", 6): (
+    ("src/interp.rs", "E0419", 3): (
         "call_instance_iterator_method",
         "skip_field / skip_instance / with_ports",
         "STD-05",
     ),
-    ("src/interp.rs", "E0419", 7): (
+    ("src/interp.rs", "E0419", 4): (
         "call_table_manager_method",
         "read_table_from_excel / read_all_tables_from_excel",
         "STD-02",
     ),
-    ("src/interp.rs", "E0419", 8): (
+    ("src/interp.rs", "E0419", 5): (
         "eval_inner",
         "Construction of every RECOGNIZED_REFLECTION_TYPES name",
         "STD-04, except the four 32.2 iterator types in STD-05",
@@ -181,15 +162,11 @@ SITES = {
 }
 
 DIRECT_NAMES = [
-    ("get_attached_annotation", "35.4", "src/interp.rs", "E0419", 0, "LANG-17"),
-    ("get_attached_annotations_list", "35.4", "src/interp.rs", "E0419", 0, "LANG-17"),
-    ("get_definition_element", "35.4", "src/interp.rs", "E0419", 1, "LANG-17"),
-    ("is_applicable", "35.4", "src/interp.rs", "E0419", 2, "LANG-17"),
-    ("skip_field", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("skip_instance", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("with_ports", "32.2", "src/interp.rs", "E0419", 6, "STD-05"),
-    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 7, "STD-02"),
-    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 7, "STD-02"),
+    ("skip_field", "32.2", "src/interp.rs", "E0419", 3, "STD-05"),
+    ("skip_instance", "32.2", "src/interp.rs", "E0419", 3, "STD-05"),
+    ("with_ports", "32.2", "src/interp.rs", "E0419", 3, "STD-05"),
+    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 4, "STD-02"),
+    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 4, "STD-02"),
     ("excel_to_table", "26.3", "src/tables.rs", "E0419", 0, "STD-02"),
 ]
 
@@ -291,10 +268,10 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
            table: list[dict[str, object]], reflection: list[dict[str, object]]) -> str:
     e0405 = [key for key in sites if key[1] == "E0405"]
     e0419 = [key for key in sites if key[1] == "E0419"]
-    if len(e0405) != 13 or len(e0419) != 10:
+    if len(e0405) != 13 or len(e0419) != 7:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
-    if len(table) != 76:
-        raise SystemExit(f"expected 76 UNIMPLEMENTED_2019 entries, found {len(table)}")
+    if len(table) != 72:
+        raise SystemExit(f"expected 72 UNIMPLEMENTED_2019 entries, found {len(table)}")
 
     out: list[str] = []
     add = out.append
@@ -331,7 +308,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("The scan reads string literals and the two registries in the current")
     add("source files. It proves:")
     add("")
-    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (76 expected at this")
+    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (72 expected at this")
     add("  basis), each with its clause and, where the plan states a signature,")
     add("  an arity check. `n..*` means no upper arity is claimed.")
     task_counts = Counter(entry["task"] for entry in table)
@@ -373,10 +350,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
         add("")
     add("## Fixed non-table E0419 names")
     add("")
-    add("These names have direct E0419 arms outside the table. The four")
-    add("clause 35.4 names also occur in `UNIMPLEMENTED_2019`, which handles")
-    add("the ordinary call form; the direct arms cover the annotation-type")
-    add("member spelling.")
+    add("These names have direct E0419 arms outside the table.")
     add("")
     add("| Name | Clause | Site | Task |")
     add("| --- | --- | --- | --- |")

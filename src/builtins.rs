@@ -71,10 +71,13 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     "rgf_get_range",
     "rgf_was_reduced",
     // The clause 35.4 annotation API's element-taking calls and the
-    // definition-element surface (T10.3): recognised, arity-checked,
-    // E0419 at run time — only `@T.get_all_annotations()` is
-    // implemented, dispatched in the interpreter on the annotation-type
-    // receiver.
+    // definition-element surface (T10.3, LANG-17). On the `@T`
+    // receiver the interpreter dispatches them ahead of this table:
+    // `is_applicable` returns the default hook's TRUE, the
+    // element-taking lookups report E0402 for the NULL element (there
+    // is no rf_definition_element model) and `get_definition_element`
+    // reports E0402 for the type receiver. A bare call is listed here
+    // so it reports the E0402 receiver diagnostic.
     "get_attached_annotation",
     "get_attached_annotations_list",
     "get_definition_element",

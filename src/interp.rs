@@ -1231,13 +1231,6 @@ const UNIMPLEMENTED_2019: &[(&str, &str, (usize, usize))] = &[
     // 19.1: `swap` is a predefined pack tool name; the byte-order swap
     // itself is not implemented.
     ("swap", "19.1", (1, 1)),
-    // 35.4: the element-taking annotation API and the
-    // definition-element surface need an rf_definition_element model;
-    // only get_all_annotations() is implemented (T10.3).
-    ("get_attached_annotation", "35.4", (1, 1)),
-    ("get_attached_annotations_list", "35.4", (1, 1)),
-    ("get_definition_element", "35.4", (0, 0)),
-    ("is_applicable", "35.4", (1, 1)),
     // ----------------------------------------------------------------
     // The clause 32.1 reflection catalogue (T11.1): recognised names
     // with no reflection model — the catalogue is
@@ -8140,6 +8133,9 @@ impl<'a> Interp<'a> {
             };
             return self.deep_copy_value(value, 0, span);
         }
+        if let Some(diagnostic) = self.bare_annotation_api_call(name, span) {
+            return Err(diagnostic);
+        }
         // The recognised-but-unimplemented 2019 surface (E0419) sits
         // between the implemented builtins and the unknown-routine error.
         if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
@@ -8148,16 +8144,30 @@ impl<'a> Interp<'a> {
         Err(self.error("E0405", format!("routine '{name}' is not supported"), span))
     }
 
-    /// The clause 35.4 annotation API on `@T` (T10.3). `@T.
-    /// get_all_annotations()` is implemented for real: the list of the
-    /// type's recorded attachments (clause 35.3), each rendered
-    /// source-like with its attribute values as written — a
-    /// `list of string`. The element-taking calls
-    /// (`get_attached_annotation`, `get_attached_annotations_list`) and
-    /// the definition-element surface (`get_definition_element`,
-    /// `is_applicable`) are recognised, arity-checked stubs reporting
-    /// `E0419` at run time: there is no `rf_definition_element` model
-    /// in this stage (the reflection catalogue is a later phase).
+    /// The clause 35.4 annotation API on `@T` (T10.3, LANG-17).
+    ///
+    /// - `@T.get_all_annotations()` is implemented for real: the list of
+    ///   the type's recorded attachments (clause 35.3), each rendered
+    ///   source-like with its attribute values as written — a
+    ///   `list of string`.
+    /// - `@T.is_applicable(element)` returns the default hook result,
+    ///   TRUE: the default hook does not inspect its element, and an
+    ///   annotation type cannot be extended (clause 35.2, E0320) nor
+    ///   declare methods (E0137), so no restricting extension exists.
+    /// - `@T.get_attached_annotation(element)` (non-repeatable types
+    ///   only) and `@T.get_attached_annotations_list(element)` look up
+    ///   the attachments of one definition element. This stage has no
+    ///   `rf_definition_element` model (reflection, clause 32.1.3), so
+    ///   the only `rf_definition_element` value a program can hold is
+    ///   NULL: a NULL element and any non-reflection value are precise
+    ///   E0402 argument diagnostics, and `get_attached_annotation()` on
+    ///   a repeatable type is an E0402 type diagnostic.
+    /// - `get_definition_element()` is an instance method of an
+    ///   annotation; on the annotation type it is an E0402 receiver
+    ///   diagnostic (annotations are recorded metadata here, never
+    ///   instance values).
+    ///
+    /// The argument-element check is [`Self::annotation_element_argument`].
     fn call_annotation_type_method(
         &self,
         type_name: &str,
@@ -8165,7 +8175,7 @@ impl<'a> Interp<'a> {
         values: &[Value],
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
-        let Some(_repeatable) = self.annotation_types.get(type_name) else {
+        let Some(&repeatable) = self.annotation_types.get(type_name) else {
             return Err(self.error(
                 "E0401",
                 format!("unknown annotation type '@{type_name}'"),
@@ -8199,68 +8209,115 @@ impl<'a> Interp<'a> {
                     element: Some("string".to_owned()),
                 }))
             }
-            // The recognised-but-unimplemented clause 35.4 surface: the
-            // same E0419 shape the UNIMPLEMENTED_2019 table produces
-            // (the table itself answers the call form first — these
-            // arms serve the bare member-access spellings).
             "get_attached_annotation" | "get_attached_annotations_list" => {
-                if values.len() != 1 {
+                if name == "get_attached_annotation" && repeatable {
                     return Err(self.error(
                         "E0402",
-                        format!("'{name}()' expects one argument, got {}", values.len()),
+                        format!(
+                            "'get_attached_annotation()' is defined only for non-repeatable annotation types (clause 35.4); '@{type_name}' is repeatable; use 'get_attached_annotations_list()'"
+                        ),
                         span,
                     ));
                 }
+                self.annotation_element_argument(type_name, name, values, span)?;
                 Err(self.error(
-                    "E0419",
+                    "E0402",
                     format!(
-                        "'{name}()' is recognised (clause 35.4) but not implemented in this stage"
+                        "'@{type_name}.{name}()' got a NULL element: there is no definition element to look up (clause 35.4)"
                     ),
                     span,
                 ))
             }
-            "get_definition_element" => {
-                if !values.is_empty() {
-                    return Err(self.error(
-                        "E0402",
-                        format!(
-                            "'get_definition_element()' expects no arguments, got {}",
-                            values.len()
-                        ),
-                        span,
-                    ));
-                }
-                Err(self.error(
-                    "E0419",
-                    "'get_definition_element()' is recognised (clause 35.4) but not implemented in this stage"
-                        .to_owned(),
-                    span,
-                ))
-            }
             "is_applicable" => {
-                if values.len() != 1 {
-                    return Err(self.error(
-                        "E0402",
-                        format!(
-                            "'is_applicable()' expects one argument, got {}",
-                            values.len()
-                        ),
-                        span,
-                    ));
-                }
-                Err(self.error(
-                    "E0419",
-                    "'is_applicable()' is recognised (clause 35.4) but not implemented in this stage"
-                        .to_owned(),
-                    span,
-                ))
+                self.annotation_element_argument(type_name, name, values, span)?;
+                Ok(Value::Bool(true))
             }
+            "get_definition_element" => Err(self.error(
+                "E0402",
+                format!(
+                    "'get_definition_element()' is an instance method of an annotation (clause 35.4) and cannot be called on the annotation type '@{type_name}'; this stage records annotations as metadata, not instance values"
+                ),
+                span,
+            )),
             _ => Err(self.error(
                 "E0405",
                 format!("annotation type '@{type_name}' has no method '{name}'"),
                 span,
             )),
         }
+    }
+
+    /// The element argument of the clause 35.4 element-taking calls:
+    /// exactly one argument, an `rf_definition_element`. Without a
+    /// reflection model the only such value is NULL (an
+    /// `rf_definition_element`-typed variable defaults to it), so `Ok`
+    /// means the element is NULL; any other value is an E0402 argument
+    /// type diagnostic.
+    fn annotation_element_argument(
+        &self,
+        type_name: &str,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let [element] = values else {
+            return Err(self.error(
+                "E0402",
+                format!("'{name}()' expects one argument, got {}", values.len()),
+                span,
+            ));
+        };
+        if matches!(element, Value::Void) {
+            return Ok(());
+        }
+        Err(self.error(
+            "E0402",
+            format!(
+                "'@{type_name}.{name}()' expects an rf_definition_element argument, got {}",
+                self.value_kind(element)
+            ),
+            span,
+        ))
+    }
+
+    /// A clause 35.4 annotation-API name called without the `@T`
+    /// receiver (LANG-17): the static methods and the hook belong to an
+    /// annotation type, and `get_definition_element()` to an annotation
+    /// instance — neither is in scope for a bare call in this stage
+    /// (annotation types declare no methods, E0137). `None` for other
+    /// names.
+    fn bare_annotation_api_call(&self, name: &str, span: crate::ast::Span) -> Option<ExecError> {
+        let message = match name {
+            "get_attached_annotation" | "get_attached_annotations_list" | "is_applicable" => {
+                format!(
+                    "'{name}()' is a method of an annotation type (clause 35.4); call it on the type, as '@name.{name}(element)'"
+                )
+            }
+            "get_definition_element" => "'get_definition_element()' is an instance method of an annotation (clause 35.4) and needs an annotation receiver; this stage records annotations as metadata, not instance values".to_owned(),
+            _ => return None,
+        };
+        Some(self.error("E0402", message, span))
+    }
+
+    /// Whether a bare call of a clause 35.4 annotation-API name resolves
+    /// to a method the enclosing instance's type declares: such a user
+    /// method wins over the [`Self::bare_annotation_api_call`]
+    /// diagnostic (`is_applicable` is an ordinary method name too).
+    fn bare_annotation_api_name_is_user_method(&self, name: &str, me: Option<usize>) -> bool {
+        if !is_annotation_api_name(name) {
+            return false;
+        }
+        let Some(index) = me else {
+            return false;
+        };
+        let type_name = self.instances[index].type_name.as_str();
+        self.types.iter().any(|ty| {
+            ty.name == type_name
+                && ty
+                    .methods
+                    .iter()
+                    .any(|method| method.name == name && !method.is_static)
+        })
     }
 
     /// The E0419 stub dispatch ([`UNIMPLEMENTED_2019`]): a recognised
@@ -16038,7 +16095,9 @@ impl<'a> Interp<'a> {
                 }
                 match callee.as_ref() {
                     Expr::Ident { name, .. } => {
-                        if crate::builtins::is_builtin_routine(name) {
+                        if crate::builtins::is_builtin_routine(name)
+                            && !self.bare_annotation_api_name_is_user_method(name, me)
+                        {
                             return self.call_builtin(name, values, *span, me);
                         }
                         if me.is_none()
@@ -16056,21 +16115,26 @@ impl<'a> Interp<'a> {
                         self.call_value_method(index, name, values, *span, frame)
                     }
                     Expr::MemberAccess { object, name, .. } => {
-                        // Objection/other builtins called through an
-                        // instance (`driver.raise_objection(...)`) route
-                        // to the builtin table first.
-                        if crate::builtins::is_builtin_routine(name) {
-                            return self.call_builtin(name, values, *span, me);
-                        }
                         // `@T.method(args)` — the clause 35.4
                         // annotation API on the annotation type:
                         // dispatched on the name, no receiver value.
+                        // Ahead of the builtin table: the API names are
+                        // builtins too (for their bare-call diagnostics).
                         if let Expr::AnnotationTypeRef {
                             name: type_name, ..
                         } = object.as_ref()
                         {
                             return self
                                 .call_annotation_type_method(type_name, name, &values, *span);
+                        }
+                        // Objection/other builtins called through an
+                        // instance (`driver.raise_objection(...)`) route
+                        // to the builtin table first. The clause 35.4
+                        // API names are builtins only for their bare
+                        // spelling: on an ordinary receiver they are
+                        // ordinary method calls.
+                        if crate::builtins::is_builtin_routine(name) && !is_annotation_api_name(name) {
+                            return self.call_builtin(name, values, *span, me);
                         }
                         // The predefined `covers` (14.9), `files` (30.5)
                         // and `table_manager` (32.3) singletons are
@@ -18877,6 +18941,19 @@ impl<'a> Interp<'a> {
     ) -> ExecError {
         ExecError::new(code, message, span.0, span.1)
     }
+}
+
+/// The clause 35.4 annotation-API names that are builtins for their
+/// `@T.name(...)` and bare-call diagnostics (LANG-17), not for calls on
+/// an ordinary receiver.
+fn is_annotation_api_name(name: &str) -> bool {
+    matches!(
+        name,
+        "get_attached_annotation"
+            | "get_attached_annotations_list"
+            | "get_definition_element"
+            | "is_applicable"
+    )
 }
 
 /// The `get_current_path_string()` rendering (32.2, T11.2): the root's
