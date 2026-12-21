@@ -127,7 +127,11 @@ duplicate labels are preserved as separate entries. totalCombos is a decimal
 string, or null for an ungradeable/overflowing domain; zero remains the
 string "0".
 Grades follow the native collector and can be null (including zero goals or
-empty domains). The derived field is additive within response version 1. Coverage starts disabled until source config enables it. Seeds,
+empty domains). The derived field is additive within response version 1.
+A basic bucket built from a multi-interval range such as `range([0, 3..5])`
+reports its envelope as lo/hi and adds an `intervals` array of lo/hi
+objects listing the disjoint parts it actually covers; single-interval
+buckets omit the field, so it is also additive. Coverage starts disabled until source config enables it. Seeds,
 coverage counters/goals and signed 128-bit bucket bounds are **decimal
 strings** to preserve precision; grades are JSON numbers or null. Positions,
 API version and DUT counts are JSON numbers. The seed accepts the full u64

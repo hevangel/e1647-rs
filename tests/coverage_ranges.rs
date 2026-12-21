@@ -122,8 +122,18 @@ fn coverage_range_fixtures() {
                         }
                         let (lo, hi) = bucket.bounds_text();
                         let end = if bucket.upper_inclusive() { ']' } else { ')' };
+                        let intervals = bucket.intervals();
+                        let parts = if bucket.real_bounds().is_none() && intervals.len() > 1 {
+                            let parts: Vec<_> = intervals
+                                .iter()
+                                .map(|(lo, hi)| format!("{lo}..{hi}"))
+                                .collect();
+                            format!(" parts={}", parts.join(","))
+                        } else {
+                            String::new()
+                        };
                         report.push_str(&format!(
-                            "{} [{lo}..{hi}{end} goal={} hits={}\n",
+                            "{} [{lo}..{hi}{end}{parts} goal={} hits={}\n",
                             bucket.label, bucket.goal, bucket.hits
                         ));
                     }
@@ -152,6 +162,27 @@ fn coverage_range_fixtures() {
             "{path:?}"
         );
     }
+}
+
+#[test]
+fn cli_prints_multi_interval_bucket_parts() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/coverage-ranges/multi-interval.e");
+    let result = Command::new(env!("CARGO_BIN_EXE_e1647"))
+        .args(["run", "--coverage", "--seed", "1"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        stdout.contains("[7, 9..10] \"[7, 9..10]\": 4/2 hits"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[20..23, 30] \"named\": 2/2 hits"),
+        "{stdout}"
+    );
 }
 
 #[test]

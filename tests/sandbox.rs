@@ -103,6 +103,25 @@ fn coverage_json_preserves_real_bucket_bounds() {
 }
 
 #[test]
+fn coverage_json_lists_multi_interval_bucket_parts() {
+    let result = evaluate(
+        include_str!("fixtures/coverage-ranges/multi-interval.e"),
+        Operation::Run,
+        1,
+    );
+    assert!(result.ok(), "{:?}", result.diagnostics);
+    let json = result.to_json();
+    assert!(
+        json.contains(r#""lo":"7","hi":"10","label":"[7, 9..10]","hits":"4","goal":"2","excluded":false,"intervals":[{"lo":"7","hi":"7"},{"lo":"9","hi":"10"}]"#),
+        "{json}"
+    );
+    // Single-interval buckets keep the previous shape.
+    assert!(json.contains(
+        r#""lo":"11","hi":"14","label":"merged","hits":"1","goal":"1","excluded":false}"#
+    ));
+}
+
+#[test]
 fn derived_coverage_json_preserves_native_report_data() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for name in [

@@ -16512,9 +16512,12 @@ impl<'a> Interp<'a> {
                         .copied()
                         .unwrap_or(data.excluded)
                 })
-                .map(|(bucket, data)| {
-                    let (lo, hi) = data.effect_bounds();
-                    (bucket, lo, hi)
+                // A multi-interval bucket contributes one region per part;
+                // any allowed part keeps the bucket identity allowed.
+                .flat_map(|(bucket, data)| {
+                    data.effect_intervals()
+                        .into_iter()
+                        .map(move |(lo, hi)| (bucket, lo, hi))
                 })
                 .collect();
             axes.push(CoverageAxis {
@@ -16595,7 +16598,7 @@ impl<'a> Interp<'a> {
                     item.options.clone(),
                     item.buckets
                         .iter()
-                        .map(crate::coverage::CoverBucket::effect_bounds)
+                        .map(crate::coverage::CoverBucket::effect_intervals)
                         .collect::<Vec<_>>(),
                 )
             })
@@ -16621,9 +16624,9 @@ impl<'a> Interp<'a> {
                 .enum_domain
                 .clone()
             {
-                for (bucket, (low, high)) in domains.into_iter().enumerate() {
+                for (bucket, parts) in domains.into_iter().enumerate() {
                     let mut excluded = true;
-                    for ordinal in low..=high {
+                    for ordinal in parts.into_iter().flat_map(|(low, high)| low..=high) {
                         budget = budget.checked_sub(1).ok_or_else(|| {
                             self.error(
                             "E0402",
@@ -16659,32 +16662,33 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             };
-            for (bucket, domain) in domains.into_iter().enumerate() {
-                let mut excluded = Vec::new();
-                for expr in effects.iter().flatten() {
-                    // Match the observation path's short circuit: later
-                    // predicates are irrelevant for already excluded values.
-                    for remaining in complement_interval_set(&excluded, domain) {
-                        let mut evaluate = |expr: &Expr, candidate| {
-                            self.coverage_effect_value(expr, &name, &prototype, candidate, unit)
-                                .map_err(ExecError::into_diagnostic)
-                        };
-                        let matching = crate::coverage::effect_intervals(
-                            expr,
-                            &name,
-                            remaining,
-                            &prototype,
-                            &mut budget,
-                            &mut evaluate,
-                        )?;
-                        excluded = union_interval_sets(&excluded, &matching);
+            for (bucket, parts) in domains.into_iter().enumerate() {
+                // A multi-interval bucket is excluded only when every part is.
+                let mut bucket_excluded = true;
+                for domain in parts {
+                    let mut excluded = Vec::new();
+                    for expr in effects.iter().flatten() {
+                        // Match the observation path's short circuit: later
+                        // predicates are irrelevant for already excluded values.
+                        for remaining in complement_interval_set(&excluded, domain) {
+                            let mut evaluate = |expr: &Expr, candidate| {
+                                self.coverage_effect_value(expr, &name, &prototype, candidate, unit)
+                                    .map_err(ExecError::into_diagnostic)
+                            };
+                            let matching = crate::coverage::effect_intervals(
+                                expr,
+                                &name,
+                                remaining,
+                                &prototype,
+                                &mut budget,
+                                &mut evaluate,
+                            )?;
+                            excluded = union_interval_sets(&excluded, &matching);
+                        }
                     }
+                    bucket_excluded &= complement_interval_set(&excluded, domain).is_empty();
                 }
-                masks.push((
-                    item_index,
-                    bucket,
-                    complement_interval_set(&excluded, domain).is_empty(),
-                ));
+                masks.push((item_index, bucket, bucket_excluded));
             }
         }
         let prospective: BTreeMap<_, _> = masks
