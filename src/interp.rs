@@ -113,6 +113,14 @@
 //!   consumed as a recorded binding or attribute (GEN-07, see
 //!   "Keep-form classification" below); reported before the setup phase
 //!   through the run diagnostics, and the run continues without it
+//! - `E0425` a `wait`, `sync` or temporal wait reached inside a
+//!   permanently atomic boundary (EX-04): generation (a `gen` action, the
+//!   implicit root generation and the `pre_generate()`/`post_generate()`
+//!   hooks), coverage observation, or a `check that` / `expect` failure
+//!   action, directly or through a called method. These regions have no
+//!   continuation and must not advance time; direct waits in failure
+//!   actions are already `E0228` from the well-formedness pass. Clause 33
+//!   blocking calls there stay `E0421`, naming the boundary
 //!
 //! ## Keep-form classification (GEN-07)
 //!
@@ -1096,9 +1104,10 @@ struct Interp<'a> {
     /// Set while a coroutine turn executes: statement walks record
     /// their descent for the resume path.
     tracing: bool,
-    /// Atomic regions (scoped action/list callbacks, generation/observation,
-    /// `on` blocks and check failure actions): waits keep the inline spin instead
-    /// of suspending.
+    /// Atomic regions (scoped action/list callbacks, static methods, `on`
+    /// blocks, and the permanently atomic boundaries of
+    /// [`AtomicBoundary`]): no suspension. Waits keep the inline spin
+    /// except inside an [`AtomicBoundary`], where they are `E0425`.
     atomic_depth: usize,
     /// The statement-tree descent of the current turn.
     exec_context: Vec<PathLevel>,
@@ -1138,6 +1147,9 @@ struct Interp<'a> {
     /// The failing `check` action whose else body is running: its name
     /// and whether a `dut_error` in the body has reported it yet.
     active_check: Option<ActiveCheck>,
+    /// The permanently atomic regions currently executing, innermost
+    /// last (EX-04).
+    atomic_boundaries: Vec<AtomicBoundary>,
     /// The outstanding TEST_DONE objections (raised minus dropped).
     test_done_objections: usize,
     /// Set when a drop_objection(TEST_DONE) returns the count to zero:
@@ -1316,6 +1328,39 @@ struct CheckRule {
 struct ActiveCheck {
     name: Option<String>,
     reported: bool,
+}
+
+/// A permanently atomic region (EX-04): generation, coverage observation
+/// and check/rule failure actions take effect within one scheduler state.
+/// No continuation exists for them, so a synchronization action reached
+/// inside one (directly or through a called method) is `E0425` instead of
+/// the inline cycle spin other atomic regions keep. The spin would advance
+/// time mid-observation or mid-failure while the caller's turn never
+/// yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicBoundary {
+    /// `gen` actions, the implicit root generation and the 9.13
+    /// generation sub-phase hooks (constraints, `pre_generate()`,
+    /// `post_generate()`).
+    Generation,
+    /// Cover-group item, filter, `ignore`/`illegal` and derived-item
+    /// expressions (clause 14).
+    CoverageObservation,
+    /// The `else` body of a failing `check that` (16.3.2.1).
+    CheckFailure,
+    /// The `else` body of a failed `expect`/`assume` rule (11.4).
+    RuleFailure,
+}
+
+impl AtomicBoundary {
+    fn describe(self) -> &'static str {
+        match self {
+            AtomicBoundary::Generation => "generation (clause 10)",
+            AtomicBoundary::CoverageObservation => "coverage observation (clause 14)",
+            AtomicBoundary::CheckFailure => "a 'check that' failure action (16.3.2.1)",
+            AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
+        }
+    }
 }
 
 /// The `set_check` message match: case-insensitive over the whole
@@ -1705,6 +1750,7 @@ fn run_inner(
         dut_warnings: 0,
         check_rules: Vec::new(),
         active_check: None,
+        atomic_boundaries: Vec::new(),
         test_done_objections: 0,
         objections_ended: false,
         log_flushes: Vec::new(),
@@ -1808,7 +1854,10 @@ fn run_inner(
     // (respecting `keep` constraints and skipping `!` fields); mirror
     // that so corpus testbenches see generated lists/scalars. Both this
     // and the sequence start happen even when no explicit run() exists.
-    if let Err(diagnostic) = interp.gen_object(sys_index, &[]) {
+    let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
+        interp.gen_object(sys_index, &[])
+    });
+    if let Err(diagnostic) = generated {
         interp
             .output
             .push_str(&format!("implicit gen: {}\n", diagnostic.render()));
@@ -1819,8 +1868,10 @@ fn run_inner(
     // `connect_pointers()` (9.13.2), `connect_ports()` (9.13.3 — the
     // only sub-phase `do_bind()` may run in) and `check_generation()`
     // (9.13.4).
-    interp.run_phase_on_tree(sys_index, "pre_generate", &mut diagnostics);
-    interp.run_phase_on_tree(sys_index, "post_generate", &mut diagnostics);
+    interp.within_boundary(AtomicBoundary::Generation, |interp| {
+        interp.run_phase_on_tree(sys_index, "pre_generate", &mut diagnostics);
+        interp.run_phase_on_tree(sys_index, "post_generate", &mut diagnostics);
+    });
     interp.post_generate_done = true;
     interp.run_phase_on_tree(sys_index, "connect_pointers", &mut diagnostics);
     interp.in_connect_ports = true;
@@ -2143,11 +2194,30 @@ fn fire_expect_rule(
             method_owner: view,
             ..Frame::default()
         };
-        if let Err(diagnostic) = interp.exec_block(&expect_rule.else_body, &mut frame, Some(owner))
-        {
+        // The failure action is permanently atomic (EX-04): it runs at
+        // the rule's verdict, outside any coroutine. A `dut_error` in the
+        // body reports the failure; tracking it as the active check lets
+        // a body that aborts before reporting still count the failure
+        // instead of dropping it.
+        let outer = interp.active_check.replace(ActiveCheck {
+            name: None,
+            reported: false,
+        });
+        let result = interp.within_boundary(AtomicBoundary::RuleFailure, |interp| {
+            interp.exec_block(&expect_rule.else_body, &mut frame, Some(owner))
+        });
+        let reported =
+            std::mem::replace(&mut interp.active_check, outer).is_some_and(|check| check.reported);
+        if let Err(diagnostic) = result {
             interp
                 .output
                 .push_str(&format!("{kind} rule else body: {}\n", diagnostic.render()));
+            if !reported {
+                interp.dut_errors += 1;
+                interp.output.push_str(&format!(
+                    "{kind} rule failed: temporal property not satisfied, else body aborted before reporting\n"
+                ));
+            }
         }
     }
 }
@@ -3462,11 +3532,15 @@ impl<'a> Interp<'a> {
                     });
                     // The else body continues the same atomic fragment
                     // (the check is a leaf statement; the resume path
-                    // does not descend into it) — waits inside keep the
-                    // inline spin.
-                    self.atomic_depth += 1;
-                    let result = self.exec_block(else_body, frame, me);
-                    self.atomic_depth -= 1;
+                    // does not descend into it). It is permanently
+                    // atomic (EX-04): direct waits are E0228 statically,
+                    // and a suspension reached through a call is E0425,
+                    // so the body never resumes or replays. A body that
+                    // aborts before its `dut_error` still reports the
+                    // failure below.
+                    let result = self.within_boundary(AtomicBoundary::CheckFailure, |this| {
+                        this.exec_block(else_body, frame, me)
+                    });
                     let reported = std::mem::replace(&mut self.active_check, outer)
                         .is_some_and(|check| check.reported);
                     if !reported {
@@ -3565,6 +3639,7 @@ impl<'a> Interp<'a> {
                 if n < 0 {
                     return Err(self.error("E0402", "wait count must be non-negative", *span));
                 }
+                self.reject_boundary_suspension("'wait'", *span)?;
                 // In a coroutine turn the wait suspends for n
                 // occurrences of the sampling event (13.2.2) — the
                 // scheduler advances time; resumption skips this
@@ -3597,6 +3672,7 @@ impl<'a> Interp<'a> {
                     // 13.2.3: the bare sync suspends for one occurrence
                     // of the default sampling event; in this model the
                     // default event fires every cycle.
+                    self.reject_boundary_suspension("'sync'", *span)?;
                     if self.suspend_eligible() {
                         return self.suspend_here(frame, *span, true, self.cycle + 1, false, None);
                     }
@@ -3880,7 +3956,9 @@ impl<'a> Interp<'a> {
         me: Option<usize>,
         span: crate::ast::Span,
     ) -> Result<Flow, ExecError> {
-        self.atomic_value(|this| this.exec_gen_inner(expr, keeping, frame, me, span))
+        self.within_boundary(AtomicBoundary::Generation, |this| {
+            this.exec_gen_inner(expr, keeping, frame, me, span)
+        })
     }
 
     fn exec_gen_inner(
@@ -10201,11 +10279,7 @@ impl<'a> Interp<'a> {
             }
             // The down() half follows one round later.
             if !(statement_position && self.suspend_eligible()) {
-                return Err(self.error(
-                    "E0421",
-                    "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)",
-                    span,
-                ));
+                return Err(self.blocking_call_error(span));
             }
             self.suspend_here(frame, span, true, self.cycle + 1, false, None)?;
             Ok(SyncOutcome::Yield)
@@ -10297,11 +10371,7 @@ impl<'a> Interp<'a> {
         statement_position: bool,
     ) -> Result<SyncOutcome, ExecError> {
         if !(statement_position && self.suspend_eligible()) {
-            return Err(self.error(
-                "E0421",
-                "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)",
-                span,
-            ));
+            return Err(self.blocking_call_error(span));
         }
         let serial = {
             let mut state = sync.borrow_mut();
@@ -14722,7 +14792,8 @@ impl<'a> Interp<'a> {
 
     /// Whether the running statement may suspend to the scheduler: a
     /// coroutine turn, not inside an atomic callback/observation region
-    /// (`on` blocks and check failure actions included — 13.2.2
+    /// (`on` blocks and check failure actions included; the
+    /// [`AtomicBoundary`] regions reject waits outright with `E0425` — 13.2.2
     /// delimits atomic fragments at the synchronization actions, and
     /// these regions keep the conservative run-to-completion model of
     /// v1; `on` bodies may not contain time-consuming actions at all,
@@ -14785,6 +14856,7 @@ impl<'a> Interp<'a> {
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Result<Flow, ExecError> {
+        self.reject_boundary_suspension("a temporal 'wait'/'sync'", span)?;
         let start = self.resume_wait_start.take().unwrap_or(self.cycle as usize);
         let key = (self.current_coroutine_id, span.0.byte, start, me);
         let context = *self.temporal_wait_contexts.entry(key).or_insert_with(|| {
@@ -16140,7 +16212,9 @@ impl<'a> Interp<'a> {
         owner: Option<usize>,
     ) -> Result<Value, ExecError> {
         let previous = std::mem::replace(&mut self.evaluating_coverage, true);
-        let result = self.atomic_value(|this| this.eval(expr, frame, owner));
+        let result = self.within_boundary(AtomicBoundary::CoverageObservation, |this| {
+            this.eval(expr, frame, owner)
+        });
         self.evaluating_coverage = previous;
         result
     }
@@ -16153,6 +16227,56 @@ impl<'a> Interp<'a> {
         let result = execute(self);
         self.atomic_depth -= 1;
         result
+    }
+
+    /// Run `execute` inside a permanently atomic boundary (EX-04): the
+    /// region is atomic and any synchronization action reached inside it
+    /// reports `E0425`.
+    fn within_boundary<T>(
+        &mut self,
+        boundary: AtomicBoundary,
+        execute: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.atomic_depth += 1;
+        self.atomic_boundaries.push(boundary);
+        let result = execute(self);
+        self.atomic_boundaries.pop();
+        self.atomic_depth -= 1;
+        result
+    }
+
+    /// `E0421` for a clause 33 blocking call that cannot suspend here.
+    /// Inside a permanently atomic boundary the message names it.
+    fn blocking_call_error(&self, span: crate::ast::Span) -> ExecError {
+        let message = match self.atomic_boundaries.last() {
+            Some(boundary) => format!(
+                "the blocking call suspends this coroutine until the resource is available, which {} cannot do: the region is atomic (clause 33)",
+                boundary.describe()
+            ),
+            None => "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)".to_owned(),
+        };
+        self.error("E0421", message, span)
+    }
+
+    /// `E0425` when a synchronization action (`action` names it) runs
+    /// inside a permanently atomic boundary. The innermost boundary is
+    /// the one that could not yield.
+    fn reject_boundary_suspension(
+        &self,
+        action: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let Some(boundary) = self.atomic_boundaries.last() else {
+            return Ok(());
+        };
+        Err(self.error(
+            "E0425",
+            format!(
+                "{action} cannot run inside {}: the region is atomic and has no continuation, so it cannot suspend or advance time",
+                boundary.describe()
+            ),
+            span,
+        ))
     }
 
     fn eval(
