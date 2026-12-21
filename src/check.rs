@@ -3555,17 +3555,8 @@ pub(crate) fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)
         }
         Expr::InSet { element, set, .. } => {
             for_each_sub_expr(element, f);
-            match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    for item in items {
-                        for_each_sub_expr(item, f);
-                    }
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    for_each_sub_expr(low, f);
-                    for_each_sub_expr(high, f);
-                }
-                crate::ast::InSetExpr::Expr(expr) => for_each_sub_expr(expr, f),
+            for sub in set.sub_exprs() {
+                for_each_sub_expr(sub, f);
             }
         }
         Expr::IsA { expr, .. } => for_each_sub_expr(expr, f),
@@ -3577,17 +3568,10 @@ pub(crate) fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)
                 for element in row {
                     match element {
                         crate::ast::TableElem::Scalar(expr) => for_each_sub_expr(expr, f),
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            for item in items {
-                                for_each_sub_expr(item, f);
+                        crate::ast::TableElem::Set(set) => {
+                            for sub in set.sub_exprs() {
+                                for_each_sub_expr(sub, f);
                             }
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            for_each_sub_expr(low, f);
-                            for_each_sub_expr(high, f);
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            for_each_sub_expr(expr, f)
                         }
                         crate::ast::TableElem::TypeSet { .. } => {}
                     }
@@ -3709,32 +3693,11 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
             collect_root_identifiers(high, roots);
             collect_root_identifiers(low, roots);
         }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Items(items),
-            ..
-        } => {
+        Expr::InSet { element, set, .. } => {
             collect_root_identifiers(element, roots);
-            for item in items {
-                collect_root_identifiers(item, roots);
+            for sub in set.sub_exprs() {
+                collect_root_identifiers(sub, roots);
             }
-        }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Range(low, high),
-            ..
-        } => {
-            collect_root_identifiers(element, roots);
-            collect_root_identifiers(low, roots);
-            collect_root_identifiers(high, roots);
-        }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Expr(expr),
-            ..
-        } => {
-            collect_root_identifiers(element, roots);
-            collect_root_identifiers(expr, roots);
         }
         Expr::IsA { expr, .. } => collect_root_identifiers(expr, roots),
         // A 10.5.8 chosen_from constraint names its target path and the
@@ -3755,17 +3718,10 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
                         crate::ast::TableElem::Scalar(expr) => {
                             collect_root_identifiers(expr, roots)
                         }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            for item in items {
-                                collect_root_identifiers(item, roots);
+                        crate::ast::TableElem::Set(set) => {
+                            for sub in set.sub_exprs() {
+                                collect_root_identifiers(sub, roots);
                             }
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            collect_root_identifiers(low, roots);
-                            collect_root_identifiers(high, roots);
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            collect_root_identifiers(expr, roots)
                         }
                         crate::ast::TableElem::TypeSet { .. } => {}
                     }
@@ -3803,27 +3759,11 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
         // A set_of_values argument names a type, not a variable.
         Expr::SetOfValues { .. } => {}
         // A set literal's bounds are ordinary sub-expressions.
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Items(items),
-            ..
-        } => {
-            for item in items {
-                collect_root_identifiers(item, roots);
+        Expr::SetLiteral { items, .. } => {
+            for sub in items.sub_exprs() {
+                collect_root_identifiers(sub, roots);
             }
         }
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Range(low, high),
-            ..
-        } => {
-            collect_root_identifiers(low, roots);
-            collect_root_identifiers(high, roots);
-        }
-        // A general set expression inside a set literal (recorded by the
-        // parser only for bracket literals; walked for completeness).
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Expr(expr),
-            ..
-        } => collect_root_identifiers(expr, roots),
         // A list concat's elements are ordinary sub-expressions.
         Expr::ListConcat { items, .. } => {
             for item in items {

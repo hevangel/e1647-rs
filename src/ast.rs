@@ -1435,10 +1435,45 @@ pub enum InSetExpr {
     Items(Vec<Expr>),
     /// `[low .. high]` — inclusive numeric range.
     Range(Box<Expr>, Box<Expr>),
+    /// `[a, lo .. hi, b]` — a bracket literal mixing single values and
+    /// inclusive ranges (clause 5.2.12's range list): matches when any
+    /// part matches. The parser builds it only when the literal mixes
+    /// the two forms, so each part is an [`InSetExpr::Items`] (a run of
+    /// consecutive single values) or an [`InSetExpr::Range`], never
+    /// another `Union` or an `Expr`. Pure value lists stay `Items` and a
+    /// lone range stays `Range`.
+    Union(Vec<InSetExpr>),
     /// Any other set expression (clause 4.11.6's set-exp): a value that
     /// evaluates to a set (or a list — membership by item equality).
     /// The bracket-literal forms above keep their dedicated evaluation.
     Expr(Box<Expr>),
+}
+
+impl InSetExpr {
+    /// The expressions written in the set, in source order: the items,
+    /// the range bounds (low then high), the general set expression, or
+    /// a union's parts in turn.
+    pub fn sub_exprs(&self) -> Vec<&Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts.iter().flat_map(InSetExpr::sub_exprs).collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
+
+    /// [`Self::sub_exprs`], mutably.
+    pub fn sub_exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter_mut().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts
+                .iter_mut()
+                .flat_map(InSetExpr::sub_exprs_mut)
+                .collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
 }
 
 /// One element of an `in_table` row (clause 4.11.8): a scalar expression

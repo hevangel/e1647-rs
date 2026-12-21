@@ -1090,6 +1090,18 @@ impl<'a> TypeChecker<'a> {
             Ty::List(item) => item.as_ref(),
             kind => kind,
         };
+        self.check_membership_set(element, item, set, span);
+    }
+
+    /// [`Self::check_membership`] over one set shape, with `item` the
+    /// element's scalar kind (a contained list's item kind).
+    fn check_membership_set(
+        &mut self,
+        element: &Expr,
+        item: &Ty,
+        set: &crate::ast::InSetExpr,
+        span: crate::ast::Span,
+    ) {
         match set {
             crate::ast::InSetExpr::Items(items) => {
                 for value in items {
@@ -1106,6 +1118,12 @@ impl<'a> TypeChecker<'a> {
                     (&high_kind, high.span()),
                 ] {
                     self.check_set_scalar(kind, location);
+                }
+            }
+            // A mixed literal (`[3, 7 .. 9]`): each part as written.
+            crate::ast::InSetExpr::Union(parts) => {
+                for part in parts {
+                    self.check_membership_set(element, item, part, span);
                 }
             }
             crate::ast::InSetExpr::Expr(container) => {
@@ -1137,19 +1155,8 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_set(&mut self, set: &crate::ast::InSetExpr) {
-        match set {
-            crate::ast::InSetExpr::Items(items) => {
-                for item in items {
-                    self.infer(item);
-                }
-            }
-            crate::ast::InSetExpr::Range(low, high) => {
-                self.infer(low);
-                self.infer(high);
-            }
-            crate::ast::InSetExpr::Expr(expr) => {
-                self.infer(expr);
-            }
+        for expr in set.sub_exprs() {
+            self.infer(expr);
         }
     }
 

@@ -2803,11 +2803,7 @@ fn inst_path(expr: &Expr) -> bool {
 }
 
 fn inset_expressions(set: &crate::ast::InSetExpr) -> Vec<&Expr> {
-    match set {
-        crate::ast::InSetExpr::Items(items) => items.iter().collect(),
-        crate::ast::InSetExpr::Range(lo, hi) => vec![lo, hi],
-        crate::ast::InSetExpr::Expr(expr) => vec![expr],
-    }
+    set.sub_exprs()
 }
 
 pub(crate) fn uses_item(expr: &Expr, item: &str) -> bool {
@@ -2986,36 +2982,43 @@ pub(crate) fn effect_intervals(
                     .iter()
                     .any(|expr| uses_item(expr, item)) =>
         {
-            let set = match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    let mut values = Vec::new();
-                    for expr in items {
-                        let value = scalar(evaluate(expr, None)?)?;
-                        values.push((value, value));
-                    }
-                    canonical_set(values)
-                }
-                crate::ast::InSetExpr::Range(lo, hi) => canonical_set(vec![(
-                    scalar(evaluate(lo, None)?)?,
-                    scalar(evaluate(hi, None)?)?,
-                )]),
-                crate::ast::InSetExpr::Expr(expr) => match evaluate(expr, None)? {
-                    Value::Set(values) => values,
-                    Value::List(list) => {
-                        let mut values = Vec::new();
-                        for value in list.items.borrow().iter() {
-                            let value = scalar(value.clone())?;
+            // A mixed literal (`[3, 7 .. 9]`) is the union of its parts.
+            let parts: Vec<&crate::ast::InSetExpr> = match set {
+                crate::ast::InSetExpr::Union(parts) => parts.iter().collect(),
+                other => vec![other],
+            };
+            let mut values = Vec::new();
+            for part in parts {
+                match part {
+                    crate::ast::InSetExpr::Items(items) => {
+                        for expr in items {
+                            let value = scalar(evaluate(expr, None)?)?;
                             values.push((value, value));
                         }
-                        canonical_set(values)
                     }
-                    _ => {
-                        return Err(error(
-                            "coverage membership effects require a set or list (14.3)",
-                        ));
+                    crate::ast::InSetExpr::Range(lo, hi) => {
+                        values.push((scalar(evaluate(lo, None)?)?, scalar(evaluate(hi, None)?)?))
                     }
-                },
-            };
+                    crate::ast::InSetExpr::Expr(expr) => match evaluate(expr, None)? {
+                        Value::Set(intervals) => values.extend(intervals),
+                        Value::List(list) => {
+                            for value in list.items.borrow().iter() {
+                                let value = scalar(value.clone())?;
+                                values.push((value, value));
+                            }
+                        }
+                        _ => {
+                            return Err(error(
+                                "coverage membership effects require a set or list (14.3)",
+                            ));
+                        }
+                    },
+                    crate::ast::InSetExpr::Union(_) => {
+                        return Err(error("nested set unions are not a set literal form"));
+                    }
+                }
+            }
+            let set = canonical_set(values);
             return Ok(intersect_interval_sets(&set, &[domain]));
         }
         _ => {}
