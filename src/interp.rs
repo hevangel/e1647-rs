@@ -115,7 +115,9 @@
 //! 1. **Value constraints** — every form not listed below. They gate
 //!    `gen` through the solver or the rejection predicate. A predicate
 //!    the interpreter cannot evaluate (an unknown port attribute such as
-//!    `p.buffer_size()`) fails generation with its own diagnostic.
+//!    `p.buffer_size()`) fails generation with its own diagnostic. Open
+//!    gap: unit instances below `sys` are instantiated, not generated,
+//!    so the value constraints of those unit types gate nothing yet.
 //! 2. **Recorded bindings and attributes** — consumed outside the value
 //!    problem, so generation skips them on purpose: the whole-constraint
 //!    `<port>.hdl_path() == "<path>"` on a port of the declaring type
