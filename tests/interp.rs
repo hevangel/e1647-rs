@@ -1976,16 +1976,101 @@ fn implication_and_not_evaluate_in_constraints() {
 }
 
 #[test]
-fn bind_constraints_are_skipped_by_gen() {
+fn unmodeled_bind_constraints_report_e0424_and_gen_still_runs() {
     // A bind constraint names HDL-side signals; gen must not treat it as
-    // a rejection predicate over e fields.
-    let output = clean_output(
+    // a rejection predicate over e fields. A bind the port model does not
+    // record (here: not a port, `external`) is reported (GEN-07), not
+    // silently skipped, and the value constraint still gates gen.
+    let result = run_source(
         "struct s {\n    v: uint(bits: 8);\n    keep bind (sig_clk, external);\n    \
          keep v < 10;\n};\n\
-         extend sys {\n    run() is {\n        var x: s;\n        gen x;\n        print x.v;\n    };\n};\n",
+         extend sys {\n    run() is {\n        var x: s;\n        gen x;\n        out(x.v < 10);\n    };\n};\n",
         3,
     );
-    assert!(output.contains('\n'), "output: {output}");
+    let rendered: Vec<_> = result.diagnostics.iter().map(|d| d.render()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(rendered[0].starts_with("3:5: error[E0424]"), "{rendered:?}");
+    assert!(rendered[0].contains("keep bind"), "{rendered:?}");
+    assert_eq!(result.output, "TRUE");
+}
+
+/// GEN-07: the recorded binding and attribute forms are consumed — no
+/// diagnostic — and the value constraints beside them gate gen.
+#[test]
+fn recorded_keep_forms_are_consumed_without_diagnostics() {
+    let output = clean_output(
+        "unit u {\n    x: uint;\n    keep x == 5;\n    \
+         p: in simple_port of bit is instance;\n    keep p.hdl_path() == \"top.p\";\n    \
+         q: in simple_port of bit is instance;\n    keep bind(p, q);\n    \
+         r: in simple_port of bit is instance;\n    keep bind(r, empty);\n    \
+         e$: in event_port is instance;\n    keep e$.hdl_path() == \"top.e\";\n    \
+         keep e$.edge() == rise;\n};\n\
+         extend sys {\n    child: u is instance;\n    keep child.pack_options() == packing.low_big_endian;\n    \
+         keep child.per_inst_cover() == DEFAULT;\n    y: uint;\n    keep y == 3;\n    \
+         run() is also {\n        out(y, \" \", child.p.is_connected(), \" \", child.r.is_connected());\n    };\n};\n",
+        1,
+    );
+    assert_eq!(output, "3 TRUE FALSE");
+}
+
+/// GEN-07: each attribute or binding form nothing records reports E0424
+/// at its own position instead of disappearing from gen.
+#[test]
+fn unrecorded_keep_forms_report_e0424() {
+    let result = run_source(
+        "unit u {\n    \
+         p: in simple_port of bit is instance;\n    \
+         keep p.delayed() == FALSE;\n    \
+         keep p.edge() == rise;\n    \
+         keep bind(p, external);\n};\n\
+         extend sys {\n    child: u is instance;\n    \
+         keep child.hdl_path() == \"top\";\n    \
+         y: uint;\n    \
+         keep y == 3 or child.hdl_path() == \"a\";\n    \
+         keep child.pack_options() == packing.low_big_endian or y == 2;\n};\n",
+        1,
+    );
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.start.line, d.start.column))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("E0424", 3, 5),
+            ("E0424", 4, 5),
+            ("E0424", 5, 5),
+            ("E0424", 9, 5),
+            ("E0424", 11, 5),
+            ("E0424", 12, 5),
+        ],
+        "{:?}",
+        result.diagnostics
+    );
+    let messages: Vec<_> = result.diagnostics.iter().map(|d| &d.message).collect();
+    assert!(messages[0].contains("delayed() port attribute is not modeled"));
+    assert!(messages[1].contains("<event port>.edge()"));
+    assert!(messages[2].contains("keep bind"));
+    assert!(messages[3].contains("<port>.hdl_path()"));
+    assert!(messages[4].contains("whole-constraint"));
+    assert!(messages[5].contains("pack_options() is recorded only"));
+}
+
+/// GEN-07: a value conjunct beside an unrecorded attribute conjunct
+/// still gates gen; only the attribute part is reported.
+#[test]
+fn value_conjunct_beside_unrecorded_attribute_still_gates_gen() {
+    let result = run_source(
+        "struct s {\n    v: uint(bits: 8);\n    \
+         keep v < 4 and me.hdl_path() == \"x\";\n};\n\
+         extend sys {\n    run() is {\n        var x: s;\n        \
+         for i from 1 to 20 { gen x; if x.v >= 4 { out(\"BAD\") }; };\n        out(\"done\");\n    };\n};\n",
+        7,
+    );
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["E0424"], "{:?}", result.diagnostics);
+    assert_eq!(result.output, "done");
 }
 
 #[test]
