@@ -5937,13 +5937,71 @@ impl<'a> Interp<'a> {
         soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
-        let views: Vec<_> = std::iter::once(parent)
+        let mut views: Vec<_> = std::iter::once(parent)
             .chain(siblings.iter().copied())
             .collect();
+        // Each scope's field owners: a field at a position below an entry's
+        // prefix length belongs to that entry's scope.
+        let mut owners: Vec<Vec<(usize, usize)>> =
+            std::iter::once(vec![(parent.fields.len(), 0)])
+                .chain((1..views.len()).map(|scope| {
+                    vec![(parent.fields.len(), 0), (views[scope].fields.len(), scope)]
+                }))
+                .collect();
+        // GEN-15: the active views nested in each sibling join the joint
+        // problem as extra scopes. Only views whose determinants are all
+        // parent fields join (the parent is generated, and the joint
+        // solve holds them as selectors); views over range-generated
+        // fields keep the later per-view generation.
+        let mut nested_selectors = BTreeSet::new();
+        let mut frontier: Vec<usize> = (1..views.len()).collect();
+        while let Some(base) = frontier.pop() {
+            let base_view = views[base];
+            if base_view.fields[parent.fields.len()..]
+                .iter()
+                .any(|field| field.range_gen)
+            {
+                continue;
+            }
+            for view in self.types.iter().filter(|view| {
+                !view.when_of.is_empty() && view.base.as_deref() == Some(base_view.name.as_str())
+            }) {
+                let determined_by_parent = view.when_of.iter().all(|(name, _)| {
+                    view.fields
+                        .iter()
+                        .position(|field| &field.name == name)
+                        .is_some_and(|position| position < parent.fields.len())
+                });
+                if !determined_by_parent
+                    || !self.instance_matches_view(index, view, false)
+                    || view.fields[base_view.fields.len()..]
+                        .iter()
+                        .any(|field| field.range_gen)
+                {
+                    continue;
+                }
+                nested_selectors.extend(view.when_of.iter().map(|(name, _)| name.as_str()));
+                let scope = views.len();
+                let mut chain = owners[base].clone();
+                chain.push((view.fields.len(), scope));
+                owners.push(chain);
+                views.push(view);
+                frontier.push(scope);
+            }
+        }
+        let owner_of = |scope: usize, position: usize| {
+            owners[scope]
+                .iter()
+                .find(|(end, _)| position < *end)
+                .map_or(scope, |(_, owner)| *owner)
+        };
         let range_fields: Vec<Vec<_>> = views
             .iter()
             .enumerate()
             .map(|(scope, view)| {
+                if scope > siblings.len() {
+                    return Vec::new();
+                }
                 let start = if scope == 0 { 0 } else { parent.fields.len() };
                 view.fields[start..]
                     .iter()
@@ -5964,6 +6022,7 @@ impl<'a> Interp<'a> {
             })
             .flat_map(|view| view.when_of.iter().map(|(name, _)| name.as_str()))
             .chain(parent.when_of.iter().map(|(name, _)| name.as_str()))
+            .chain(nested_selectors)
             .collect();
         let constraint_sets: Vec<Vec<&KeepConstraint>> = views
             .iter()
@@ -5972,9 +6031,13 @@ impl<'a> Interp<'a> {
                 if scope == 0 {
                     parent.constraints.iter().chain(enclosing).collect()
                 } else {
-                    view.constraints[parent.constraints.len()..]
-                        .iter()
-                        .collect()
+                    let inherited = if scope > siblings.len() {
+                        self.when_parent(view)
+                            .map_or(view.constraints.len(), |base| base.constraints.len())
+                    } else {
+                        parent.constraints.len()
+                    };
+                    view.constraints[inherited..].iter().collect()
                 }
             })
             .collect();
@@ -6071,11 +6134,7 @@ impl<'a> Interp<'a> {
                                         })
                                     )
                                 {
-                                    let owner = if position < parent.fields.len() {
-                                        0
-                                    } else {
-                                        scope
-                                    };
+                                    let owner = owner_of(scope, position);
                                     let key = (owner, name.to_owned());
                                     if let Some(&value) = guards.get(&key) {
                                         let binding = format!("{owner}:{name}");
@@ -6280,11 +6339,7 @@ impl<'a> Interp<'a> {
                                     field_bounds.push((a.min(b), a.max(b)));
                                     first_slot = first_slot.checked_add(a.min(b))?;
                                     last_slot = last_slot.checked_add(a.max(b))?;
-                                    let index_scope = if index_position < parent.fields.len() {
-                                        0
-                                    } else {
-                                        scope
-                                    };
+                                    let index_scope = owner_of(scope, index_position);
                                     let binding = format!("{index_scope}:{index_name}");
                                     bounds
                                         .entry(binding.clone())
@@ -6324,11 +6379,7 @@ impl<'a> Interp<'a> {
                                 {
                                     return None;
                                 }
-                                let list_scope = if position < parent.fields.len() {
-                                    0
-                                } else {
-                                    scope
-                                };
+                                let list_scope = owner_of(scope, position);
                                 let list_binding = format!("{list_scope}:{name}");
                                 index_terms.retain(|_, coefficient| *coefficient != 0);
                                 let index_key = index_terms
@@ -6510,11 +6561,7 @@ impl<'a> Interp<'a> {
                             JointFieldKind::Boolean
                                 | JointFieldKind::ListElement { boolean: true, .. }
                         );
-                        let owner = if position < parent.fields.len() {
-                            0
-                        } else {
-                            scope
-                        };
+                        let owner = owner_of(scope, position);
                         if field.is_static
                             || (field.range_gen
                                 && !range_fields[owner]
