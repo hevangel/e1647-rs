@@ -61,8 +61,9 @@ in the same pull request that lands the work.
       Table 12, including `is [not] a <type> [(name)]` (runtime check is
       exact-name or `like`-chain; a true match binds `(name)`) and the
       `~` / `!~` string-match operators (runtime
-      evaluation is the case-insensitive full-string literal subset;
-      meta-characters and `/.../` AWK patterns report `E0410`).
+      evaluation covers native patterns and `/.../` AWK-style regular
+      expressions with a linear-time matcher; malformed or unpinned
+      pattern forms report `E0410`; `$0`–`$N` captures are not set).
       Template type declarations (clause 8.2) parse: `template
       [package] struct|unit name of <params> [like base] { .. }` with
       `<tag'category>` parameters and defaults — formals
@@ -153,8 +154,9 @@ in the same pull request that lands the work.
       (`TemporalExpr`: `@event` atoms, `cycle`, `true(exp)`,
       `change/rise/fall(exp)` edge samples, `{;}` sequences, `=>`
       yield, `and`/`or`/`not`/`fail`/`eventually`, `[n]*`/`~[l..h]*`/
-      `[l..h]*` repeats, and the `te @event` sampling operator;
-      `detach`/`delay`/`exec` report `E0120`) with the `else` failure
+      `[l..h]*` repeats, the `te @event` sampling operator and
+      `detach(te)`; `delay`/`exec` parse and report specific `E0120`
+      diagnostics) with the `else` failure
       body parsed as ordinary actions, and temporal `wait` statements
       parse the same grammar (13.2.4, including the readability-only
       `until`), as do the `sync` synchronization actions (13.2.3, bare
@@ -225,7 +227,8 @@ in the same pull request that lands the work.
       receivers. Scoped action/list callbacks and observation remain atomic
       (classified in the
       [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)) —
-      `detach`/`delay`/`exec` TEs, select
+      `delay`/`exec` TEs (`detach` evaluates on the single global
+      timeline), select
       choice policies beyond the constant-expression subset (the
       full choice-expression grammar and soft-order interactions),
       `$1`-`$27` match captures, and cross-file include-order visibility now
@@ -461,10 +464,12 @@ in the same pull request that lands the work.
       `select` distributions use these bounds when choosing values.
       A `keep` conjunction can combine `select` with hard constraints;
       the fallback sampler verifies the hard conjuncts for each candidate.
-      Generation tries ordinary `keep soft` predicates and distributions
-      together, then retries with only the hard constraints if the
-      preferred pass finds no solution. Individual soft priorities and
-      selection of compatible subsets remain open.
+      Generation relaxes `keep soft` predicates and distributions by
+      priority (GEN-05): later-declared soft constraints win, and each
+      site keeps the best satisfiable subset by priority, exact up to five
+      soft constraints (earlier ones are grouped beyond that; at most 33
+      passes per site including the final hard-only pass). The priority
+      rule awaits reference-simulator confirmation.
       Explicit `gen` on a `chosen_from` target can also relax soft
       co-constraints using the same evaluated candidate list.
       Data fields are implicitly generated before `run()`

@@ -175,10 +175,14 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   full supported extension-member set and propagate applied extensions to
   subtype views. **Depends:** TS-01, TS-04. **Done when:** substitution,
   extension matching and `when` composition agree across nested templates.
-- [ ] **LANG-08 (M) — Implement full string-match patterns.** Support the
+- [x] **LANG-08 (M) — Implement full string-match patterns.** Support the
   standard meta-character and `/.../` pattern forms currently rejected by
   E0410. **Done when:** matching semantics and invalid patterns have
-  independently authored fixtures.
+  independently authored fixtures. Wave 26 implements native and AWK-style
+  patterns in `src/string_match.rs` with a linear-time (Thompson NFA)
+  matcher; malformed patterns and unpinned forms report E0410. The
+  semantics are independently authored and not reference-qualified. The
+  `$0`–`$N` match captures are not implemented (LANG-18).
 - [x] **LANG-09 (S) — Enforce `list_ptr==` type checks.** Remove the current
   fallback that skips the same-type check when an element type is unknown.
   **Done when:** identity comparison is type-checked or rejected, never
@@ -206,11 +210,21 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
   and error behavior. **Done when:** no listed name remains an unexplained
   E0419 stub.
-- [ ] **LANG-15 (M) — Implement check, objection and recording routines.**
+- [x] **LANG-15 (M) — Implement check, objection and recording routines.**
   Replace no-op `raise_objection`/`drop_objection` and ignored `set_check`
   behavior, then implement `set_check_by_name` and `flush_log_file`.
   **Done when:** run control, check effects and log flushing have observable
-  tested semantics.
+  tested semantics. Wave 26 implements a conservative subset: named
+  `check <name> that`, one count per failing check, `set_check` (native
+  message match, optional root unit) and `set_check_by_name` (exact name)
+  rules where the last matching rule wins, the ERROR/ERROR_CONTINUE/
+  ERROR_BREAK_RUN/WARNING/IGNORE effects with `RunResult::dut_warnings`, a
+  run-wide `TEST_DONE` objection count whose final drop ends TCM
+  scheduling, and `files.flush_log_file()`. Unconfirmed against a reference:
+  whether `ERROR` halts the run (it continues here); `ERROR_AUTOMATIC`
+  reports E0419; per-unit objection counters and drain time are not
+  modelled; a flush is recorded only in `RunResult::log_flushes`; expect-rule
+  and coverage `illegal` failures are not routed through `set_check` rules.
 - [ ] **LANG-16 (M) — Implement remaining coverage/configuration routines.**
   Cover `set_per_inst_for_struct`, `set_unicov_hier`,
   `set_cross_instance_collection` and `get_top_size_items`. **Depends:**
@@ -220,7 +234,14 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   calls.** Cover `swap`, `get_attached_annotation`,
   `get_attached_annotations_list`, `get_definition_element` and
   `is_applicable`. **Done when:** these names return real values or precise
-  type/argument diagnostics rather than E0419.
+  type/argument diagnostics rather than E0419. Wave 26 completes the four
+  clause 35.4 calls: `is_applicable` returns the default TRUE and the
+  others report precise E0402 argument/receiver diagnostics; all four left
+  `UNIMPLEMENTED_2019`. `swap` remains E0419 pending a lawful clause 19.1
+  signature/semantics source.
+- [ ] **LANG-18 (S) — Implement string-match captures.** Set the `$0`–`$N`
+  variables after a successful `~` match (clause 4.12). **Depends:**
+  LANG-08. **Done when:** captures are set and read with fixtures.
 
 ## 3. Constraints and generation
 
@@ -252,10 +273,16 @@ limits.
   depth-two `gen <obj>` path rebasing with complete CFS construction and
   enforcement. **Depends:** GEN-01. **Done when:** arbitrary supported paths,
   sibling scopes and whole-object equalities participate in generation.
-- [ ] **GEN-05 (M) — Complete soft-constraint policy.** Honor individual
+- [x] **GEN-05 (M) — Complete soft-constraint policy.** Honor individual
   soft priorities and select compatible subsets instead of relaxing all soft
   constraints together. **Done when:** priority ordering and conflicting
-  soft groups have deterministic seeded fixtures.
+  soft groups have deterministic seeded fixtures. Wave 26: later-declared
+  soft constraints win, and each generation site keeps the best satisfiable
+  subset by priority. Selection is exact for up to 5 soft constraints per
+  site; beyond that the earlier ones are grouped and kept or dropped
+  together (bound: 33 passes per site, 32 subsets plus a hard-only pass).
+  The priority rule is an assumption pending reference-simulator
+  confirmation.
 - [ ] **GEN-06 (M) — Complete `select` generation semantics.** Parse and
   evaluate the full choice-expression grammar, action-position `select`,
   and soft-order interactions. **Depends:** GEN-05. **Done when:**
@@ -376,7 +403,9 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
 - [ ] **TMP-06 (M) — Implement `detach`, `delay` and `exec`.** Parse and
   evaluate these temporal forms currently rejected with E0120. **Depends:**
   TMP-01. **Done when:** their control/sampling semantics and failure cases
-  are tested.
+  are tested. Wave 26 implements `detach` on the single global timeline;
+  `delay` and `exec` now parse and report specific E0120 diagnostics pending
+  TMP-01 (and HDL-02 for the time units of `delay`).
 - [x] **TMP-07 (M) — Implement first-match repeats outside sequences.**
   Extend repeat handling beyond the current sequence-only support. **Done
   when:** match selection and backtracking behavior are pinned by temporal

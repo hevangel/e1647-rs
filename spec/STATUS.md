@@ -62,6 +62,8 @@ and declarations without instances create no monitors. Event paths bind when
 waits/rules begin; rebinding during an active attempt and indexed temporal
 paths (TMP-04), full event-specific and per-instance compound timelines
 (TMP-01), and multiple distinct samples within one cycle (TMP-03) remain gaps.
+`detach(te)` evaluates on that single global timeline; `delay` and `exec`
+parse and report specific E0120 diagnostics until TMP-01 lands (TMP-06).
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
@@ -124,6 +126,26 @@ qualification remain unfinished.
 Scalar/list/reference aliases default through their declared representation.
 Defaulting more than 64 aliases reports a bounded diagnostic; cyclic default
 chains are rejected by that bound.
+
+## String matching, checks and soft constraints
+
+`~` and `!~` evaluate native patterns (case-insensitive whole-string match,
+`...` and `*`) and `/.../` AWK-style regular expressions through a
+linear-time matcher. Malformed or unpinned pattern forms report E0410. The
+semantics are independently authored and not reference-qualified, and the
+`$0`–`$N` match captures are not set (LANG-18).
+
+`check <name> that` names a check, and a failing check counts once.
+`set_check` and `set_check_by_name` install effect rules (ERROR,
+ERROR_CONTINUE, ERROR_BREAK_RUN, WARNING, IGNORE); the last matching rule
+wins. `ERROR_AUTOMATIC` reports E0419. `raise_objection`/`drop_objection`
+keep one run-wide `TEST_DONE` count; per-unit counters and drain time are
+not modelled. Expect-rule and coverage `illegal` failures are not routed
+through check-effect rules.
+
+Soft constraints relax by priority: later-declared soft constraints win and
+each generation site keeps the best satisfiable subset, exact up to five
+soft constraints. This rule awaits reference-simulator confirmation.
 
 ## List queries
 

@@ -146,7 +146,8 @@ single-source browser sandbox API runs in disposable workers (see
   expressions into the clause 12 grammar (`TemporalExpr`: event atoms,
   `cycle`, propositions and edge samples, `{;}` sequences, `=>` yield,
   `and`/`or`/`not`/`fail`/`eventually`, repeats, and the binary
-  sampling `te @event`; `detach`/`delay`/`exec` report `E0120`) with
+  sampling `te @event`, and `detach(te)`; `delay(exp)` and `te exec
+  { .. }` parse and report specific `E0120` diagnostics) with
   the `else` failure body parsed as actions. Clause 10
   `select { weight : choice; .. }` distributions parse — weights
   structurally, choices verbatim — and the rejection sampler applies
@@ -347,8 +348,9 @@ single-source browser sandbox API runs in disposable workers (see
 - `src/builtins.rs` — predeclared names the executed subset relies on:
   the `sys` unit, sequence bases (`any_sequence_item` and siblings), and
   routines such as `out`, `outf`, `message`, `pack`, `append`,
-  `dut_error`, `stop_run`, the objection no-ops, and the `hdl_*` bridge
-  calls; the predeclared type names `file`, `event` and `set` (5.2.12).
+  `dut_error`, `stop_run`, `set_check`/`set_check_by_name`,
+  `raise_objection`/`drop_objection` (the `TEST_DONE` objection kind) and
+  the `hdl_*` bridge calls; the predeclared type names `file`, `event` and `set` (5.2.12).
 - `src/coverage.rs` — the clause 14 coverage data model, built from
   the recorded cover groups at run start: `is also`/`empty`
   extensions merge into their base group by name (14.6, either
@@ -506,9 +508,11 @@ single-source browser sandbox API runs in disposable workers (see
   read paths are depth-bounded. Entry: the built-in `sys` unit's `run()`
   methods, with
   and named types by declared name, walking `like` bases — subtype-aware
-  dispatch is a later milestone. String matching evaluates only the
-  case-insensitive full-string literal subset; `/.../` AWK patterns and
-  native meta-characters report `E0410`. `gen` uses the
+  dispatch is a later milestone. String matching (`src/string_match.rs`)
+  evaluates native patterns (case-insensitive, whole string, `...` and
+  `*`) and `/.../` AWK-style regular expressions with a linear-time
+  Thompson NFA; malformed and unpinned pattern forms report `E0410`, and
+  the `$0`–`$N` captures are not set (LANG-18). `gen` uses the
   constraint-solver backend
   when that compiles in, and rejection sampling otherwise — the sampler
   narrows each field's domain to the intersection of the type's constant
@@ -791,8 +795,11 @@ Two diagnostics explain most of the current boundary behavior:
   qualified access. Chained modifiers and nested views compose; a determinant
   change after an earlier access invalidates the old subtype view.
 - General constraint solving: wide domains, division/modulo and temporal
-  constraints exceed the bounded linear/polynomial solvers. Full connected
-  field sets and select soft-order interactions remain incomplete.
+  constraints exceed the bounded linear/polynomial solvers. Soft
+  constraints relax by priority (later-declared wins; exact up to five per
+  generation site, earlier ones grouped beyond that), a policy still
+  awaiting reference confirmation. Full connected field sets and select
+  soft-order interactions remain incomplete.
 - Further scoped callback handling, preserving static/on/evaluate restrictions.
   Scheduled instance value calls now retain expression/callee continuations,
   including runtime-resolved receivers. Temporal histories still share one
@@ -840,7 +847,9 @@ Two diagnostics explain most of the current boundary behavior:
 - Numeric widths beyond the implemented static precision contexts, wider
   storage than the i128 model and evaluation of MVL literals. Real-valued set
   membership and full set-domain validation also remain unsupported.
-- detach/delay/exec temporal expressions; select choice grammar beyond the
+- `delay`/`exec` temporal expressions (they report specific `E0120`
+  diagnostics; `detach` evaluates on the single global timeline only);
+  select choice grammar beyond the
   evaluated constant-expression subset; inline sequence execution without
   enforcing do-keeping blocks; event-port behavior beyond hdl_path-bound edge
   sampling (MVL edge spellings and bind connections remain unmodeled).

@@ -166,6 +166,19 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   `split` groups consecutive struct items by scalar keys. `flatten`
   copies nested list leaves in order. Empty extrema support signed and
   unsigned integer defaults.
+- **String matching and checks.** `~`/`!~` evaluate native patterns
+  (case-insensitive, whole string, `...` and `*`) and `/.../` AWK-style
+  regular expressions with a linear-time matcher; malformed or unpinned
+  forms report `E0410`, and the `$0`–`$N` captures are not set (LANG-18).
+  Named `check <name> that` failures count once. `set_check` (message
+  match) and `set_check_by_name` (exact name) rules select the
+  ERROR/ERROR_CONTINUE/ERROR_BREAK_RUN/WARNING/IGNORE effects; the last
+  matching rule wins and warnings are counted in `RunResult::dut_warnings`.
+  `ERROR_AUTOMATIC` reports `E0419`, and whether `ERROR` halts the run is
+  not confirmed (it continues). `raise_objection`/`drop_objection` keep
+  one run-wide `TEST_DONE` count whose final drop ends TCM scheduling;
+  per-unit counters and drain time are not modelled.
+  `files.flush_log_file()` is recorded in `RunResult::log_flushes`.
 - **Randomization.** `gen` is a seeded rejection sampler by default;
   for translatable `keep` constraints it solves instead: linear
   problems through the backend conjunction solver (the
@@ -182,6 +195,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   verifies complete nested objects and lists across separate processes
   for both implicit generation and explicit `gen`. `select` distributions
   (weights/min/max/edges/others/normal) bias the sampler.
+  Soft constraints relax by priority: later-declared soft constraints win
+  and each generation site keeps the best satisfiable subset, exact up to
+  five soft constraints (earlier ones are grouped beyond that). This
+  priority rule is an assumption pending reference-simulator confirmation.
   The CLI can select `enumerate` or `pumpkin` through `--solver`.
   Library callers can supply a `SolverBackend` to `run_with_solver`.
 - **Observability.** Coverage groups (clause 14) collect basic-item
@@ -285,7 +302,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | Simple macros | 15 | expand before parsing |
 | `repeat until`, the `do` sugar | 20 | |
 | Tables: `table … with { … }`, `csv_to_table`, the `table_manager` API | 26, 32.3 | token pre-pass between `#define` and macro expansion |
-| Annotations: `annotation @name`, attachments | 35 | recorded metadata, no semantic effect |
+| Annotations: `annotation @name`, attachments, the 35.4 query calls | 35 | recorded metadata, no semantic effect; `is_applicable` returns TRUE and the element/definition queries report precise `E0402` diagnostics |
 | `semaphore` / `rdv_semaphore` / `locker`, the resource-sharing TCMs | 33 | blocking `up()`/`down()`/`lock()` park on a FIFO wake pass; `try_up()`/`try_down()` never switch; `set_value`/`set_max_value` rules enforced |
 | Reflection catalogue + `instance_iterator` | 32.1–32.2 | catalogue in [REFLECTION_2019.md](REFLECTION_2019.md); the base iterator walks the instance tree |
 | Set/list pseudo-method subsets, `set_of_values` | 5.10.5–6, 28.5, 27 | `set_of_values` reflects constant integer subtype bounds, including through aliases. `full_set_of_values` uses the representation bounds. List numeric aggregates, keyed extrema, filters and Boolean reductions support per-item expressions |
@@ -379,7 +396,8 @@ reading, nothing else.
   multiple distinct same-cycle samples (TMP-03), event-specific and
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
-  unsupported. A shadow occurrence/sample/timeline model exists in
+  unsupported. `detach(te)` evaluates on the single global timeline;
+  `delay` and `exec` report specific `E0120` diagnostics (TMP-06). A shadow occurrence/sample/timeline model exists in
   `src/timeline.rs` and records emissions in `RunResult`, but execution
   still uses the global cycle log.
   Unbounded obligation windows exhaust when the run ends — that is the
