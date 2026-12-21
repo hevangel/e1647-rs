@@ -2042,6 +2042,21 @@ fn run_inner(
         if resolve_method_blocks(types, &sequence.name, "body", origin_span()).is_err() {
             continue;
         }
+        // GEN-17: the started MAIN sequence is generated, not just
+        // created, so its fields hold values under the sequence type's
+        // `keep` constraints when body() starts. Without a solution
+        // the body does not start.
+        let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
+            interp.gen_object(sequence_index, &[])
+        });
+        if let Err(diagnostic) = generated {
+            interp.output.push_str(&format!(
+                "sequence {}: {}\n",
+                sequence.name,
+                diagnostic.render()
+            ));
+            continue;
+        }
         let program =
             crate::methods::Program::instance(types, interp.method_layers, &sequence.name, "body");
         let mut locals = BTreeMap::new();
@@ -5314,12 +5329,16 @@ impl<'a> Interp<'a> {
             let own = self.gen_object_fields(index, enclosing);
             self.deferred_unit_children.pop();
             own?;
-            let directed: Vec<KeepConstraint> = self
-                .instance_constraints(index, None, |_, _| false)
+            // GEN-17: an active view's constraints are admitted too,
+            // each read in the frame of the view declaring it, where the
+            // view's own fields (and child units) resolve to its slots.
+            let directed: Vec<(KeepConstraint, Option<String>)> = self
+                .instance_constraints(index, None, |_, _| true)
                 .into_iter()
-                .chain(enclosing)
-                .filter(|keep| !keep.is_bind && expr_touches_paths(&keep.expr, &names))
-                .cloned()
+                .map(|keep| (keep, self.declaring_active_view(index, keep)))
+                .chain(enclosing.iter().map(|keep| (keep, None)))
+                .filter(|(keep, _)| !keep.is_bind && expr_touches_paths(&keep.expr, &names))
+                .map(|(keep, view)| (keep.clone(), view))
                 .collect();
             let last = attempt + 1 == UNIT_TREE_ATTEMPTS || directed.is_empty();
             let children: Vec<(String, usize)> = self
@@ -5335,13 +5354,17 @@ impl<'a> Interp<'a> {
             for (name, child) in children {
                 let path = [name.clone()];
                 let mut keeps = Vec::new();
-                for keep in directed
+                for (keep, view) in directed
                     .iter()
-                    .filter(|keep| expr_extends_path(&keep.expr, &path))
+                    .filter(|(keep, _)| expr_extends_path(&keep.expr, &path))
                 {
-                    if let Some(expr) =
-                        self.rebase_unit_constraint(index, &keep.expr, &name, &names)
-                    {
+                    let scope = UnitRebase {
+                        parent: index,
+                        view: view.as_deref(),
+                        child: &name,
+                        children: &names,
+                    };
+                    if let Some(expr) = self.rebase_unit_constraint(&scope, &keep.expr) {
                         rebased_spans.push(keep.span);
                         keeps.push(KeepConstraint {
                             expr,
@@ -5367,7 +5390,7 @@ impl<'a> Interp<'a> {
                 continue;
             }
             let mut holds = true;
-            for keep in &directed {
+            for (keep, view) in &directed {
                 // A rebased soft constraint was weighed by the child's
                 // own soft passes; an unrebased one is dropped only on
                 // the final attempt.
@@ -5375,7 +5398,10 @@ impl<'a> Interp<'a> {
                     continue;
                 }
                 let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
-                let mut frame = Frame::default();
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
                 if !self.generation_candidate_matches(
                     &predicates,
                     Some(&mut frame),
@@ -5410,17 +5436,15 @@ impl<'a> Interp<'a> {
     /// form, a bare name the child also declares, or an unsupported
     /// expression shape. Such constraints are enforced by the
     /// post-generation check only.
-    fn rebase_unit_constraint(
-        &mut self,
-        parent: usize,
-        expr: &Expr,
-        child: &str,
-        children: &[String],
-    ) -> Option<Expr> {
-        let rebase = |this: &mut Self, inner: &Expr| {
-            this.rebase_unit_constraint(parent, inner, child, children)
-                .map(Box::new)
-        };
+    fn rebase_unit_constraint(&mut self, scope: &UnitRebase<'_>, expr: &Expr) -> Option<Expr> {
+        let UnitRebase {
+            parent,
+            view,
+            child,
+            children,
+        } = *scope;
+        let rebase =
+            |this: &mut Self, inner: &Expr| this.rebase_unit_constraint(scope, inner).map(Box::new);
         if let Some(segments) = constraint_path_segments(expr) {
             let span = expr.span();
             let (first, rest) = segments.split_first()?;
@@ -5463,21 +5487,40 @@ impl<'a> Interp<'a> {
                 // An enumerand or other unqualified constant evaluates
                 // the same in the child's frame, unless the child type
                 // declares a member of that name.
-                let child_type = match self.instances[parent].get(child) {
-                    Some(Value::Object(index)) => self.instances[*index].type_name.clone(),
-                    _ => return None,
-                };
-                let shadowed = self.types.iter().any(|ty| {
-                    (ty.name == child_type || self.type_is_a(&ty.name, &child_type))
-                        && (ty.fields.iter().any(|field| &field.name == first)
-                            || ty.methods.iter().any(|method| &method.name == first))
-                });
-                return (!shadowed).then(|| expr.clone());
+                return (!self.child_unit_shadows(parent, child, first)?).then(|| expr.clone());
             }
             if !parent_field {
                 return None;
             }
-            let value = self.eval(expr, &mut Frame::default(), Some(parent)).ok()?;
+            let mut frame = Frame {
+                method_owner: view.map(str::to_owned),
+                ..Frame::default()
+            };
+            let value = self.eval(expr, &mut frame, Some(parent)).ok()?;
+            // GEN-17: an enumerated parent value enters as its bare
+            // enumerand when that name means the same value in the
+            // child's frame: exactly one declared enumerated type has
+            // it, and the child type declares no member of that name.
+            if let Value::Enum { type_name, name } = &value {
+                let declaring = self
+                    .types
+                    .iter()
+                    .filter(|ty| {
+                        ty.kind == DeclarationKind::Type
+                            && ty.enumerals.iter().any(|enumeral| &enumeral.name == name)
+                    })
+                    .map(|ty| ty.name.as_str())
+                    .collect::<Vec<_>>();
+                if declaring != [type_name.as_str()]
+                    || self.child_unit_shadows(parent, child, name)?
+                {
+                    return None;
+                }
+                return Some(Expr::Ident {
+                    name: name.clone(),
+                    span,
+                });
+            }
             return value_literal(&value, span);
         }
         Some(match expr {
@@ -5518,7 +5561,7 @@ impl<'a> Interp<'a> {
                     crate::ast::InSetExpr::Items(items) => crate::ast::InSetExpr::Items(
                         items
                             .iter()
-                            .map(|item| self.rebase_unit_constraint(parent, item, child, children))
+                            .map(|item| self.rebase_unit_constraint(scope, item))
                             .collect::<Option<_>>()?,
                     ),
                     crate::ast::InSetExpr::Range(low, high) => {
@@ -5542,13 +5585,53 @@ impl<'a> Interp<'a> {
                     callee: rebase(self, callee)?,
                     args: args
                         .iter()
-                        .map(|arg| self.rebase_unit_constraint(parent, arg, child, children))
+                        .map(|arg| self.rebase_unit_constraint(scope, arg))
                         .collect::<Option<_>>()?,
                     span: *span,
                 }
             }
             _ => return None,
         })
+    }
+
+    /// The active `when` view of `owner` whose own constraints (beyond
+    /// its parent view's) include `keep`; `None` for a constraint of the
+    /// nominal type.
+    fn declaring_active_view(&self, owner: usize, keep: &KeepConstraint) -> Option<String> {
+        self.types
+            .iter()
+            .filter(|view| self.active_when_view(owner, view))
+            .find(|view| {
+                let start = self
+                    .when_parent(view)
+                    .map_or(0, |parent| parent.constraints.len());
+                view.constraints
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|own| std::ptr::eq(own, keep))
+            })
+            .map(|view| view.name.clone())
+    }
+
+    /// Whether the child unit held in `parent`'s field `child` (in the
+    /// nominal type or an active `when` view) declares a field or
+    /// method named `name`, so a bare `name` would mean something else
+    /// in the child's frame. `None` when the field holds no object.
+    fn child_unit_shadows(&self, parent: usize, child: &str, name: &str) -> Option<bool> {
+        let child_type = self.active_instance_fields(parent).into_iter().find_map(
+            |(field, value)| match value {
+                Value::Object(index) if field == child => {
+                    Some(self.instances[index].type_name.clone())
+                }
+                _ => None,
+            },
+        )?;
+        Some(self.types.iter().any(|ty| {
+            (ty.name == child_type || self.type_is_a(&ty.name, &child_type))
+                && (ty.fields.iter().any(|field| field.name == name)
+                    || ty.methods.iter().any(|method| method.name == name))
+        }))
     }
 
     /// The object's own fields under its type's constraints and
@@ -6745,7 +6828,8 @@ impl<'a> Interp<'a> {
                 continue;
             };
             let present = self.instances[index].subtype_fields.contains_key(&slot);
-            let generative = !field.no_gen && !field.is_const;
+            let generative =
+                !field.no_gen && !field.is_const && !self.is_unit_instance_field(field);
             if !present {
                 let value = if generative {
                     Value::Void
@@ -20672,10 +20756,20 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Whether a field a `when` view adds lives in a per-view slot of
+    /// the instance. A unit instance (`is instance`) does (GEN-17): it
+    /// is created when the slot is filled and generated as a child of
+    /// the unit tree; a unit reference is not modelled in a view.
     fn is_dynamic_subtype_field(&self, field: &crate::ast::Field) -> bool {
         !field.is_static
-            && !self.is_unit_typed(&field.ty)
+            && (!self.is_unit_typed(&field.ty) || field.is_instance)
             && !self.is_non_generatable_builtin(&field.ty)
+    }
+
+    /// A unit instance field: created with its holder (or its view
+    /// slot) and generated by [`Interp::gen_unit_tree`], never sampled.
+    fn is_unit_instance_field(&self, field: &crate::ast::Field) -> bool {
+        field.is_instance && self.is_unit_typed(&field.ty)
     }
 
     fn subtype_field_slot(
@@ -20745,7 +20839,7 @@ impl<'a> Interp<'a> {
         if let Some(value) = self.instances[index].subtype_fields.get(&slot) {
             return Ok(Some(value.clone()));
         }
-        if field.no_gen || field.is_const || field.range_gen {
+        if field.no_gen || field.is_const || field.range_gen || self.is_unit_instance_field(field) {
             let value = self.initial_field_value(field)?;
             self.instances[index].subtype_fields.insert(slot, value);
         } else {
@@ -22907,6 +23001,18 @@ fn expr_text(expr: &Expr) -> String {
         Expr::StringLiteral { value, .. } => format!("\"{value}\""),
         _ => "list".to_owned(),
     }
+}
+
+/// The frame a parent constraint is rebased from (GEN-13/GEN-17): the
+/// parent unit, the active `when` view declaring the constraint (its
+/// fields resolve there), the child-unit field rebased onto, and every
+/// child-unit field of the parent.
+#[derive(Clone, Copy)]
+struct UnitRebase<'s> {
+    parent: usize,
+    view: Option<&'s str>,
+    child: &'s str,
+    children: &'s [String],
 }
 
 /// How many times a unit and the unit instances below it are generated

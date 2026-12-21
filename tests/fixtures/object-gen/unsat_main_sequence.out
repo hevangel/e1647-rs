@@ -1,0 +1,2 @@
+sequence seq_s: 6:1: error[E0407]: 'seq_s'
+run

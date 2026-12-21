@@ -1,0 +1,2 @@
+implicit gen: 4:1: error[E0407]: 'lane_u'
+run
