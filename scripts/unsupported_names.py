@@ -24,10 +24,6 @@ SOURCES = ("src/interp.rs", "src/builtins.rs", "src/tables.rs")
 # Fixed-name E0419 entries in UNIMPLEMENTED_2019 that belong to a more
 # specific task than the clause 32.1 reflection model.
 TABLE_TASKS = {
-    "rerun": "LANG-14",
-    "do_bind_unit": "LANG-14",
-    "connect": "LANG-14",
-    "remap_hdl_path": "LANG-14",
     "set_per_inst_for_struct": "LANG-16",
     "set_unicov_hier": "LANG-16",
     "set_cross_instance_collection": "LANG-16",
@@ -275,8 +271,8 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     e0419 = [key for key in sites if key[1] == "E0419"]
     if len(e0405) != 13 or len(e0419) != 8:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
-    if len(table) != 70:
-        raise SystemExit(f"expected 70 UNIMPLEMENTED_2019 entries, found {len(table)}")
+    if len(table) != 66:
+        raise SystemExit(f"expected 66 UNIMPLEMENTED_2019 entries, found {len(table)}")
 
     out: list[str] = []
     add = out.append
@@ -313,7 +309,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("The scan reads string literals and the two registries in the current")
     add("source files. It proves:")
     add("")
-    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (70 expected at this")
+    add(f"- `UNIMPLEMENTED_2019` contains {len(table)} names (66 expected at this")
     add("  basis), each with its clause and, where the plan states a signature,")
     add("  an arity check. `n..*` means no upper arity is claimed.")
     task_counts = Counter(entry["task"] for entry in table)

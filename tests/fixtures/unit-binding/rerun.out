@@ -1,0 +1,15 @@
+sys run 1
+sys quit 1
+tick
+sys run 2
+tick
+sys quit 2
+tick
+sys run 3
+tick
+tick
+sys end 3
+tick
+worker quit
+worker run
+after worker rerun

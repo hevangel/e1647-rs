@@ -98,8 +98,10 @@
 //! - `E0419` a call to a recognised 2019 predefined-library name that
 //!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`]), and
 //!   the recognised but unmodeled `ERROR_AUTOMATIC` check effect
-//! - `E0420` `do_bind()` outside the connect_ports() generation
-//!   sub-phase (9.13.3)
+//! - `E0420` a binding or lifecycle routine called outside the phase it
+//!   is legal in: `do_bind()`, `do_bind_unit()` or `remap_hdl_path()`
+//!   outside the connect_ports() generation sub-phase (9.13.3), and
+//!   `rerun()` outside the run phase (28.3.5.1)
 //! - `E0421` a blocking clause 33 call (`up()`/`down()`/`lock()`) that
 //!   must suspend but runs in a non-suspendable context (an atomic
 //!   region or a non-scheduled method)
@@ -1294,13 +1296,25 @@ struct Interp<'a> {
     /// `disconnect()` / `disconnect_bound_set()` (9.13) since run start,
     /// as (instance, port) pairs.
     disconnected_ports: BTreeSet<(usize, String)>,
+    /// Procedural port bindings made by `do_bind_unit()` (9.13.5,
+    /// LANG-14): undirected (instance, port) pairs, possibly across
+    /// instances. `disconnect()` drops the edges that touch its port.
+    unit_port_binds: Vec<((usize, String), (usize, String))>,
     /// Whether the generate phases have completed (`post_generate()`
     /// has run): `covers.sample_cg()` is not permitted before it
     /// (14.8.2.10).
     post_generate_done: bool,
     /// TRUE while the `connect_ports()` sub-phase pass runs (9.13.3):
-    /// `do_bind()` is legal only inside it (`E0420` elsewhere).
+    /// `do_bind()`, `do_bind_unit()` and `remap_hdl_path()` are legal
+    /// only inside it (`E0420` elsewhere).
     in_connect_ports: bool,
+    /// TRUE while the run-phase scheduler loop runs: `rerun()`
+    /// (28.3.5.1) is legal only then (`E0420` elsewhere).
+    in_run_phase: bool,
+    /// Instances whose `rerun()` is pending, in call order: at the end
+    /// of the current tick their coroutines are removed and `quit()`
+    /// runs; at the start of the next cycle `run()` runs again.
+    pending_reruns: Vec<usize>,
     /// The last overall coverage grade computed by
     /// `covers.compute_overall_grade()` (14.9.6), read back by
     /// `covers.get_overall_grade()`.
@@ -1482,16 +1496,10 @@ fn check_message_matches(pattern: &str, text: &str) -> bool {
 /// consulted only when nothing else resolves.
 /// `(name, clause, arity (min, max))`.
 const UNIMPLEMENTED_2019: &[(&str, &str, (usize, usize))] = &[
-    // 28.3.5.1: deactivate a struct at the end of the current tick and
-    // reactivate it next cycle — the coroutine model has no per-tick
-    // struct activation to suspend.
-    ("rerun", "28.3.5.1", (0, 0)),
-    // 9.13.5-9.13.12 port-binding surface beyond the `keep bind`
-    // simple_port model: unit-level binding, directed method-port
-    // connection and HDL-path remapping.
-    ("do_bind_unit", "9.13.5-9.13.12", (2, 2)),
-    ("connect", "9.13.5-9.13.12", (1, 1)),
-    ("remap_hdl_path", "9.13.5-9.13.12", (1, 1)),
+    // `rerun()` (28.3.5.1), `do_bind_unit()`, `connect()` and
+    // `remap_hdl_path()` (9.13) left this table in LANG-14: see
+    // `Interp::request_rerun`, `Interp::do_bind_unit` and
+    // `Interp::call_port_method`.
     // 14.9.15-14.9.17 coverage-configuration calls.
     ("set_per_inst_for_struct", "14.9.15-14.9.17", (2, 2)),
     ("set_unicov_hier", "14.9.15-14.9.17", (2, 2)),
@@ -1826,8 +1834,11 @@ fn run_inner(
         type_port_binds: collect_type_port_binds(elaborated),
         type_port_unbound: collect_type_port_unbound(elaborated),
         disconnected_ports: BTreeSet::new(),
+        unit_port_binds: Vec::new(),
         post_generate_done: false,
         in_connect_ports: false,
+        in_run_phase: false,
+        pending_reruns: Vec::new(),
         overall_grade: None,
         table_cache: BTreeMap::new(),
     };
@@ -1981,24 +1992,7 @@ fn run_inner(
     // — 17.1.2). Round-robin turns run atomically
     // from one synchronization action to the next; when no coroutine is
     // eligible, one cycle passes.
-    interp.coroutines.push(Coroutine {
-        kind: CoroutineKind::Main {
-            instance: sys_index,
-            progress: crate::methods::Progress::new(Vec::new()),
-        },
-        id: interp.next_coroutine_id,
-        path: Vec::new(),
-        frame: Frame::default(),
-        me: Some(sys_index),
-        eligible_at_cycle: 0,
-        wake_event: None,
-        wake_sync: None,
-        suspended_temporal: false,
-        temporal_waited: 0,
-        span: origin_span(),
-        wait_start: None,
-    });
-    interp.next_coroutine_id += 1;
+    interp.push_main_coroutine(sys_index);
     // Cycle 0's sample only establishes the monitored values' baseline —
     // no previous value, so no edge can fire on it.
     interp.sample_sim_events();
@@ -2008,7 +2002,13 @@ fn run_inner(
     interp.refresh_instance_rules();
     // The last TEST_DONE objection dropped ends the scheduling: the
     // remaining TCMs are not resumed, the post-run phases still run.
-    while !interp.coroutines.is_empty() && !interp.stop_requested && !interp.objections_ended {
+    // A pending `rerun()` keeps the loop alive past an empty queue: the
+    // idle branch below ends the tick and reactivates the instance.
+    interp.in_run_phase = true;
+    while (!interp.coroutines.is_empty() || !interp.pending_reruns.is_empty())
+        && !interp.stop_requested
+        && !interp.objections_ended
+    {
         // The clause 33 wake pass: a blocking call parked a coroutine on
         // a sync object; service the oldest waiter whose condition
         // holds, before the turn pick — a resource produced in one
@@ -2029,11 +2029,33 @@ fn run_inner(
                 break;
             }
             interp.wait_budget -= 1;
+            // 28.3.5.1: the tick ends, so every pending `rerun()` target
+            // is deactivated (its coroutines removed, `quit()` run).
+            let reruns = std::mem::take(&mut interp.pending_reruns);
+            for &index in &reruns {
+                interp.deactivate_for_rerun(index, &mut diagnostics);
+            }
             interp.advance_temporal_cycles(1);
             // The virtual cycle advanced: sample the simulator-side
             // triggers (11.1.4.2). A fire feeds the temporal log, runs
             // the event's `on` blocks and wakes TCMs parked on it.
             interp.sample_sim_events();
+            // The next cycle starts: the rerun targets are reactivated:
+            // sys's `run()` plan becomes a fresh main coroutine, any
+            // other instance's `run()` blocks are called.
+            for index in reruns {
+                if interp.stop_requested {
+                    break;
+                }
+                if index == sys_index {
+                    interp.push_main_coroutine(sys_index);
+                    if let Some(main) = interp.coroutines.last_mut() {
+                        main.eligible_at_cycle = interp.cycle;
+                    }
+                } else {
+                    interp.call_phase_method(index, "run", &mut diagnostics);
+                }
+            }
             // The clause 11.4 monitoring: a rule that has become
             // unsatisfiable over the log prefix fires here — the failure
             // is reported (else body runs, DUT error counted) at the
@@ -2103,6 +2125,10 @@ fn run_inner(
             }
         }
     }
+    // A rerun still pending when the run ends (stop_run(), the last
+    // objection dropped) has no next cycle to reactivate in.
+    interp.in_run_phase = false;
+    interp.pending_reruns.clear();
     // The Table 1 run phase on the rest of the field tree: sys's own
     // run() blocks ran as the main coroutine above; after the scheduler
     // drains, run() is called on every other live instance, depth-first
@@ -2355,6 +2381,53 @@ impl<'a> Interp<'a> {
         for index in self.field_tree(root) {
             self.call_phase_method(index, name, diagnostics);
         }
+    }
+
+    /// Queue sys's composed `run()` plan as the main coroutine (13.2.2):
+    /// once at run start, and again when `sys.rerun()` reactivates it.
+    fn push_main_coroutine(&mut self, sys_index: usize) {
+        self.coroutines.push(Coroutine {
+            kind: CoroutineKind::Main {
+                instance: sys_index,
+                progress: crate::methods::Progress::new(Vec::new()),
+            },
+            id: self.next_coroutine_id,
+            path: Vec::new(),
+            frame: Frame::default(),
+            me: Some(sys_index),
+            eligible_at_cycle: 0,
+            wake_event: None,
+            wake_sync: None,
+            suspended_temporal: false,
+            temporal_waited: 0,
+            span: origin_span(),
+            wait_start: None,
+        });
+        self.next_coroutine_id += 1;
+    }
+
+    /// The deactivation half of `rerun()` (28.3.5.1), at the end of the
+    /// tick: every coroutine running on the instance (sys's main `run()`
+    /// plan, the TCMs started on it) is removed with its temporal waits
+    /// and its place in a clause 33 wait queue, then the instance's
+    /// `quit()` blocks run. A locker held by a removed coroutine stays
+    /// held (no holder-to-locker index exists).
+    fn deactivate_for_rerun(&mut self, index: usize, diagnostics: &mut Vec<ExecError>) {
+        let mut position = 0;
+        while position < self.coroutines.len() {
+            if self.coroutines[position].me != Some(index) {
+                position += 1;
+                continue;
+            }
+            let co = self.coroutines.remove(position);
+            if let Some((sync, serial)) = &co.wake_sync {
+                sync.borrow_mut()
+                    .waiters
+                    .retain(|(waiting, _)| waiting != serial);
+            }
+            self.retire_temporal_waits(co.id);
+        }
+        self.call_phase_method(index, "quit", diagnostics);
     }
 
     /// Run every composed block of the phase method `name` on one
@@ -8276,6 +8349,8 @@ impl<'a> Interp<'a> {
                     ("get_ports_recursively", []) => {
                         return Ok(self.instance_ports_recursively(object_index));
                     }
+                    ("rerun", _) => return self.request_rerun(object_index, &args, span),
+                    ("do_bind_unit", _) => return self.do_bind_unit(&args, span),
                     _ => {}
                 }
                 // The recognised-but-unimplemented 2019 surface (E0419)
@@ -8979,10 +9054,13 @@ impl<'a> Interp<'a> {
     }
 
     /// The 9.13 port binding methods over the `keep bind` simple_port
-    /// model: `get_bound_set()` (9.13.9), `is_connected()` (9.13.10),
-    /// `disconnect()` (9.13.11) and `disconnect_bound_set()`
-    /// (9.13.12) are implemented; `connect()` and `remap_hdl_path()`
-    /// fall to the E0419 table (no method-port model).
+    /// model plus the `do_bind_unit()` edges: `get_bound_set()`
+    /// (9.13.9), `is_connected()` (9.13.10), `disconnect()` (9.13.11),
+    /// `disconnect_bound_set()` (9.13.12) and `remap_hdl_path()` are
+    /// implemented. `connect()` is the directed method-port connection;
+    /// only simple and event ports exist in this stage (method ports
+    /// are not parsed), so on those receivers it is an E0402 operand
+    /// error that names the binding forms that do apply.
     fn call_port_method(
         &mut self,
         owner: usize,
@@ -9015,14 +9093,37 @@ impl<'a> Interp<'a> {
             ("disconnect", []) => {
                 // 9.13.11: remove every connection of the port; its
                 // bound set becomes the port itself.
-                self.disconnected_ports.insert((owner, port.to_owned()));
+                let node = (owner, port.to_owned());
+                self.unit_port_binds
+                    .retain(|(first, second)| *first != node && *second != node);
+                self.disconnected_ports.insert(node);
                 Ok(Value::Void)
             }
+            ("connect", [_]) => {
+                let kind = self.port_kind_name(owner, port);
+                Err(self.error(
+                    "E0402",
+                    format!(
+                        "'connect()' connects method ports (9.13); '{port}' is {kind}, which binds \
+                         through keep bind() or do_bind_unit(); method ports are not modelled in \
+                         this stage"
+                    ),
+                    span,
+                ))
+            }
+            ("connect", _) => Err(self.error(
+                "E0402",
+                format!("'connect' expects 1 argument(s), got {}", values.len()),
+                span,
+            )),
+            ("remap_hdl_path", _) => self.remap_port_hdl_path(owner, port, &values, span),
             ("disconnect_bound_set", []) => {
                 // 9.13.12: disconnect every port of the bound set.
                 let members = self.port_bound_set(owner, port);
-                for (member_owner, member_name) in members {
-                    self.disconnected_ports.insert((member_owner, member_name));
+                for member in members {
+                    self.unit_port_binds
+                        .retain(|(first, second)| *first != member && *second != member);
+                    self.disconnected_ports.insert(member);
                 }
                 Ok(Value::Void)
             }
@@ -9045,36 +9146,265 @@ impl<'a> Interp<'a> {
     /// binds are intra-instance). Edges touching a port disconnected
     /// since run start drop out.
     fn port_bound_set(&self, owner: usize, port: &str) -> Vec<(usize, String)> {
-        if self.disconnected_ports.contains(&(owner, port.to_owned())) {
-            return vec![(owner, port.to_owned())];
-        }
-        let type_name = self.instances[owner].type_name.clone();
-        let Some(edges) = self.type_port_binds.get(&type_name) else {
-            return vec![(owner, port.to_owned())];
-        };
-        let mut visited: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::from([port.to_owned()]);
-        let mut queue = vec![port.to_owned()];
+        let start = (owner, port.to_owned());
+        let mut visited: BTreeSet<(usize, String)> = BTreeSet::from([start.clone()]);
+        let mut queue = vec![start];
         while let Some(current) = queue.pop() {
-            for (first, second) in edges {
-                let partner = if *first == current {
-                    second
-                } else if *second == current {
-                    first
-                } else {
-                    continue;
-                };
-                // An edge to (or from) a port disconnected on this
-                // instance no longer connects.
-                if self.disconnected_ports.contains(&(owner, partner.clone())) {
-                    continue;
+            let mut partners: Vec<(usize, String)> = Vec::new();
+            // The type's `keep bind` edges between the instance's own
+            // ports; an edge to (or from) a port disconnected on this
+            // instance no longer connects.
+            if !self.disconnected_ports.contains(&current)
+                && let Some(edges) = self
+                    .type_port_binds
+                    .get(&self.instances[current.0].type_name)
+            {
+                for (first, second) in edges {
+                    let partner = if *first == current.1 {
+                        second
+                    } else if *second == current.1 {
+                        first
+                    } else {
+                        continue;
+                    };
+                    let partner = (current.0, partner.clone());
+                    if !self.disconnected_ports.contains(&partner) {
+                        partners.push(partner);
+                    }
                 }
+            }
+            // The procedural `do_bind_unit()` edges, across instances.
+            // `disconnect()` removes these outright, so an edge present
+            // here was made after any disconnect of its ports.
+            for (first, second) in &self.unit_port_binds {
+                if *first == current {
+                    partners.push(second.clone());
+                } else if *second == current {
+                    partners.push(first.clone());
+                }
+            }
+            for partner in partners {
                 if visited.insert(partner.clone()) {
-                    queue.push(partner.clone());
+                    queue.push(partner);
                 }
             }
         }
-        visited.into_iter().map(|name| (owner, name)).collect()
+        visited.into_iter().collect()
+    }
+
+    /// The port's declared kind, for diagnostics.
+    fn port_kind_name(&self, owner: usize, port: &str) -> &'static str {
+        let is_event = self
+            .instance_port_declarations(owner)
+            .find(|(_, info)| info.name == port)
+            .is_some_and(|(_, info)| info.is_event);
+        if is_event {
+            "an event_port"
+        } else {
+            "a simple_port"
+        }
+    }
+
+    /// `rerun()` (28.3.5.1) on any struct: deactivate it at the end of
+    /// the current tick (its coroutines removed, `quit()` run) and
+    /// reactivate it at the start of the next cycle (`run()` run again).
+    /// Legal only while the run-phase scheduler runs (`E0420`
+    /// elsewhere); a second request in the same tick is one rerun.
+    fn request_rerun(
+        &mut self,
+        index: usize,
+        args: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !args.is_empty() {
+            return Err(self.error(
+                "E0402",
+                format!("'rerun' expects 0 argument(s), got {}", args.len()),
+                span,
+            ));
+        }
+        if !self.in_run_phase {
+            return Err(self.error(
+                "E0420",
+                "rerun() may only be called during the run phase (28.3.5.1)",
+                span,
+            ));
+        }
+        if !self.pending_reruns.contains(&index) {
+            self.pending_reruns.push(index);
+        }
+        Ok(Value::Void)
+    }
+
+    /// `do_bind_unit(unit1, unit2)` (9.13.5): bind every port of
+    /// `unit1` to the port of the same name in `unit2`. The call is
+    /// directed (not symmetric): every `unit1` port needs a same-named
+    /// port of the same kind (simple or event) in `unit2`, while
+    /// `unit2`'s other ports stay as they are. Legal only in the
+    /// connect_ports() sub-phase (`E0420` elsewhere). The arguments are
+    /// validated before any edge is recorded, so a failing call binds
+    /// nothing. Port directions and element types are not compared:
+    /// the elaborated port model does not keep them.
+    fn do_bind_unit(&mut self, args: &[Value], span: crate::ast::Span) -> Result<Value, ExecError> {
+        let [first, second] = args else {
+            return Err(self.error(
+                "E0402",
+                format!("'do_bind_unit' expects 2 argument(s), got {}", args.len()),
+                span,
+            ));
+        };
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "do_bind_unit() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        let mut units = [0usize; 2];
+        for (slot, value) in units.iter_mut().zip([first, second]) {
+            let Value::Object(index) = value else {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit' expects two unit instances, got {}",
+                        self.value_kind(value)
+                    ),
+                    span,
+                ));
+            };
+            let type_name = &self.instances[*index].type_name;
+            let base = type_name.rsplit(' ').next().unwrap_or(type_name);
+            let is_unit = self
+                .types
+                .iter()
+                .any(|t| t.name == base && t.kind == DeclarationKind::Unit);
+            if !is_unit {
+                return Err(self.error(
+                    "E0402",
+                    format!("'do_bind_unit' expects two unit instances, got struct '{type_name}'"),
+                    span,
+                ));
+            }
+            *slot = *index;
+        }
+        let [source, target] = units;
+        if source == target {
+            return Err(self.error(
+                "E0402",
+                "'do_bind_unit' cannot bind a unit instance to itself",
+                span,
+            ));
+        }
+        let target_ports: Vec<(String, bool)> = self
+            .instance_port_declarations(target)
+            .map(|(_, port)| (port.name.clone(), port.is_event))
+            .collect();
+        let source_ports: Vec<(String, bool)> = self
+            .instance_port_declarations(source)
+            .map(|(_, port)| (port.name.clone(), port.is_event))
+            .collect();
+        let mut edges = Vec::new();
+        for (name, is_event) in source_ports {
+            let Some((_, target_event)) = target_ports.iter().find(|(other, _)| *other == name)
+            else {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' of '{}' has no port of the same name in '{}'",
+                        self.instances[source].type_name, self.instances[target].type_name
+                    ),
+                    span,
+                ));
+            };
+            if *target_event != is_event {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' is {} in '{}' but {} in '{}'",
+                        self.port_kind_name(source, &name),
+                        self.instances[source].type_name,
+                        self.port_kind_name(target, &name),
+                        self.instances[target].type_name
+                    ),
+                    span,
+                ));
+            }
+            for (owner, port) in [(source, &name), (target, &name)] {
+                let type_name = &self.instances[owner].type_name;
+                if self
+                    .type_port_unbound
+                    .get(type_name)
+                    .is_some_and(|ports| ports.contains(port))
+                {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "'do_bind_unit': port '{port}' of '{type_name}' is declared \
+                             keep bind({port}, empty)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            edges.push(((source, name.clone()), (target, name)));
+        }
+        for edge in edges {
+            let reversed = (edge.1.clone(), edge.0.clone());
+            if !self.unit_port_binds.contains(&edge) && !self.unit_port_binds.contains(&reversed) {
+                self.unit_port_binds.push(edge);
+            }
+        }
+        Ok(Value::Void)
+    }
+
+    /// `port.remap_hdl_path(path)` (9.13): replace the port's HDL path
+    /// on this instance (a `keep <port>.hdl_path() == ..` binding
+    /// included) with `path`. Legal only in the connect_ports()
+    /// sub-phase, before any port value is accessed (`E0420`
+    /// elsewhere); the path must be a non-empty string.
+    fn remap_port_hdl_path(
+        &mut self,
+        owner: usize,
+        port: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [value] = values else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'remap_hdl_path' expects 1 argument(s), got {}",
+                    values.len()
+                ),
+                span,
+            ));
+        };
+        let Value::Str(path) = value else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'remap_hdl_path' expects a string path, got {}",
+                    self.value_kind(value)
+                ),
+                span,
+            ));
+        };
+        if path.is_empty() {
+            return Err(self.error("E0402", "'remap_hdl_path' expects a non-empty path", span));
+        }
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "remap_hdl_path() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        let ports = &mut self.instances[owner].ports;
+        match ports.iter_mut().find(|(name, _)| name == port) {
+            Some((_, slot)) => *slot = path.clone(),
+            None => ports.push((port.to_owned(), path.clone())),
+        }
+        Ok(Value::Void)
     }
 
     /// 9.13.10: TRUE when the port is connected — a bound set larger
@@ -22752,6 +23082,69 @@ fn next_assignment(current: &mut [i128], ranges: &[(i64, i64)]) -> bool {
         *value = i128::from(*lower);
     }
     false
+}
+
+#[cfg(test)]
+mod port_remap_tests {
+    use super::*;
+
+    /// A test-only backend that records every path read.
+    struct RecordingReads(Rc<RefCell<Vec<String>>>);
+
+    impl crate::hdl::Simulator for RecordingReads {
+        fn load(_: &str, _: &str) -> Result<Self, String> {
+            Err("test-only backend".to_owned())
+        }
+        fn name(&self) -> &'static str {
+            "recording-reads-test"
+        }
+        fn set(&mut self, _: &str, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn get(&mut self, path: &str) -> Result<i128, String> {
+            self.0.borrow_mut().push(path.to_owned());
+            Ok(1)
+        }
+        fn run(&mut self, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish_checked(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remap_hdl_path_replaces_the_keep_hdl_path_binding() {
+        // LANG-14 (9.13): a port read after remap_hdl_path() in
+        // connect_ports() goes to the remapped path, not the path of
+        // the port's keep hdl_path() constraint.
+        let parsed = crate::parser::parse(
+            "extend sys {\n    \
+             p: inout simple_port of bit is instance;\n    \
+             keep p.hdl_path() == \"top.old\";\n    \
+             connect_ports() is also { p.remap_hdl_path(\"top.new\"); };\n    \
+             run() is also { out(p$, \"\\n\"); };\n};\n",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        let result = run_inner(
+            &elaborated,
+            1,
+            &crate::solve::Solver::Auto,
+            Some(crate::hdl::SignalSource::Real(Box::new(RecordingReads(
+                Rc::clone(&reads),
+            )))),
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "1\n");
+        assert_eq!(*reads.borrow(), vec!["top.new".to_owned()]);
+    }
 }
 
 #[cfg(test)]

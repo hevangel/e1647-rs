@@ -1,0 +1,4 @@
+22:31: error[E0420]: remap_hdl_path() may only be called in the connect_ports() sub-phase (9.13.3)
+12:31: error[E0402]: 'remap_hdl_path' expects a string path, got a number
+16:31: error[E0402]: 'remap_hdl_path' expects a non-empty path
+25:9: error[E0420]: remap_hdl_path() may only be called in the connect_ports() sub-phase (9.13.3)

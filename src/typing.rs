@@ -276,6 +276,10 @@ const PREDEFINED_MEMBERS: &[&str] = &[
     // table whatever the receiver.
     "raise_objection",
     "drop_objection",
+    // `rerun()` (28.3.5.1) on any struct and `do_bind_unit()` (9.13.5),
+    // dispatched by the runtime's predefined-method fallback (LANG-14).
+    "rerun",
+    "do_bind_unit",
 ];
 
 /// The statement/expression checker for one method body.

@@ -5368,29 +5368,30 @@ fn port_disconnect_clears_the_bound_set() {
 }
 
 #[test]
-fn port_connect_and_remap_hdl_path_are_e0419() {
-    // T8.3: the method-port connection and HDL-path remapping calls are
-    // recognised (9.13.5-9.13.12) but not implemented in this stage.
+fn port_connect_and_remap_hdl_path_are_not_e0419_stubs() {
+    // LANG-14 (9.13): connect() on a simple port is an E0402 operand
+    // error (method ports are not modelled); remap_hdl_path() in the
+    // connect_ports() sub-phase gives a pathless port an HDL path.
     let result = run_source(
         "extend sys {\n    \
          p: inout simple_port of bit is instance;\n    \
          run() is also { p.connect(p); };\n};\n",
         1,
     );
-    assert_eq!(result.diagnostics[0].code, "E0419");
-    assert!(result.diagnostics[0].render().contains("'connect()'"));
-    let result = run_source(
-        "extend sys {\n    \
-         p: inout simple_port of bit is instance;\n    \
-         run() is also { p.remap_hdl_path(\"sig\"); };\n};\n",
-        1,
-    );
-    assert_eq!(result.diagnostics[0].code, "E0419");
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("'remap_hdl_path()'")
+            .contains("'connect()' connects method ports")
     );
+    let output = clean_output(
+        "extend sys {\n    \
+         p: inout simple_port of bit is instance;\n    \
+         connect_ports() is also { p.remap_hdl_path(\"sig\"); };\n    \
+         run() is also { out(p.is_connected(), \"\\n\"); };\n};\n",
+        1,
+    );
+    assert_eq!(output, "TRUE\n");
 }
 
 #[test]
@@ -5744,20 +5745,20 @@ fn for_each_over_an_integer_set_literal_and_a_set_value() {
 }
 
 #[test]
-fn rerun_is_e0419() {
-    // T8.1 (28.3.5.1): rerun() — deactivate at the end of the current
-    // tick, reactivate next cycle — has no per-tick struct activation
-    // in the coroutine model, so it is an honest E0419 stub.
-    let result = run_source("extend sys {\n    run() is also { sys.rerun(); };\n};\n", 1);
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0419");
-    assert!(
-        diagnostic
-            .render()
-            .contains("'rerun()' is recognised (clause 28.3.5.1)"),
-        "rendered: {}",
-        diagnostic.render()
+fn rerun_reactivates_sys_in_the_next_cycle() {
+    // LANG-14 (28.3.5.1): sys.rerun() ends sys's run() at the end of
+    // the tick (quit() runs) and calls run() again next cycle.
+    let output = clean_output(
+        "extend sys {\n    \
+         !count: uint;\n    \
+         run() is also {\n        \
+         count += 1;\n        \
+         out(\"run \", count, \"\\n\");\n        \
+         if count < 2 { sys.rerun(); wait cycle; out(\"not reached\\n\"); };\n    };\n    \
+         quit() is also { out(\"quit \", count, \"\\n\"); };\n};\n",
+        1,
     );
+    assert_eq!(output, "run 1\nquit 1\nrun 2\nquit 2\n");
 }
 
 #[test]
