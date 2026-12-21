@@ -1,0 +1,6 @@
+26:31: error[E0402]: 'do_bind_unit': port 'extra' of 'two_u' has no port of the same name in 'one_u'
+31:31: error[E0402]: 'do_bind_unit': port 'p' is a simple_port in 'one_u' but an event_port in 'event_u'
+36:31: error[E0402]: 'do_bind_unit': port 'p' of 'empty_u' is declared keep bind(p, empty)
+40:31: error[E0402]: 'do_bind_unit' cannot bind a unit instance to itself
+45:40: error[E0402]: 'do_bind_unit' expects two unit instances, got struct 'plain_s'
+55:9: error[E0420]: do_bind_unit() may only be called in the connect_ports() sub-phase (9.13.3)

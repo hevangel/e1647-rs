@@ -24,10 +24,6 @@ SOURCES = ("src/interp.rs", "src/builtins.rs", "src/tables.rs")
 # Fixed-name E0419 entries in UNIMPLEMENTED_2019 that belong to a more
 # specific task than the clause 32.1 reflection model.
 TABLE_TASKS = {
-    "rerun": "LANG-14",
-    "do_bind_unit": "LANG-14",
-    "connect": "LANG-14",
-    "remap_hdl_path": "LANG-14",
     "set_per_inst_for_struct": "LANG-16",
     "set_unicov_hier": "LANG-16",
     "set_cross_instance_collection": "LANG-16",
