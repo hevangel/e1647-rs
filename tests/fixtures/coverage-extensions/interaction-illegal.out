@@ -1,0 +1,4 @@
+dut_error: illegal coverage value 2 in 'sys.cg.n'
+dut_error: illegal coverage value 3 in 'sys.cg.n'
+after
+Checking is complete - 2 DUT error(s).

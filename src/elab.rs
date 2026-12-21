@@ -1603,7 +1603,10 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     // monomorphization worklist; a file-declared name of the same kind
     // shadows the builtin (the synthesized entry is skipped).
     compose_builtin_numeric_interfaces(&mut types);
-    let coverage_constant_diagnostics = crate::coverage::resolve_constants(&mut types);
+    // Item `using also` overrides (14.6) fold into their targets first, so
+    // constant resolution and every later coverage stage see one item.
+    let mut coverage_constant_diagnostics = crate::coverage::fold_using_also(&mut types);
+    coverage_constant_diagnostics.extend(crate::coverage::resolve_constants(&mut types));
     let method_layers = composed_method_layers(&types, &any_unit.methods);
     let mut result = Elaborated {
         method_layers,

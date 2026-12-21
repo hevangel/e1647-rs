@@ -30,10 +30,13 @@
 //! interpreter evaluates Boolean filters and per-unit visibility. The
 //! conservative type pass checks supported Boolean option expressions in
 //! their owner/source/unit scopes. Basic item radix options format numeric
-//! bucket labels. Full option type checking, predicates over composite-valued
+//! bucket labels. Item `using also` overrides (14.6) fold into their
+//! targets before constant resolution (`coverage/extensions.rs`). `never`
+//! is not an option keyword and stays an unsupported-option E0224. Full
+//! option type checking, predicates over composite-valued
 //! sources, general real predicates and general
-//! constant/type resolution for range parameters,
-//! item `using also` overrides and the wider runtime configuration API
+//! constant/type resolution for range parameters
+//! and the wider runtime configuration API
 //! remain unfinished. No conformance is claimed.
 
 use crate::ast::{CoverGroupDecl, CoverItemDecl, CoverItemKind, Expr, ScalarBase, TypeExpr};
@@ -41,9 +44,11 @@ use crate::lexer::{Token, TokenKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod constants;
+mod extensions;
 mod proof;
 pub(crate) use constants::resolve as resolve_constants;
 pub(crate) use constants::scalar_type as constant_scalar_type;
+pub(crate) use extensions::fold_using_also;
 pub(crate) use proof::{ScalarDomain, prove_predicate};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2513,15 +2518,19 @@ pub(crate) fn validate_types(
                             }
                         }
                     }
-                    for (effect, per_unit) in [
-                        (&effect_options.ignore, false),
-                        (&effect_options.illegal, false),
-                        (&effect_options.instance_ignore, true),
-                        (&effect_options.instance_illegal, true),
+                    for (effect, per_unit, option) in [
+                        (&effect_options.ignore, false, "ignore"),
+                        (&effect_options.illegal, false, "illegal"),
+                        (&effect_options.instance_ignore, true, "instance_ignore"),
+                        (&effect_options.instance_illegal, true, "instance_illegal"),
                     ] {
                         if let Some(expr) = effect {
                             if per_unit && options.unit_scope.is_none() {
-                                diagnostics.push(option_error(&item.using, "instance_ignore/instance_illegal require per_unit_instance (14.3.4)"));
+                                // Point at the effective entry, which a
+                                // `using also` override may have supplied.
+                                let entry =
+                                    option_entry(&item.using, option).unwrap_or(&item.using);
+                                diagnostics.push(option_error(entry, "instance_ignore/instance_illegal require per_unit_instance (14.3.4)"));
                             } else if let Err(diagnostic) = validate_effect(
                                 expr,
                                 &inputs,
@@ -2541,7 +2550,7 @@ pub(crate) fn validate_types(
                             && options.unit_scope.is_none() =>
                     {
                         diagnostics.push(option_error(
-                            &item.using,
+                            option_entry(&item.using, "instance_no_collect").unwrap_or(&item.using),
                             "item instance_no_collect requires per_unit_instance (14.3.4)",
                         ));
                     }
