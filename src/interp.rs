@@ -1090,7 +1090,9 @@ fn coverage_midpoint(lo: i128, hi: i128) -> i128 {
 #[derive(Default, Clone)]
 struct GenerationDomains {
     integers: IntegerDomains,
-    list_lengths: BTreeMap<String, (i128, i128)>,
+    /// Allowed lengths per list field as a canonical interval set, so a
+    /// mixed set (`l.size() in [1, 3 .. 5]`) keeps its gaps.
+    list_lengths: IntegerDomains,
     integer_alternatives: Vec<Vec<IntegerDomains>>,
     /// The site's `field == select { .. }` distributions, highest
     /// priority (latest declared) first. Each generation attempt draws
@@ -1160,7 +1162,7 @@ impl GenerationDomains {
                 self.narrow_integers(name, canonical_set(vec![range]))
             }
             GenerationTarget::ListLength(name) => {
-                intersect_domain(&mut self.list_lengths, name, range)
+                narrow_integer_domain(&mut self.list_lengths, name, canonical_set(vec![range]))
             }
         }
     }
@@ -8184,27 +8186,31 @@ impl<'a> Interp<'a> {
         let Some(target) = self.generation_target(element) else {
             return;
         };
-        if let GenerationTarget::ListLength(_) = target {
-            if !negated
-                && let InSetExpr::Range(low, high) = set
-                && let (Some(low), Some(high)) =
-                    (self.const_int_eval(low), self.const_int_eval(high))
-            {
-                domains.narrow(target, (low, high));
-            }
+        if matches!(set, InSetExpr::Expr(_)) {
             return;
         }
-        let GenerationTarget::Integer(name) = target else {
+        let Some(ranges) = self.constant_integer_set_intervals(set) else {
             return;
         };
-        if let Some(ranges) = self.constant_integer_set_intervals(set) {
-            let allowed = canonical_set(ranges);
-            let allowed = if negated {
-                complement_interval_set(&allowed, (i128::MIN, i128::MAX))
-            } else {
-                allowed
-            };
-            domains.narrow_integers(name, allowed);
+        let allowed = canonical_set(ranges);
+        // A length is never negative, so a negated length literal's
+        // complement starts at zero.
+        let floor = match target {
+            GenerationTarget::Integer(_) => i128::MIN,
+            GenerationTarget::ListLength(_) => 0,
+        };
+        let allowed = if negated {
+            complement_interval_set(&allowed, (floor, i128::MAX))
+        } else {
+            allowed
+        };
+        match target {
+            GenerationTarget::Integer(name) => domains.narrow_integers(name, allowed),
+            // Lengths narrow through any constant literal: a range, a
+            // value list or a mixed set (`l.size() in [1, 3 .. 5]`).
+            GenerationTarget::ListLength(name) => {
+                narrow_integer_domain(&mut domains.list_lengths, name, allowed)
+            }
         }
     }
 
@@ -8894,25 +8900,27 @@ impl<'a> Interp<'a> {
         ty: &TypeExpr,
         domains: &GenerationDomains,
     ) -> Result<Value, ExecError> {
-        if let Some(&(minimum, maximum)) = domains.list_lengths.get(field)
+        if let Some(allowed) = domains.list_lengths.get(field)
             && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
         {
-            let low = minimum.max(0);
-            let high = if minimum == i128::MIN {
-                maximum.min(DEFAULT_GENERATED_LIST_MAX)
-            } else if maximum == i128::MAX {
-                low.max(DEFAULT_GENERATED_LIST_MAX)
-            } else {
-                maximum
-            }
-            .min(MAX_GENERATED_LIST_LENGTH);
+            let candidates = list_length_candidates(allowed);
             // A contradictory length leaves an empty candidate for the
             // usual constraint validation and soft-constraint retry.
-            let length = match low.cmp(&high) {
-                std::cmp::Ordering::Less => low + self.rng.below((high - low + 1) as u128) as i128,
-                std::cmp::Ordering::Equal => low,
-                std::cmp::Ordering::Greater => 0,
-            };
+            let total: u128 = candidates
+                .iter()
+                .map(|&(low, high)| (high - low + 1) as u128)
+                .sum();
+            let mut length = candidates.first().map_or(0, |&(low, _)| low);
+            if total > 1 {
+                let mut pick = self.rng.below(total) as i128;
+                for &(low, high) in &candidates {
+                    if pick <= high - low {
+                        length = low + pick;
+                        break;
+                    }
+                    pick -= high - low + 1;
+                }
+            }
             return self.sample_list(&element, length as usize);
         }
         if let Some(value) = domains.fixed.get(field) {
@@ -22184,16 +22192,25 @@ fn width_bits(width: &Option<Box<Expr>>, default_bits: u32) -> u32 {
 /// Narrow a field's sampling domain to the intersection with one more
 /// constraint shape's bounds. Unbounded so far means the full integer
 /// range.
-fn intersect_domain(
-    domains: &mut BTreeMap<String, (i128, i128)>,
-    name: &str,
-    bounds: (i128, i128),
-) {
-    let entry = domains
-        .entry(name.to_owned())
-        .or_insert((i128::MIN, i128::MAX));
-    entry.0 = entry.0.max(bounds.0);
-    entry.1 = entry.1.min(bounds.1);
+/// The lengths a generated list may take within its allowed interval
+/// set: an unbounded low end caps the top at the default maximum, an
+/// unbounded high end extends the last interval up to that default, and
+/// every length stays within the generation cap.
+fn list_length_candidates(allowed: &[(i128, i128)]) -> Vec<(i128, i128)> {
+    let (Some(&(minimum, _)), Some(&(last_low, maximum))) = (allowed.first(), allowed.last())
+    else {
+        return Vec::new();
+    };
+    let low = minimum.max(0);
+    let high = if minimum == i128::MIN {
+        maximum.min(DEFAULT_GENERATED_LIST_MAX)
+    } else if maximum == i128::MAX {
+        last_low.max(low).max(DEFAULT_GENERATED_LIST_MAX)
+    } else {
+        maximum
+    }
+    .min(MAX_GENERATED_LIST_LENGTH);
+    intersect_interval_sets(allowed, &[(low, high)])
 }
 
 fn narrow_integer_domain(domains: &mut IntegerDomains, name: &str, allowed: Vec<(i128, i128)>) {

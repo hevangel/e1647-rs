@@ -293,6 +293,9 @@ struct TypeChecker<'a> {
     types: &'a [ElaboratedType],
     /// Enumerand → its enumeral type name (composed `type` kinds).
     enumeral_table: BTreeMap<String, String>,
+    /// Enumerand names declared by more than one enumerated type: a bare
+    /// use names no single type.
+    ambiguous_enumerals: BTreeSet<String>,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
     /// Append-only during traversal so nested expressions can report all
@@ -312,10 +315,16 @@ impl<'a> TypeChecker<'a> {
         let types = &elaborated.types;
         let defines = &elaborated.defines;
         let mut enumeral_table = BTreeMap::new();
+        let mut ambiguous_enumerals = BTreeSet::new();
         for t in types {
             if t.kind == DeclarationKind::Type {
                 for enumeral in &t.enumerals {
-                    enumeral_table.insert(enumeral.name.clone(), t.name.clone());
+                    if let Some(previous) =
+                        enumeral_table.insert(enumeral.name.clone(), t.name.clone())
+                        && previous != t.name
+                    {
+                        ambiguous_enumerals.insert(enumeral.name.clone());
+                    }
                 }
             }
         }
@@ -325,6 +334,7 @@ impl<'a> TypeChecker<'a> {
             expected_kind: None,
             types,
             enumeral_table,
+            ambiguous_enumerals,
             locals: vec![BTreeMap::new()],
             binding_writes: Vec::new(),
             return_ty: None,
@@ -1091,6 +1101,46 @@ impl<'a> TypeChecker<'a> {
             kind => kind,
         };
         self.check_membership_set(element, item, set, span);
+        self.check_set_enum_types(set);
+    }
+
+    /// A bracket set literal's named values (single values and range
+    /// bounds, across every part of a mixed literal) are enumerals of
+    /// one enumerated type: `[red, small .. large]` mixing `color_t`
+    /// with `size_t` is rejected (4.11.6, 5.2.12). Only names resolve
+    /// here; an enumerand declared by several types names none.
+    fn check_set_enum_types(&mut self, set: &crate::ast::InSetExpr) {
+        if matches!(set, crate::ast::InSetExpr::Expr(_)) {
+            return;
+        }
+        let mut first: Option<String> = None;
+        for expr in set.sub_exprs() {
+            let mut inner = expr;
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let Expr::Ident { name, .. } = inner else {
+                continue;
+            };
+            if self.ambiguous_enumerals.contains(name) {
+                continue;
+            }
+            let Ty::Enum(type_name) = self.infer_ident(name) else {
+                continue;
+            };
+            match &first {
+                None => first = Some(type_name),
+                Some(expected) if *expected != type_name => {
+                    let message = format!(
+                        "the set literal mixes enumerals of '{expected}' and '{type_name}'"
+                    );
+                    self.diagnostics
+                        .push(self.error("E0223", message, expr.span()));
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     /// [`Self::check_membership`] over one set shape, with `item` the
@@ -1158,6 +1208,7 @@ impl<'a> TypeChecker<'a> {
         for expr in set.sub_exprs() {
             self.infer(expr);
         }
+        self.check_set_enum_types(set);
     }
 
     /// Traverse temporal value children without inventing an event type or
