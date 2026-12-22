@@ -1,5 +1,6 @@
 -- Method-port connection and call errors. Each failing call sits in its
--- own unit; a failing connect() connects nothing.
+-- own unit; a failing connect() connects nothing. A wrong argument count
+-- is a static error (typing-call.e), so it has no case here.
 method_type one_t(x: int): int;
 method_type two_t(x: int): int;
 
@@ -63,12 +64,6 @@ unit unbound_call_u {
     s: source_u is instance;
     run() is also { var n: int = s.o$(1); out(n, "\n"); };
 };
-unit arity_case_u {
-    s: source_u is instance;
-    d: target_u is instance;
-    connect_ports() is also { s.o.connect(d.t); };
-    run() is also { var n: int = s.o$(1, 2); out(n, "\n"); };
-};
 unit phase_case_u {
     s: source_u is instance;
     d: target_u is instance;
@@ -84,7 +79,6 @@ extend sys {
     c7: second_case_u is instance;
     c8: empty_case_u is instance;
     c9: unbound_call_u is instance;
-    c10: arity_case_u is instance;
     c11: phase_case_u is instance;
     run() is also {
         out(c1.s.o.is_connected(), c7.s.o.is_connected(), "\n");

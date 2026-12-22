@@ -489,6 +489,46 @@ impl<'a> TypeChecker<'a> {
         self.types.iter().find(|t| t.name == name)
     }
 
+    /// The `method_type` signature a call `port$(args)` through an `out`
+    /// method port of `type_name` is checked against (9.13), with the
+    /// port and method_type names. A call to an `in` port's `port$` is
+    /// the ordinary call of its implementing method, found elsewhere.
+    fn out_method_port_signature(
+        &self,
+        type_name: &str,
+        callee: &str,
+    ) -> Option<(&'a MethodDecl, &'a str, &'a str)> {
+        let port_name = callee.strip_suffix('$')?;
+        let ty = self.find_type(type_name)?;
+        let port = ty.ports.iter().find(|port| port.name == port_name)?;
+        let info = port.method.as_ref().filter(|info| !info.is_in)?;
+        let signature = self.elaborated.method_types.get(&info.type_name)?;
+        Some((signature, port.name.as_str(), info.type_name.as_str()))
+    }
+
+    /// The argument count of a call through an `out` method port must
+    /// equal the `method_type`'s parameter count (`E0431`, decision).
+    fn check_method_port_arity(
+        &mut self,
+        signature: &MethodDecl,
+        port: &str,
+        type_name: &str,
+        args: &[Expr],
+        span: crate::ast::Span,
+    ) {
+        if signature.params.len() != args.len() {
+            self.diagnostics.push(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' (method_type '{type_name}') expects {} argument(s), got {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+    }
+
     /// Walk retained type-position expressions without letting the surrounding
     /// value's expected kind or compile-time bindings leak in/out. Named aliases
     /// are checked at their declaration rather than expanded here.
@@ -1564,6 +1604,23 @@ impl<'a> TypeChecker<'a> {
                             .find(|m| m.name == *name && m.modifier.is_none())
                             .or_else(|| t.methods.iter().find(|m| m.name == *name))
                     });
+                let port_signature = if method.is_none() {
+                    me_name
+                        .as_deref()
+                        .and_then(|type_name| self.out_method_port_signature(type_name, name))
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let method = method.or_else(|| {
                     let owner = crate::elab::inherited_static_method_owner(
                         &self.elaborated.types,
@@ -1763,6 +1820,21 @@ impl<'a> TypeChecker<'a> {
                         .find(|method| method.name == *name && method.modifier.is_none())
                         .or_else(|| ty.methods.iter().find(|method| method.name == *name))
                 });
+                let port_signature = if method.is_none() && matches!(object_ty, Ty::Object(_)) {
+                    self.out_method_port_signature(type_name_of(&object_ty), name)
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let argument_types = self.infer_arguments(args, method);
                 match &object_ty {
                     Ty::Object(_) => {
