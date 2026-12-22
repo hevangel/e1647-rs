@@ -1,6 +1,7 @@
 // GEN-18: when a view stops being active, the child unit in its slot is
 // released; reactivating the view creates the child anew (the `!hits`
-// counter is back at its initial value).
+// counter is back at its initial value) and, after generation (GEN-23),
+// generates it under its own constraints (`depth` is 5 again).
 type kind_t: [A, B];
 unit leaf_u {
     !hits: uint = 0;
