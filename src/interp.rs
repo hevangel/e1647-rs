@@ -5010,6 +5010,7 @@ impl<'a> Interp<'a> {
             target_field,
             selection.as_ref().unwrap_or(&original).clone(),
         );
+        self.refresh_view_units(target_instance)?;
         selection.map(|_| ())
     }
 
@@ -5128,10 +5129,9 @@ impl<'a> Interp<'a> {
         }
         if let Some((slot, _)) = self.subtype_field_slot(me, frame.method_owner.as_deref(), name) {
             self.instances[me].subtype_fields.insert(slot, value);
-            Ok(())
+            self.refresh_view_units(me)
         } else if self.instances[me].set(name, value) {
-            self.release_inactive_view_units(me);
-            Ok(())
+            self.refresh_view_units(me)
         } else {
             Err(self.error("E0401", format!("unknown field '{name}'"), span))
         }
@@ -5462,7 +5462,7 @@ impl<'a> Interp<'a> {
     /// a child that has no solution, regenerates the unit and its
     /// children, up to [`UNIT_TREE_ATTEMPTS`] times; then E0407.
     ///
-    /// GEN-22 (implementation decision): a child whose constraints have
+    /// GEN-22/GEN-23 (decided: continue on failure): a child whose constraints have
     /// no solution makes this return E0407 on the last attempt, which
     /// stops generation of the rest of the tree like every other E0407.
     /// The implicit generation of `sys` reports it in the run output and
@@ -21434,6 +21434,50 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// GEN-23: runs at every point a `when` view can change (a field
+    /// store, a qualified store, a `chosen_from` pick). Inactive views
+    /// release their units; once generation is over, a view that has
+    /// become active generates the unit instances it declares, so a
+    /// reactivated view's children are regenerated under their own
+    /// constraints. During generation `gen_unit_tree` does this work.
+    fn refresh_view_units(&mut self, index: usize) -> Result<(), ExecError> {
+        self.release_inactive_view_units(index);
+        if !self.post_generate_done {
+            return Ok(());
+        }
+        let types: &'a [crate::elab::ElaboratedType] = self.types;
+        let mut fresh = Vec::new();
+        for view in types
+            .iter()
+            .filter(|view| self.active_when_view(index, view))
+        {
+            for field in &view.fields {
+                if !field.is_instance || !self.is_unit_typed(&field.ty) {
+                    continue;
+                }
+                let Some((slot, _)) = self.subtype_field_slot(index, Some(&view.name), &field.name)
+                else {
+                    continue;
+                };
+                if !self.instances[index].subtype_fields.contains_key(&slot)
+                    && !fresh.iter().any(|(known, _)| *known == slot)
+                {
+                    fresh.push((slot, field));
+                }
+            }
+        }
+        for (slot, field) in fresh {
+            let value = self.initial_field_value(field)?;
+            self.instances[index]
+                .subtype_fields
+                .insert(slot, value.clone());
+            if let Value::Object(child) = value {
+                self.gen_object(child, &[])?;
+            }
+        }
+        Ok(())
+    }
+
     fn subtype_field_slot(
         &self,
         instance: usize,
@@ -22098,8 +22142,7 @@ impl<'a> Interp<'a> {
                     let declared = self.declared_type_of(name, false, frame, index);
                     let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                     self.instances[index].set(name, value);
-                    self.release_inactive_view_units(index);
-                    return Ok(());
+                    return self.refresh_view_units(index);
                 }
                 // Static methods/on blocks have no instance receiver. Use
                 // the same declaring-owner walk as reads, including parents.
@@ -22157,8 +22200,7 @@ impl<'a> Interp<'a> {
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 if self.instances[index].set(name, value) {
-                    self.release_inactive_view_units(index);
-                    Ok(())
+                    self.refresh_view_units(index)
                 } else {
                     Err(self.error("E0401", format!("unknown field '{name}'"), span))
                 }
@@ -22201,7 +22243,7 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 if self.store_subtype_field(index, Some(&view.name), field, &value, span)? {
-                    return Ok(());
+                    return self.refresh_view_units(index);
                 }
                 if self.instances[index].get(field).is_none() {
                     let field_span = *field_span;
@@ -22214,7 +22256,7 @@ impl<'a> Interp<'a> {
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 self.instances[index].set(field, value);
-                Ok(())
+                self.refresh_view_units(index)
             }
             Expr::StaticAccess {
                 type_name, member, ..
