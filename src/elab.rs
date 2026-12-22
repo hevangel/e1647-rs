@@ -1792,6 +1792,47 @@ fn composed_method_layers(
 fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for ty in &elaborated.types {
+        // `keep bind(p, q)` joins simple or event ports; method ports
+        // connect through connect() (decision, LANG-27). `bind(p, empty)`
+        // stays the documented unconnected spelling.
+        let method_ports: BTreeSet<&str> = ty
+            .ports
+            .iter()
+            .filter(|port| port.method.is_some())
+            .map(|port| port.name.as_str())
+            .collect();
+        for constraint in ty.constraints.iter().filter(|c| c.is_bind) {
+            let Expr::Call { callee, args, .. } = &constraint.expr else {
+                continue;
+            };
+            let Expr::Ident { name, .. } = callee.as_ref() else {
+                continue;
+            };
+            if name != "bind" || args.len() != 2 {
+                continue;
+            }
+            let operands: Vec<&str> = args
+                .iter()
+                .filter_map(|arg| match arg {
+                    Expr::Ident { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if operands.contains(&"empty") {
+                continue;
+            }
+            if let Some(port) = operands.iter().find(|name| method_ports.contains(**name)) {
+                diagnostics.push(Diagnostic::new(
+                    "E0430",
+                    format!(
+                        "keep bind() cannot bind method port '{port}'; method ports connect \
+                         through connect() (9.13)"
+                    ),
+                    constraint.span.0,
+                    constraint.span.1,
+                ));
+            }
+        }
         for port in &ty.ports {
             let Some(method) = &port.method else { continue };
             let (start, end) = method.span;

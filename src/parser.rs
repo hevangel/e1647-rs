@@ -807,9 +807,10 @@ impl Parser {
                         ) =>
                 {
                     let declaration = self.parse_method_type_declaration();
-                    pending_annotations.clear();
+                    let annotations = std::mem::take(&mut pending_annotations);
                     packaged = false;
-                    if let Some(declaration) = declaration {
+                    if let Some(mut declaration) = declaration {
+                        declaration.annotations = annotations;
                         declarations.push(declaration);
                     }
                     continue;
@@ -1052,12 +1053,22 @@ impl Parser {
     /// an annotation may attach to (clause 35.3): a type
     /// declaration/extension (`struct`, `unit`, `extend`, `type`,
     /// `interface`), a template declaration/extension, a macro
-    /// definition, or a `package` prefix of one of those. The
-    /// `numeric_type`/`method_type` declaration forms and C routine
-    /// declarations of the clause's list do not parse in this
-    /// implementation yet, so no attachment can precede them.
+    /// definition, a `method_type NAME(` declaration (clause 9.13), or a
+    /// `package` prefix of one of the type/template forms. The
+    /// `numeric_type` declaration form and C routine declarations of the
+    /// clause's list do not parse in this implementation yet, so no
+    /// attachment can precede them.
     fn peek_attachable_module_entity(&self) -> bool {
         match self.peek_kind() {
+            Some(TokenKind::Identifier(word))
+                if word == "method_type"
+                    && matches!(
+                        self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                        Some(TokenKind::Punctuation(p)) if p == "("
+                    ) =>
+            {
+                true
+            }
             Some(TokenKind::Keyword(k)) if k.as_str() == "package" => {
                 matches!(
                     self.peek_second_kind(),

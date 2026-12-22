@@ -1,0 +1,4 @@
+6:37: error[E0220]: argument: a value of kind 'string' cannot be stored into 'int'
+7:35: error[E0431]: method port 'p' (method_type 'm_t') expects 2 argument(s), got 1
+12:35: error[E0220]: argument: a value of kind 'int' cannot be stored into 'string'
+13:27: error[E0431]: method port 'p' (method_type 'm_t') expects 2 argument(s), got 3
