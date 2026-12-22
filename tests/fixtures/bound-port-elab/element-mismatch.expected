@@ -1,0 +1,1 @@
+6:5: error[E0429]: the keep bind set of 'p' in 'mon_u' mixes element types ('p' is uint; 'q' is uint(bits: 8)); bound ports share one value, so their element types must match (9.13)

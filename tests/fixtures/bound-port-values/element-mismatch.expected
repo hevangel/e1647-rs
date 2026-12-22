@@ -1,1 +1,0 @@
-12:13: error[E0429]: the bound set of simple port 'q' of 'mon_u' mixes element types ('p' of 'mon_u' is uint; 'q' of 'mon_u' is uint(bits: 8)); bound ports share one value, so their element types must match (9.13)
