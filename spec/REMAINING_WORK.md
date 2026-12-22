@@ -12,11 +12,11 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 33, 64 of 129 tasks (49.6%) are checked, one
-task short of half (50% needs 65 of 129). Wave 33 completed GEN-22,
-GEN-18, LANG-22, EX-12 and LANG-19, and added LANG-26, LANG-27, GEN-23
-and EX-13 for the gaps they found. After wave 32 the count was 59 of 125
-(47%); after wave 31 it was 54 of 122 (44%).
+**Progress.** After wave 34, 68 of 131 tasks (51.9%) are checked, past
+half. Wave 34 completed LANG-26, LANG-27, GEN-23 and EX-13, and added
+LANG-28 and GEN-24 for the gaps they found. After wave 33 the count was
+64 of 129 (49.6%); after wave 32 it was 59 of 125 (47%); after wave 31 it
+was 54 of 122 (44%).
 
 ## How to use this plan
 
@@ -294,7 +294,8 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   rejects method ports with E0402. Fixtures:
   `tests/fixtures/method-ports/`, `tests/method_ports.rs` and
   `tests/fixtures/unit-binding/connect.expected`. These rules are
-  implementation decisions awaiting qualification. Remaining: LANG-27.
+  implementation decisions awaiting qualification. Remaining: LANG-27
+  (done in wave 34).
 - [x] **LANG-20 (M): Share values across bound simple ports.** Simple
   ports joined by `keep bind` without an `hdl_path()` do not share values,
   and two bound event ports that both have HDL paths fire twice per edge
@@ -343,7 +344,7 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   (`port-types`, `write-in-port`, `two-out-ports`, `element-mismatch`,
   `write-wrong-type`) and `tests/fixtures/unit-binding/do_bind_unit_types.*`
   and `do_bind_unit_drivers.*`. These rules are implementation decisions
-  awaiting qualification. Remaining: LANG-26.
+  awaiting qualification. Remaining: LANG-26 (done in wave 34).
 - [x] **LANG-23 (S): Apply `remap_hdl_path()` to event-port sampling.**
   Event-port edge sampling reads the declared `hdl_path()` and ignores a
   path changed by `remap_hdl_path()` (found by LANG-20). **Depends:**
@@ -378,20 +379,44 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `tests/fixtures/mixed-sets/cross-enum.*` (extended). Compound parts
   (ternary, `as` casts) are deliberately skipped.
 
-- [ ] **LANG-26 (M): Check bound port sets at elaboration.** The
+- [x] **LANG-26 (M): Check bound port sets at elaboration.** The
   direction and element-type rules of LANG-22 run on access and in
   `do_bind_unit`, not when `keep bind` is elaborated, and event ports
   have no direction rules (found by LANG-22). **Depends:** LANG-22.
   **Done when:** `keep bind` sets with a second `out` port or mismatched
   element types report at elaboration, event-port direction rules are
   decided and enforced or documented, each with a fixture.
-- [ ] **LANG-27 (M): Finish method-port checks.** `keep bind(p, q)` on
+  Wave 34: `check_bound_port_sets` in `src/elab.rs` follows the
+  transitive `keep bind` closure and reports E0429 (element mismatch) and
+  E0428 (more than one `out` port); event ports follow the same one-out
+  rule and `do_bind_unit` rejects two `out` event ports with E0428.
+  Fixtures: `tests/fixtures/bound-port-elab/`,
+  `tests/fixtures/unit-binding/do_bind_unit_event_drivers.*`; test
+  `bound_port_elaboration_fixtures` in `tests/bound_port_values.rs`
+  (`E1647_BLESS=1` rewrites expectations). The event-port one-out rule is
+  an implementation decision awaiting qualification. Remaining: LANG-28.
+- [x] **LANG-27 (M): Finish method-port checks.** `keep bind(p, q)` on
   method ports is not rejected, call arguments through a method port are
   not type-checked statically, and `method_type` carries no annotations
   (found by LANG-19). **Depends:** LANG-19. **Done when:** `keep bind` on
   method ports reports a diagnostic, argument types and counts are
   checked against the `method_type` before run time, and `method_type`
   annotations parse, each with a fixture.
+  Wave 34: `keep bind` on method ports reports E0430 at elaboration;
+  `src/typing.rs` checks `p$(args)` against the `method_type` (E0220
+  argument type, E0431 count) when the receiver type is known;
+  `@name(...)` annotations before `method_type` parse. Fixtures:
+  `tests/fixtures/method-ports/{static-bind,typing-call,annotated}.*`;
+  tests `method_port_call_typing_errors` and
+  `method_type_accepts_annotations`. `keep bind` is detected only for
+  plain identifiers of the same type, and `annotated.e` uses an
+  undeclared annotation type.
+- [ ] **LANG-28 (S): Finish bound port set checks.** The mixed simple and
+  event set rule (E0427) still reports only on access, `emit` on an `in`
+  event port is not checked, and sets that span `keep bind` and
+  `do_bind_unit` are checked on access (found by LANG-26). **Depends:**
+  LANG-26. **Done when:** each of the three reports at elaboration or
+  `do_bind_unit` time, or is documented as deliberate, with a fixture.
 ## 3. Constraints and generation
 
 Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
@@ -571,9 +596,8 @@ limits.
   `src/check.rs`, `Field::is_inline` in `src/ast.rs`). Fixtures:
   `tests/fixtures/unit-gen/when_reference.*` and `when_release.*`, and
   test `inline_unit_field_is_rejected`; `is_instance_suffix_is_recorded`
-  in `tests/parser.rs` now uses a struct type. Remaining: GEN-23 (a
-  reactivated child is not regenerated until the next generation, and
-  release runs only on generation and three assignment paths).
+  in `tests/parser.rs` now uses a struct type. Remaining: GEN-23 (done
+  in wave 34).
 - [x] **GEN-19 (S): Run the MAIN sequence's generation hooks.** The MAIN
   sequence is generated before `body()` but its `pre_generate()` and
   `post_generate()` are not called (found by GEN-17). **Depends:** GEN-17.
@@ -621,8 +645,8 @@ limits.
   diagnostic and the run goes on with the child's previous values.
   Fixture: `tests/fixtures/unit-gen/unsat_child_continues.*` pins it. It
   is not reference-checked and awaits qualification. Remaining: GEN-23
-  (stopping the run when implicit generation fails).
-- [ ] **GEN-23 (M): Stop the run when implicit generation fails, and
+  (done in wave 34).
+- [x] **GEN-23 (M): Stop the run when implicit generation fails, and
   regenerate reactivated view units.** A failed implicit `gen` of a
   child unit does not stop the whole run (GEN-22 recorded the continued
   run as a decision), a child unit of a view that becomes active again
@@ -633,6 +657,22 @@ limits.
   fixture-pinned, a reactivated view's child units are regenerated or
   documented, and release runs at every point a view can change, each
   with a fixture.
+  Wave 34: continue-on-failure is kept as a decision (comment above
+  `gen_unit_tree`; `unit-gen/unsat_child_continues` pins it, awaiting
+  qualification). `refresh_view_units` in `src/interp.rs` releases
+  inactive view units and, after generation, creates and generates units
+  of newly active views, on slot-store, field-store, plain assignment,
+  qualified assignment and `chosen_from` paths. Fixtures:
+  `tests/fixtures/unit-gen/reactivate_method.*` and `when_release.*`
+  (second line now depth 5). Remaining: GEN-24.
+- [ ] **GEN-24 (S): Finish view-unit reactivation.** A reactivated child
+  is generated without the parent's constraints rebased (only a full
+  `gen_unit_tree` does that), a generation failure during reactivation
+  returns E0407 from the assignment with no fixture, and the qualified
+  assignment and `chosen_from` release points have no fixtures (found by
+  GEN-23). **Depends:** GEN-23. **Done when:** reactivation rebases
+  parent constraints or documents the limit, and the failure and both
+  release points have fixtures.
 ## 4. Execution and scheduler
 
 Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
@@ -753,14 +793,21 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   `eval_sampled_operand` in `src/interp.rs` surface E0425/E0421 from
   sampled operands (`true()`, repeat bounds, `rise`/`fall`/`change`
   operands). Fixture: `tests/fixtures/atomic-boundaries/sampling-call.*`.
-  Remaining: EX-13.
-- [ ] **EX-13 (S): Surface all sampled-operand errors.** Evaluation
+  Remaining: EX-13 (done in wave 34).
+- [x] **EX-13 (S): Surface all sampled-operand errors.** Evaluation
   errors in sampled operands other than the E0425/E0421 cases EX-12
   surfaces are still swallowed, and the static E0229 check does not follow
   calls (found by EX-12). **Depends:** EX-12. **Done when:** other
   evaluation errors in a sampled operand are reported or documented as
   deliberate, and E0229 follows calls to methods that wait or sync or the
   limit is documented, each with a fixture.
+  Wave 34: `eval_sampled_operand` keeps every evaluation diagnostic
+  (deduplicated) and the sample stays unknown. `check_sampled_operand_bodies`
+  in `src/check.rs` follows calls to methods that wait or sync
+  (`waiting_method_names`): matching is by name only, every method with
+  that name must wait, `start` calls are exempt and `select` choices are
+  not followed. Fixtures: `tests/fixtures/atomic-boundaries/sampling-error.*`,
+  `sampled_operand_bodies.e` (three new E0229 lines).
 ## 5. Temporal and event semantics
 
 Sources: `docs/STATUS.md` (“What does not work yet”),
