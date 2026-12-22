@@ -139,3 +139,42 @@ fn a_simple_port_reaches_hdl_through_its_bound_partner() {
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     assert_eq!(result.output, "1\n0 0\n");
 }
+
+/// LANG-26 fixtures under `tests/fixtures/bound-port-elab`: `keep bind`
+/// sets are checked when the program is elaborated. Each `.e` must
+/// parse; its elaboration diagnostics must match `.expected` (`OK` when
+/// there are none).
+#[test]
+fn bound_port_elaboration_fixtures() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bound-port-elab");
+    let mut paths: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "e"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{path:?}: {:?}",
+            parsed.diagnostics
+        );
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let actual = if elaborated.diagnostics.is_empty() {
+            "OK\n".to_owned()
+        } else {
+            elaborated
+                .diagnostics
+                .iter()
+                .map(|diagnostic| format!("{}\n", diagnostic.render()))
+                .collect()
+        };
+        let expected = path.with_extension("expected");
+        if std::env::var_os("E1647_BLESS").is_some() {
+            fs::write(&expected, &actual).unwrap();
+        }
+        assert_eq!(actual, fs::read_to_string(expected).unwrap(), "{path:?}");
+    }
+}

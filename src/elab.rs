@@ -1692,6 +1692,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     result
         .diagnostics
         .extend(check_method_ports(&result, declarations));
+    result.diagnostics.extend(check_bound_port_sets(&result));
     // Keep declaration-time storage aligned with the same resolved const
     // initializer used by instance fields and coverage schemas.
     for (owner, fields) in &mut result.static_fields {
@@ -1780,6 +1781,128 @@ fn composed_method_layers(
         }
     }
     layers
+}
+
+/// Static checks of the `keep bind(p, q)` sets between ports of one
+/// unit (9.13, LANG-26). The same rules the interpreter applies on
+/// access (LANG-22), found here without running: the bound set of a
+/// simple port may not mix element types (`E0429`) or hold more than
+/// one `out` port (`E0428`). Event ports carry no element type; the
+/// implementation decision for them is the same driver rule, at most
+/// one `out` event port per bound set (`E0428`). These are
+/// implementation decisions, not rules quoted from a reference
+/// simulator. Sets formed by `do_bind_unit()` are checked at run time
+/// when the call binds them.
+fn check_bound_port_sets(elaborated: &Elaborated) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for ty in &elaborated.types {
+        let mut edges: Vec<(&str, &str, crate::ast::Span)> = Vec::new();
+        for constraint in ty.constraints.iter().filter(|c| c.is_bind) {
+            let Expr::Call { callee, args, .. } = &constraint.expr else {
+                continue;
+            };
+            let (
+                Expr::Ident { name, .. },
+                [
+                    Expr::Ident { name: first, .. },
+                    Expr::Ident { name: second, .. },
+                ],
+            ) = (callee.as_ref(), args.as_slice())
+            else {
+                continue;
+            };
+            let known = |port: &str| {
+                ty.ports
+                    .iter()
+                    .any(|info| info.name == port && info.method.is_none())
+            };
+            if name == "bind" && known(first) && known(second) {
+                edges.push((first, second, constraint.span));
+            }
+        }
+        let mut done: BTreeSet<&str> = BTreeSet::new();
+        for (start_port, _, set_span) in &edges {
+            if done.contains(start_port) {
+                continue;
+            }
+            let mut set: BTreeSet<&str> = BTreeSet::from([*start_port]);
+            let mut queue = vec![*start_port];
+            while let Some(current) = queue.pop() {
+                for (a, b, _) in &edges {
+                    let partner = if *a == current {
+                        b
+                    } else if *b == current {
+                        a
+                    } else {
+                        continue;
+                    };
+                    if set.insert(partner) {
+                        queue.push(partner);
+                    }
+                }
+            }
+            done.extend(set.iter().copied());
+            let infos: Vec<&PortInfo> = set
+                .iter()
+                .filter_map(|name| ty.ports.iter().find(|info| info.name == *name))
+                .collect();
+            let (start, end) = *set_span;
+            let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let outs: Vec<String> = infos
+                .iter()
+                .filter(|info| info.direction == crate::ast::PortDirection::Out)
+                .map(|info| format!("'{}'", info.name))
+                .collect();
+            for info in infos.iter().filter(|info| !info.is_event) {
+                if let Some(element) = info.element_name() {
+                    elements
+                        .entry(element)
+                        .or_default()
+                        .push(format!("'{}'", info.name));
+                }
+            }
+            let kind = if infos.iter().any(|info| info.is_event) {
+                "event port"
+            } else {
+                "simple port"
+            };
+            if elements.len() > 1 {
+                let listed: Vec<String> = elements
+                    .iter()
+                    .map(|(element, owners)| format!("{} is {element}", owners.join(", ")))
+                    .collect();
+                diagnostics.push(Diagnostic::new(
+                    "E0429",
+                    format!(
+                        "the keep bind set of '{start_port}' in '{}' mixes element types ({}); \
+                         bound ports share one value, so their element types must match (9.13)",
+                        ty.name,
+                        listed.join("; ")
+                    ),
+                    start,
+                    end,
+                ));
+            }
+            if outs.len() > 1 {
+                diagnostics.push(Diagnostic::new(
+                    "E0428",
+                    format!(
+                        "the keep bind set of {kind} '{start_port}' in '{}' has {} 'out' ports \
+                         ({}); at most one port of a bound set may drive it (9.13)",
+                        ty.name,
+                        outs.len(),
+                        outs.join(", ")
+                    ),
+                    start,
+                    end,
+                ));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    diagnostics
+        .retain(|diagnostic| seen.insert((diagnostic.message.clone(), diagnostic.start.byte)));
+    diagnostics
 }
 
 /// Static checks of method-port declarations (9.13), reported as `E0430`.

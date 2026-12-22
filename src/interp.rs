@@ -129,6 +129,9 @@
 //!   into it (LANG-20, see "Bound port values" below)
 //! - `E0428` a bound-port direction violation (LANG-22): an e write
 //!   to an `in` port, or more than one `out` port in a bound set
+//!   (simple or event ports; `keep bind` sets report it at
+//!   elaboration, `do_bind_unit()` sets when the call binds them,
+//!   LANG-26)
 //! - `E0429` a bound-port element type problem (LANG-22): the members of
 //!   a bound set declare different element types, or a written value
 //!   does not convert to the port's element type
@@ -10988,6 +10991,27 @@ impl<'a> Interp<'a> {
                     ),
                     span,
                 ));
+            }
+            if is_event {
+                // LANG-26: the driver rule also covers event ports.
+                let direction = |owner: usize| {
+                    self.instance_port_declarations(owner)
+                        .find(|(_, info)| info.name == name)
+                        .map(|(_, info)| info.direction)
+                };
+                if direction(source) == Some(crate::ast::PortDirection::Out)
+                    && direction(target) == Some(crate::ast::PortDirection::Out)
+                {
+                    return Err(self.error(
+                        "E0428",
+                        format!(
+                            "'do_bind_unit': event port '{name}' is an 'out' port in both '{}' \
+                             and '{}'; at most one port of a bound set may drive it (9.13)",
+                            self.instances[source].type_name, self.instances[target].type_name
+                        ),
+                        span,
+                    ));
+                }
             }
             if !is_event {
                 let describe = |owner: usize| {

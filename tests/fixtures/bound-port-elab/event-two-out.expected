@@ -1,0 +1,1 @@
+6:5: error[E0428]: the keep bind set of event port 'a' in 'ev_u' has 2 'out' ports ('a', 'b'); at most one port of a bound set may drive it (9.13)
