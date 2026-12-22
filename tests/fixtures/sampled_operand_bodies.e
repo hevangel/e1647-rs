@@ -23,4 +23,20 @@ unit env {
     expect @tick => true(evaluate bool { start watcher(); value = TRUE; });
     expect @tick => true((new item_s with { start watcher(); .x = 0; }).x == 0);
     event plain is true((new item_s with { .x = 1; }).x == 1) @tick;
+    // EX-13: a call to a method that waits or syncs, directly or through
+    // another call, is E0229. Methods that do not wait are fine.
+    pause(): bool is {
+        wait cycle;
+        return TRUE;
+    };
+    pause_twice(): bool is {
+        return pause();
+    };
+    quiet(): bool is {
+        return TRUE;
+    };
+    expect @tick => true(pause());
+    expect @tick => true(me.pause_twice());
+    event paused is rise(pause_twice()) @tick;
+    expect @tick => true(quiet());
 };
