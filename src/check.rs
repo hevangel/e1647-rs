@@ -160,6 +160,7 @@ use std::collections::BTreeSet;
 
 pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let waiting_methods = waiting_method_names(declarations);
     // Single-file scope: base `struct`/`unit`/`type` declarations are the
     // visible type universe. Multiple `extend` blocks of the same target are
     // legal, so duplicates are checked only among base declarations.
@@ -359,7 +360,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         check_static_members_in_whens(declaration, &mut diagnostics);
         check_static_method_extensions(declaration, declarations, &mut diagnostics);
         check_failure_actions(&declaration.members, &mut diagnostics);
-        check_sampled_operand_bodies(&declaration.members, &mut diagnostics);
+        check_sampled_operand_bodies(&declaration.members, &waiting_methods, &mut diagnostics);
         check_select_choice_evaluate_bodies(&declaration.members, &mut diagnostics);
         for_each_on(&declaration.members, &mut |on| {
             let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -2629,7 +2630,11 @@ fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mu
 /// for these, and `new .. with { .. }`, at any depth and in parsed
 /// `select` choices) is `E0229`. `start` stays legal, as in a failure
 /// action. Descends into `when` subtype members.
-fn check_sampled_operand_bodies(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+fn check_sampled_operand_bodies(
+    members: &[Member],
+    waiting: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for member in members {
         let mut roots: Vec<&Expr> = Vec::new();
         let what = match member {
@@ -2655,7 +2660,7 @@ fn check_sampled_operand_bodies(members: &[Member], diagnostics: &mut Vec<Diagno
                 format!("the '{}' event definition (11.1.3)", event.name)
             }
             Member::When(when) => {
-                check_sampled_operand_bodies(&when.members, diagnostics);
+                check_sampled_operand_bodies(&when.members, waiting, diagnostics);
                 continue;
             }
             _ => continue,
@@ -2663,6 +2668,33 @@ fn check_sampled_operand_bodies(members: &[Member], diagnostics: &mut Vec<Diagno
         let mut found: Vec<&Expr> = Vec::new();
         for root in roots {
             for_each_sub_expr(root, &mut |expr| found.push(expr));
+        }
+        // EX-13: a call, by method name, to a method that waits or syncs
+        // (directly or through other such calls) is the same error.
+        // `start` stays legal: its call is not an atomic-region call.
+        let mut started = Vec::new();
+        for expr in &found {
+            match expr {
+                Expr::Evaluate { body, .. } => collect_start_calls(body, &mut started),
+                Expr::New { inits, .. } => collect_start_calls(inits, &mut started),
+                _ => {}
+            }
+        }
+        for expr in &found {
+            if let Expr::Call { callee, span, .. } = expr
+                && !started.contains(span)
+                && let Some(name) = called_method_name(callee)
+                && waiting.contains(name)
+            {
+                diagnostics.push(Diagnostic::new(
+                    "E0229",
+                    format!(
+                        "{what} calls '{name}', which contains a time-consuming action; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)"
+                    ),
+                    span.0,
+                    span.1,
+                ));
+            }
         }
         for_each_embedded_body(&found, &[], &mut |body| {
             reject_atomic_waits(
@@ -2673,6 +2705,88 @@ fn check_sampled_operand_bodies(members: &[Member], diagnostics: &mut Vec<Diagno
                 diagnostics,
             )
         });
+    }
+}
+
+/// The method name a call expression names: a bare identifier or the
+/// last segment of a member access.
+fn called_method_name(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Ident { name, .. } | Expr::MemberAccess { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `statements` hold a `wait`, temporal `wait` or `sync` at any
+/// statement depth.
+fn body_waits(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Stmt::Wait { .. } | Stmt::WaitTemporal { .. } | Stmt::Sync { .. }
+        ) || statement_bodies(statement).into_iter().any(body_waits)
+    })
+}
+
+fn collect_start_calls(statements: &[Stmt], out: &mut Vec<crate::ast::Span>) {
+    for statement in statements {
+        if let Stmt::Start { call, .. } = statement {
+            out.push(call.span());
+        }
+        for body in statement_bodies(statement) {
+            collect_start_calls(body, out);
+        }
+    }
+}
+
+fn collect_methods<'a>(members: &'a [Member], out: &mut Vec<&'a MethodDecl>) {
+    for member in members {
+        match member {
+            Member::Method(method) => out.push(method),
+            Member::When(when) => collect_methods(&when.members, out),
+            _ => {}
+        }
+    }
+}
+
+/// EX-13: the names of methods that wait or sync, directly or through a
+/// call to another such method (a fixed point over method names). A name
+/// counts only when every method of that name waits, so an unrelated
+/// non-waiting method of the same name in another type is not blamed.
+/// Calls are matched by name only (no receiver typing), and a call
+/// reached through a `select` choice or a dynamic dispatch the name
+/// cannot tell apart is not followed; the run still reports it as `E0425`.
+fn waiting_method_names(declarations: &[Declaration]) -> BTreeSet<String> {
+    let mut methods: Vec<&MethodDecl> = Vec::new();
+    for declaration in declarations {
+        collect_methods(&declaration.members, &mut methods);
+    }
+    let mut waiting: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut names: BTreeMap<&str, bool> = BTreeMap::new();
+        for method in &methods {
+            let mut waits = body_waits(&method.body);
+            if !waits {
+                for_each_stmt_exprs(&method.body, &mut |expr| {
+                    if let Expr::Call { callee, .. } = expr
+                        && called_method_name(callee).is_some_and(|name| waiting.contains(name))
+                    {
+                        waits = true;
+                    }
+                });
+            }
+            let all = names.entry(method.name.as_str()).or_insert(true);
+            *all &= waits;
+        }
+        let next: BTreeSet<String> = names
+            .into_iter()
+            .filter(|(_, all)| *all)
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if next == waiting {
+            return waiting;
+        }
+        waiting = next;
     }
 }
 

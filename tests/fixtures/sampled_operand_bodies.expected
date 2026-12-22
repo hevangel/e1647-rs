@@ -4,3 +4,6 @@
 17:48: error[E0229]: an 'expect' temporal expression (11.4) contains 'sync'; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)
 18:46: error[E0229]: the 'changed' event definition (11.1.3) contains 'sync'; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)
 21:58: error[E0229]: an 'expect' temporal expression (11.4) contains 'wait'; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)
+38:26: error[E0229]: an 'expect' temporal expression (11.4) calls 'pause', which contains a time-consuming action; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)
+39:26: error[E0229]: an 'expect' temporal expression (11.4) calls 'pause_twice', which contains a time-consuming action; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)
+40:26: error[E0229]: the 'paused' event definition (11.1.3) calls 'pause_twice', which contains a time-consuming action; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)

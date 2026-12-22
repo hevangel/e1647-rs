@@ -18519,8 +18519,7 @@ impl<'a> Interp<'a> {
         let result = self.within_boundary(AtomicBoundary::TemporalSampling, |this| {
             this.eval(expr, frame, me)
         });
-        if let Err(diagnostic @ ExecError::Diagnostic(inner)) = &result
-            && matches!(inner.code, "E0425" | "E0421")
+        if let Err(diagnostic @ ExecError::Diagnostic(_)) = &result
             && !self.pending_diagnostics.contains(diagnostic)
         {
             self.pending_diagnostics.push(diagnostic.clone());
