@@ -85,3 +85,42 @@ fn alias_emit_samples_each_physical_unit_once() {
     samples.sort();
     assert_eq!(samples, [("sys.a".to_owned(), 2), ("sys.b".to_owned(), 1)]);
 }
+
+/// Compatibility comparison for TMP-01: each physical event keeps its own
+/// shadow timeline, and the per-event sample counts match the emissions the
+/// compound-isolation fixture performs on each instance.
+#[test]
+fn compound_fixture_shadow_timelines_are_per_instance() {
+    let source = include_str!("fixtures/instance-events/compound-isolation.e");
+    let parsed = e1647::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty());
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(elaborated.diagnostics.is_empty());
+    let result = e1647::interp::run(&elaborated, 1);
+    assert!(result.diagnostics.is_empty());
+    let mut counts = Vec::new();
+    for timeline in result.shadow_timelines.timelines() {
+        if !matches!(
+            timeline.kind,
+            e1647::timeline::TimelineKind::InstanceEvent { .. }
+        ) {
+            continue;
+        }
+        let names: std::collections::BTreeSet<_> = timeline
+            .samples()
+            .iter()
+            .flat_map(|sample| sample.values.iter())
+            .filter(|(name, _)| name == "event")
+            .map(|(_, value)| format!("{value:?}"))
+            .collect();
+        assert_eq!(names.len(), 1, "one event identity per timeline");
+        counts.push((names.into_iter().next().unwrap(), timeline.samples().len()));
+    }
+    counts.sort();
+    let samples: Vec<_> = counts.iter().map(|(_, count)| *count).collect();
+    assert_eq!(counts.len(), 4, "{counts:?}");
+    assert_eq!(samples.iter().sum::<usize>(), 10, "{counts:?}");
+    let mut sorted = samples.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [2, 2, 3, 3], "{counts:?}");
+}
