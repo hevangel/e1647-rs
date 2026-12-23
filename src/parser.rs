@@ -5998,6 +5998,15 @@ impl Parser {
                     unreachable!("peeked a number");
                 };
                 let expr = if text.contains('\'') {
+                    let character = text.starts_with("0c") || text.starts_with("0C");
+                    if !character && let Err(error) = crate::numeral::parse_based(&text) {
+                        self.diagnostics.push(Diagnostic::new(
+                            error.code(),
+                            error.message(&text),
+                            start,
+                            end,
+                        ));
+                    }
                     Expr::BitLiteral {
                         text,
                         span: (start, end),

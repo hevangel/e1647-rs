@@ -413,6 +413,11 @@ impl Default for RuntimeConfig {
 #[allow(clippy::derive_partial_eq_without_eq)] // Real(f64) has no total equality
 pub enum Value {
     Int(i128),
+    /// A nine-state logic vector from an MVL literal (LANG-01,
+    /// `crate::numeral`). Only `==`/`!=` between vectors and operations
+    /// on fully known levels are defined; the HDL bridge carries integers
+    /// only, so a vector is not transported.
+    Mvl(crate::numeral::MvlVector),
     Real(f64),
     Bool(bool),
     Str(String),
@@ -13769,6 +13774,7 @@ impl<'a> Interp<'a> {
         }
         match value {
             Value::Int(_)
+            | Value::Mvl(_)
             | Value::Real(_)
             | Value::Bool(_)
             | Value::Str(_)
@@ -14082,6 +14088,46 @@ impl<'a> Interp<'a> {
         }
         if matches!(value, Value::Custom { .. }) {
             return self.copy_custom_numeric(&value, span);
+        }
+        // An MVL vector (LANG-01) bound into a typed slot: an integer
+        // slot takes the unsigned integer of a vector whose bits are all
+        // known levels; an unknown bit or any other slot type is E0506.
+        // An untyped (inferred) slot keeps the vector.
+        if let (Value::Mvl(vector), Some(ty)) = (&value, ty) {
+            let integer = matches!(
+                ty,
+                TypeExpr::Scalar {
+                    base: ScalarBase::Uint
+                        | ScalarBase::Int
+                        | ScalarBase::Longint
+                        | ScalarBase::Longuint
+                        | ScalarBase::Bit
+                        | ScalarBase::Byte
+                        | ScalarBase::Nibble
+                        | ScalarBase::Time,
+                    ..
+                }
+            );
+            let known = integer
+                .then(|| {
+                    vector
+                        .known_value()
+                        .ok()
+                        .and_then(|v| i128::try_from(v).ok())
+                })
+                .flatten();
+            return match known {
+                Some(known) => Ok(Value::Int(known)),
+                None => Err(self.error(
+                    "E0506",
+                    format!(
+                        "MVL value {} cannot be stored in this slot: only an integer slot \
+                         accepts a vector whose bits are all known levels",
+                        vector.render()
+                    ),
+                    span,
+                )),
+            };
         }
         Ok(value)
     }
@@ -19162,22 +19208,22 @@ impl<'a> Interp<'a> {
                         expr.span(),
                     )
                 }),
-            Expr::BitLiteral { text, .. } => {
-                if based_value_is_mvl(text) {
-                    return Err(self.error(
-                        "E0402",
-                        format!("MVL literal '{text}' is not evaluated yet"),
-                        expr.span(),
-                    ));
-                }
+            Expr::BitLiteral { text, .. } if text.starts_with("0c") || text.starts_with("0C") => {
                 parse_int_literal(text).map(Value::Int).ok_or_else(|| {
                     self.error(
                         "E0402",
-                        format!("invalid based literal '{text}'"),
+                        format!("invalid character literal '{text}'"),
                         expr.span(),
                     )
                 })
             }
+            Expr::BitLiteral { text, .. } => match crate::numeral::parse_based(text) {
+                Ok(crate::numeral::Based::Mvl(vector)) => Ok(Value::Mvl(vector)),
+                Ok(crate::numeral::Based::Int(value)) => i128::try_from(value)
+                    .map(Value::Int)
+                    .map_err(|_| self.error("E0505", "based literal exceeds 127 bits", expr.span())),
+                Err(error) => Err(self.error(error.code(), error.message(text), expr.span())),
+            },
             Expr::BoolLiteral { value, .. } => Ok(Value::Bool(*value)),
             Expr::StringLiteral { value, .. } => Ok(Value::Str(unescape(value))),
             // A template value formal substitutes to a constant at
@@ -21163,6 +21209,35 @@ impl<'a> Interp<'a> {
         self.eval_action(|this| this.apply_binary_inner(op, lhs, rhs, span, precision))
     }
 
+    /// An MVL vector operand of a general operator: the integer its known
+    /// levels spell, or `E0507` when a bit is unknown.
+    fn mvl_operand_to_int(&self, value: Value, span: crate::ast::Span) -> Result<Value, ExecError> {
+        let Value::Mvl(vector) = value else {
+            return Ok(value);
+        };
+        match vector.known_value() {
+            Ok(known) => i128::try_from(known).map(Value::Int).map_err(|_| {
+                self.error(
+                    "E0507",
+                    format!(
+                        "MVL value {} is wider than a 127-bit integer",
+                        vector.render()
+                    ),
+                    span,
+                )
+            }),
+            Err(_) => Err(self.error(
+                "E0507",
+                format!(
+                    "MVL value {} has unknown bits; only == and != between MVL values are \
+                     defined for it",
+                    vector.render()
+                ),
+                span,
+            )),
+        }
+    }
+
     fn apply_binary_inner(
         &mut self,
         op: BinaryOp,
@@ -21185,6 +21260,26 @@ impl<'a> Interp<'a> {
         if matches!(lhs, Value::Custom { .. }) || matches!(rhs, Value::Custom { .. }) {
             return self.apply_custom_binary(op, lhs, rhs, span);
         }
+        // MVL operands (LANG-01): equality between two vectors compares
+        // the nine states exactly; anything else needs every bit to be a
+        // known level and then reads the vector as that unsigned integer.
+        let (lhs, rhs) = if matches!(lhs, Value::Mvl(_)) || matches!(rhs, Value::Mvl(_)) {
+            if let (Value::Mvl(a), Value::Mvl(b), Eq | NotEq | IdentityEq | IdentityNe) =
+                (&lhs, &rhs, op)
+            {
+                let equal = a == b;
+                return Ok(Value::Bool(match op {
+                    Eq | IdentityEq => equal,
+                    _ => !equal,
+                }));
+            }
+            (
+                self.mvl_operand_to_int(lhs, span)?,
+                self.mvl_operand_to_int(rhs, span)?,
+            )
+        } else {
+            (lhs, rhs)
+        };
         match op {
             Eq | NotEq | IdentityEq | IdentityNe => {
                 let equal = match (&lhs, &rhs) {
@@ -22626,6 +22721,7 @@ impl<'a> Interp<'a> {
                     Some(PrintRadix::Dec) | None => i.to_string(),
                 }
             }
+            Value::Mvl(vector) => vector.render(),
             Value::Real(f) => {
                 if f.is_finite() && f.fract() == 0.0 {
                     format!("{f:.1}")
@@ -22730,6 +22826,7 @@ impl<'a> Interp<'a> {
     fn value_kind(&self, value: &Value) -> &'static str {
         match value {
             Value::Int(_) | Value::Real(_) => "a number",
+            Value::Mvl(_) => "an MVL vector",
             Value::Bool(_) => "a boolean",
             Value::Str(_) => "a string",
             Value::Enum { .. } => "an enumeral",
@@ -22986,6 +23083,7 @@ fn port_element_default(element: &TypeExpr) -> Value {
 fn port_value_kind(value: &Value) -> &'static str {
     match value {
         Value::Int(_) => "an integer",
+        Value::Mvl(_) => "an MVL vector (the HDL bridge carries integers only)",
         Value::Real(_) => "a real",
         Value::Bool(_) => "a boolean",
         Value::Str(_) => "a string",
