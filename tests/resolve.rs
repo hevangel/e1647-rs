@@ -312,3 +312,171 @@ fn resolver_unresolved_types_are_a_subset_of_checker_unknown_types() {
     }
     assert!(checked > 50, "only {checked} fixtures compared");
 }
+
+fn uses<'a>(m: &'a ResolveModel, name: &str) -> Vec<&'a e1647::resolve::Reference> {
+    m.references()
+        .filter(|r| r.namespace != Namespace::Type && r.name == name)
+        .collect()
+}
+
+fn kind_of(m: &ResolveModel, resolution: &Resolution) -> Option<BindingKind> {
+    match resolution {
+        Resolution::Resolved(id) => m.binding(*id).map(|b| b.kind),
+        _ => None,
+    }
+}
+
+#[test]
+fn expression_uses_resolve_to_params_locals_and_fields() {
+    let m = model(
+        "struct s { f: uint; g(p: uint): uint is { var l: uint = p; return l + f + other; }; };",
+    );
+    let p = uses(&m, "p");
+    assert_eq!(p.len(), 1);
+    assert_eq!(kind_of(&m, &p[0].resolution), Some(BindingKind::Value));
+    let binding = match &p[0].resolution {
+        Resolution::Resolved(id) => m.binding(*id).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(binding.name, "p");
+    assert_ne!(binding.declaring_scope, m.root());
+    assert_eq!(uses(&m, "l").len(), 1);
+    assert!(matches!(
+        uses(&m, "f")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "other")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn a_local_is_visible_only_after_its_declaration() {
+    let m = model(
+        "struct s { x: uint; f() is { var a := x; var x: uint = 1; var b := x; var x2 := x2; }; };",
+    );
+    let x = uses(&m, "x");
+    assert_eq!(x.len(), 2);
+    let field = m.resolve_declared("s", Namespace::Value, "x");
+    assert_eq!(x[0].resolution, field, "use before the local is the field");
+    assert_ne!(x[1].resolution, field, "use after the local is the local");
+    // A declaration's own initializer does not see the declared name.
+    assert_eq!(uses(&m, "x2")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn inherited_field_and_method_uses_resolve_through_like() {
+    let m = model(
+        "struct base { id: uint; h(): uint is { return 1; }; };\n\
+         struct d like base { f(): uint is { return id + h(); }; };",
+    );
+    let id = resolved(m.resolve_declared("base", Namespace::Value, "id"));
+    assert_eq!(resolved(uses(&m, "id")[0].resolution.clone()), id);
+    let h = resolved(m.resolve_declared("base", Namespace::Method, "h"));
+    let call = m
+        .references()
+        .find(|r| r.name == "h" && r.namespace == Namespace::Method)
+        .unwrap();
+    assert_eq!(resolved(call.resolution.clone()), h);
+}
+
+#[test]
+fn loop_and_evaluate_bindings_are_visible_only_inside() {
+    let m = model(
+        "struct s { l: list of uint; f() is { for each (k) in l { print k; }; print k; \
+         var v := evaluate { value = 3 }; print v; }; };",
+    );
+    let k = uses(&m, "k");
+    assert_eq!(k.len(), 2);
+    assert!(matches!(k[0].resolution, Resolution::Resolved(_)));
+    assert_eq!(k[1].resolution, Resolution::Unresolved);
+    // The list is evaluated outside the loop bindings and resolves to the field.
+    let list = uses(&m, "l");
+    assert_eq!(
+        list[0].resolution,
+        m.resolve_declared("s", Namespace::Value, "l")
+    );
+}
+
+#[test]
+fn bare_enumerand_uses_fall_back_to_the_enumerand_index() {
+    let m = model("type color: [red, green]; struct s { f(): bool is { return red == green; }; };");
+    for name in ["red", "green"] {
+        let reference = &uses(&m, name)[0];
+        assert_eq!(
+            kind_of(&m, &reference.resolution),
+            Some(BindingKind::Enumerand),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn static_access_resolves_in_the_named_type_only() {
+    let m = model(
+        "struct base { static n: uint; }; struct d like base { static m: uint; };\n\
+         struct u { f() is { print base::n; print d::m; print d::n; }; };",
+    );
+    let found: Vec<(String, bool)> = m
+        .references()
+        .filter(|r| r.name.contains("::"))
+        .map(|r| {
+            (
+                r.name.clone(),
+                matches!(r.resolution, Resolution::Resolved(_)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("base::n".to_owned(), true),
+            ("d::m".to_owned(), true),
+            ("d::n".to_owned(), false)
+        ]
+    );
+}
+
+#[test]
+fn declaration_kinds_are_recorded_for_type_bindings() {
+    let m = model("type t: [a]; struct s {}; unit u {};");
+    let kind = |name: &str| match m.resolve_type(name) {
+        Resolution::Resolved(id) => m.declaration_kind(id),
+        _ => None,
+    };
+    assert_eq!(kind("t"), Some(e1647::ast::DeclarationKind::Type));
+    assert_eq!(kind("s"), Some(e1647::ast::DeclarationKind::Struct));
+    assert_eq!(kind("u"), Some(e1647::ast::DeclarationKind::Unit));
+}
+
+/// Every fixture builds a model without panicking, and bare-ident uses
+/// are recorded broadly enough to be meaningful.
+#[test]
+fn fixtures_record_expression_uses() {
+    let mut files = 0;
+    let mut resolved_uses = 0;
+    let mut stack = vec![std::path::PathBuf::from("tests/fixtures")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("e")
+                && let Ok(source) = fs::read_to_string(&path)
+            {
+                let parsed = parse(&source);
+                let m = ResolveModel::from_declarations(&parsed.declarations);
+                resolved_uses += m
+                    .references()
+                    .filter(|r| {
+                        r.namespace != Namespace::Type
+                            && matches!(r.resolution, Resolution::Resolved(_))
+                    })
+                    .count();
+                files += 1;
+            }
+        }
+    }
+    assert!(
+        files > 50 && resolved_uses > 200,
+        "{files} files, {resolved_uses} uses"
+    );
+}

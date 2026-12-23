@@ -10,7 +10,10 @@
 //! against the scope graph. The result is explicit: resolved, ambiguous,
 //! or unresolved.
 
-use crate::ast::{Declaration, DeclarationKind, Member, MethodDecl, Span, Stmt, TypeExpr};
+use crate::ast::{
+    Declaration, DeclarationKind, Expr, InSetExpr, Member, MethodDecl, Span, Stmt, TableElem,
+    TypeExpr,
+};
 use std::collections::BTreeMap;
 
 /// Stable identity of a declaration within one resolved program.
@@ -111,6 +114,30 @@ pub struct ResolveModel {
     /// Local-variable type annotations awaiting reference recording once
     /// every module-scope declaration is known.
     pending_local_types: Vec<(ScopeId, TypeExpr)>,
+    /// Expression uses awaiting resolution until every scope is complete.
+    pending_uses: Vec<PendingUse>,
+    /// Declaration kind of each type scope (`type` vs `struct` and so on).
+    scope_decl_kinds: BTreeMap<ScopeId, DeclarationKind>,
+}
+
+/// An identifier or `Type::member` use recorded while scopes were still
+/// being built.
+#[derive(Debug, Clone)]
+enum PendingUse {
+    Scoped {
+        scope: ScopeId,
+        namespace: Namespace,
+        name: String,
+        span: Span,
+        /// Method/block-scope bindings declared at or after this byte are
+        /// not yet visible (a local is visible only after its declaration).
+        cutoff: usize,
+    },
+    Static {
+        type_name: String,
+        member: String,
+        span: Span,
+    },
 }
 
 impl ResolveModel {
@@ -129,6 +156,8 @@ impl ResolveModel {
             enumerands: BTreeMap::new(),
             method_scopes: BTreeMap::new(),
             pending_local_types: Vec::new(),
+            pending_uses: Vec::new(),
+            scope_decl_kinds: BTreeMap::new(),
         }
     }
 
@@ -280,6 +309,7 @@ impl ResolveModel {
                     declaration.underlying.clone(),
                 );
                 model.binding_scopes.insert(binding, scope);
+                model.scope_decl_kinds.insert(scope, declaration.kind);
                 scope
             };
             scopes.push(scope);
@@ -353,7 +383,137 @@ impl ResolveModel {
                 reference_member_types(&mut model, *scope, member);
             }
         }
+        // Slice 4: expression uses, resolved against the finished graph.
+        for pending in std::mem::take(&mut model.pending_uses) {
+            match pending {
+                PendingUse::Scoped {
+                    scope,
+                    namespace,
+                    name,
+                    span,
+                    cutoff,
+                } => {
+                    let resolution = model.resolve_use(scope, namespace, &name, cutoff);
+                    model.push_reference(scope, namespace, name, span, resolution);
+                }
+                PendingUse::Static {
+                    type_name,
+                    member,
+                    span,
+                } => {
+                    let resolution =
+                        match model.resolve_declared(&type_name, Namespace::Value, &member) {
+                            Resolution::Unresolved => {
+                                model.resolve_declared(&type_name, Namespace::Method, &member)
+                            }
+                            found => found,
+                        };
+                    model.push_reference(
+                        model.root(),
+                        Namespace::Value,
+                        format!("{type_name}::{member}"),
+                        span,
+                        resolution,
+                    );
+                }
+            }
+        }
         model
+    }
+
+    fn push_reference(
+        &mut self,
+        scope: ScopeId,
+        namespace: Namespace,
+        name: String,
+        span: Span,
+        resolution: Resolution,
+    ) {
+        let id = ReferenceId(self.references.len() as u32);
+        self.references.push(Reference {
+            id,
+            name,
+            span,
+            scope,
+            namespace,
+            resolution,
+        });
+    }
+
+    /// Resolve an expression use from `scope` outward with sequential
+    /// local visibility: in method and block scopes only bindings declared
+    /// before `cutoff` count, and the latest such redeclaration shadows
+    /// earlier ones. Type scopes continue up their `like` chain. A value
+    /// name that no scope declares falls back to the module-wide
+    /// enumerand index, as a bare enumerand does.
+    pub fn resolve_use(
+        &self,
+        scope: ScopeId,
+        namespace: Namespace,
+        name: &str,
+        cutoff: usize,
+    ) -> Resolution {
+        let key = (namespace, name.to_owned());
+        let mut current = Some(scope);
+        while let Some(scope_id) = current {
+            let data = &self.scopes[scope_id.0 as usize];
+            match data.kind {
+                ScopeKind::Method | ScopeKind::Block => {
+                    let visible = data.bindings.get(&key).and_then(|ids| {
+                        ids.iter()
+                            .filter(|id| self.bindings[id.0 as usize].span.0.byte < cutoff)
+                            .next_back()
+                    });
+                    if let Some(id) = visible {
+                        return Resolution::Resolved(*id);
+                    }
+                }
+                _ => {
+                    let mut at = scope_id;
+                    let mut seen = std::collections::BTreeSet::new();
+                    while seen.insert(at) {
+                        if let Some(ids) = self.scopes[at.0 as usize].bindings.get(&key) {
+                            return match ids.as_slice() {
+                                [only] => Resolution::Resolved(*only),
+                                many => Resolution::Ambiguous(many.to_vec()),
+                            };
+                        }
+                        match self.like_links.get(&at) {
+                            Some(&parent) => at = parent,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            current = data.parent;
+        }
+        if namespace == Namespace::Value {
+            return self.resolve_enumerand(name);
+        }
+        Resolution::Unresolved
+    }
+
+    /// Value and method uses in expressions that resolved to nothing and
+    /// are not predefined: informational only, not a diagnostic (many
+    /// bare names are routines, `it`/`me` forms or enumerands of a type
+    /// known only from context).
+    pub fn unresolved_use_references(&self) -> Vec<&Reference> {
+        self.references
+            .iter()
+            .filter(|r| {
+                r.namespace != Namespace::Type
+                    && r.resolution == Resolution::Unresolved
+                    && !r.name.contains("::")
+            })
+            .collect()
+    }
+
+    /// Declaration kind of a type binding (`type`, `struct`, `unit`, ...).
+    pub fn declaration_kind(&self, id: BindingId) -> Option<DeclarationKind> {
+        self.binding_scopes
+            .get(&id)
+            .and_then(|scope| self.scope_decl_kinds.get(scope))
+            .copied()
     }
 
     fn declare_enumerand(&mut self, scope: ScopeId, name: &str, span: Span) -> BindingId {
@@ -595,6 +755,168 @@ fn declare_local(
     );
 }
 
+fn use_ident(
+    model: &mut ResolveModel,
+    scope: ScopeId,
+    namespace: Namespace,
+    name: &str,
+    span: Span,
+    cutoff: Option<usize>,
+) {
+    if matches!(name, "me" | "self" | "null") {
+        return;
+    }
+    model.pending_uses.push(PendingUse::Scoped {
+        scope,
+        namespace,
+        name: name.to_owned(),
+        span,
+        cutoff: cutoff.unwrap_or(span.0.byte),
+    });
+}
+
+fn use_set(model: &mut ResolveModel, scope: ScopeId, set: &InSetExpr, cutoff: Option<usize>) {
+    for expr in set.sub_exprs() {
+        use_expr(model, scope, expr, cutoff);
+    }
+}
+
+/// Record the identifier and `Type::member` uses in `expr`. A member name
+/// after `.` needs the receiver's type, so only the receiver is recorded.
+/// `cutoff` overrides the visibility position of local bindings (used so
+/// a declaration's own initializer does not see the declared name).
+fn use_expr(model: &mut ResolveModel, scope: ScopeId, expr: &Expr, cutoff: Option<usize>) {
+    match expr {
+        Expr::Ident { name, span } => {
+            use_ident(model, scope, Namespace::Value, name, *span, cutoff);
+        }
+        Expr::MemberAccess { object, .. } => use_expr(model, scope, object, cutoff),
+        Expr::Call { callee, args, .. } => {
+            match &**callee {
+                Expr::Ident { name, span } => {
+                    use_ident(model, scope, Namespace::Method, name, *span, cutoff);
+                }
+                other => use_expr(model, scope, other, cutoff),
+            }
+            for arg in args {
+                use_expr(model, scope, arg, cutoff);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            use_expr(model, scope, base, cutoff);
+            use_expr(model, scope, index, cutoff);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            use_expr(model, scope, lhs, cutoff);
+            use_expr(model, scope, rhs, cutoff);
+        }
+        Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+            use_expr(model, scope, expr, cutoff);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            use_expr(model, scope, cond, cutoff);
+            use_expr(model, scope, then_expr, cutoff);
+            use_expr(model, scope, else_expr, cutoff);
+        }
+        Expr::New { inits, .. } => {
+            // The assignment targets name fields of the new instance, so
+            // only the right-hand sides are uses in this scope.
+            for init in inits {
+                if let Stmt::Assign { value, .. } = init {
+                    use_expr(model, scope, value, cutoff);
+                }
+            }
+        }
+        Expr::Select { arms, .. } => {
+            for arm in arms {
+                use_expr(model, scope, &arm.weight, cutoff);
+            }
+        }
+        Expr::CastAs { expr, .. } => use_expr(model, scope, expr, cutoff),
+        Expr::BitSlice {
+            base, high, low, ..
+        } => {
+            use_expr(model, scope, base, cutoff);
+            use_expr(model, scope, high, cutoff);
+            use_expr(model, scope, low, cutoff);
+        }
+        Expr::InSet { element, set, .. } => {
+            use_expr(model, scope, element, cutoff);
+            use_set(model, scope, set, cutoff);
+        }
+        Expr::ListConcat { items, .. } => {
+            for item in items {
+                use_expr(model, scope, item, cutoff);
+            }
+        }
+        Expr::IsA {
+            expr,
+            binding,
+            span,
+            ..
+        } => {
+            use_expr(model, scope, expr, cutoff);
+            // The `(name)` binding is visible to the code after the test.
+            if let Some(name) = binding {
+                declare_local(model, scope, name, *span, None);
+            }
+        }
+        Expr::InTable { tuple, rows, .. } => {
+            for expr in tuple {
+                use_expr(model, scope, expr, cutoff);
+            }
+            for row in rows {
+                for elem in row {
+                    match elem {
+                        TableElem::Scalar(expr) => use_expr(model, scope, expr, cutoff),
+                        TableElem::Set(set) => use_set(model, scope, set, cutoff),
+                        TableElem::TypeSet { .. } => {}
+                    }
+                }
+            }
+        }
+        Expr::Evaluate {
+            var, body, span, ..
+        } => {
+            let block = model.push_scope(scope, ScopeKind::Block);
+            declare_local(model, block, var.as_deref().unwrap_or("value"), *span, None);
+            declare_block(model, block, body);
+        }
+        Expr::QualifiedField { base, .. } => use_expr(model, scope, base, cutoff),
+        Expr::SetLiteral { items, .. } => use_set(model, scope, items, cutoff),
+        Expr::StaticAccess {
+            type_name,
+            member,
+            member_span,
+            ..
+        } => {
+            model.pending_uses.push(PendingUse::Static {
+                type_name: type_name.clone(),
+                member: member.clone(),
+                span: *member_span,
+            });
+        }
+        Expr::ChosenFrom { target, list, .. } => {
+            use_expr(model, scope, target, cutoff);
+            use_expr(model, scope, list, cutoff);
+        }
+        Expr::IntLiteral { .. }
+        | Expr::RealLiteral { .. }
+        | Expr::BitLiteral { .. }
+        | Expr::BoolLiteral { .. }
+        | Expr::StringLiteral { .. }
+        | Expr::Formal { .. }
+        | Expr::HdlPath { .. }
+        | Expr::SetOfValues { .. }
+        | Expr::AnnotationTypeRef { .. } => {}
+    }
+}
+
 fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
     for stmt in body {
         match stmt {
@@ -602,18 +924,44 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
                 name,
                 name_span,
                 ty,
+                init,
                 ..
             } => {
+                if let Some(init) = init {
+                    use_expr(model, scope, init, Some(name_span.0.byte));
+                }
                 declare_local(model, scope, name, *name_span, ty.as_ref());
                 if let Some(ty) = ty {
                     model.pending_local_types.push((scope, ty.clone()));
                 }
             }
+            Stmt::Assign { target, value, .. } | Stmt::RgfAssign { target, value, .. } => {
+                use_expr(model, scope, target, None);
+                use_expr(model, scope, value, None);
+            }
+            Stmt::ExprStmt { expr, .. }
+            | Stmt::Gen { expr, .. }
+            | Stmt::Emit { target: expr, .. }
+            | Stmt::Start { call: expr, .. }
+            | Stmt::Compute { call: expr, .. } => use_expr(model, scope, expr, None),
+            Stmt::Wait { cycles, .. } => use_expr(model, scope, cycles, None),
+            Stmt::Return { value, .. } => {
+                if let Some(value) = value {
+                    use_expr(model, scope, value, None);
+                }
+            }
+            Stmt::Print { exprs, .. } => {
+                for expr in exprs {
+                    use_expr(model, scope, expr, None);
+                }
+            }
             Stmt::If {
+                cond,
                 then_body,
                 else_body,
                 ..
             } => {
+                use_expr(model, scope, cond, None);
                 let block = model.push_scope(scope, ScopeKind::Block);
                 declare_block(model, block, then_body);
                 if let Some(else_body) = else_body {
@@ -621,38 +969,72 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
                     declare_block(model, block, else_body);
                 }
             }
-            Stmt::While { body, .. } | Stmt::RepeatUntil { body, .. } => {
+            Stmt::While { cond, body, .. } => {
+                use_expr(model, scope, cond, None);
                 let block = model.push_scope(scope, ScopeKind::Block);
                 declare_block(model, block, body);
             }
-            Stmt::Check { else_body, .. } => {
+            Stmt::RepeatUntil { body, cond, .. } => {
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_block(model, block, body);
+                use_expr(model, scope, cond, None);
+            }
+            Stmt::Check {
+                condition,
+                else_body,
+                ..
+            } => {
+                use_expr(model, scope, condition, None);
                 let block = model.push_scope(scope, ScopeKind::Block);
                 declare_block(model, block, else_body);
             }
             Stmt::ForEach {
                 var,
                 index_var,
+                using,
+                list,
                 body,
                 span,
                 ..
             } => {
+                // The list is evaluated outside the loop bindings.
+                use_expr(model, scope, list, None);
                 // `for each in list` binds the implicit `it`.
                 let block = model.push_scope(scope, ScopeKind::Block);
                 declare_local(model, block, var.as_deref().unwrap_or("it"), *span, None);
                 if let Some(index) = index_var {
                     declare_local(model, block, index, *span, None);
                 }
+                if let Some(using) = using {
+                    use_expr(model, block, using, None);
+                }
                 declare_block(model, block, body);
             }
             Stmt::ForTo {
-                var, body, span, ..
+                var,
+                from,
+                to,
+                body,
+                span,
+                ..
             } => {
+                use_expr(model, scope, from, None);
+                use_expr(model, scope, to, None);
                 let block = model.push_scope(scope, ScopeKind::Block);
                 declare_local(model, block, var, *span, None);
                 declare_block(model, block, body);
             }
-            Stmt::Case { arms, default, .. } => {
-                for (_, arm) in arms {
+            Stmt::Case {
+                scrutinee,
+                arms,
+                default,
+                ..
+            } => {
+                use_expr(model, scope, scrutinee, None);
+                for (alternatives, arm) in arms {
+                    for alternative in alternatives {
+                        use_expr(model, scope, alternative, None);
+                    }
                     let block = model.push_scope(scope, ScopeKind::Block);
                     declare_block(model, block, arm);
                 }
@@ -730,6 +1112,10 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
                 *span,
                 None,
             );
+        }
+        Member::On(on) => {
+            let block = model.push_scope(scope, ScopeKind::Method);
+            declare_block(model, block, &on.body);
         }
         Member::When(when) => {
             let nested = model.push_scope(scope, ScopeKind::Type);
