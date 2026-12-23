@@ -117,7 +117,8 @@
         "data_below_addr": "20",
         "words_sized": "20",
         "words_in_range": "20",
-        "kind_allowed": "20"
+        "kind_allowed": "20",
+        "wide_relations": "20"
       }
     },
     {

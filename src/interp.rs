@@ -1201,6 +1201,9 @@ type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
+/// Rejection attempts before the sampler asks the solver for the
+/// translatable part of a constraint list (GEN-16).
+const PARTIAL_SOLVE_AFTER: usize = 100;
 const MAX_JOINT_INDEX_CHOICES: i128 = 8;
 const MAX_JOINT_INDEX_FIELDS: usize = 3;
 const MAX_JOINT_GUARDS: usize = 4;
@@ -7420,10 +7423,40 @@ impl<'a> Interp<'a> {
         } else {
             Vec::new()
         };
-        for _ in 0..1000 {
+        let partial = self.partial_solver_problem(&field_types, &plain_constraints)?;
+        for attempt in 0..1000 {
             let domains = self.draw_selects(&base_domains);
             let mut alternative_domains =
                 self.sample_integer_alternatives(&domains.integer_alternatives);
+            // Plain rejection sampling gets the first attempts, so shapes
+            // it solves keep their draws; the solver steers the integer
+            // fields once the constraint list proved hard to hit by luck.
+            if let Some(problem) = partial.as_ref().filter(|_| attempt >= PARTIAL_SOLVE_AFTER) {
+                let seed = self.next_solve_seed();
+                let outcome = match self.solver.solve(problem, seed) {
+                    crate::solve::SolveOutcome::Unsupported => {
+                        crate::solve::solve_by_search(problem, seed)
+                    }
+                    outcome => outcome,
+                };
+                match outcome {
+                    crate::solve::SolveOutcome::Solved(values)
+                        if values.len() == problem.vars.len() =>
+                    {
+                        for (var, value) in problem.vars.iter().zip(values) {
+                            alternative_domains.insert(var.name.clone(), vec![(value, value)]);
+                        }
+                    }
+                    crate::solve::SolveOutcome::Unsat => {
+                        return Err(self.error(
+                            "E0407",
+                            format!("the constraints of '{type_name}' are unsatisfiable"),
+                            type_span,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             for (names, natural) in &equalities {
                 let allowed = names.iter().fold(natural.clone(), |allowed, name| {
                     let bounds = alternative_domains
@@ -8003,18 +8036,14 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Translate the type's `keep` constraints over its integer scalar
-    /// fields and pass them to the selected solver.
-    /// `Ok(None)` means the caller must use the rejection sampler:
-    /// translation unsupported, backend unavailable, or search unknown.
-    fn try_solve_fields(
+    /// The solver variable bounds of the integer fields and the foldable
+    /// constraints that go with them; `None` when no field is an integer.
+    #[allow(clippy::type_complexity)]
+    fn solver_inputs(
         &self,
         field_types: &[(String, TypeExpr)],
         constraints: &[Expr],
-        type_name: &str,
-        span: crate::ast::Span,
-        enumerate_linear: bool,
-    ) -> Result<Option<Vec<(String, i128)>>, ExecError> {
+    ) -> Result<Option<(BTreeMap<String, (i64, i64)>, Vec<Expr>)>, ExecError> {
         let mut bounds = BTreeMap::new();
         for (name, ty) in field_types {
             if self.is_generation_constant(name) {
@@ -8044,6 +8073,25 @@ impl<'a> Interp<'a> {
         for constraint in &mut solver_constraints {
             self.fold_solver_integer_constants(constraint);
         }
+        Ok(Some((bounds, solver_constraints)))
+    }
+
+    /// Translate the type's `keep` constraints over its integer scalar
+    /// fields and pass them to the selected solver.
+    /// `Ok(None)` means the caller must use the rejection sampler:
+    /// translation unsupported, backend unavailable, or search unknown.
+    fn try_solve_fields(
+        &self,
+        field_types: &[(String, TypeExpr)],
+        constraints: &[Expr],
+        type_name: &str,
+        span: crate::ast::Span,
+        enumerate_linear: bool,
+    ) -> Result<Option<Vec<(String, i128)>>, ExecError> {
+        let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
+        else {
+            return Ok(None);
+        };
         let problem = match crate::solve::translate(&solver_constraints, &bounds) {
             Ok(problem) => problem,
             Err(_) => return Ok(None),
@@ -8058,6 +8106,15 @@ impl<'a> Interp<'a> {
         let outcome = match self.solver.solve(&problem, seed) {
             crate::solve::SolveOutcome::Unsupported if enumerate_linear => {
                 crate::solve::solve_by_enumeration(&problem, seed)
+            }
+            outcome => outcome,
+        };
+        // The backend gave up (no Pumpkin in this build, or a domain
+        // product beyond the enumeration cap): the seeded propagation
+        // search solves what rejection sampling reaches only by luck.
+        let outcome = match outcome {
+            crate::solve::SolveOutcome::Unsupported => {
+                crate::solve::solve_by_search(&problem, seed)
             }
             outcome => outcome,
         };
@@ -8086,6 +8143,31 @@ impl<'a> Interp<'a> {
                 Ok(None)
             }
         }
+    }
+
+    /// The translatable part of a constraint list that is not translatable
+    /// as a whole (GEN-16): the rejection sampler draws the solved fields
+    /// from this problem on every attempt and checks every constraint on
+    /// the result. `None` when everything translates (the full solve
+    /// handles it), nothing does, or the partial problem is not
+    /// precision-safe.
+    fn partial_solver_problem(
+        &self,
+        field_types: &[(String, TypeExpr)],
+        constraints: &[Expr],
+    ) -> Result<Option<crate::solve::Problem>, ExecError> {
+        let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
+        else {
+            return Ok(None);
+        };
+        let Some((problem, skipped)) = crate::solve::translate_partial(
+            &solver_constraints,
+            &bounds,
+            &std::collections::BTreeSet::new(),
+        ) else {
+            return Ok(None);
+        };
+        Ok((skipped > 0 && crate::solve::precision_safe(&problem)).then_some(problem))
     }
 
     /// The backend seed for the next `try_solve_fields` or joint sibling
@@ -23532,9 +23614,12 @@ fn operand_class(ty: Option<&TypeExpr>) -> OperandClass {
             bits: 1,
             signed: false,
         },
+        // `byte` is an unsigned 8-bit scalar: the generation range, the
+        // method-signature shape and the solver's `int_bounds` all use
+        // 0..255 (GEN-25).
         ScalarBase::Byte => OperandClass::Int {
             bits: 8,
-            signed: true,
+            signed: false,
         },
         ScalarBase::Nibble => OperandClass::Int {
             bits: 4,

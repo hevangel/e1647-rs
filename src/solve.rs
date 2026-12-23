@@ -99,6 +99,28 @@ impl BoolNode {
     }
 }
 
+impl BoolNode {
+    /// Collect the names of the variables the tree mentions.
+    fn collect_variables(&self, names: &mut BTreeSet<String>) {
+        match self {
+            BoolNode::Atom(linear) => names.extend(linear.terms.iter().map(|(n, _)| n.clone())),
+            BoolNode::Poly(polynomial) => {
+                for (monomial, _) in &polynomial.terms {
+                    names.extend(monomial.keys().cloned());
+                }
+            }
+            BoolNode::Remainder { field, .. } => {
+                names.insert(field.clone());
+            }
+            BoolNode::All(children) | BoolNode::Any(children) => {
+                for child in children {
+                    child.collect_variables(names);
+                }
+            }
+        }
+    }
+}
+
 /// A translatable `gen` problem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -260,6 +282,49 @@ pub fn translate_with_signed(
     })
 }
 
+/// Translate the constraints that the IR can express and leave the rest to
+/// the caller (GEN-16). Each constraint is translated on its own; the
+/// returned problem keeps only the translatable ones and only the
+/// variables they mention. The count is how many constraints were left
+/// out. `None` when no constraint translated.
+pub fn translate_partial(
+    constraints: &[Expr],
+    bounds: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> Option<(Problem, usize)> {
+    let mut kept = Vec::new();
+    for constraint in constraints {
+        if let Ok(problem) = translate_with_signed(std::slice::from_ref(constraint), bounds, signed)
+        {
+            kept.extend(problem.constraints);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let skipped = constraints.len() - kept.len();
+    let mut used = BTreeSet::new();
+    for node in &kept {
+        node.collect_variables(&mut used);
+    }
+    let vars = bounds
+        .iter()
+        .filter(|(name, _)| used.contains(*name))
+        .map(|(name, (lower, upper))| BoundedInt {
+            name: name.clone(),
+            lower: *lower,
+            upper: *upper,
+        })
+        .collect();
+    Some((
+        Problem {
+            vars,
+            constraints: kept,
+        },
+        skipped,
+    ))
+}
+
 /// The value interval of an arithmetic expression over the variable
 /// bounds, whether any variable in it may be unsigned, and the lowest
 /// bound of any subexpression. `None` for shapes this analysis does not
@@ -418,6 +483,27 @@ fn unsigned_context_safe(
                 // 2^31 and so differs from that operand, exactly as the
                 // negative mathematical value does.
                 let limit = 1i128 << 31;
+                // Equality of ring expressions (`+`, `-`, `*`, negation)
+                // is also safe in general: the interpreter compares the
+                // two sides modulo 2^32, and when the true difference of
+                // the sides lies strictly inside (-2^32, 2^32) congruence
+                // modulo 2^32 means mathematical equality. Division and
+                // remainder are not ring operations (a wrapped numerator
+                // changes the quotient), so they stay declined. A side
+                // computed without any unsigned operand keeps its signed
+                // result (`a + b == b + 1` compares a wrapped sum with
+                // `b + 1` unwrapped), so each non-leaf side must itself
+                // involve a possibly-unsigned variable.
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                    && ring_only(lhs)
+                    && ring_only(rhs)
+                    && (l.unsigned || is_leaf(lhs))
+                    && (r.unsigned || is_leaf(rhs))
+                    && l.low - r.high > -(limit << 1)
+                    && l.high - r.low < (limit << 1)
+                {
+                    return true;
+                }
                 let tolerated = |negative: &ExprRange, other: &ExprRange| {
                     negative.inner_lowest >= 0
                         && negative.low >= -limit
@@ -438,6 +524,52 @@ fn unsigned_context_safe(
             None => true,
         },
         _ => true,
+    }
+}
+
+fn is_leaf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => is_leaf(expr),
+        Expr::Ident { .. } | Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => true,
+        _ => false,
+    }
+}
+
+fn mentions_variable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident { .. } => true,
+        Expr::Paren { expr, .. } | Expr::Unary { expr, .. } => mentions_variable(expr),
+        Expr::Binary { lhs, rhs, .. } => mentions_variable(lhs) || mentions_variable(rhs),
+        _ => false,
+    }
+}
+
+/// Whether an arithmetic expression uses only variables, literals, `+`, `-`,
+/// `*` and negation, the operations that commute with reduction modulo 2^32.
+fn ring_only(expr: &Expr) -> bool {
+    use crate::ast::{BinaryOp, UnaryOp};
+    match expr {
+        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } | Expr::Ident { .. } => true,
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => ring_only(expr),
+        // A negated literal is not wrapped by the interpreter (`a + b ==
+        // -1` has no solution there), so negation must reach a variable.
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+            ..
+        } => ring_only(expr) && mentions_variable(expr),
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => ring_only(lhs) && ring_only(rhs),
+        _ => false,
     }
 }
 
@@ -1554,6 +1686,227 @@ pub(crate) fn solve_by_enumeration(problem: &Problem, seed: u64) -> SolveOutcome
     }
 }
 
+/// Candidate values the bounded search may try before it gives up.
+const SEARCH_NODE_BUDGET: usize = 200_000;
+
+/// Floor and ceiling division for the bounds propagation.
+fn floor_div(a: i128, b: i128) -> i128 {
+    a.div_euclid(b) - i128::from(b < 0 && a.rem_euclid(b) != 0)
+}
+
+fn ceil_div(a: i128, b: i128) -> i128 {
+    -floor_div(-a, b)
+}
+
+/// The top-level conjunctive linear comparisons usable for propagation.
+fn propagation_atoms<'a>(nodes: &'a [BoolNode], atoms: &mut Vec<&'a Linear>) {
+    for node in nodes {
+        match node {
+            BoolNode::All(children) => propagation_atoms(children, atoms),
+            BoolNode::Atom(linear) if linear.cmp != Cmp::Ne => atoms.push(linear),
+            _ => {}
+        }
+    }
+}
+
+/// Tighten the variable intervals with the linear comparisons until a
+/// fixed point. `false` when some interval became empty.
+fn propagate_bounds(
+    atoms: &[&Linear],
+    index: &BTreeMap<&str, usize>,
+    doms: &mut [(i128, i128)],
+) -> bool {
+    loop {
+        let mut changed = false;
+        for atom in atoms {
+            let rhs = i128::from(atom.rhs);
+            for (target, coefficient) in &atom.terms {
+                let coefficient = i128::from(*coefficient);
+                if coefficient == 0 {
+                    continue;
+                }
+                let (mut low, mut high) = (0i128, 0i128);
+                for (name, other) in &atom.terms {
+                    if name == target {
+                        continue;
+                    }
+                    let (from, to) = doms[index[name.as_str()]];
+                    let (a, b) = (from * i128::from(*other), to * i128::from(*other));
+                    low += a.min(b);
+                    high += a.max(b);
+                }
+                // `coefficient * x` lies in [lowest, highest].
+                let lowest = match atom.cmp {
+                    Cmp::Eq | Cmp::Ge => Some(rhs - high),
+                    Cmp::Gt => Some(rhs - high + 1),
+                    _ => None,
+                };
+                let highest = match atom.cmp {
+                    Cmp::Eq | Cmp::Le => Some(rhs - low),
+                    Cmp::Lt => Some(rhs - low - 1),
+                    _ => None,
+                };
+                let slot = &mut doms[index[target.as_str()]];
+                let (mut new_low, mut new_high) = *slot;
+                if coefficient > 0 {
+                    if let Some(value) = lowest {
+                        new_low = new_low.max(ceil_div(value, coefficient));
+                    }
+                    if let Some(value) = highest {
+                        new_high = new_high.min(floor_div(value, coefficient));
+                    }
+                } else {
+                    if let Some(value) = highest {
+                        new_low = new_low.max(ceil_div(value, coefficient));
+                    }
+                    if let Some(value) = lowest {
+                        new_high = new_high.min(floor_div(value, coefficient));
+                    }
+                }
+                if new_low > new_high {
+                    return false;
+                }
+                if (new_low, new_high) != *slot {
+                    *slot = (new_low, new_high);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return true;
+        }
+    }
+}
+
+/// Seeded depth-first search with bounds propagation, for problems whose
+/// declared domain product exceeds the enumeration cap (GEN-16). Each
+/// variable takes its candidate values in a seeded cyclic order; the
+/// linear comparisons then narrow the other variables' intervals, so a
+/// relation such as `next == addr + 1` fixes `next` and the search never
+/// walks the product. Every other atom (remainders, polynomials,
+/// disequalities, disjunctions) is checked by partial evaluation. A
+/// complete search without a hit is `Unsat`; running out of the
+/// [`SEARCH_NODE_BUDGET`] candidate budget is `Unsupported`.
+pub(crate) fn solve_by_search(problem: &Problem, seed: u64) -> SolveOutcome {
+    if problem.vars.iter().any(|var| var.lower > var.upper) {
+        return SolveOutcome::Unsat;
+    }
+    let index: BTreeMap<&str, usize> = problem
+        .vars
+        .iter()
+        .enumerate()
+        .map(|(position, var)| (var.name.as_str(), position))
+        .collect();
+    let mut atoms = Vec::new();
+    propagation_atoms(&problem.constraints, &mut atoms);
+    let mut doms: Vec<(i128, i128)> = problem
+        .vars
+        .iter()
+        .map(|var| (i128::from(var.lower), i128::from(var.upper)))
+        .collect();
+    if !propagate_bounds(&atoms, &index, &mut doms) {
+        return SolveOutcome::Unsat;
+    }
+    let mut order: Vec<usize> = (0..doms.len()).collect();
+    order.sort_by_key(|position| (doms[*position].1 - doms[*position].0, *position));
+    let mut state = SearchState {
+        problem,
+        atoms: &atoms,
+        index: &index,
+        order: &order,
+        budget: SEARCH_NODE_BUDGET,
+        rng: seed ^ 0x9E37_79B9_7F4A_7C15,
+    };
+    match state.descend(0, doms) {
+        SearchResult::Found(values) => SolveOutcome::Solved(values),
+        SearchResult::Exhausted => SolveOutcome::Unsat,
+        SearchResult::OutOfBudget => SolveOutcome::Unsupported,
+    }
+}
+
+enum SearchResult {
+    Found(Vec<i128>),
+    Exhausted,
+    OutOfBudget,
+}
+
+struct SearchState<'a> {
+    problem: &'a Problem,
+    atoms: &'a [&'a Linear],
+    index: &'a BTreeMap<&'a str, usize>,
+    order: &'a [usize],
+    budget: usize,
+    rng: u64,
+}
+
+impl SearchState<'_> {
+    fn next_random(&mut self) -> u64 {
+        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn descend(&mut self, depth: usize, doms: Vec<(i128, i128)>) -> SearchResult {
+        // Skip variables propagation has already fixed.
+        let mut depth = depth;
+        while depth < self.order.len() && doms[self.order[depth]].0 == doms[self.order[depth]].1 {
+            depth += 1;
+        }
+        let Some(&position) = self.order.get(depth) else {
+            let assignment: Vec<i128> = doms.iter().map(|(low, _)| *low).collect();
+            let map: BTreeMap<&str, i128> = self
+                .problem
+                .vars
+                .iter()
+                .zip(&assignment)
+                .map(|(var, value)| (var.name.as_str(), *value))
+                .collect();
+            return match eval_partial(&self.problem.constraints, &map) {
+                PartialEval::True => SearchResult::Found(assignment),
+                _ => SearchResult::Exhausted,
+            };
+        };
+        let (low, high) = doms[position];
+        let size = (high - low + 1) as u128;
+        let offset = u128::from(self.next_random()) % size;
+        let mut tried: u128 = 0;
+        while tried < size {
+            if self.budget == 0 {
+                return SearchResult::OutOfBudget;
+            }
+            self.budget -= 1;
+            let value = low + ((offset + tried) % size) as i128;
+            tried += 1;
+            let mut next = doms.clone();
+            next[position] = (value, value);
+            if !propagate_bounds(self.atoms, self.index, &mut next) {
+                continue;
+            }
+            let fixed: BTreeMap<&str, i128> = self
+                .problem
+                .vars
+                .iter()
+                .zip(&next)
+                .filter(|(_, (from, to))| from == to)
+                .map(|(var, (from, _))| (var.name.as_str(), *from))
+                .collect();
+            if matches!(
+                eval_partial(&self.problem.constraints, &fixed),
+                PartialEval::False
+            ) {
+                continue;
+            }
+            match self.descend(depth + 1, next) {
+                SearchResult::Exhausted => {}
+                other => return other,
+            }
+        }
+        SearchResult::Exhausted
+    }
+}
+
 /// Depth-first enumeration over the declared domains in variable order.
 /// `visit` receives each satisfying assignment with its 0-based index in
 /// enumeration order and returns whether to continue; `true` continues,
@@ -2115,3 +2468,94 @@ mod pumpkin_backend {
 
 #[cfg(feature = "solver-pumpkin")]
 use pumpkin_backend::solve_with_pumpkin;
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn linear(terms: &[(&str, i64)], cmp: Cmp, rhs: i64) -> BoolNode {
+        BoolNode::Atom(Linear {
+            terms: terms.iter().map(|(n, c)| (n.to_string(), *c)).collect(),
+            rhs,
+            cmp,
+        })
+    }
+
+    fn var(name: &str, lower: i64, upper: i64) -> BoundedInt {
+        BoundedInt {
+            name: name.into(),
+            lower,
+            upper,
+        }
+    }
+
+    #[test]
+    fn search_solves_beyond_the_enumeration_cap_and_satisfies_everything() {
+        // 256 * 512 * 256 candidate tuples, far past the enumeration cap.
+        let problem = Problem {
+            vars: vec![
+                var("addr", 0, 255),
+                var("data", 0, 255),
+                var("next", 0, 511),
+            ],
+            constraints: vec![
+                linear(&[("addr", 1)], Cmp::Ge, 128),
+                linear(&[("next", 1), ("addr", -1)], Cmp::Eq, 1),
+                linear(&[("data", 1)], Cmp::Ne, 0),
+                linear(&[("data", 1), ("addr", -1)], Cmp::Lt, 0),
+            ],
+        };
+        assert_eq!(solve_by_enumeration(&problem, 1), SolveOutcome::Unsupported);
+        for seed in 0..50 {
+            let SolveOutcome::Solved(values) = solve_by_search(&problem, seed) else {
+                panic!("seed {seed} unsolved");
+            };
+            let [addr, data, next] = values[..] else {
+                panic!("three values")
+            };
+            assert!(addr >= 128 && next == addr + 1 && data != 0 && data < addr);
+        }
+    }
+
+    #[test]
+    fn search_proves_unsat_and_handles_negative_coefficients() {
+        let problem = Problem {
+            vars: vec![var("a", 0, 1 << 20), var("b", 0, 1 << 20)],
+            constraints: vec![
+                linear(&[("a", 1), ("b", 1)], Cmp::Eq, 10),
+                linear(&[("a", -2), ("b", 1)], Cmp::Gt, 3),
+            ],
+        };
+        // b = 10 - a and b > 3 + 2a: a = 0 gives b = 10 > 3.
+        let SolveOutcome::Solved(values) = solve_by_search(&problem, 7) else {
+            panic!("solvable");
+        };
+        assert_eq!(values[0] + values[1], 10);
+        assert!(-2 * values[0] + values[1] > 3);
+        let impossible = Problem {
+            vars: vec![var("a", 0, 1 << 20), var("b", 0, 1 << 20)],
+            constraints: vec![
+                linear(&[("a", 1), ("b", 1)], Cmp::Eq, 10),
+                linear(&[("a", 1), ("b", 1)], Cmp::Gt, 10),
+            ],
+        };
+        assert_eq!(solve_by_search(&impossible, 1), SolveOutcome::Unsat);
+    }
+
+    #[test]
+    fn search_reports_a_resource_bound_instead_of_a_wrong_verdict() {
+        // No propagation applies to a disequality, so the search must try
+        // candidates and runs out of its budget.
+        let problem = Problem {
+            vars: vec![
+                var("a", 0, i64::from(i32::MAX)),
+                var("b", 0, i64::from(i32::MAX)),
+            ],
+            constraints: vec![BoolNode::Any(vec![
+                linear(&[("a", 1)], Cmp::Eq, 3),
+                linear(&[("b", 1)], Cmp::Eq, 4),
+            ])],
+        };
+        assert_eq!(solve_by_search(&problem, 1), SolveOutcome::Unsupported);
+    }
+}

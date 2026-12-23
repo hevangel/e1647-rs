@@ -5,4 +5,5 @@ E1647_RESULT data_below_addr=20
 E1647_RESULT words_sized=20
 E1647_RESULT words_in_range=20
 E1647_RESULT kind_allowed=20
+E1647_RESULT wide_relations=20
 E1647_DONE generation-hard-summary
