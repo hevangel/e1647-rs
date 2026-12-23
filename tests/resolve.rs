@@ -312,3 +312,465 @@ fn resolver_unresolved_types_are_a_subset_of_checker_unknown_types() {
     }
     assert!(checked > 50, "only {checked} fixtures compared");
 }
+
+fn uses<'a>(m: &'a ResolveModel, name: &str) -> Vec<&'a e1647::resolve::Reference> {
+    m.references()
+        .filter(|r| r.namespace != Namespace::Type && r.name == name)
+        .collect()
+}
+
+fn kind_of(m: &ResolveModel, resolution: &Resolution) -> Option<BindingKind> {
+    match resolution {
+        Resolution::Resolved(id) => m.binding(*id).map(|b| b.kind),
+        _ => None,
+    }
+}
+
+#[test]
+fn expression_uses_resolve_to_params_locals_and_fields() {
+    let m = model(
+        "struct s { f: uint; g(p: uint): uint is { var l: uint = p; return l + f + other; }; };",
+    );
+    let p = uses(&m, "p");
+    assert_eq!(p.len(), 1);
+    assert_eq!(kind_of(&m, &p[0].resolution), Some(BindingKind::Value));
+    let binding = match &p[0].resolution {
+        Resolution::Resolved(id) => m.binding(*id).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(binding.name, "p");
+    assert_ne!(binding.declaring_scope, m.root());
+    assert_eq!(uses(&m, "l").len(), 1);
+    assert!(matches!(
+        uses(&m, "f")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "other")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn a_local_is_visible_only_after_its_declaration() {
+    let m = model(
+        "struct s { x: uint; f() is { var a := x; var x: uint = 1; var b := x; var x2 := x2; }; };",
+    );
+    let x = uses(&m, "x");
+    assert_eq!(x.len(), 2);
+    let field = m.resolve_declared("s", Namespace::Value, "x");
+    assert_eq!(x[0].resolution, field, "use before the local is the field");
+    assert_ne!(x[1].resolution, field, "use after the local is the local");
+    // A declaration's own initializer does not see the declared name.
+    assert_eq!(uses(&m, "x2")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn inherited_field_and_method_uses_resolve_through_like() {
+    let m = model(
+        "struct base { id: uint; h(): uint is { return 1; }; };\n\
+         struct d like base { f(): uint is { return id + h(); }; };",
+    );
+    let id = resolved(m.resolve_declared("base", Namespace::Value, "id"));
+    assert_eq!(resolved(uses(&m, "id")[0].resolution.clone()), id);
+    let h = resolved(m.resolve_declared("base", Namespace::Method, "h"));
+    let call = m
+        .references()
+        .find(|r| r.name == "h" && r.namespace == Namespace::Method)
+        .unwrap();
+    assert_eq!(resolved(call.resolution.clone()), h);
+}
+
+#[test]
+fn loop_and_evaluate_bindings_are_visible_only_inside() {
+    let m = model(
+        "struct s { l: list of uint; f() is { for each (k) in l { print k; }; print k; \
+         var v := evaluate { value = 3 }; print v; }; };",
+    );
+    let k = uses(&m, "k");
+    assert_eq!(k.len(), 2);
+    assert!(matches!(k[0].resolution, Resolution::Resolved(_)));
+    assert_eq!(k[1].resolution, Resolution::Unresolved);
+    // The list is evaluated outside the loop bindings and resolves to the field.
+    let list = uses(&m, "l");
+    assert_eq!(
+        list[0].resolution,
+        m.resolve_declared("s", Namespace::Value, "l")
+    );
+}
+
+#[test]
+fn bare_enumerand_uses_fall_back_to_the_enumerand_index() {
+    let m = model("type color: [red, green]; struct s { f(): bool is { return red == green; }; };");
+    for name in ["red", "green"] {
+        let reference = &uses(&m, name)[0];
+        assert_eq!(
+            kind_of(&m, &reference.resolution),
+            Some(BindingKind::Enumerand),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn static_access_resolves_in_the_named_type_only() {
+    let m = model(
+        "struct base { static n: uint; }; struct d like base { static m: uint; };\n\
+         struct u { f() is { print base::n; print d::m; print d::n; }; };",
+    );
+    let found: Vec<(String, bool)> = m
+        .references()
+        .filter(|r| r.name.contains("::"))
+        .map(|r| {
+            (
+                r.name.clone(),
+                matches!(r.resolution, Resolution::Resolved(_)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            ("base::n".to_owned(), true),
+            ("d::m".to_owned(), true),
+            ("d::n".to_owned(), false)
+        ]
+    );
+}
+
+#[test]
+fn declaration_kinds_are_recorded_for_type_bindings() {
+    let m = model("type t: [a]; struct s {}; unit u {};");
+    let kind = |name: &str| match m.resolve_type(name) {
+        Resolution::Resolved(id) => m.declaration_kind(id),
+        _ => None,
+    };
+    assert_eq!(kind("t"), Some(e1647::ast::DeclarationKind::Type));
+    assert_eq!(kind("s"), Some(e1647::ast::DeclarationKind::Struct));
+    assert_eq!(kind("u"), Some(e1647::ast::DeclarationKind::Unit));
+}
+
+/// Every fixture builds a model without panicking, and bare-ident uses
+/// are recorded broadly enough to be meaningful.
+#[test]
+fn fixtures_record_expression_uses() {
+    let mut files = 0;
+    let mut resolved_uses = 0;
+    let mut stack = vec![std::path::PathBuf::from("tests/fixtures")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("e")
+                && let Ok(source) = fs::read_to_string(&path)
+            {
+                let parsed = parse(&source);
+                let m = ResolveModel::from_declarations(&parsed.declarations);
+                resolved_uses += m
+                    .references()
+                    .filter(|r| {
+                        r.namespace != Namespace::Type
+                            && matches!(r.resolution, Resolution::Resolved(_))
+                    })
+                    .count();
+                files += 1;
+            }
+        }
+    }
+    assert!(
+        files > 50 && resolved_uses > 200,
+        "{files} files, {resolved_uses} uses"
+    );
+}
+
+fn loaded(entry: &str, files: &[(&str, &str)]) -> e1647::imports::Loaded {
+    let map: std::collections::BTreeMap<_, _> = files.iter().copied().collect();
+    e1647::imports::load(entry, map[entry], |_, candidate| {
+        map.get(candidate)
+            .map(|text| (candidate.to_owned(), (*text).to_owned()))
+    })
+}
+
+fn module_index(m: &ResolveModel, file: &str) -> usize {
+    (0..m.module_count())
+        .find(|&i| m.module_file(i) == Some(file))
+        .unwrap_or_else(|| panic!("no module {file}"))
+}
+
+#[test]
+fn imports_become_module_scopes_with_edges() {
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import a, b; struct m { x: a; y: b; };"),
+            ("a.e", "import c; struct a { z: c; };"),
+            ("b.e", "import c; struct b { };"),
+            ("c.e", "struct c { };"),
+        ],
+    );
+    assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+    let m = ResolveModel::from_loaded(&l);
+    assert_eq!(m.module_count(), 4);
+    let (main, a, b, c) = (
+        module_index(&m, "main.e"),
+        module_index(&m, "a.e"),
+        module_index(&m, "b.e"),
+        module_index(&m, "c.e"),
+    );
+    assert_eq!(m.module_imports(main), [a, b]);
+    assert_eq!(m.module_closure(main), vec![main, a, b, c]);
+    assert_eq!(m.module_closure(c), vec![c]);
+    // The importing file sees imported types; the library does not see
+    // the importer's.
+    for name in ["a", "b", "m"] {
+        assert!(matches!(
+            m.resolve_type_in_module(main, name),
+            Resolution::Resolved(_)
+        ));
+    }
+    assert!(matches!(
+        m.resolve_type_in_module(a, "c"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(m.resolve_type_in_module(a, "m"), Resolution::Unresolved);
+    assert_eq!(
+        m.resolve_type_in_module(main, "ghost"),
+        Resolution::Unresolved
+    );
+    assert!(m.type_visibility_gaps().is_empty());
+    assert!(m.unresolved_type_references().is_empty());
+}
+
+#[test]
+fn a_file_that_does_not_import_the_declaring_file_has_a_visibility_gap() {
+    // `b.e` uses `c`, which only `main.e` imports: the merged program
+    // resolves it, the module graph does not.
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import b, c; struct m { };"),
+            ("b.e", "struct b { z: c; };"),
+            ("c.e", "struct c { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    assert!(m.unresolved_type_references().is_empty());
+    let gaps = m.type_visibility_gaps();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(m.module_file(gaps[0].0), Some("b.e"));
+    assert_eq!(gaps[0].1.name, "c");
+    let b = module_index(&m, "b.e");
+    assert_eq!(m.resolve_type_in_module(b, "c"), Resolution::Unresolved);
+}
+
+#[test]
+fn own_declaration_shadows_an_imported_one_of_the_same_name() {
+    let l = loaded(
+        "main.e",
+        &[
+            (
+                "main.e",
+                "import lib; struct pkt { }; struct user { p: pkt; };",
+            ),
+            ("lib.e", "struct pkt { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    // The merged universe sees two `pkt` declarations.
+    assert!(matches!(m.resolve_type("pkt"), Resolution::Ambiguous(_)));
+    let (main, lib) = (module_index(&m, "main.e"), module_index(&m, "lib.e"));
+    let own = resolved(m.resolve_type_in_module(main, "pkt"));
+    assert_eq!(m.module_of_type(e1647::resolve::BindingId(own)), Some(main));
+    let theirs = resolved(m.resolve_type_in_module(lib, "pkt"));
+    assert_eq!(
+        m.module_of_type(e1647::resolve::BindingId(theirs)),
+        Some(lib)
+    );
+    assert_ne!(own, theirs);
+}
+
+#[test]
+fn same_name_in_two_imports_is_ambiguous_in_the_importer() {
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import a, b; struct m { };"),
+            ("a.e", "struct t { };"),
+            ("b.e", "struct t { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    let main = module_index(&m, "main.e");
+    assert!(matches!(
+        m.resolve_type_in_module(main, "t"),
+        Resolution::Ambiguous(ids) if ids.len() == 2
+    ));
+}
+
+#[test]
+fn single_file_builds_have_no_modules() {
+    let m = model("struct s { };");
+    assert_eq!(m.module_count(), 0);
+    assert!(m.type_visibility_gaps().is_empty());
+}
+
+/// Differential over the import fixtures: the module model sees no gap
+/// the checker would have to report, and the merged unresolved set is
+/// unchanged by routing through `from_loaded`.
+#[test]
+fn import_fixtures_agree_with_the_merged_universe() {
+    let dir = std::path::Path::new("tests/fixtures/wasm-api/bundle");
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    let main = read("main.e");
+    let l = e1647::imports::load("main.e", &main, |_, candidate| {
+        fs::read_to_string(dir.join(candidate))
+            .ok()
+            .map(|text| (candidate.to_owned(), text))
+    });
+    assert!(l.modules.len() >= 2, "{:?}", l.files);
+    let modular = ResolveModel::from_loaded(&l);
+    let merged = ResolveModel::from_declarations(&l.declarations);
+    assert_eq!(modular.declared_type_names(), merged.declared_type_names());
+    assert_eq!(
+        modular.unresolved_type_references().len(),
+        merged.unresolved_type_references().len()
+    );
+    assert!(modular.type_visibility_gaps().is_empty());
+}
+
+/// The set `check.rs` used for bare enumerand names before the resolver
+/// owned it: enumerals of `type` declarations plus inline enumerals of
+/// fields (including those in `when` blocks).
+fn legacy_enumerals(declarations: &[e1647::ast::Declaration]) -> BTreeSet<String> {
+    use e1647::ast::{DeclarationKind, Member, TypeExpr};
+    fn fields(members: &[Member], out: &mut BTreeSet<String>) {
+        for member in members {
+            match member {
+                Member::Field(field) => {
+                    if let TypeExpr::InlineEnum { names, .. } = &field.ty {
+                        out.extend(names.iter().cloned());
+                    }
+                }
+                Member::When(when) => fields(&when.members, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for declaration in declarations {
+        if declaration.kind == DeclarationKind::Type {
+            for member in &declaration.members {
+                if let Member::Enumeral(enumeral) = member {
+                    out.insert(enumeral.name.clone());
+                }
+            }
+        }
+        fields(&declaration.members, &mut out);
+    }
+    out
+}
+
+fn for_each_fixture_source(mut f: impl FnMut(&std::path::Path, &str)) {
+    let mut stack = vec![
+        std::path::PathBuf::from("tests/fixtures"),
+        std::path::PathBuf::from("examples"),
+    ];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("e")
+                && let Ok(source) = fs::read_to_string(&path)
+            {
+                f(&path, &source);
+            }
+        }
+    }
+}
+
+#[test]
+fn resolver_enumerand_names_match_the_checker_enumeral_set() {
+    let mut files = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let m = ResolveModel::from_declarations(&parsed.declarations);
+        let legacy = legacy_enumerals(&parsed.declarations);
+        let resolver: BTreeSet<String> =
+            m.enumerand_names().into_iter().map(str::to_owned).collect();
+        assert_eq!(resolver, legacy, "{}", path.display());
+        files += 1;
+    });
+    assert!(files > 100, "{files}");
+}
+
+/// Differential: the composed-type enumeral lookups in `typing.rs` used a
+/// local table (last declaring type wins, ambiguous when two types
+/// declare a name). The resolver-backed view must agree on every name, on
+/// ambiguity, and on which types count as enumeral types.
+#[test]
+fn composed_enumeral_lookups_match_the_former_typing_table() {
+    use e1647::ast::DeclarationKind;
+    use std::collections::BTreeMap;
+    let mut files = 0;
+    let mut names_checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut table: BTreeMap<String, String> = BTreeMap::new();
+        let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+        for t in &elaborated.types {
+            if t.kind == DeclarationKind::Type {
+                for enumeral in &t.enumerals {
+                    if let Some(previous) = table.insert(enumeral.name.clone(), t.name.clone())
+                        && previous != t.name
+                    {
+                        ambiguous.insert(enumeral.name.clone());
+                    }
+                }
+            }
+        }
+        let m = ResolveModel::from_enumeral_types(&elaborated.types);
+        for (name, ty) in &table {
+            assert_eq!(
+                m.enumerand_type_name(name),
+                Some(ty.as_str()),
+                "{}: {name}",
+                path.display()
+            );
+            assert_eq!(
+                m.is_enumerand_ambiguous(name),
+                ambiguous.contains(name),
+                "{}: {name}",
+                path.display()
+            );
+            names_checked += 1;
+        }
+        assert_eq!(m.enumerand_names().len(), table.len(), "{}", path.display());
+        for t in &elaborated.types {
+            assert_eq!(
+                m.is_enumeral_type(&t.name),
+                table.values().any(|v| *v == t.name),
+                "{}: {}",
+                path.display(),
+                t.name
+            );
+        }
+        assert_eq!(m.enumerand_type_name("not_an_enumeral"), None);
+        files += 1;
+    });
+    assert!(
+        files > 100 && names_checked > 50,
+        "{files} files {names_checked} names"
+    );
+}
+
+#[test]
+fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
+    let parsed = parse("type a: [x, y]; type b: [y, z];");
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let m = ResolveModel::from_enumeral_types(&elaborated.types);
+    assert!(m.is_enumerand_ambiguous("y"));
+    assert!(!m.is_enumerand_ambiguous("x"));
+    assert_eq!(m.enumerand_type_name("y"), Some("b"));
+    assert_eq!(m.enumerand_type_name("x"), Some("a"));
+    assert!(m.is_enumeral_type("a") && m.is_enumeral_type("b"));
+}

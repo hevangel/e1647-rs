@@ -167,8 +167,9 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // The universe and the duplicate rule come from the shared resolver
     // (TS-01): base declarations bind in the module scope's type namespace.
     let model = crate::resolve::ResolveModel::from_declarations(declarations);
-    let declared_names = model.declared_type_names();
-    let mut declared: BTreeSet<&str> = declared_names.iter().map(String::as_str).collect();
+    // Annotation declarations bind in the same namespace, so they need no
+    // separate insertion.
+    let declared = &model;
     let mut duplicate_ids: Vec<crate::resolve::BindingId> = model
         .duplicate_bindings()
         .into_iter()
@@ -198,9 +199,6 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         .filter(|declaration| matches!(declaration.kind, DeclarationKind::Annotation { .. }))
         .map(|declaration| (declaration.name.as_str(), declaration))
         .collect();
-    for name in annotation_decls.keys() {
-        declared.insert(name);
-    }
     // The interface tables (clause 6.13, 6.3): which names are
     // interfaces, and the effective implemented-interface set per
     // struct/unit type name (like-chain bases and extend blocks
@@ -254,24 +252,9 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // Enumerals live in the file-global namespace once their `type` is
     // declared, so any `keep` constraint may reference them. Inline
     // enumerals (`kind : [imm, reg]`) contribute the same way.
-    let mut enumerals: BTreeSet<&str> = declarations
-        .iter()
-        .filter(|declaration| declaration.kind == DeclarationKind::Type)
-        .flat_map(|declaration| declaration.members.iter())
-        .filter_map(|member| match member {
-            Member::Enumeral(enumeral) => Some(enumeral.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    for declaration in declarations {
-        for_each_field(&declaration.members, &mut |field| {
-            if let crate::ast::TypeExpr::InlineEnum { names, .. } = &field.ty {
-                for name in names {
-                    enumerals.insert(name.as_str());
-                }
-            }
-        });
-    }
+    // The names come from the shared resolver's enumerand index; a
+    // differential test pins them to the former checker-local set.
+    let enumerals: BTreeSet<&str> = model.enumerand_names();
     // The declaration-kind map of the unit-instance-type restriction
     // (E0306): which named types are `unit` declarations.
     let kinds: BTreeMap<&str, DeclarationKind> = declarations
@@ -307,14 +290,14 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     for declaration in declarations {
         check_extend_target(
             declaration,
-            &declared,
+            declared,
             &interfaces,
             &annotation_decls,
             &mut diagnostics,
         );
         check_like_target(
             declaration,
-            &declared,
+            declared,
             &interfaces,
             &annotation_decls,
             &mut diagnostics,
@@ -327,7 +310,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
             check_interface_inherited_conflicts(declaration, &interfaces, &mut diagnostics);
         }
         if let Some(underlying) = &declaration.underlying {
-            check_named_type(underlying, &declared, &templates, &mut diagnostics);
+            check_named_type(underlying, declared, &templates, &mut diagnostics);
             check_long_subtype(
                 underlying,
                 declaration.subtype_range.is_some(),
@@ -346,7 +329,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         }
         check_fields(
             declaration,
-            &declared,
+            declared,
             &struct_fields,
             &DeclCtx {
                 declarations,
@@ -359,7 +342,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         check_enumerals(declaration, &mut diagnostics);
         check_methods(
             declaration,
-            &declared,
+            declared,
             &struct_fields,
             &rgf_fields,
             &iface,
@@ -381,7 +364,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
             let own_rgf = own_rgf_names(declaration);
             let mut locals: BTreeMap<&str, &TypeExpr> = own_fields.clone();
             let scope = StatementScope {
-                declared: &declared,
+                declared,
                 struct_fields: &struct_fields,
                 own_fields: &own_fields,
                 iface: &iface,
@@ -443,7 +426,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
 
 fn check_extend_target(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     interfaces: &BTreeMap<&str, &Declaration>,
     annotation_decls: &BTreeMap<&str, &Declaration>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -482,7 +465,7 @@ fn check_extend_target(
         ));
         return;
     }
-    if !declared.contains(declaration.name.as_str())
+    if !declared.is_type_declared(declaration.name.as_str())
         && !crate::builtins::is_builtin_unit(declaration.name.as_str())
         // `any_unit` is the predefined base unit whose members compose
         // into every unit (the 24.9.2.14 message hooks are extendable on
@@ -504,7 +487,7 @@ fn check_extend_target(
 
 fn check_like_target(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     interfaces: &BTreeMap<&str, &Declaration>,
     annotation_decls: &BTreeMap<&str, &Declaration>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -538,7 +521,7 @@ fn check_like_target(
             like_span.0,
             like_span.1,
         ));
-    } else if !declared.contains(like.as_str()) && !crate::builtins::is_builtin_base(like) {
+    } else if !declared.is_type_declared(like.as_str()) && !crate::builtins::is_builtin_base(like) {
         diagnostics.push(Diagnostic::new(
             "E0203",
             format!("unknown type '{like}' in like clause"),
@@ -1533,7 +1516,7 @@ struct DeclCtx<'d> {
 
 fn check_fields(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
     decl_ctx: &DeclCtx,
     kinds: &BTreeMap<&str, DeclarationKind>,
@@ -1844,7 +1827,7 @@ fn check_enumerals(declaration: &Declaration, diagnostics: &mut Vec<Diagnostic>)
 #[allow(clippy::too_many_arguments)]
 fn check_methods(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
     rgf_fields: &BTreeMap<&str, BTreeSet<&str>>,
     iface: &IfaceCtx,
@@ -2939,7 +2922,7 @@ fn reject_atomic_waits(
 /// target rule (18.6, E0130): per declaration name, the set of its
 /// range-generated field names, plus the enclosing declaration's own.
 struct StatementScope<'a> {
-    declared: &'a BTreeSet<&'a str>,
+    declared: &'a crate::resolve::ResolveModel,
     struct_fields: &'a BTreeMap<&'a str, Vec<(&'a str, &'a TypeExpr)>>,
     own_fields: &'a BTreeMap<&'a str, &'a TypeExpr>,
     iface: &'a IfaceCtx<'a>,
@@ -3388,13 +3371,14 @@ fn check_type_static_types(ty: &TypeExpr, scope: &TypeScope, diagnostics: &mut V
 
 fn check_named_type(
     ty: &TypeExpr,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     templates: &TemplateCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match ty {
         TypeExpr::Named { name, span } => {
-            if !declared.contains(name.as_str()) && !crate::builtins::is_builtin_type(name) {
+            if !declared.is_type_declared(name.as_str()) && !crate::builtins::is_builtin_type(name)
+            {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
                     format!("unknown type '{name}'"),
@@ -3418,7 +3402,7 @@ fn check_named_type(
         // comply with the parameter's category (8.5.3), and the whole
         // instance must satisfy the declaration's `conditions`.
         TypeExpr::TemplateRef { name, args, span } => {
-            if !declared.contains(name.as_str()) {
+            if !declared.is_type_declared(name.as_str()) {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
                     format!("unknown template '{name}'"),
