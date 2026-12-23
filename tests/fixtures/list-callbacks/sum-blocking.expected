@@ -1,0 +1,1 @@
+7:9: error[E0421]: the blocking call suspends this coroutine until the resource is available, which a list pseudo-method item expression (clause 27) cannot do: the region is atomic (clause 33)

@@ -1599,6 +1599,10 @@ enum AtomicBoundary {
     /// A temporal expression's sampled operands (`true(...)`, `rise(...)`,
     /// numeric repeat bounds; 12.1.1) at a sampling point (EX-12).
     TemporalSampling,
+    /// Per-item expressions of the list pseudo-methods (`apply`, `has`,
+    /// `sort`, `sum`, ...; clause 27) run to completion over one list
+    /// snapshot (EX-03).
+    ListCallback,
 }
 
 impl AtomicBoundary {
@@ -1609,6 +1613,7 @@ impl AtomicBoundary {
             AtomicBoundary::CheckFailure => "a 'check that' failure action (16.3.2.1)",
             AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
             AtomicBoundary::TemporalSampling => "temporal sampling (12.1)",
+            AtomicBoundary::ListCallback => "a list pseudo-method item expression (clause 27)",
         }
     }
 }
@@ -19501,7 +19506,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| {
+                        return self.within_boundary(AtomicBoundary::ListCallback, |this| {
                             if name == "apply" {
                                 this.call_list_apply(&list, args, frame, me, *span)
                             } else {
@@ -19516,7 +19521,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_resize(&list, object, args, frame, me, *span));
+                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_resize(&list, object, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -19526,7 +19531,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_query(&list, name, args, frame, me, *span));
+                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_query(&list, name, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -19536,12 +19541,12 @@ impl<'a> Interp<'a> {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
                         if matches!(name.as_str(), "all_different" | "unique") {
-                            return self.atomic_value(|this| this.call_list_distinct(&list, name, args, frame, me, *span));
+                            return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_distinct(&list, name, args, frame, me, *span));
                         }
                         if matches!(name.as_str(), "sort" | "sort_by_field") {
-                            return self.atomic_value(|this| this.call_list_sort(&list, name, args, frame, me, *span));
+                            return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_sort(&list, name, args, frame, me, *span));
                         }
-                        return self.atomic_value(|this| this.call_list_extreme(&list, name, args, frame, me, *span));
+                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_extreme(&list, name, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -19555,7 +19560,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_aggregate(&list, name, args, frame, me, *span));
+                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_aggregate(&list, name, args, frame, me, *span));
                     }
                     extreme_receiver = Some(receiver);
                 }
