@@ -5842,8 +5842,8 @@ fn covers_compute_and_read_the_overall_grade() {
     // T8.9 (14.9.6): compute_overall_grade() computes and stores the
     // normalised grade (the covered-bucket fraction over the collected
     // groups, 0.0-1.0); get_overall_grade() reads the last computed
-    // value. get_ucd_path() (14.9.15-14.9.17) is the empty string — no
-    // coverage database is written in this stage.
+    // value. get_ucd_path() (14.9.15-14.9.17) is the empty string until
+    // covers.set_ucd_path() sets it (COV-11, tests/coverage_ucd.rs).
     let result = run_source_with_coverage(
         "extend sys {\n    \
          event cg;\n    ok: bool;\n    cover cg is { item ok: bool; };\n    \

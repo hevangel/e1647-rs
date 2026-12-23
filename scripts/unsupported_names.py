@@ -400,7 +400,6 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
     add("")
     add("These are deliberately not counted as E0405/E0419 entries, but they")
     add("belong to the same completion work:")
-    add("`covers.get_ucd_path()` returns an empty string (COV-11);")
     add("`table_row.get_excel_file_name()`/`get_excel_sheet_name()` return empty")
     add("strings (STD-02). This inventory does not claim to enumerate every")
     add("other diagnostic or approximation in the repository.")

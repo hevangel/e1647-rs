@@ -69,6 +69,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod constants;
 mod extensions;
 mod proof;
+pub mod ucd;
 pub(crate) use constants::resolve as resolve_constants;
 pub(crate) use constants::scalar_type as constant_scalar_type;
 pub(crate) use extensions::fold_using_also;

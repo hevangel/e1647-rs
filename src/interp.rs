@@ -1508,6 +1508,10 @@ struct Interp<'a> {
     /// `covers.compute_overall_grade()` (14.9.6), read back by
     /// `covers.get_overall_grade()`.
     overall_grade: Option<f64>,
+    /// The coverage database path (COV-11): set by
+    /// `covers.set_ucd_path()`, read by `covers.get_ucd_path()`, used by
+    /// `covers.write_ucd()` and `covers.read_ucd()`. Empty when unset.
+    ucd_path: String,
     /// The table read-cache (32.3, T9.3): a table read from a file is
     /// cached and read-only — one shared value per (file, tag), so
     /// modifying it is the copy-first runtime error. Keyed by the
@@ -2076,6 +2080,7 @@ fn run_inner(
         in_run_phase: false,
         pending_reruns: Vec::new(),
         overall_grade: None,
+        ucd_path: String::new(),
         table_cache: BTreeMap::new(),
         deferred_unit_children: Vec::new(),
     };
@@ -11680,12 +11685,49 @@ impl<'a> Interp<'a> {
                 Ok(Value::Real(self.overall_grade.unwrap_or(0.0)))
             }
             ("get_ucd_path", []) => {
-                // 14.9.15-14.9.17: the coverage-database file path —
-                // coverage-database files are out of scope for this
-                // stage (no coverage database is written), so the path
-                // is the empty string.
-                Ok(Value::Str(String::new()))
+                // 14.9.15-14.9.17: the coverage database path. The
+                // database is this project's own `.ucd` format
+                // (docs/COVERAGE_DATABASE.md); the path is empty until
+                // `covers.set_ucd_path()` sets it.
+                Ok(Value::Str(self.ucd_path.clone()))
             }
+            ("set_ucd_path", [Value::Str(path)]) => {
+                self.ucd_path = path.clone();
+                Ok(Value::Void)
+            }
+            ("set_ucd_path", _) => Err(self.error(
+                "E0402",
+                "'covers.set_ucd_path' expects the database path string",
+                span,
+            )),
+            ("write_ucd", []) => {
+                self.require_ucd_path("write_ucd", span)?;
+                self.prepare_coverage_instances(true);
+                self.refresh_coverage_effects();
+                if let Err(error) = crate::coverage::ucd::write_file(&self.ucd_path, &self.coverage)
+                {
+                    return Err(self.error(error.code, &error.message, span));
+                }
+                Ok(Value::Void)
+            }
+            ("read_ucd", []) => {
+                self.require_ucd_path("read_ucd", span)?;
+                self.prepare_coverage_instances(true);
+                self.refresh_coverage_effects();
+                let merged = crate::coverage::ucd::read_file(&self.ucd_path).and_then(|database| {
+                    crate::coverage::ucd::merge_into(&mut self.coverage, &database)
+                });
+                if let Err(error) = merged {
+                    return Err(self.error(error.code, &error.message, span));
+                }
+                self.overall_grade = None;
+                Ok(Value::Void)
+            }
+            ("write_ucd" | "read_ucd", _) => Err(self.error(
+                "E0402",
+                format!("'covers.{name}' takes no arguments"),
+                span,
+            )),
             // 14.9.15-14.9.17 hierarchy configuration (LANG-16). The
             // argument shapes and effects are this implementation's
             // choices; docs/RUNTIME_CONFIG.md is the catalog.
@@ -11752,6 +11794,26 @@ impl<'a> Interp<'a> {
     /// model is the covered-bucket fraction; the 1M-100M raw scale the
     /// prose normalises is Specman-internal). Stores the value for
     /// `get_overall_grade()`.
+    /// `covers.write_ucd()`/`read_ucd()` need collection enabled and a
+    /// path set by `covers.set_ucd_path()` (E0665 otherwise).
+    fn require_ucd_path(&self, routine: &str, span: crate::ast::Span) -> Result<(), ExecError> {
+        if !self.coverage_was_enabled {
+            return Err(self.error(
+                "E0665",
+                format!("covers.{routine}() needs coverage collection enabled with set_config(cover, mode, normal)"),
+                span,
+            ));
+        }
+        if self.ucd_path.is_empty() {
+            return Err(self.error(
+                "E0665",
+                format!("covers.{routine}() needs a database path set with covers.set_ucd_path()"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
     fn compute_overall_grade_value(&mut self) -> f64 {
         self.prepare_coverage_instances(true);
         self.refresh_coverage_effects();
