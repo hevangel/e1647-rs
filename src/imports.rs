@@ -50,6 +50,21 @@ pub struct Loaded {
     pub diagnostics: Vec<FileDiagnostic>,
     /// File identities in load order; the entry file is last.
     pub files: Vec<String>,
+    /// One record per loaded file, in the same order as `files`: where its
+    /// declarations sit in `declarations` and which loaded files it
+    /// imports. The name resolver models these as module scopes.
+    pub modules: Vec<LoadedModule>,
+}
+
+/// One loaded file's slice of the merged declarations and its import edges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModule {
+    pub file: String,
+    /// Range of this file's declarations within [`Loaded::declarations`].
+    pub declarations: std::ops::Range<usize>,
+    /// Identities of the loaded files this file imports (unresolved,
+    /// cyclic and too-deep imports are diagnostics and have no edge).
+    pub imports: Vec<String>,
 }
 
 /// Candidate file names for one imported module name, relative to the
@@ -106,6 +121,7 @@ where
         // in include order, so the importing file sees them too.
         let discovery = parse_unchecked_with_state(source, &mut ParseState::default());
         let mut imports = Vec::new();
+        let mut edges: Vec<String> = Vec::new();
         for declaration in &discovery.declarations {
             collect_imports(&declaration.members, &mut imports);
         }
@@ -125,7 +141,12 @@ where
                         self.stack.join(" -> ")
                     ),
                 )),
-                Some((dependency, _)) if self.done.contains(&dependency) => None,
+                Some((dependency, _)) if self.done.contains(&dependency) => {
+                    if !edges.contains(&dependency) {
+                        edges.push(dependency);
+                    }
+                    None
+                }
                 Some(_) if self.stack.len() >= MAX_IMPORT_DEPTH => Some((
                     "E0227",
                     format!(
@@ -133,7 +154,10 @@ where
                     ),
                 )),
                 Some((dependency, text)) => {
-                    self.load_file(dependency, &text);
+                    self.load_file(dependency.clone(), &text);
+                    if !edges.contains(&dependency) {
+                        edges.push(dependency);
+                    }
                     None
                 }
             };
@@ -145,7 +169,13 @@ where
             }
         }
         let result = parse_unchecked_with_state(source, &mut self.state);
+        let first = self.loaded.declarations.len();
         self.loaded.declarations.extend(result.declarations);
+        self.loaded.modules.push(LoadedModule {
+            file: file.clone(),
+            declarations: first..self.loaded.declarations.len(),
+            imports: edges,
+        });
         self.loaded
             .diagnostics
             .extend(
@@ -215,6 +245,20 @@ mod tests {
         );
         assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
         assert_eq!(loaded.files, ["c.e", "a.e", "b.e", "main.e"]);
+        let edges: Vec<_> = loaded
+            .modules
+            .iter()
+            .map(|m| (m.file.as_str(), m.declarations.clone(), m.imports.clone()))
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("c.e", 0..1, vec![]),
+                ("a.e", 1..3, vec!["c.e".to_owned()]),
+                ("b.e", 3..5, vec!["c.e".to_owned()]),
+                ("main.e", 5..7, vec!["a.e".to_owned(), "b.e".to_owned()]),
+            ]
+        );
     }
 
     #[test]

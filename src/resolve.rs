@@ -113,11 +113,27 @@ pub struct ResolveModel {
     method_scopes: BTreeMap<(ScopeId, String), Vec<ScopeId>>,
     /// Local-variable type annotations awaiting reference recording once
     /// every module-scope declaration is known.
-    pending_local_types: Vec<(ScopeId, TypeExpr)>,
+    pending_local_types: Vec<(ScopeId, TypeExpr, usize)>,
     /// Expression uses awaiting resolution until every scope is complete.
-    pending_uses: Vec<PendingUse>,
+    pending_uses: Vec<(PendingUse, usize)>,
     /// Declaration kind of each type scope (`type` vs `struct` and so on).
     scope_decl_kinds: BTreeMap<ScopeId, DeclarationKind>,
+    /// Loaded files as module scopes (empty for a single-file build).
+    modules: Vec<ModuleInfo>,
+    /// The module whose declaration the build is currently walking.
+    current_module: usize,
+    /// Module of each reference, parallel to `references`.
+    reference_modules: Vec<usize>,
+    /// Module that declared each type binding.
+    binding_modules: BTreeMap<BindingId, usize>,
+}
+
+/// One loaded file in the module graph: its direct imports (module
+/// indices) and the type bindings it declares.
+#[derive(Debug, Clone)]
+struct ModuleInfo {
+    file: String,
+    imports: Vec<usize>,
 }
 
 /// An identifier or `Type::member` use recorded while scopes were still
@@ -158,6 +174,10 @@ impl ResolveModel {
             pending_local_types: Vec::new(),
             pending_uses: Vec::new(),
             scope_decl_kinds: BTreeMap::new(),
+            modules: Vec::new(),
+            current_module: 0,
+            reference_modules: Vec::new(),
+            binding_modules: BTreeMap::new(),
         }
     }
 
@@ -255,6 +275,7 @@ impl ResolveModel {
             namespace,
             resolution,
         });
+        self.reference_modules.push(self.current_module);
         id
     }
 
@@ -286,10 +307,48 @@ impl ResolveModel {
     /// enumerands are indexed, and every type-position name in field types,
     /// method signatures and `like` clauses is recorded as a reference.
     pub fn from_declarations(declarations: &[Declaration]) -> Self {
+        Self::build(declarations, &vec![0; declarations.len()], Vec::new())
+    }
+
+    /// Build from an import-loaded program: one module scope per loaded
+    /// file, with its declarations and import edges. The type universe is
+    /// still the merged one (as the checker sees it); the module layer
+    /// adds per-file visibility queries such as
+    /// [`Self::resolve_type_in_module`].
+    pub fn from_loaded(loaded: &crate::imports::Loaded) -> Self {
+        let mut decl_modules = vec![0; loaded.declarations.len()];
+        for (index, module) in loaded.modules.iter().enumerate() {
+            for slot in &mut decl_modules[module.declarations.clone()] {
+                *slot = index;
+            }
+        }
+        let index_of = |file: &str| loaded.modules.iter().position(|m| m.file == file);
+        let modules = loaded
+            .modules
+            .iter()
+            .map(|module| ModuleInfo {
+                file: module.file.clone(),
+                imports: module
+                    .imports
+                    .iter()
+                    .filter_map(|file| index_of(file))
+                    .collect(),
+            })
+            .collect();
+        Self::build(&loaded.declarations, &decl_modules, modules)
+    }
+
+    fn build(
+        declarations: &[Declaration],
+        decl_modules: &[usize],
+        modules: Vec<ModuleInfo>,
+    ) -> Self {
         let mut model = Self::new();
+        model.modules = modules;
         let mut scopes: Vec<ScopeId> = Vec::with_capacity(declarations.len());
         // Slice 1: base declarations (module scope, order independent).
-        for declaration in declarations {
+        for (declaration, &module) in declarations.iter().zip(decl_modules) {
+            model.current_module = module;
             let scope = if declaration.kind == DeclarationKind::Extend {
                 // Resolved in slice 2 once every base type is declared.
                 ScopeId(u32::MAX)
@@ -309,13 +368,17 @@ impl ResolveModel {
                     declaration.underlying.clone(),
                 );
                 model.binding_scopes.insert(binding, scope);
+                model.binding_modules.insert(binding, module);
                 model.scope_decl_kinds.insert(scope, declaration.kind);
                 scope
             };
             scopes.push(scope);
         }
         // Slice 2: extend targets, `like` links, members.
-        for (declaration, base_scope) in declarations.iter().zip(&mut scopes) {
+        for ((declaration, base_scope), &module) in
+            declarations.iter().zip(&mut scopes).zip(decl_modules)
+        {
+            model.current_module = module;
             if declaration.kind == DeclarationKind::Extend {
                 match model.resolve(model.root(), Namespace::Type, &declaration.name) {
                     Resolution::Resolved(id) => {
@@ -375,16 +438,19 @@ impl ResolveModel {
             }
         }
         // Slice 3: type-position references, now that scopes are complete.
-        for (scope, ty) in std::mem::take(&mut model.pending_local_types) {
+        for (scope, ty, module) in std::mem::take(&mut model.pending_local_types) {
+            model.current_module = module;
             reference_type(&mut model, scope, &ty);
         }
-        for (declaration, scope) in declarations.iter().zip(&scopes) {
+        for ((declaration, scope), &module) in declarations.iter().zip(&scopes).zip(decl_modules) {
+            model.current_module = module;
             for member in &declaration.members {
                 reference_member_types(&mut model, *scope, member);
             }
         }
         // Slice 4: expression uses, resolved against the finished graph.
-        for pending in std::mem::take(&mut model.pending_uses) {
+        for (pending, module) in std::mem::take(&mut model.pending_uses) {
+            model.current_module = module;
             match pending {
                 PendingUse::Scoped {
                     scope,
@@ -418,7 +484,106 @@ impl ResolveModel {
                 }
             }
         }
+        model.current_module = 0;
         model
+    }
+
+    /// Number of loaded files modelled as modules (0 for a single-file
+    /// build from [`Self::from_declarations`]).
+    pub fn module_count(&self) -> usize {
+        self.modules.len()
+    }
+
+    pub fn module_file(&self, module: usize) -> Option<&str> {
+        self.modules.get(module).map(|m| m.file.as_str())
+    }
+
+    /// Direct imports of a module, as module indices.
+    pub fn module_imports(&self, module: usize) -> &[usize] {
+        self.modules.get(module).map_or(&[], |m| &m.imports)
+    }
+
+    /// The module itself followed by every module it imports directly or
+    /// transitively, nearest first; terminates on import cycles.
+    pub fn module_closure(&self, module: usize) -> Vec<usize> {
+        let mut out = vec![module];
+        let mut next = 0;
+        while next < out.len() {
+            for &import in self.module_imports(out[next]) {
+                if !out.contains(&import) {
+                    out.push(import);
+                }
+            }
+            next += 1;
+        }
+        out
+    }
+
+    /// The module that declared a type binding.
+    pub fn module_of_type(&self, binding: BindingId) -> Option<usize> {
+        self.binding_modules.get(&binding).copied()
+    }
+
+    /// Resolve a type name as seen from `module`: the module's own
+    /// declarations shadow imported ones; otherwise the nearest import
+    /// level that declares it decides, and several declarations at that
+    /// level are ambiguous. A file that does not import the declaring
+    /// file does not see the type, even though the merged program does.
+    pub fn resolve_type_in_module(&self, module: usize, name: &str) -> Resolution {
+        let global = match self.resolve_type(name) {
+            Resolution::Resolved(id) => vec![id],
+            Resolution::Ambiguous(ids) => ids,
+            Resolution::Unresolved => Vec::new(),
+        };
+        let mut level = vec![module];
+        let mut seen = vec![module];
+        while !level.is_empty() {
+            let found: Vec<BindingId> = global
+                .iter()
+                .copied()
+                .filter(|id| {
+                    self.module_of_type(*id)
+                        .is_some_and(|owner| level.contains(&owner))
+                })
+                .collect();
+            match found.as_slice() {
+                [] => {}
+                [only] => return Resolution::Resolved(*only),
+                _ => return Resolution::Ambiguous(found),
+            }
+            let mut next = Vec::new();
+            for &m in &level {
+                for &import in self.module_imports(m) {
+                    if !seen.contains(&import) {
+                        seen.push(import);
+                        next.push(import);
+                    }
+                }
+            }
+            level = next;
+        }
+        Resolution::Unresolved
+    }
+
+    /// Type references that resolve in the merged universe but whose
+    /// declaring file the referencing file does not import (directly or
+    /// transitively): `(module, reference)`. Empty for a single-file build.
+    pub fn type_visibility_gaps(&self) -> Vec<(usize, &Reference)> {
+        if self.modules.is_empty() {
+            return Vec::new();
+        }
+        self.references
+            .iter()
+            .zip(&self.reference_modules)
+            .filter(|(r, _)| r.namespace == Namespace::Type)
+            .filter_map(|(r, &module)| {
+                let Resolution::Resolved(id) = r.resolution else {
+                    return None;
+                };
+                let owner = self.module_of_type(id)?;
+                (!self.module_closure(module).contains(&owner)).then_some((module, r))
+            })
+            .collect()
     }
 
     fn push_reference(
@@ -438,6 +603,7 @@ impl ResolveModel {
             namespace,
             resolution,
         });
+        self.reference_modules.push(self.current_module);
     }
 
     /// Resolve an expression use from `scope` outward with sequential
@@ -766,13 +932,16 @@ fn use_ident(
     if matches!(name, "me" | "self" | "null") {
         return;
     }
-    model.pending_uses.push(PendingUse::Scoped {
-        scope,
-        namespace,
-        name: name.to_owned(),
-        span,
-        cutoff: cutoff.unwrap_or(span.0.byte),
-    });
+    model.pending_uses.push((
+        PendingUse::Scoped {
+            scope,
+            namespace,
+            name: name.to_owned(),
+            span,
+            cutoff: cutoff.unwrap_or(span.0.byte),
+        },
+        model.current_module,
+    ));
 }
 
 fn use_set(model: &mut ResolveModel, scope: ScopeId, set: &InSetExpr, cutoff: Option<usize>) {
@@ -895,11 +1064,14 @@ fn use_expr(model: &mut ResolveModel, scope: ScopeId, expr: &Expr, cutoff: Optio
             member_span,
             ..
         } => {
-            model.pending_uses.push(PendingUse::Static {
-                type_name: type_name.clone(),
-                member: member.clone(),
-                span: *member_span,
-            });
+            model.pending_uses.push((
+                PendingUse::Static {
+                    type_name: type_name.clone(),
+                    member: member.clone(),
+                    span: *member_span,
+                },
+                model.current_module,
+            ));
         }
         Expr::ChosenFrom { target, list, .. } => {
             use_expr(model, scope, target, cutoff);
@@ -932,7 +1104,9 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
                 }
                 declare_local(model, scope, name, *name_span, ty.as_ref());
                 if let Some(ty) = ty {
-                    model.pending_local_types.push((scope, ty.clone()));
+                    model
+                        .pending_local_types
+                        .push((scope, ty.clone(), model.current_module));
                 }
             }
             Stmt::Assign { target, value, .. } | Stmt::RgfAssign { target, value, .. } => {

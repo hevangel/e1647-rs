@@ -480,3 +480,158 @@ fn fixtures_record_expression_uses() {
         "{files} files, {resolved_uses} uses"
     );
 }
+
+fn loaded(entry: &str, files: &[(&str, &str)]) -> e1647::imports::Loaded {
+    let map: std::collections::BTreeMap<_, _> = files.iter().copied().collect();
+    e1647::imports::load(entry, map[entry], |_, candidate| {
+        map.get(candidate)
+            .map(|text| (candidate.to_owned(), (*text).to_owned()))
+    })
+}
+
+fn module_index(m: &ResolveModel, file: &str) -> usize {
+    (0..m.module_count())
+        .find(|&i| m.module_file(i) == Some(file))
+        .unwrap_or_else(|| panic!("no module {file}"))
+}
+
+#[test]
+fn imports_become_module_scopes_with_edges() {
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import a, b; struct m { x: a; y: b; };"),
+            ("a.e", "import c; struct a { z: c; };"),
+            ("b.e", "import c; struct b { };"),
+            ("c.e", "struct c { };"),
+        ],
+    );
+    assert!(l.diagnostics.is_empty(), "{:?}", l.diagnostics);
+    let m = ResolveModel::from_loaded(&l);
+    assert_eq!(m.module_count(), 4);
+    let (main, a, b, c) = (
+        module_index(&m, "main.e"),
+        module_index(&m, "a.e"),
+        module_index(&m, "b.e"),
+        module_index(&m, "c.e"),
+    );
+    assert_eq!(m.module_imports(main), [a, b]);
+    assert_eq!(m.module_closure(main), vec![main, a, b, c]);
+    assert_eq!(m.module_closure(c), vec![c]);
+    // The importing file sees imported types; the library does not see
+    // the importer's.
+    for name in ["a", "b", "m"] {
+        assert!(matches!(
+            m.resolve_type_in_module(main, name),
+            Resolution::Resolved(_)
+        ));
+    }
+    assert!(matches!(
+        m.resolve_type_in_module(a, "c"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(m.resolve_type_in_module(a, "m"), Resolution::Unresolved);
+    assert_eq!(
+        m.resolve_type_in_module(main, "ghost"),
+        Resolution::Unresolved
+    );
+    assert!(m.type_visibility_gaps().is_empty());
+    assert!(m.unresolved_type_references().is_empty());
+}
+
+#[test]
+fn a_file_that_does_not_import_the_declaring_file_has_a_visibility_gap() {
+    // `b.e` uses `c`, which only `main.e` imports: the merged program
+    // resolves it, the module graph does not.
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import b, c; struct m { };"),
+            ("b.e", "struct b { z: c; };"),
+            ("c.e", "struct c { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    assert!(m.unresolved_type_references().is_empty());
+    let gaps = m.type_visibility_gaps();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(m.module_file(gaps[0].0), Some("b.e"));
+    assert_eq!(gaps[0].1.name, "c");
+    let b = module_index(&m, "b.e");
+    assert_eq!(m.resolve_type_in_module(b, "c"), Resolution::Unresolved);
+}
+
+#[test]
+fn own_declaration_shadows_an_imported_one_of_the_same_name() {
+    let l = loaded(
+        "main.e",
+        &[
+            (
+                "main.e",
+                "import lib; struct pkt { }; struct user { p: pkt; };",
+            ),
+            ("lib.e", "struct pkt { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    // The merged universe sees two `pkt` declarations.
+    assert!(matches!(m.resolve_type("pkt"), Resolution::Ambiguous(_)));
+    let (main, lib) = (module_index(&m, "main.e"), module_index(&m, "lib.e"));
+    let own = resolved(m.resolve_type_in_module(main, "pkt"));
+    assert_eq!(m.module_of_type(e1647::resolve::BindingId(own)), Some(main));
+    let theirs = resolved(m.resolve_type_in_module(lib, "pkt"));
+    assert_eq!(
+        m.module_of_type(e1647::resolve::BindingId(theirs)),
+        Some(lib)
+    );
+    assert_ne!(own, theirs);
+}
+
+#[test]
+fn same_name_in_two_imports_is_ambiguous_in_the_importer() {
+    let l = loaded(
+        "main.e",
+        &[
+            ("main.e", "import a, b; struct m { };"),
+            ("a.e", "struct t { };"),
+            ("b.e", "struct t { };"),
+        ],
+    );
+    let m = ResolveModel::from_loaded(&l);
+    let main = module_index(&m, "main.e");
+    assert!(matches!(
+        m.resolve_type_in_module(main, "t"),
+        Resolution::Ambiguous(ids) if ids.len() == 2
+    ));
+}
+
+#[test]
+fn single_file_builds_have_no_modules() {
+    let m = model("struct s { };");
+    assert_eq!(m.module_count(), 0);
+    assert!(m.type_visibility_gaps().is_empty());
+}
+
+/// Differential over the import fixtures: the module model sees no gap
+/// the checker would have to report, and the merged unresolved set is
+/// unchanged by routing through `from_loaded`.
+#[test]
+fn import_fixtures_agree_with_the_merged_universe() {
+    let dir = std::path::Path::new("tests/fixtures/wasm-api/bundle");
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+    let main = read("main.e");
+    let l = e1647::imports::load("main.e", &main, |_, candidate| {
+        fs::read_to_string(dir.join(candidate))
+            .ok()
+            .map(|text| (candidate.to_owned(), text))
+    });
+    assert!(l.modules.len() >= 2, "{:?}", l.files);
+    let modular = ResolveModel::from_loaded(&l);
+    let merged = ResolveModel::from_declarations(&l.declarations);
+    assert_eq!(modular.declared_type_names(), merged.declared_type_names());
+    assert_eq!(
+        modular.unresolved_type_references().len(),
+        merged.unresolved_type_references().len()
+    );
+    assert!(modular.type_visibility_gaps().is_empty());
+}
