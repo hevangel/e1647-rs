@@ -243,16 +243,17 @@ is the native assumption documented for GEN-05; a reference run may disagree
 with it, and that marker would then fail rather than silently pass.
 
 Natively, both cases match for seeds 1 to 200 with the default build, and
-for seeds 1 to 40 with `--solver enumerate`, and with `auto`, `enumerate`
-and `pumpkin` in a `solver-pumpkin` build. Field widths are deliberately
-small, and the enum and list fields live in a separate struct. During
-authoring, native generation fell back to rejection sampling and failed with
-E0407 on some seeds in three shapes: 6-bit integer relations with the
-default build's `auto` solver (which has no Pumpkin backend to try), 8-bit
-relations beyond the enumeration cap without Pumpkin, and a list-size
-constraint (with or without the enum field) in the same struct as the
-6-bit integer relations with every solver selection tried.
-These are native generation gaps, not properties of the summary format.
+for the `--solver enumerate` and `auto` selections on a sample of seeds.
+`generation-hard-summary` now includes the shapes that used to fail with
+E0407 on some seeds: 6-bit integer relations with the default build's
+`auto` solver, an enumeral and a list-size constraint in the same struct as
+those relations, and 8-bit relations beyond the enumeration cap (GEN-16).
+The default build reaches them through the seeded bounds-propagation search
+in `src/solve.rs` (`solve_by_search`) and, for a constraint list that is only
+partly translatable, a solver draw of the translatable integer fields on
+rejection attempts after the first 100. Both stay bounded: a search that
+exhausts its candidate budget reports `Unsupported` and the sampler continues.
+The `solver-pumpkin` build was not exercised here.
 No reference
 adapter has run these cases, so live cross-simulator comparison awaits an
 authorized adapter.

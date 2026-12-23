@@ -1015,13 +1015,29 @@ fn library_generation_accepts_an_external_solver_backend() {
 }
 
 #[test]
-fn unsupported_constraint_declines_the_whole_translation() {
-    use e1647::solve::{Problem, SolveOutcome, SolverBackend};
+fn unsupported_constraint_reaches_the_solver_only_as_a_checked_partial_problem() {
+    use e1647::solve::{BoolNode, Problem, SolveOutcome, SolverBackend};
 
-    struct UnexpectedSolver;
-    impl SolverBackend for UnexpectedSolver {
+    // GEN-16: the translatable `keep b in [1 .. 3]` goes to the solver on
+    // its own, never the division constraint or the unsigned comparison.
+    // The rejection sampler still checks every constraint, so a value the
+    // solver offers for `b` that the full constraint list rejects (here
+    // `b == 3` with `a + b == 3 && a / b == 2`) is redrawn.
+    struct PartialSolver(std::cell::Cell<u64>);
+    impl SolverBackend for PartialSolver {
         fn solve(&self, problem: &Problem, _: u64) -> SolveOutcome {
-            panic!("partially translated constraint reached the solver: {problem:?}");
+            assert_eq!(problem.vars.len(), 1, "{problem:?}");
+            assert_eq!(problem.vars[0].name, "b");
+            assert!(
+                problem
+                    .constraints
+                    .iter()
+                    .all(|node| matches!(node, BoolNode::All(_) | BoolNode::Atom(_))),
+                "{problem:?}"
+            );
+            let call = self.0.get();
+            self.0.set(call + 1);
+            SolveOutcome::Solved(vec![i128::from(call % 3) + 1])
         }
     }
 
@@ -1031,7 +1047,7 @@ fn unsupported_constraint_declines_the_whole_translation() {
     assert!(parsed.diagnostics.is_empty());
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
     assert!(elaborated.diagnostics.is_empty());
-    let result = e1647::interp::run_with_solver(&elaborated, 0, &UnexpectedSolver);
+    let result = e1647::interp::run_with_solver(&elaborated, 0, &PartialSolver(Default::default()));
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     assert_eq!(
         result.output,
