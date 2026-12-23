@@ -10,7 +10,7 @@
 //! against the scope graph. The result is explicit: resolved, ambiguous,
 //! or unresolved.
 
-use crate::ast::{Declaration, DeclarationKind, Member, Span, TypeExpr};
+use crate::ast::{Declaration, DeclarationKind, Member, MethodDecl, Span, Stmt, TypeExpr};
 use std::collections::BTreeMap;
 
 /// Stable identity of a declaration within one resolved program.
@@ -105,6 +105,12 @@ pub struct ResolveModel {
     like_links: BTreeMap<ScopeId, ScopeId>,
     /// Module-wide enumerand index (bare names without a type context).
     enumerands: BTreeMap<String, Vec<BindingId>>,
+    /// Method scopes by `(owning type scope, method name)`; each holds the
+    /// parameters, and block scopes below it hold locals and loop bindings.
+    method_scopes: BTreeMap<(ScopeId, String), Vec<ScopeId>>,
+    /// Local-variable type annotations awaiting reference recording once
+    /// every module-scope declaration is known.
+    pending_local_types: Vec<(ScopeId, TypeExpr)>,
 }
 
 impl ResolveModel {
@@ -121,6 +127,8 @@ impl ResolveModel {
             binding_scopes: BTreeMap::new(),
             like_links: BTreeMap::new(),
             enumerands: BTreeMap::new(),
+            method_scopes: BTreeMap::new(),
+            pending_local_types: Vec::new(),
         }
     }
 
@@ -337,6 +345,9 @@ impl ResolveModel {
             }
         }
         // Slice 3: type-position references, now that scopes are complete.
+        for (scope, ty) in std::mem::take(&mut model.pending_local_types) {
+            reference_type(&mut model, scope, &ty);
+        }
         for (declaration, scope) in declarations.iter().zip(&scopes) {
             for member in &declaration.members {
                 reference_member_types(&mut model, *scope, member);
@@ -447,6 +458,25 @@ impl ResolveModel {
         }
     }
 
+    /// Method scopes declared for `method` in the named type itself
+    /// (several when `is also`/`is first` extensions each add a body).
+    pub fn method_scopes(&self, type_name: &str, method: &str) -> Vec<ScopeId> {
+        self.type_scope(type_name)
+            .and_then(|scope| self.method_scopes.get(&(scope, method.to_owned())))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Direct block-scope children of `scope`, in declaration order.
+    pub fn child_scopes(&self, scope: ScopeId) -> Vec<ScopeId> {
+        self.scopes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent == Some(scope))
+            .map(|(index, _)| ScopeId(index as u32))
+            .collect()
+    }
+
     /// Type-position references that resolved to nothing and are not
     /// predefined types: the resolver's view of the unknown-type error.
     pub fn unresolved_type_references(&self) -> Vec<&Reference> {
@@ -524,6 +554,118 @@ fn reference_member_types(model: &mut ResolveModel, scope: ScopeId, member: &Mem
     }
 }
 
+/// Build the method scope: parameters, then locals and loop variables in
+/// nested block scopes. A local declared in a block is visible to the
+/// statements after it in that block and below, and shadows parameters,
+/// outer locals and members of the owning type.
+fn declare_method_scope(model: &mut ResolveModel, owner: ScopeId, method: &MethodDecl) {
+    let scope = model.push_scope(owner, ScopeKind::Method);
+    model
+        .method_scopes
+        .entry((owner, method.name.clone()))
+        .or_default()
+        .push(scope);
+    for param in &method.params {
+        model.declare(
+            scope,
+            Namespace::Value,
+            BindingKind::Value,
+            &param.name,
+            param.name_span,
+            param.ty.clone(),
+        );
+    }
+    declare_block(model, scope, &method.body);
+}
+
+fn declare_local(
+    model: &mut ResolveModel,
+    scope: ScopeId,
+    name: &str,
+    span: Span,
+    ty: Option<&TypeExpr>,
+) {
+    model.declare(
+        scope,
+        Namespace::Value,
+        BindingKind::Value,
+        name,
+        span,
+        ty.cloned(),
+    );
+}
+
+fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
+    for stmt in body {
+        match stmt {
+            Stmt::VarDecl {
+                name,
+                name_span,
+                ty,
+                ..
+            } => {
+                declare_local(model, scope, name, *name_span, ty.as_ref());
+                if let Some(ty) = ty {
+                    model.pending_local_types.push((scope, ty.clone()));
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_block(model, block, then_body);
+                if let Some(else_body) = else_body {
+                    let block = model.push_scope(scope, ScopeKind::Block);
+                    declare_block(model, block, else_body);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::RepeatUntil { body, .. } => {
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_block(model, block, body);
+            }
+            Stmt::Check { else_body, .. } => {
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_block(model, block, else_body);
+            }
+            Stmt::ForEach {
+                var,
+                index_var,
+                body,
+                span,
+                ..
+            } => {
+                // `for each in list` binds the implicit `it`.
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_local(model, block, var.as_deref().unwrap_or("it"), *span, None);
+                if let Some(index) = index_var {
+                    declare_local(model, block, index, *span, None);
+                }
+                declare_block(model, block, body);
+            }
+            Stmt::ForTo {
+                var, body, span, ..
+            } => {
+                let block = model.push_scope(scope, ScopeKind::Block);
+                declare_local(model, block, var, *span, None);
+                declare_block(model, block, body);
+            }
+            Stmt::Case { arms, default, .. } => {
+                for (_, arm) in arms {
+                    let block = model.push_scope(scope, ScopeKind::Block);
+                    declare_block(model, block, arm);
+                }
+                if let Some(default) = default {
+                    let block = model.push_scope(scope, ScopeKind::Block);
+                    declare_block(model, block, default);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
     match member {
         Member::Field(field) => {
@@ -554,6 +696,7 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
                 method.name_span,
                 method.return_type.clone(),
             );
+            declare_method_scope(model, scope, method);
         }
         Member::Event(event) => {
             model.declare(
