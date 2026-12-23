@@ -1,1 +1,0 @@
-12:9: error[E0427]: simple port 'd' of 'mix_u' is bound to event port 'ev' of 'mix_u' (9.13); a bound set mixing simple and event ports has no shared value
