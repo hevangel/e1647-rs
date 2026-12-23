@@ -34,6 +34,7 @@ pub mod interp;
 pub mod lexer;
 pub mod macros;
 mod methods;
+pub mod numeral;
 pub mod parser;
 pub mod preproc;
 pub mod resolve;
