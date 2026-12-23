@@ -12,9 +12,13 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 34, 68 of 131 tasks (51.9%) are checked, past
-half. Wave 34 completed LANG-26, LANG-27, GEN-23 and EX-13, and added
-LANG-28 and GEN-24 for the gaps they found. After wave 33 the count was
+**Progress.** After wave 35, 71 of 133 tasks (53.4%) are checked. Wave 35
+completed LANG-01 (for a documented profile), LANG-28 and GEN-24, advanced
+TS-01 and GEN-01 without completing them, added test coverage for TMP-01
+without completing it, and added LANG-29 and GEN-25 for the gaps found.
+The 75% goal needs 100 of 133 checked, so 29 more tasks remain, and each
+new task raises that bar. After wave 34 the count was 68 of 131 (51.9%);
+after wave 33 the count was
 64 of 129 (49.6%); after wave 32 it was 59 of 125 (47%); after wave 31 it
 was 54 of 122 (44%).
 
@@ -86,7 +90,18 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   shadow scope/binding model in `src/resolve.rs` with namespace, shadowing
   and ambiguity tests; it is not wired into checking or execution. Wave 5
   adds declaration-driven scope construction and cross-check tests for
-  types, fields, statics and methods.
+  types, fields, statics and methods. Wave 35 makes `ResolveModel`
+  multi-pass (`extend`, like chains, enumerands, type references) with
+  `resolve_declared`, `resolve_member`, `resolve_enumerand(_in)`,
+  `unresolved_type_references`, `duplicate_bindings`,
+  `declared_type_names` and `resolve_type`. `check_declarations` in
+  `src/check.rs` now takes its type universe and the E0201 duplicate
+  check from the resolver; `tests/resolve.rs` (11 tests) includes a
+  differential comparison against E0203 over the fixtures. Remaining:
+  locals, parameters and keyed-list `it` scopes, imports,
+  resolver-owned unresolved/ambiguous diagnostics, the checker's E0203
+  and typing lookups still run their own lookups, and the elaboration and
+  interpreter slices (4-6) of the design.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -143,11 +158,24 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
 Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
 (“Remaining boundaries”), `docs/STATUS.md` (“Front end”).
 
-- [ ] **LANG-01 (L) — Evaluate MVL literals and finish numeral semantics.**
+- [x] **LANG-01 (L) — Evaluate MVL literals and finish numeral semantics.**
   Implement MVL literal values and the standard default-width behavior
   rather than tokenization-only support. **Done when:** arithmetic,
   diagnostics and HDL transport either preserve MVL semantics or reject them
   explicitly at a documented boundary.
+  Wave 35 (for the documented profile only): new `src/numeral.rs`
+  (`parse_based`, `MvlVector` reusing `hdl::Mvl`, `render`; the header
+  records every implementation decision), `Value::Mvl` in `src/interp.rs`,
+  parser diagnostics for bad based literals, codes E0500-E0507 (E0502 is
+  reachable only by calling `parse_based` directly), and E0429 when an MVL
+  vector is written to a simple port because the bridge is integer-only.
+  Tests: `tests/numerals.rs` (13) and `tests/fixtures/numerals/` (7). The
+  numeral decisions (default widths, X/Z extension, size overflow) await
+  qualification. Gaps, owned by LANG-29 and HDL-03: only equality compares
+  two vectors; no slice, concat or bitwise operators on vectors;
+  `check.rs` types based literals as `int`; `uint(bits:N)` slots are not
+  width-checked; vectors over 127 bits are only comparable and printable;
+  the xezim bridge is integer-only.
 - [x] **LANG-02 (M) — Parse escaped and indexed HDL paths.** Extend the
   current simple quoted-path handling without changing adjacent tick/numeral
   disambiguation. **Done when:** escaped/indexed forms round-trip through
@@ -411,12 +439,29 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `method_type_accepts_annotations`. `keep bind` is detected only for
   plain identifiers of the same type, and `annotated.e` uses an
   undeclared annotation type.
-- [ ] **LANG-28 (S): Finish bound port set checks.** The mixed simple and
+- [x] **LANG-28 (S): Finish bound port set checks.** The mixed simple and
   event set rule (E0427) still reports only on access, `emit` on an `in`
   event port is not checked, and sets that span `keep bind` and
   `do_bind_unit` are checked on access (found by LANG-26). **Depends:**
   LANG-26. **Done when:** each of the three reports at elaboration or
   `do_bind_unit` time, or is documented as deliberate, with a fixture.
+  Wave 35: a mixed simple/event bound set reports E0427 at elaboration
+  (`check_bound_port_sets`; fixture `bound-port-elab/mixed-kinds`);
+  `check_whole_bound_set` runs after `do_bind_unit` (E0427, E0428, E0429)
+  and undoes the new edges on failure; `emit` on an `in` event port is
+  deliberately allowed and documented (fixture
+  `unit-binding/emit_in_event_port`). The mixed-set rule and the `emit`
+  decision await qualification.
+- [ ] **LANG-29 (M): Finish MVL vector operators, typing and wide
+  vectors.** Vector values support only equality; there are no slice,
+  concatenation, bitwise or reduction operators, `check.rs` types based
+  literals as `int`, `uint(bits:N)` slots are not width-checked against a
+  vector's size, and vectors over 127 bits are only comparable and
+  printable (found by LANG-01). **Depends:** LANG-01. **Done when:** the
+  supported vector operators and static typing are implemented or each
+  reports a specific diagnostic, widths are checked on store, and wide
+  vectors have a documented representation, each with a fixture. Transport
+  to the HDL bridge stays with HDL-03.
 ## 3. Constraints and generation
 
 Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
@@ -433,7 +478,17 @@ limits.
   assignments) that validates wrapped semantics through the interpreter's
   own generation path, with a joint wrapped-arithmetic regression fixture.
   Large-domain joint Unsat parity and seed-for-seed solution-set
-  equivalence remain open.
+  equivalence remain open. Wave 35: `translate` in `src/solve.rs`
+  declines a constraint when a possibly-unsigned operand shares a
+  comparison with a possibly-negative one (the interpreter treats any
+  unsigned operand as unsigned 32-bit wrap), `translate_with_signed`
+  takes the signed bindings, and the interpreter's joint search passes
+  them. `tests/solve_semantics.rs` adds 10 tests including a 432-predicate
+  sweep comparing solver and interpreter; three tests in `tests/solve.rs`
+  were adjusted for the new declination. Remaining: large-domain joint
+  Unsat parity, seed-for-seed equivalence, the conservative declination
+  slows some shapes, the `byte` range mismatch (GEN-25), and the
+  `solver-pumpkin` path is unexercised in this environment.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
@@ -673,6 +728,20 @@ limits.
   GEN-23). **Depends:** GEN-23. **Done when:** reactivation rebases
   parent constraints or documents the limit, and the failure and both
   release points have fixtures.
+  Wave 35: `refresh_view_units` uses `reactivation_keeps`, which rebases
+  the parent's own constraints and those of active views onto the
+  reactivated child. Constraints of enclosing units are not rebased and
+  constraints that cannot be rebased are not enforced; both limits are
+  documented in the code. Fixtures `unit-gen/reactivate_qualified`,
+  `reactivate_chosen_from`, `reactivate_rebase` and
+  `unit-gen-diag/reactivate_unsat` (test
+  `unit_generation_diagnostic_fixtures`) cover the release points and the
+  failure.
+- [ ] **GEN-25 (S): Reconcile `byte` ranges between solver and
+  interpreter.** The solver's `int_bounds` gives `byte` the range 0..255
+  while the interpreter's `operand_class` treats it as signed 8-bit
+  (found by GEN-01). **Depends:** GEN-01. **Done when:** both use one
+  range, with a differential test over `byte` constraints.
 ## 4. Execution and scheduler
 
 Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
@@ -823,7 +892,14 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   with same-cycle identity, per-instance timelines and monitor-cursor
   tests; it is not wired into execution. Wave 6 instruments `emit` to
   record shadow timelines in `RunResult` (including distinct same-cycle
-  emissions) while execution continues to use the global cycle log.
+  emissions) while execution continues to use the global cycle log. Wave 35
+  confirms event keys are already per-instance and adds fixtures
+  `tests/fixtures/instance-events/compound-isolation.*` and
+  `compound-clocks.*` with test
+  `compound_fixture_shadow_timelines_are_per_instance`. Remaining: design
+  slices 2-8 (the interpreter still reads the global `temporal_log`,
+  monitors are not on timeline cursors), same-cycle collapse (TMP-03) and
+  `IndexedEventRef` returning `Ok(false)` (TMP-04).
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1011,7 +1087,9 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
 - [ ] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
-  unknown values have transport and diagnostic fixtures. Wave 29 (LANG-13)
+  unknown values have transport and diagnostic fixtures. LANG-01 (wave
+  35) now supplies `numeral::MvlVector` and `Value::Mvl`, so vector values
+  to transport exist; the bridge still rejects them with E0429. Wave 29 (LANG-13)
   samples event-port edges as 9-state MVL values on the injected-history
   path; the real xezim bridge still transports integers only.
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve

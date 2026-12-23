@@ -45,8 +45,9 @@ disposable workers (see
   cursor remembers the previous identifier's byte end; whitespace/comments
   break adjacency, preserving separated numeric macro arguments. Escaped or
   indexed path parsing is not added. Reports the first lexical
-  error; later stages collect many. MVL literals are tokenized and not
-  evaluated. Block comments (`/* */`) are standard (clause 4.2.4):
+  error; later stages collect many. Based and MVL literals are evaluated
+  by `src/numeral.rs` into `Value::Mvl` under a documented profile
+  (E0500-E0507, LANG-01); vector operators beyond equality are LANG-29. Block comments (`/* */`) are standard (clause 4.2.4):
   they span lines and code segments and do not nest.
 - `src/ast.rs` — typed AST for declarations (including `type` enumerals,
   `when` subtypes, `simple_port`, `event`, `import` and `define`), fields,

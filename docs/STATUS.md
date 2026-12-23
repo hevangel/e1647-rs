@@ -56,7 +56,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   names, and simple numeric-looking quoted HDL paths keep their quotes.
   Escaped and indexed HDL paths retain their exact path text through parsing
   and runtime lookup; full Verilog escape-termination semantics remain
-  outside the declared subset. MVL numerals are tokenized, not executed.
+  outside the declared subset. Based and MVL numerals evaluate under the profile in `src/numeral.rs` (`Value::Mvl`, E0500-E0507); vector operators beyond equality are LANG-29.
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
@@ -513,8 +513,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 34,
-68 of its 131 tasks (51.9%) are checked.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 35,
+71 of its 133 tasks (53.4%) are checked; the 75% goal needs 100.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

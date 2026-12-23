@@ -30,8 +30,9 @@ in the same pull request that lands the work.
       those segments is skipped, and a file with no begin marker is all
       code. Decimal `K`/`M` multipliers, `0c"..."` character literals,
       and MVL digits in non-decimal based literals are tokenized.
-      Not yet the complete lexical grammar: MVL literals are not
-      evaluated, and the 32-bit default width is not applied
+      Based and MVL literals now evaluate under the `src/numeral.rs`
+      profile (LANG-01); vector operators and static typing remain
+      (LANG-29)
 - [x] Build AST and parser for a declared subset: `struct`/`unit`/`extend`/
       `type` with `like` (when-modifier prefixes recorded on the
       declaration; user `extend global` is rejected per clause 4.4.2.2),
