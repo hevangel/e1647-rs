@@ -167,3 +167,15 @@ negative `n` reports E0402.
 
 Tests: `tests/coverage_hierarchy.rs` and the fixture in
 `tests/fixtures/coverage-hierarchy/`.
+
+# Coverage database routines (`covers.*`, COV-11)
+
+`covers.set_ucd_path(path)` sets the database path (a string; empty
+clears it) and `covers.get_ucd_path()` returns it (empty until set).
+`covers.write_ucd()` writes the run's current coverage state to that path.
+`covers.read_ucd()` adds the counts of the file at that path to the run's
+current state. Both need collection enabled with
+`set_config(cover, mode, normal)` and a path (E0665 otherwise). The file
+format, error codes and non-goals are in `docs/COVERAGE_DATABASE.md`.
+
+Tests: `tests/coverage_ucd.rs`.
