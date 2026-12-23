@@ -21515,10 +21515,49 @@ impl<'a> Interp<'a> {
                 .subtype_fields
                 .insert(slot, value.clone());
             if let Value::Object(child) = value {
-                self.gen_object(child, &[])?;
+                let keeps = self.reactivation_keeps(index, &field.name);
+                self.gen_object(child, &keeps)?;
             }
         }
         Ok(())
+    }
+
+    /// GEN-24: the constraints of the parent `index` that reach into the
+    /// reactivated child unit field `child`, rebased onto the child the
+    /// way `gen_unit_tree` does, so a child generated after the fact
+    /// meets the same constraints as one generated with its parent. Only
+    /// the parent's own and active-view constraints are read; the ones
+    /// an enclosing unit passes down are not known here (documented
+    /// limit), and a constraint that cannot be rebased is not enforced
+    /// on the late child (the post-generation check of a full
+    /// `gen_unit_tree` is not rerun).
+    fn reactivation_keeps(&mut self, index: usize, child: &str) -> Vec<KeepConstraint> {
+        let names = self.unit_instance_field_names(index);
+        let path = [child.to_owned()];
+        let directed: Vec<(KeepConstraint, Option<String>)> = self
+            .instance_constraints(index, None, |_, _| true)
+            .into_iter()
+            .map(|keep| (keep, self.declaring_active_view(index, keep)))
+            .filter(|(keep, _)| {
+                !keep.is_bind
+                    && expr_touches_paths(&keep.expr, &names)
+                    && expr_extends_path(&keep.expr, &path)
+            })
+            .map(|(keep, view)| (keep.clone(), view))
+            .collect();
+        let mut keeps = Vec::new();
+        for (keep, view) in directed {
+            let scope = UnitRebase {
+                parent: index,
+                view: view.as_deref(),
+                child,
+                children: &names,
+            };
+            if let Some(expr) = self.rebase_unit_constraint(&scope, &keep.expr) {
+                keeps.push(KeepConstraint { expr, ..keep });
+            }
+        }
+        keeps
     }
 
     fn subtype_field_slot(

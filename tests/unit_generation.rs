@@ -32,6 +32,51 @@ fn object_generation_fixtures() {
     run_fixtures("tests/fixtures/object-gen");
 }
 
+/// GEN-24 fixtures (`tests/fixtures/unit-gen-diag/`): a generation that
+/// fails while a view is reactivated returns E0407 from the assignment.
+/// Each fixture type-checks clean; its run diagnostics (E0407 reduced to
+/// the type it names) must match `.expected` and its output `.out`.
+#[test]
+fn unit_generation_diagnostic_fixtures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/unit-gen-diag");
+    let mut paths: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "e"))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut diagnostics = parsed.diagnostics;
+        diagnostics.extend(elaborated.diagnostics.iter().cloned());
+        diagnostics.extend(e1647::typing::check_types(&elaborated));
+        assert!(
+            diagnostics.is_empty(),
+            "{}: {diagnostics:?}",
+            path.display()
+        );
+        let expected = fs::read_to_string(path.with_extension("expected")).unwrap();
+        let output = fs::read_to_string(path.with_extension("out")).unwrap();
+        for seed in 1..=4 {
+            let run = e1647::interp::run(&elaborated, seed);
+            let rendered: String = run
+                .diagnostics
+                .iter()
+                .map(|diagnostic| format!("{}\n", diagnostic.render()))
+                .collect();
+            assert_eq!(
+                normalize(&rendered),
+                expected,
+                "{} seed {seed}",
+                path.display()
+            );
+            assert_eq!(run.output, output, "{} seed {seed}", path.display());
+        }
+    }
+}
+
 /// Every `<dir>/*.e` parses, elaborates and type-checks cleanly, then
 /// runs with no run diagnostics and the output of its `.out` file under
 /// several seeds (the outputs are fixed by the constraints, not by the
