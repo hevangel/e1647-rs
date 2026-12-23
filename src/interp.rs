@@ -73,6 +73,7 @@
 //! - `E0403` division by zero
 //! - `E0404` list index out of range
 //! - `E0405` call to an unsupported routine or list method
+//! - `E0540` a `files.*` routine that mutates the host file system (non-goal)
 //! - `E0406` recursion too deep
 //! - `E0407` no solution found for the constraints (1000 attempts)
 //! - `E0408` simulator bridge error from the `hdl_*` routines
@@ -11974,7 +11975,10 @@ impl<'a> Interp<'a> {
     /// commits the log written so far. The run's log is its captured
     /// output (there is no separate log-file sink in this stage), so
     /// the flush records the output length at the call in
-    /// [`RunResult::log_flushes`]. Every other member is unsupported.
+    /// [`RunResult::log_flushes`]. The read-only queries of
+    /// [`crate::builtins::files_query`] take one string path; the
+    /// mutating names of [`crate::builtins::FILES_NON_GOAL`] report
+    /// `E0540`; every other member is unsupported.
     fn call_files_method(
         &mut self,
         name: &str,
@@ -11994,6 +11998,33 @@ impl<'a> Interp<'a> {
             }
             self.log_flushes.push(self.output.len());
             return Ok(Value::Void);
+        }
+        if crate::builtins::files_query(name, "").is_some() {
+            let [Value::Str(path)] = values.as_slice() else {
+                return Err(self.error(
+                    "E0402",
+                    format!("'files.{name}' expects one string path argument"),
+                    span,
+                ));
+            };
+            return match crate::builtins::files_query(name, path) {
+                Some(Ok(crate::builtins::FilesResult::Bool(flag))) => Ok(Value::Bool(flag)),
+                Some(Ok(crate::builtins::FilesResult::Int(number))) => Ok(Value::Int(number)),
+                Some(Ok(crate::builtins::FilesResult::Str(text))) => Ok(Value::Str(text)),
+                Some(Err(message)) => {
+                    Err(self.error("E0401", format!("files.{name}: {message}"), span))
+                }
+                None => unreachable!("files_query accepted the name above"),
+            };
+        }
+        if crate::builtins::FILES_NON_GOAL.contains(&name) {
+            return Err(self.error(
+                "E0540",
+                format!(
+                    "'files.{name}' mutates the host file system or keeps file handles, which is a documented non-goal of this implementation"
+                ),
+                span,
+            ));
         }
         if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
             return Err(diagnostic);

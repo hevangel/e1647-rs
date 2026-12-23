@@ -288,3 +288,80 @@ pub(crate) fn sort_field_name(expr: &crate::ast::Expr) -> Option<&str> {
 pub fn is_builtin_routine(name: &str) -> bool {
     BUILTIN_ROUTINES.contains(&name)
 }
+
+/// A `files.*` query result (LANG-11): the three value kinds the
+/// read-only file-system queries produce.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FilesResult {
+    Bool(bool),
+    Int(i128),
+    Str(String),
+}
+
+/// `files.*` routines that mutate the host file system or keep file
+/// handles. They are a documented non-goal (E0540): the run's only
+/// output channels are its captured output and the `table_manager`
+/// readers, and the browser sandbox exposes no file system at all
+/// (docs/BROWSER_SANDBOX.md). The list holds the names this stage
+/// recognizes; it is a diagnostic aid and does not claim to be the
+/// complete standard surface.
+pub(crate) const FILES_NON_GOAL: &[&str] = &[
+    "add_file_type",
+    "file_age",
+    "file_append",
+    "file_copy",
+    "file_delete",
+    "file_rename",
+    "get_file_type",
+    "new_temp_file",
+    "write_string_list",
+];
+
+/// The read-only `files.*` queries over a path string: `file_exists`,
+/// `file_is_dir`, `file_is_regular`, `file_is_link`, `file_is_readable`,
+/// `file_is_writable`, `file_size` (bytes) and `file_extension` (the text
+/// after the last `.` of the final path component, or empty). `None`
+/// when `name` is not one of them; `Err` carries the failure text of
+/// `file_size` on a path that cannot be examined. Queries on a path that
+/// does not exist answer FALSE (the extension query is purely textual).
+/// The semantics are this stage's reading of the routine names, not
+/// reference-checked.
+pub(crate) fn files_query(name: &str, path: &str) -> Option<Result<FilesResult, String>> {
+    use std::fs;
+    let result = match name {
+        "file_exists" => Ok(FilesResult::Bool(fs::metadata(path).is_ok())),
+        "file_is_dir" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| meta.is_dir()),
+        )),
+        "file_is_regular" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| meta.is_file()),
+        )),
+        "file_is_link" => Ok(FilesResult::Bool(
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()),
+        )),
+        "file_is_readable" => Ok(FilesResult::Bool(fs::metadata(path).is_ok_and(|meta| {
+            if meta.is_dir() {
+                fs::read_dir(path).is_ok()
+            } else {
+                fs::File::open(path).is_ok()
+            }
+        }))),
+        "file_is_writable" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| !meta.permissions().readonly()),
+        )),
+        "file_size" => fs::metadata(path)
+            .map(|meta| FilesResult::Int(i128::from(meta.len())))
+            .map_err(|err| format!("cannot examine '{path}': {err}")),
+        "file_extension" => {
+            let component = path.rsplit('/').next().unwrap_or(path);
+            Ok(FilesResult::Str(
+                component
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension.to_owned())
+                    .unwrap_or_default(),
+            ))
+        }
+        _ => return None,
+    };
+    Some(result)
+}
