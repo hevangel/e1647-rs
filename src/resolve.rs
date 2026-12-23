@@ -1,10 +1,9 @@
 //! Shadow name-resolution model (TS-01, migration slice 1).
 //!
-//! This module is intentionally not wired into the parser, checker or
-//! interpreter yet. It defines the stable binding/scope identity model
-//! from `spec/NAME_RESOLUTION.md` so the cross-check tests can compare it
-//! against the existing distributed lookups before any execution path
-//! adopts it.
+//! The model defines the stable binding/scope identity from
+//! `spec/NAME_RESOLUTION.md`. The checker takes its declared-type universe
+//! from it; the interpreter does not consume it yet, and cross-check tests
+//! compare it against the remaining distributed lookups.
 //!
 //! Nothing here resolves e source by itself. Callers build a
 //! [`ResolveModel`], declare bindings in scopes, and resolve references
@@ -43,6 +42,7 @@ pub enum BindingKind {
     Event,
     Static,
     Template,
+    Enumerand,
 }
 
 /// The kind of scope in the graph.
@@ -101,6 +101,10 @@ pub struct ResolveModel {
     references: Vec<Reference>,
     /// Member scope associated with a type declaration's binding.
     binding_scopes: BTreeMap<BindingId, ScopeId>,
+    /// `like` base link: derived type scope to base type scope.
+    like_links: BTreeMap<ScopeId, ScopeId>,
+    /// Module-wide enumerand index (bare names without a type context).
+    enumerands: BTreeMap<String, Vec<BindingId>>,
 }
 
 impl ResolveModel {
@@ -115,6 +119,8 @@ impl ResolveModel {
             bindings: Vec::new(),
             references: Vec::new(),
             binding_scopes: BTreeMap::new(),
+            like_links: BTreeMap::new(),
+            enumerands: BTreeMap::new(),
         }
     }
 
@@ -235,35 +241,286 @@ impl Default for ResolveModel {
 }
 
 impl ResolveModel {
-    /// Build a shadow scope graph from parsed declarations. This is the
-    /// TS-01 slice-2 cross-check entry point: it records the names that
-    /// the current parser/checker already expose without changing any
-    /// execution path.
+    /// Build the scope graph from parsed declarations in one pass.
+    ///
+    /// Base declarations enter the module scope first (so source order does
+    /// not matter), `extend` blocks contribute their members to the base
+    /// type's scope, `like` bases are linked for inherited member lookup,
+    /// enumerands are indexed, and every type-position name in field types,
+    /// method signatures and `like` clauses is recorded as a reference.
     pub fn from_declarations(declarations: &[Declaration]) -> Self {
         let mut model = Self::new();
+        let mut scopes: Vec<ScopeId> = Vec::with_capacity(declarations.len());
+        // Slice 1: base declarations (module scope, order independent).
         for declaration in declarations {
-            let binding_kind = match declaration.kind {
-                DeclarationKind::Type | DeclarationKind::NumericType => BindingKind::Type,
-                DeclarationKind::Interface | DeclarationKind::MethodType => BindingKind::Type,
-                DeclarationKind::Annotation { .. } => BindingKind::Type,
-                DeclarationKind::Struct | DeclarationKind::Unit => BindingKind::Type,
-                DeclarationKind::Extend => BindingKind::Type,
+            let scope = if declaration.kind == DeclarationKind::Extend {
+                // Resolved in slice 2 once every base type is declared.
+                ScopeId(u32::MAX)
+            } else {
+                let scope = model.push_scope(model.root(), ScopeKind::Type);
+                let kind = if declaration.template_params.is_empty() {
+                    BindingKind::Type
+                } else {
+                    BindingKind::Template
+                };
+                let binding = model.declare(
+                    model.root(),
+                    Namespace::Type,
+                    kind,
+                    &declaration.name,
+                    declaration.name_span,
+                    declaration.underlying.clone(),
+                );
+                model.binding_scopes.insert(binding, scope);
+                scope
             };
-            let scope = model.push_scope(model.root(), ScopeKind::Type);
-            let binding = model.declare(
-                model.root(),
-                Namespace::Type,
-                binding_kind,
-                &declaration.name,
-                declaration.name_span,
-                declaration.underlying.clone(),
-            );
-            model.binding_scopes.insert(binding, scope);
+            scopes.push(scope);
+        }
+        // Slice 2: extend targets, `like` links, members.
+        for (declaration, base_scope) in declarations.iter().zip(&mut scopes) {
+            if declaration.kind == DeclarationKind::Extend {
+                match model.resolve(model.root(), Namespace::Type, &declaration.name) {
+                    Resolution::Resolved(id) => {
+                        *base_scope = model.binding_scopes[&id];
+                    }
+                    Resolution::Ambiguous(ids) => {
+                        *base_scope = model.binding_scopes[&ids[0]];
+                    }
+                    Resolution::Unresolved => {
+                        // Detached scope keeps the members visible to
+                        // reference recording; the extend target itself is
+                        // an unresolved type reference.
+                        *base_scope = model.push_scope(model.root(), ScopeKind::Type);
+                    }
+                }
+                // `extend global` targets the predefined global struct
+                // (LANG-06), which has no declaration to bind to.
+                if declaration.name != "global" {
+                    model.reference(
+                        model.root(),
+                        Namespace::Type,
+                        &declaration.name,
+                        declaration.name_span,
+                    );
+                }
+            }
+            let scope = *base_scope;
+            for param in &declaration.template_params {
+                model.declare(
+                    scope,
+                    Namespace::Type,
+                    BindingKind::Template,
+                    &param.name,
+                    param.name_span,
+                    None,
+                );
+            }
+            if let Some(like) = &declaration.like {
+                let span = declaration.like_span.unwrap_or(declaration.name_span);
+                let reference = model.reference(model.root(), Namespace::Type, like, span);
+                if let Some(Resolution::Resolved(base)) = model
+                    .reference_result(reference)
+                    .map(|r| r.resolution.clone())
+                    && let Some(&base_scope) = model.binding_scopes.get(&base)
+                    && base_scope != scope
+                {
+                    model.like_links.entry(scope).or_insert(base_scope);
+                }
+            }
+            if let Some(TypeExpr::InlineEnum { names, span }) = &declaration.underlying {
+                for name in names {
+                    model.declare_enumerand(scope, name, *span);
+                }
+            }
             for member in &declaration.members {
                 declare_member(&mut model, scope, member);
             }
         }
+        // Slice 3: type-position references, now that scopes are complete.
+        for (declaration, scope) in declarations.iter().zip(&scopes) {
+            for member in &declaration.members {
+                reference_member_types(&mut model, *scope, member);
+            }
+        }
         model
+    }
+
+    fn declare_enumerand(&mut self, scope: ScopeId, name: &str, span: Span) -> BindingId {
+        let id = self.declare(
+            scope,
+            Namespace::Value,
+            BindingKind::Enumerand,
+            name,
+            span,
+            None,
+        );
+        self.enumerands.entry(name.to_owned()).or_default().push(id);
+        id
+    }
+
+    /// Names of every type-namespace binding in the module scope.
+    pub fn declared_type_names(&self) -> std::collections::BTreeSet<String> {
+        self.scopes[0]
+            .bindings
+            .keys()
+            .filter(|(namespace, _)| *namespace == Namespace::Type)
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    /// Resolve a type name at module scope.
+    pub fn resolve_type(&self, name: &str) -> Resolution {
+        self.resolve(self.root(), Namespace::Type, name)
+    }
+
+    fn type_scope(&self, name: &str) -> Option<ScopeId> {
+        match self.resolve_type(name) {
+            Resolution::Resolved(id) => self.binding_scopes.get(&id).copied(),
+            _ => None,
+        }
+    }
+
+    /// Resolve `name` as declared in the named type itself (including its
+    /// `extend` blocks), not in a `like` parent: the `Type::member` rule.
+    pub fn resolve_declared(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Resolution {
+        let Some(scope) = self.type_scope(type_name) else {
+            return Resolution::Unresolved;
+        };
+        self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(namespace, name.to_owned()))
+            .map_or(Resolution::Unresolved, |ids| match ids.as_slice() {
+                [only] => Resolution::Resolved(*only),
+                many => Resolution::Ambiguous(many.to_vec()),
+            })
+    }
+
+    /// Resolve `name` in the named type, then up its `like` chain (nearest
+    /// declaration wins). Cycles in `like` terminate as unresolved.
+    pub fn resolve_member(&self, type_name: &str, namespace: Namespace, name: &str) -> Resolution {
+        let Some(mut scope) = self.type_scope(type_name) else {
+            return Resolution::Unresolved;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(scope) {
+            if let Some(ids) = self.scopes[scope.0 as usize]
+                .bindings
+                .get(&(namespace, name.to_owned()))
+            {
+                return match ids.as_slice() {
+                    [only] => Resolution::Resolved(*only),
+                    many => Resolution::Ambiguous(many.to_vec()),
+                };
+            }
+            match self.like_links.get(&scope) {
+                Some(&parent) => scope = parent,
+                None => break,
+            }
+        }
+        Resolution::Unresolved
+    }
+
+    /// Resolve a bare enumerand with no type context: unique across the
+    /// module, ambiguous when several types declare it, else unresolved.
+    pub fn resolve_enumerand(&self, name: &str) -> Resolution {
+        match self.enumerands.get(name).map(Vec::as_slice) {
+            None | Some([]) => Resolution::Unresolved,
+            Some([only]) => Resolution::Resolved(*only),
+            Some(many) => Resolution::Ambiguous(many.to_vec()),
+        }
+    }
+
+    /// Resolve an enumerand written in the context of a known type.
+    pub fn resolve_enumerand_in(&self, type_name: &str, name: &str) -> Resolution {
+        match self.resolve_declared(type_name, Namespace::Value, name) {
+            Resolution::Resolved(id)
+                if self.binding(id).map(|b| b.kind) == Some(BindingKind::Enumerand) =>
+            {
+                Resolution::Resolved(id)
+            }
+            _ => Resolution::Unresolved,
+        }
+    }
+
+    /// Type-position references that resolved to nothing and are not
+    /// predefined types: the resolver's view of the unknown-type error.
+    pub fn unresolved_type_references(&self) -> Vec<&Reference> {
+        self.references
+            .iter()
+            .filter(|r| {
+                r.namespace == Namespace::Type
+                    && r.resolution == Resolution::Unresolved
+                    && !crate::builtins::is_builtin_type(&r.name)
+                    && !crate::builtins::is_builtin_base(&r.name)
+                    && !crate::builtins::is_builtin_unit(&r.name)
+                    && !crate::builtins::EXTENDABLE_BASES.contains(&r.name.as_str())
+            })
+            .collect()
+    }
+
+    /// Names declared more than once in one scope and namespace, as
+    /// `(scope kind, namespace, name, candidates)`. `extend` blocks add to
+    /// the base scope, so a member repeated across them shows up here;
+    /// method extensions (`is also`/`is first`) are the caller's concern.
+    pub fn duplicate_bindings(&self) -> Vec<(ScopeId, Namespace, &str, &[BindingId])> {
+        let mut out = Vec::new();
+        for (index, scope) in self.scopes.iter().enumerate() {
+            for ((namespace, name), ids) in &scope.bindings {
+                if ids.len() > 1 {
+                    out.push((
+                        ScopeId(index as u32),
+                        *namespace,
+                        name.as_str(),
+                        ids.as_slice(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn reference_type(model: &mut ResolveModel, scope: ScopeId, ty: &TypeExpr) {
+    match ty {
+        TypeExpr::Named { name, span } => {
+            model.reference(scope, Namespace::Type, name, *span);
+        }
+        TypeExpr::List { element, .. } => reference_type(model, scope, element),
+        TypeExpr::WhenQualified { base, .. } => reference_type(model, scope, base),
+        TypeExpr::TemplateRef { name, args, span } => {
+            model.reference(scope, Namespace::Type, name, *span);
+            for arg in args {
+                reference_type(model, scope, arg);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reference_member_types(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
+    match member {
+        Member::Field(field) => reference_type(model, scope, &field.ty),
+        Member::Method(method) => {
+            for param in &method.params {
+                if let Some(ty) = &param.ty {
+                    reference_type(model, scope, ty);
+                }
+            }
+            if let Some(ty) = &method.return_type {
+                reference_type(model, scope, ty);
+            }
+        }
+        Member::When(when) => {
+            for member in &when.members {
+                reference_member_types(model, scope, member);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -282,6 +539,11 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
                 field.name_span,
                 Some(field.ty.clone()),
             );
+            if let TypeExpr::InlineEnum { names, span } = &field.ty {
+                for name in names {
+                    model.declare_enumerand(scope, name, *span);
+                }
+            }
         }
         Member::Method(method) => {
             model.declare(
@@ -314,14 +576,7 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
             );
         }
         Member::Enumeral(enumeral) => {
-            model.declare(
-                scope,
-                Namespace::Value,
-                BindingKind::Value,
-                &enumeral.name,
-                enumeral.name_span,
-                None,
-            );
+            model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
         }
         Member::Define { name, span, .. } => {
             model.declare(

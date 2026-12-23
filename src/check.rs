@@ -164,17 +164,27 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // Single-file scope: base `struct`/`unit`/`type` declarations are the
     // visible type universe. Multiple `extend` blocks of the same target are
     // legal, so duplicates are checked only among base declarations.
-    let mut declared: BTreeSet<&str> = BTreeSet::new();
-    for declaration in declarations {
-        if declaration.kind == DeclarationKind::Extend {
-            continue;
-        }
-        if !declared.insert(declaration.name.as_str()) {
+    // The universe and the duplicate rule come from the shared resolver
+    // (TS-01): base declarations bind in the module scope's type namespace.
+    let model = crate::resolve::ResolveModel::from_declarations(declarations);
+    let declared_names = model.declared_type_names();
+    let mut declared: BTreeSet<&str> = declared_names.iter().map(String::as_str).collect();
+    let mut duplicate_ids: Vec<crate::resolve::BindingId> = model
+        .duplicate_bindings()
+        .into_iter()
+        .filter(|(scope, namespace, _, _)| {
+            *scope == model.root() && *namespace == crate::resolve::Namespace::Type
+        })
+        .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
+        .collect();
+    duplicate_ids.sort();
+    for id in duplicate_ids {
+        if let Some(binding) = model.binding(id) {
             diagnostics.push(Diagnostic::new(
                 "E0201",
-                format!("duplicate declaration '{}'", declaration.name),
-                declaration.name_span.0,
-                declaration.name_span.1,
+                format!("duplicate declaration '{}'", binding.name),
+                binding.span.0,
+                binding.span.1,
             ));
         }
     }

@@ -1,0 +1,198 @@
+//! TS-01 resolver tests: binding results for types, members, enumerands and
+//! module scope, plus a differential check against the checker's E0203.
+
+use e1647::check::check_declarations;
+use e1647::parser::parse;
+use e1647::resolve::{BindingKind, Namespace, Resolution, ResolveModel};
+use std::collections::BTreeSet;
+use std::fs;
+
+fn model(source: &str) -> ResolveModel {
+    // Parsing includes the checker's diagnostics; resolver tests inspect
+    // the model directly, including for deliberately invalid sources.
+    let parsed = parse(source);
+    ResolveModel::from_declarations(&parsed.declarations)
+}
+
+fn resolved(resolution: Resolution) -> u32 {
+    match resolution {
+        Resolution::Resolved(id) => id.0,
+        other => panic!("expected a resolved binding, got {other:?}"),
+    }
+}
+
+#[test]
+fn extend_members_join_the_base_type_regardless_of_order() {
+    let m = model("extend pkt { extra: uint; }; struct pkt { len: uint; };");
+    assert!(matches!(
+        m.resolve_declared("pkt", Namespace::Value, "extra"),
+        Resolution::Resolved(_)
+    ));
+    assert!(matches!(
+        m.resolve_declared("pkt", Namespace::Value, "len"),
+        Resolution::Resolved(_)
+    ));
+    assert!(m.unresolved_type_references().is_empty());
+}
+
+#[test]
+fn extend_of_undeclared_type_is_unresolved() {
+    let parsed = parse("extend ghost { x: uint; };");
+    let m = ResolveModel::from_declarations(&parsed.declarations);
+    let bad = m.unresolved_type_references();
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].name, "ghost");
+}
+
+#[test]
+fn inherited_member_resolves_through_like_but_not_as_declared() {
+    let m = model(
+        "struct base { id: uint; static count: uint; }; struct derived like base { tag: uint; };",
+    );
+    let base_id = resolved(m.resolve_declared("base", Namespace::Value, "id"));
+    assert_eq!(
+        resolved(m.resolve_member("derived", Namespace::Value, "id")),
+        base_id
+    );
+    assert_eq!(
+        m.resolve_declared("derived", Namespace::Value, "id"),
+        Resolution::Unresolved
+    );
+    assert_eq!(
+        m.resolve_declared("derived", Namespace::Value, "count"),
+        Resolution::Unresolved
+    );
+}
+
+#[test]
+fn derived_member_shadows_the_inherited_one() {
+    let m = model("struct a { v: uint; }; struct b like a { v: int; };");
+    let own = resolved(m.resolve_declared("b", Namespace::Value, "v"));
+    let inherited = resolved(m.resolve_declared("a", Namespace::Value, "v"));
+    assert_ne!(own, inherited);
+    assert_eq!(resolved(m.resolve_member("b", Namespace::Value, "v")), own);
+}
+
+#[test]
+fn like_cycles_terminate() {
+    let m = model("struct a like b { }; struct b like a { };");
+    assert_eq!(
+        m.resolve_member("a", Namespace::Value, "nothing"),
+        Resolution::Unresolved
+    );
+}
+
+#[test]
+fn methods_and_fields_use_separate_namespaces() {
+    let m = model("struct s { size: uint; size(): uint is { return 1; }; };");
+    let field = resolved(m.resolve_declared("s", Namespace::Value, "size"));
+    let method = resolved(m.resolve_declared("s", Namespace::Method, "size"));
+    assert_ne!(field, method);
+    assert_eq!(
+        m.binding(e1647::resolve::BindingId(method)).unwrap().kind,
+        BindingKind::Method
+    );
+}
+
+#[test]
+fn enumerands_resolve_in_type_context_and_flag_cross_type_ambiguity() {
+    let m = model("type color: [red, green]; type light: [red, off]; struct s { m: [lo, hi]; };");
+    assert!(matches!(
+        m.resolve_enumerand_in("color", "red"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        m.resolve_enumerand_in("color", "off"),
+        Resolution::Unresolved
+    );
+    assert!(matches!(m.resolve_enumerand("red"), Resolution::Ambiguous(ids) if ids.len() == 2));
+    assert!(matches!(
+        m.resolve_enumerand("green"),
+        Resolution::Resolved(_)
+    ));
+    assert!(matches!(m.resolve_enumerand("hi"), Resolution::Resolved(_)));
+    assert_eq!(m.resolve_enumerand("blue"), Resolution::Unresolved);
+    // A plain field is not an enumerand.
+    assert_eq!(m.resolve_enumerand_in("s", "m"), Resolution::Unresolved);
+}
+
+#[test]
+fn module_scope_reports_duplicate_and_missing_types() {
+    let m = model("struct a { x: nowhere; }; struct a { y: uint; };");
+    assert!(matches!(m.resolve_type("a"), Resolution::Ambiguous(ids) if ids.len() == 2));
+    assert_eq!(m.resolve_type("nowhere"), Resolution::Unresolved);
+    let names: Vec<_> = m
+        .unresolved_type_references()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert_eq!(names, vec!["nowhere".to_owned()]);
+}
+
+#[test]
+fn template_formals_and_builtins_are_not_unresolved() {
+    let m = model("template struct box of (<t'type>) { v: uint; w: string; };");
+    assert!(m.unresolved_type_references().is_empty());
+}
+
+#[test]
+fn lowercase_named_type_in_method_signature_is_a_reference() {
+    let m = model("struct s { f(p: missing): other is { return 1; }; };");
+    let names: BTreeSet<_> = m
+        .unresolved_type_references()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        ["missing".to_owned(), "other".to_owned()]
+            .into_iter()
+            .collect()
+    );
+}
+
+/// Differential: over every fixture that parses, each type name the
+/// resolver leaves unresolved in a field/signature position is also an
+/// E0203 from the checker (the checker now draws its universe from the
+/// resolver, so this guards the wiring and the reference collection).
+#[test]
+fn resolver_unresolved_types_are_a_subset_of_checker_unknown_types() {
+    let mut checked = 0;
+    let mut stack = vec![std::path::PathBuf::from("tests/fixtures")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("e") {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let parsed = parse(&source);
+            if !parsed.diagnostics.is_empty() {
+                continue;
+            }
+            let model = ResolveModel::from_declarations(&parsed.declarations);
+            let diags = check_declarations(&parsed.declarations);
+            let flagged: BTreeSet<_> = diags
+                .iter()
+                .filter(|d| d.code == "E0203")
+                .map(|d| (d.start.byte, d.end.byte))
+                .collect();
+            for reference in model.unresolved_type_references() {
+                assert!(
+                    flagged.contains(&(reference.span.0.byte, reference.span.1.byte)),
+                    "{}: '{}' unresolved by resolver but not E0203",
+                    path.display(),
+                    reference.name
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 50, "only {checked} fixtures compared");
+}
