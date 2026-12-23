@@ -284,7 +284,13 @@ pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> Parse
                 &mut table_diagnostics,
             );
             diagnostics.extend(table_diagnostics);
-            macros::expand_macros(tokens)
+            let (tokens, macro_diagnostics) = macros::expand_macros_with_diagnostics(tokens);
+            diagnostics.extend(
+                macro_diagnostics
+                    .into_iter()
+                    .map(|d| Diagnostic::new(d.code, d.message, d.start, d.end)),
+            );
+            tokens
         }
         Err(err) => {
             let end = Position {

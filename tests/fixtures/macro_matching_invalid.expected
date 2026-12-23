@@ -1,0 +1,4 @@
+1:25: error[E0520]: unreadable match expression "BAD [x" (unbalanced bracket, stray `>`/`|`, or an empty `<>`)
+4:23: error[E0521]: match expression has 28 match elements; at most 27 (`$1`..`$27`) are addressable
+8:5: error[E0523]: `$2` refers to a match element the pattern does not have (1 defined)
+10:22: error[E0524]: a match expression must begin with a literal terminal

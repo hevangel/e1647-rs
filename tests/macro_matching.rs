@@ -1,0 +1,184 @@
+//! Clause 15 macro matching (LANG-03): one documented matcher for
+//! literals, whitespace, non-terminals with category validation,
+//! repetition, alternatives, `$1`..`$27` captures and error cases.
+
+use e1647::lexer::{self, TokenKind};
+use e1647::macros;
+
+fn expand(source: &str) -> (String, Vec<String>) {
+    let tokens = lexer::tokenize(source).expect("source lexes");
+    let (out, diagnostics) = macros::expand_macros_with_diagnostics(tokens);
+    let text: Vec<String> = out
+        .iter()
+        .map(|t| match &t.kind {
+            TokenKind::Punctuation(s) => s.clone(),
+            TokenKind::Identifier(s) | TokenKind::Keyword(s) | TokenKind::Number(s) => s.clone(),
+            TokenKind::StringLiteral(s) => format!("\"{s}\""),
+        })
+        .collect();
+    let codes = diagnostics.iter().map(|d| d.code.to_owned()).collect();
+    (text.join(" "), codes)
+}
+
+/// The expansion of the invocation text that follows the definitions.
+fn invoke(defs: &str, call: &str) -> (String, Vec<String>) {
+    let (text, codes) = expand(&format!("{defs}\n{call}\n"));
+    let tail = text.rsplit("} ;").next().unwrap_or(&text).trim().to_owned();
+    (tail, codes)
+}
+
+#[test]
+fn multi_token_literal_matches_the_lexed_token_sequence() {
+    let defs = r#"define <cmp'exp> "EQ a==b" as { 1 };"#;
+    assert_eq!(invoke(defs, "x = EQ a==b;").0, "x = 1 ;");
+    // Whitespace only separates tokens.
+    assert_eq!(invoke(defs, "x = EQ a == b;").0, "x = 1 ;");
+    assert_eq!(invoke(defs, "x = EQ a != b;").0, "x = EQ a != b ;");
+}
+
+#[test]
+fn positional_captures_follow_textual_pattern_order() {
+    let defs = r#"define <sw'exp> "SWAP \(<exp>, <exp>\)" as { pair($2, $1) };"#;
+    assert_eq!(
+        invoke(defs, "x = SWAP(a, b + 1);").0,
+        "x = pair ( b + 1 , a ) ;"
+    );
+}
+
+#[test]
+fn unmatched_option_capture_is_empty() {
+    let defs = r#"define <opt'exp> "OPT <name>[ with <num>]" as { f($1, [$2]) };"#;
+    assert_eq!(
+        invoke(defs, "x = OPT foo with 3;").0,
+        "x = f ( foo , [ 3 ] ) ;"
+    );
+    assert_eq!(invoke(defs, "x = OPT foo;").0, "x = f ( foo , [ ] ) ;");
+}
+
+#[test]
+fn category_validation_rejects_wrong_shapes() {
+    let defs = r#"define <nm'exp> "NM <name>" as { nm_hit };
+define <nu'exp> "NU <num>" as { nu_hit };"#;
+    assert_eq!(invoke(defs, "x = NM abc;").0, "x = nm_hit ;");
+    // A name is one identifier (the match is a prefix); a number is not one.
+    assert_eq!(invoke(defs, "x = NM a b;").0, "x = nm_hit b ;");
+    assert_eq!(invoke(defs, "x = NM 3;").0, "x = NM 3 ;");
+    assert_eq!(invoke(defs, "x = NU 3;").0, "x = nu_hit ;");
+    assert_eq!(invoke(defs, "x = NU abc;").0, "x = NU abc ;");
+}
+
+#[test]
+fn empty_capture_never_matches() {
+    let defs = r#"define <e'exp> "ID \(<exp>\)" as { <exp> };"#;
+    assert_eq!(invoke(defs, "x = ID(7);").0, "x = 7 ;");
+    assert_eq!(invoke(defs, "x = ID();").0, "x = ID ( ) ;");
+}
+
+#[test]
+fn comma_repetition_needs_nonempty_items() {
+    let defs = r#"define <l'exp> "LIST \(<exp,...>\)" as { [$1] };"#;
+    assert_eq!(
+        invoke(defs, "x = LIST(a, f(b, c), 3);").0,
+        "x = [ a , f ( b , c ) , 3 ] ;"
+    );
+    assert_eq!(invoke(defs, "x = LIST(a);").0, "x = [ a ] ;");
+    assert_eq!(invoke(defs, "x = LIST(a,);").0, "x = LIST ( a , ) ;");
+    assert_eq!(invoke(defs, "x = LIST(,a);").0, "x = LIST ( , a ) ;");
+}
+
+#[test]
+fn plural_names_are_one_or_more_single_identifiers() {
+    let defs = r#"define <ns'exp> "NAMES <names> END" as { [$1] };"#;
+    assert_eq!(invoke(defs, "x = NAMES a b c END;").0, "x = [ a b c ] ;");
+    assert_eq!(invoke(defs, "x = NAMES END;").0, "x = NAMES END ;");
+    assert_eq!(invoke(defs, "x = NAMES a 1 END;").0, "x = NAMES a 1 END ;");
+}
+
+#[test]
+fn backtracking_reaches_into_alternatives_and_the_continuation() {
+    // The non-terminal inside the alternative must give tokens back so
+    // the literal after the group can match.
+    let defs = r#"define <a'exp> "GO (<exp> by|<exp> to) now" as { done($1 $2) };"#;
+    assert_eq!(
+        invoke(defs, "x = GO a + 1 to now;").0,
+        "x = done ( a + 1 ) ;"
+    );
+    assert_eq!(invoke(defs, "x = GO q by now;").0, "x = done ( q ) ;");
+}
+
+#[test]
+fn longest_match_wins_and_options_prefer_matching() {
+    // Documented rule: a non-terminal takes the longest run first, and
+    // the rest of the pattern must still match.
+    let defs = r#"define <a'exp> "TWO <exp> [x] <exp>" as { [$1 | $2] };"#;
+    assert_eq!(invoke(defs, "y = TWO a x b;").0, "y = [ a x | b ] ;");
+    // An option prefers matching to being skipped: `x` is taken by it.
+    let defs = r#"define <a'exp> "TWO <name> [x] <name>" as { [$1 | $2] };"#;
+    assert_eq!(invoke(defs, "y = TWO a x b;").0, "y = [ a | b ] ;");
+}
+
+#[test]
+fn definition_priority_is_later_first_with_fallthrough() {
+    let defs = r#"define <a'exp> "P <num>" as { low };
+define <b'exp> "P <name>" as { high };"#;
+    assert_eq!(invoke(defs, "x = P 3;").0, "x = low ;");
+    assert_eq!(invoke(defs, "x = P k;").0, "x = high ;");
+}
+
+#[test]
+fn computed_bodies_read_positional_captures() {
+    let defs = r#"define <c'exp> "CC <name>" as computed { result = "w_" + $1; };"#;
+    assert_eq!(
+        invoke(defs, "x = CC abc;").0,
+        "x = w_ abc ;".replace("w_ abc", "w_abc")
+    );
+}
+
+#[test]
+fn unreadable_pattern_reports_e0520() {
+    let (_, codes) = expand(r#"define <a'exp> "BAD [x" as { 1 };"#);
+    assert_eq!(codes, ["E0520"]);
+    let (_, codes) = expand(r#"define <a'exp> "BAD <>" as { 1 };"#);
+    assert_eq!(codes, ["E0520"]);
+}
+
+#[test]
+fn more_than_27_elements_report_e0521() {
+    let elements = (0..28).map(|_| "<exp>").collect::<Vec<_>>().join(" ");
+    let (_, codes) = expand(&format!(r#"define <a'exp> "BIG {elements}" as {{ 1 }};"#));
+    assert_eq!(codes, ["E0521"]);
+    let elements = (0..27).map(|_| "<exp>").collect::<Vec<_>>().join(" ");
+    let (_, codes) = expand(&format!(r#"define <a'exp> "BIG {elements}" as {{ 1 }};"#));
+    assert!(codes.is_empty());
+}
+
+#[test]
+fn dollar_reference_out_of_range_reports_e0523() {
+    let (_, codes) = expand(r#"define <a'exp> "ONE <exp>" as { $2 };"#);
+    assert_eq!(codes, ["E0523"]);
+    let (_, codes) = expand(r#"define <a'exp> "ONE <exp>" as { $0 };"#);
+    assert_eq!(codes, ["E0523"]);
+}
+
+#[test]
+fn pattern_must_begin_with_a_literal_e0524() {
+    let (_, codes) = expand(r#"define <a'exp> "<exp> PLUS" as { 1 };"#);
+    assert_eq!(codes, ["E0524"]);
+}
+
+#[test]
+fn exhausted_search_budget_reports_e0522() {
+    // Many adjacent unconstrained elements force a combinatorial search
+    // that fails at the end; the bounded search reports it.
+    let elements = (0..12).map(|_| "<exp>").collect::<Vec<_>>().join(" ");
+    let defs = format!(r#"define <a'exp> "BT {elements} END" as {{ 1 }};"#);
+    let args = (0..40).map(|_| "z").collect::<Vec<_>>().join(" ");
+    let (_, codes) = invoke(&defs, &format!("x = BT {args};"));
+    assert_eq!(codes, ["E0522"]);
+}
+
+#[test]
+fn diagnostics_surface_through_the_parser() {
+    let result = e1647::parser::parse(r#"define <a'exp> "BAD [x" as { 1 };"#);
+    assert!(result.diagnostics.iter().any(|d| d.code == "E0520"));
+}

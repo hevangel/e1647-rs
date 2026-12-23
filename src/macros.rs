@@ -25,31 +25,71 @@
 //! (a `reject_match()` action, an unevaluable body, or an illegal
 //! result) falls through to the next lower-priority definition — the
 //! type-min-max corpus's define-as-computed/define-as pair relies on
-//! that order. V1 approximations, documented: a literal terminal
-//! matches one token whose whole text equals it (whitespace-only
-//! literals vanish — tokenization ignores whitespace, so the `[ ]`
-//! optional-space form is vacuous); non-terminals consume by
-//! backtracking over split lengths; the `<type, ...>` repetition form
-//! matches as one non-terminal; the computed-body interpreter reads
-//! only a restricted statement subset (see `evaluate_computed_body`)
-//! — method-style calls, `is a` checks, `else if` chains, and
-//! list/number expressions are not evaluated, and such bodies decline;
-//! pattern-argument categories are not validated.
+//! that order.
+//!
+//! The documented matcher (implementation decisions where the clause
+//! text is not reproduced here):
+//! - Literals: pattern text between non-terminals is split into tokens
+//!   by the source lexer; whitespace only separates tokens, so the `[ ]`
+//!   optional-space form is vacuous and `a==b` equals `a == b`. A
+//!   pattern must begin with a literal (E0524).
+//! - Match elements: `<[tag']kind>` captures a non-empty,
+//!   bracket-balanced token run bounded by a depth-0 `;` or closing
+//!   bracket (and `,` except in a comma repetition). Categories
+//!   `name`, `num`, `string` are one identifier / numeric / string
+//!   token; other categories are not grammar-checked.
+//! - Repetition: `<kind,...>` is one or more comma-separated items,
+//!   `<kinds>` (plural of a known category) one or more items.
+//! - Captures: elements are numbered `$1`..`$27` in textual order,
+//!   including those inside options and alternatives (an unmatched one
+//!   is empty); more than 27 is E0521, an out-of-range `$n` in a
+//!   simple body E0523. Computed bodies see `$n` as string variables.
+//! - Ambiguity: left to right; longest run first for a non-terminal;
+//!   alternatives in written order with the rest of the pattern as the
+//!   continuation; an option prefers matching. The first complete match
+//!   wins; the search is bounded and exhaustion is E0522.
+//! - Unreadable patterns are E0520 and the macro is inert.
+//!
+//! Remaining v1 limits: the computed-body interpreter reads only a
+//! restricted statement subset (see `evaluate_computed_body`), so
+//! method-style calls, `is a` checks, `else if` chains, and list/number
+//! expressions are not evaluated and such bodies decline; category
+//! grammars beyond the token-shape checks above are not enforced.
 
 use std::collections::HashMap;
 
 use crate::lexer::{Token, TokenKind};
 
+/// How many items a non-terminal consumes (15.4 repetition).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// `<kind>`: exactly one item.
+    One,
+    /// `<kind,...>`: one or more items separated by commas.
+    Commas,
+    /// `<kinds>` (plural of a known category): one or more items, no
+    /// separator.
+    Plural,
+}
+
 /// One term of a compiled match expression (15.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchTerm {
     /// A literal terminal: matches one token whose whole text equals
-    /// it (15.4.2; whitespace-only literals are dropped at compile
-    /// time).
+    /// it. A pattern's literal text is split into tokens with the
+    /// source lexer, so multi-token literals (`a==b`, `foo bar`) match
+    /// the same token sequence the source lexes to.
     Literal(String),
     /// `<[tag']kind>` — a syntactic argument (15.4.2) that consumes a
-    /// subsequence of tokens by backtracking.
-    NonTerminal { tag: Option<String>, kind: String },
+    /// subsequence of tokens by backtracking. `slot` is its 0-based
+    /// position among all non-terminals of the pattern in textual
+    /// order (`$1` is slot 0).
+    NonTerminal {
+        tag: Option<String>,
+        kind: String,
+        repeat: Repeat,
+        slot: usize,
+    },
     /// `[ ... ]` (optional) or `( ... )` (grouping) with `|`
     /// alternatives (15.4.3); an option succeeds even when nothing
     /// matches.
@@ -59,24 +99,101 @@ enum MatchTerm {
     },
 }
 
+/// The most match elements a pattern may carry: `$1` .. `$27`.
+const MAX_CAPTURES: usize = 27;
+
+/// The argument categories this matcher validates. Any other kind is
+/// accepted as a free-form, non-empty, bracket-balanced token run.
+const KNOWN_CATEGORIES: &[&str] = &[
+    "name",
+    "num",
+    "exp",
+    "type",
+    "action",
+    "block",
+    "file",
+    "statement",
+    "struct_member",
+    "cmd",
+    "string",
+];
+
 /// One scanned definition: the compiled pattern and the body tokens.
 struct ScannedMacro {
     terms: Vec<MatchTerm>,
+    /// `(tag, kind)` per capture slot, in `$n` order.
+    slots: Vec<(Option<String>, String)>,
     computed: bool,
     body: Vec<Token>,
 }
 
-/// Compile a recorded pattern string into terms. `None` on a pattern
-/// this compiler cannot read (the macro is then inert — documented at
-/// the use site).
-fn compile_pattern(pattern: &str) -> Option<Vec<MatchTerm>> {
+/// A macro-pass diagnostic (E0520 and up), positioned on a token.
+pub struct MacroDiagnostic {
+    pub code: &'static str,
+    pub message: String,
+    pub start: crate::lexer::Position,
+    pub end: crate::lexer::Position,
+}
+
+/// Compile a recorded pattern string into terms and the capture slot
+/// table. `Err` carries the diagnostic code and message for a pattern
+/// this compiler cannot read (the macro is then inert).
+#[allow(clippy::type_complexity)]
+fn compile_pattern(
+    pattern: &str,
+) -> Result<(Vec<MatchTerm>, Vec<(Option<String>, String)>), (&'static str, String)> {
+    let unreadable = || {
+        (
+            "E0520",
+            format!(
+                "unreadable match expression \"{pattern}\" (unbalanced bracket, stray `>`/`|`, or an empty `<>`)"
+            ),
+        )
+    };
     let characters: Vec<char> = pattern.chars().collect();
     let mut cursor = 0usize;
-    let terms = parse_terms(&characters, &mut cursor, true)?;
+    let mut terms = parse_terms(&characters, &mut cursor, true).ok_or_else(unreadable)?;
     if cursor != characters.len() {
-        return None;
+        return Err(unreadable());
     }
-    Some(terms)
+    let mut slots = Vec::new();
+    assign_slots(&mut terms, &mut slots);
+    if slots.len() > MAX_CAPTURES {
+        return Err((
+            "E0521",
+            format!(
+                "match expression has {} match elements; at most {MAX_CAPTURES} (`$1`..`$27`) are addressable",
+                slots.len()
+            ),
+        ));
+    }
+    if !matches!(terms.first(), Some(MatchTerm::Literal(_))) {
+        return Err((
+            "E0524",
+            "a match expression must begin with a literal terminal".to_owned(),
+        ));
+    }
+    Ok((terms, slots))
+}
+
+/// Number the non-terminals in textual order (the `$n` order).
+fn assign_slots(terms: &mut [MatchTerm], slots: &mut Vec<(Option<String>, String)>) {
+    for term in terms {
+        match term {
+            MatchTerm::Literal(_) => {}
+            MatchTerm::NonTerminal {
+                tag, kind, slot, ..
+            } => {
+                *slot = slots.len();
+                slots.push((tag.clone(), kind.clone()));
+            }
+            MatchTerm::Alternatives { branches, .. } => {
+                for branch in branches {
+                    assign_slots(branch, slots);
+                }
+            }
+        }
+    }
 }
 
 /// Parse terms until the closing bracket of the current nesting level
@@ -195,12 +312,24 @@ fn parse_alternatives(
 }
 
 fn push_literal(literal: &mut String, terms: &mut Vec<MatchTerm>) {
-    if !literal.is_empty() {
-        let text = std::mem::take(literal);
-        // Whitespace-only terminals are vacuous over a token stream
-        // (the `[ ]` optional-space spelling).
-        if text.chars().any(|c| !c.is_whitespace()) {
-            terms.push(MatchTerm::Literal(text));
+    if literal.is_empty() {
+        return;
+    }
+    let text = std::mem::take(literal);
+    // One documented literal rule: the text is split into tokens by the
+    // source lexer, so whitespace in a pattern only separates tokens
+    // (whitespace-only text yields none: the `[ ]` spelling is
+    // vacuous). Text the lexer rejects stays one verbatim terminal.
+    match crate::lexer::tokenize(&text) {
+        Ok(tokens) => {
+            for token in &tokens {
+                terms.push(MatchTerm::Literal(token_text(token).to_owned()));
+            }
+        }
+        Err(_) => {
+            if text.chars().any(|c| !c.is_whitespace()) {
+                terms.push(MatchTerm::Literal(text.trim().to_owned()));
+            }
         }
     }
 }
@@ -218,16 +347,37 @@ fn parse_non_terminal(characters: &[char], cursor: &mut usize) -> Option<MatchTe
         return None;
     }
     *cursor += 1; // '>'
-    let inner = inner.strip_suffix(",...").unwrap_or(&inner);
+    let inner = inner.trim();
+    let (inner, comma_repeat) = match inner
+        .strip_suffix(", ...")
+        .or_else(|| inner.strip_suffix(",..."))
+    {
+        Some(stripped) => (stripped.trim_end(), true),
+        None => (inner, false),
+    };
     let (tag, kind) = match inner.split_once('\'') {
-        Some((tag, kind)) => (Some(tag.to_owned()), kind.to_owned()),
+        Some((tag, kind)) => (Some(tag.trim().to_owned()), kind.trim().to_owned()),
         None => (None, inner.to_owned()),
     };
-    let kind = kind.strip_suffix('s').unwrap_or(&kind).to_owned();
+    let (kind, repeat) = if comma_repeat {
+        (kind, Repeat::Commas)
+    } else if let Some(singular) = kind
+        .strip_suffix('s')
+        .filter(|singular| KNOWN_CATEGORIES.contains(singular))
+    {
+        (singular.to_owned(), Repeat::Plural)
+    } else {
+        (kind, Repeat::One)
+    };
     if kind.is_empty() {
         return None;
     }
-    Some(MatchTerm::NonTerminal { tag, kind })
+    Some(MatchTerm::NonTerminal {
+        tag,
+        kind,
+        repeat,
+        slot: 0,
+    })
 }
 
 /// The text a terminal matches against: a punctuation token its
@@ -240,19 +390,106 @@ fn token_text(token: &Token) -> &str {
     }
 }
 
+/// Whether `tokens` are brackets-balanced at every prefix (no closer
+/// without its opener) and close fully.
+fn balanced(tokens: &[Token]) -> bool {
+    let mut depth = 0i32;
+    for token in tokens {
+        match token_text(token) {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// Whether one item (a non-empty token run) is legal for `kind`.
+/// Category validation (documented decision, not a parse of the full
+/// category grammar): `name` is one identifier, `num` one numeric
+/// literal, `string` one string literal; every other category, known
+/// or not, is a non-empty bracket-balanced token run.
+fn item_accepts(kind: &str, item: &[Token]) -> bool {
+    if item.is_empty() || !balanced(item) {
+        return false;
+    }
+    match kind {
+        "name" => {
+            item.len() == 1
+                && matches!(
+                    item[0].kind,
+                    TokenKind::Identifier(_) | TokenKind::Keyword(_)
+                )
+        }
+        "num" => item.len() == 1 && matches!(item[0].kind, TokenKind::Number(_)),
+        "string" => item.len() == 1 && matches!(item[0].kind, TokenKind::StringLiteral(_)),
+        _ => true,
+    }
+}
+
+/// Whether the whole token run is a legal capture for the repetition
+/// form and category.
+fn capture_accepts(kind: &str, repeat: Repeat, run: &[Token]) -> bool {
+    match repeat {
+        Repeat::One => item_accepts(kind, run),
+        Repeat::Commas => {
+            let mut depth = 0i32;
+            let mut item_start = 0usize;
+            for (index, token) in run.iter().enumerate() {
+                match token_text(token) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    "," if depth == 0 => {
+                        if !item_accepts(kind, &run[item_start..index]) {
+                            return false;
+                        }
+                        item_start = index + 1;
+                    }
+                    _ => {}
+                }
+            }
+            item_accepts(kind, &run[item_start..])
+        }
+        Repeat::Plural => match kind {
+            // Single-token categories: every token is an item.
+            "name" | "num" | "string" => {
+                !run.is_empty()
+                    && run
+                        .iter()
+                        .all(|t| item_accepts(kind, std::slice::from_ref(t)))
+            }
+            _ => item_accepts(kind, run),
+        },
+    }
+}
+
 /// Match `terms` against the tokens from `cursor`; on success advance
-/// `cursor` past the match and append the non-terminals' submatches to
-/// `parameters` (15.6: "their actual values are the corresponding
-/// string part of the input text"). Backtracking over non-terminal
-/// lengths, longest first.
+/// `cursor` past the match and record each non-terminal's submatch in
+/// its capture slot (15.6: "their actual values are the corresponding
+/// string part of the input text").
+///
+/// The documented backtracking/ambiguity rule: terms match left to
+/// right; a non-terminal prefers the LONGEST run its category accepts
+/// and gives back one token at a time; alternatives are tried in
+/// written order, each with the rest of the pattern as its
+/// continuation; an option prefers matching to being skipped. The first
+/// complete match in that order wins. `budget` bounds the search; when
+/// it runs out the attempt fails and `exhausted` is set.
 fn match_terms(
     terms: &[MatchTerm],
     tokens: &[Token],
     cursor: &mut usize,
-    parameters: &mut Vec<(Option<String>, String, Vec<Token>)>,
+    slots: &mut Vec<Option<Vec<Token>>>,
     budget: &mut u32,
+    exhausted: &mut bool,
 ) -> bool {
     if *budget == 0 {
+        *exhausted = true;
         return false;
     }
     *budget -= 1;
@@ -266,24 +503,24 @@ fn match_terms(
             };
             if token_text(token) == text {
                 *cursor += 1;
-                match_terms(rest, tokens, cursor, parameters, budget)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted)
             } else {
                 false
             }
         }
-        MatchTerm::NonTerminal { tag, kind } => {
+        MatchTerm::NonTerminal {
+            kind, repeat, slot, ..
+        } => {
             // The bounded end: scan forward tracking bracket depth, and
-            // stop before a depth-0 closing bracket or separator — the
-            // delimiters of one syntactic argument (the `)` of the
-            // enclosing pattern literal, a `,` of a repetition). The
-            // tail terms must then match what remains, longest split
-            // first.
+            // stop before a depth-0 closing bracket or separator (a `,`
+            // ends a single item but not a comma repetition; `;` always
+            // ends it).
             let start = *cursor;
             let mut depth = 0i32;
             let mut bounded = start;
             while bounded < tokens.len() {
-                let text = token_text(&tokens[bounded]).to_owned();
-                match text.as_str() {
+                let text = token_text(&tokens[bounded]);
+                match text {
                     "(" | "[" | "{" => {
                         depth += 1;
                         bounded += 1;
@@ -295,46 +532,52 @@ fn match_terms(
                         depth -= 1;
                         bounded += 1;
                     }
-                    "," | ";" if depth == 0 => break,
+                    ";" if depth == 0 => break,
+                    "," if depth == 0 && *repeat != Repeat::Commas => break,
                     _ => bounded += 1,
                 }
             }
             let mut end = bounded;
-            loop {
+            while end > start {
                 if *budget == 0 {
+                    *exhausted = true;
                     return false;
                 }
                 *budget -= 1;
-                let saved = *cursor;
-                let saved_parameters = parameters.clone();
-                *cursor = end;
-                if match_terms(rest, tokens, cursor, parameters, budget) {
-                    parameters.push((tag.clone(), kind.clone(), tokens[start..end].to_vec()));
-                    return true;
-                }
-                *cursor = saved;
-                *parameters = saved_parameters;
-                if end == start {
-                    break;
+                if capture_accepts(kind, *repeat, &tokens[start..end]) {
+                    let saved_slots = slots.clone();
+                    slots[*slot] = Some(tokens[start..end].to_vec());
+                    *cursor = end;
+                    if match_terms(rest, tokens, cursor, slots, budget, exhausted) {
+                        return true;
+                    }
+                    *slots = saved_slots;
+                    if *exhausted {
+                        return false;
+                    }
                 }
                 end -= 1;
             }
+            *cursor = start;
             false
         }
         MatchTerm::Alternatives { optional, branches } => {
             for branch in branches {
                 let saved = *cursor;
-                let saved_parameters = parameters.clone();
-                if match_terms(branch, tokens, cursor, parameters, budget)
-                    && match_terms(rest, tokens, cursor, parameters, budget)
-                {
+                let saved_slots = slots.clone();
+                let mut sequence = branch.clone();
+                sequence.extend_from_slice(rest);
+                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted) {
                     return true;
                 }
                 *cursor = saved;
-                *parameters = saved_parameters;
+                *slots = saved_slots;
+                if *exhausted {
+                    return false;
+                }
             }
             if *optional {
-                match_terms(rest, tokens, cursor, parameters, budget)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted)
             } else {
                 false
             }
@@ -347,9 +590,8 @@ struct Expansion {
     tokens: Vec<Token>,
 }
 
-/// The anchor a macro's pattern starts with — the pass only attempts
-/// matching where this text appears (patterns that do not start with a
-/// literal are inert in this subset).
+/// The anchor a macro's pattern starts with (E0524 guarantees a
+/// literal first term for every compiled pattern).
 fn anchor(terms: &[MatchTerm]) -> Option<&str> {
     match terms.first()? {
         MatchTerm::Literal(text) => Some(text),
@@ -357,16 +599,18 @@ fn anchor(terms: &[MatchTerm]) -> Option<&str> {
     }
 }
 
-/// Try the macros at `position` (later definitions first — 15.5.1's
+/// Try the macros at `position` (later definitions first, 15.5.1's
 /// priority) and render the expansion with the matched parameters.
 /// Returns the expansion and the position after the matched span. A
 /// computed definition that declines (see `evaluate_computed_body`)
 /// falls through to the next lower-priority definition, per 15.5.2's
-/// "backtracking proceeds further".
+/// "backtracking proceeds further". `exhausted` is set when a match
+/// attempt hit its search budget.
 fn expand_at(
     macros: &[ScannedMacro],
     tokens: &[Token],
     position: usize,
+    exhausted: &mut bool,
 ) -> Option<(Expansion, usize)> {
     for scanned in macros.iter().rev() {
         let Some(anchor) = anchor(&scanned.terms) else {
@@ -377,17 +621,26 @@ fn expand_at(
             continue;
         }
         let mut cursor = position;
-        let mut parameters = Vec::new();
+        let mut slots: Vec<Option<Vec<Token>>> = vec![None; scanned.slots.len()];
         let mut budget = 10_000u32;
         if !match_terms(
             &scanned.terms,
             tokens,
             &mut cursor,
-            &mut parameters,
+            &mut slots,
             &mut budget,
+            exhausted,
         ) {
             continue;
         }
+        // Parameters in `$n` order; an option that did not match leaves
+        // its elements empty.
+        let parameters: Vec<(Option<String>, String, Vec<Token>)> = scanned
+            .slots
+            .iter()
+            .zip(slots)
+            .map(|((tag, kind), matched)| (tag.clone(), kind.clone(), matched.unwrap_or_default()))
+            .collect();
         if scanned.computed {
             let Some(result) = evaluate_computed_body(&scanned.body, &parameters) else {
                 // Declined: a `reject_match()` action executed, the body
@@ -404,7 +657,7 @@ fn expand_at(
             };
             if expansion.is_empty() {
                 // A whitespace/comment-only result is not a construct of
-                // the category — decline.
+                // the category, so decline.
                 continue;
             }
             // Note: the expansion's token spans are relative to the
@@ -427,10 +680,18 @@ fn expand_at(
 /// Iterates until nothing changes (a body may invoke another macro),
 /// capped.
 pub fn expand_macros(tokens: Vec<Token>) -> Vec<Token> {
-    let macros = scan_definitions(&tokens);
+    expand_macros_with_diagnostics(tokens).0
+}
+
+/// `expand_macros` plus the pass's diagnostics (E0520..E0524):
+/// definitions whose match expression or body is unsound are reported
+/// at their pattern token and stay inert.
+pub fn expand_macros_with_diagnostics(tokens: Vec<Token>) -> (Vec<Token>, Vec<MacroDiagnostic>) {
+    let (macros, diagnostics) = scan_definitions(&tokens);
     if macros.is_empty() {
-        return tokens;
+        return (tokens, diagnostics);
     }
+    let mut exhausted_at: Vec<(crate::lexer::Position, crate::lexer::Position)> = Vec::new();
     let mut current = tokens;
     for _ in 0..10 {
         // Recomputed each iteration: the stream shifts as invocations
@@ -451,7 +712,13 @@ pub fn expand_macros(tokens: Vec<Token>) -> Vec<Token> {
                 position = *end;
                 continue;
             }
-            if let Some((expansion, end)) = expand_at(&macros, &current, position) {
+            let mut exhausted = false;
+            let attempt = expand_at(&macros, &current, position, &mut exhausted);
+            if exhausted {
+                let token = &current[position];
+                exhausted_at.push((token.start, token.end));
+            }
+            if let Some((expansion, end)) = attempt {
                 output.extend(expansion.tokens);
                 position = end;
                 changed = true;
@@ -465,7 +732,18 @@ pub fn expand_macros(tokens: Vec<Token>) -> Vec<Token> {
             break;
         }
     }
-    current
+    let mut diagnostics = diagnostics;
+    exhausted_at.sort_by_key(|(start, _)| start.byte);
+    exhausted_at.dedup();
+    for (start, end) in exhausted_at {
+        diagnostics.push(MacroDiagnostic {
+            code: "E0522",
+            message: "macro match search budget exhausted; the invocation is ambiguous or too deeply nested to match".to_owned(),
+            start,
+            end,
+        });
+    }
+    (current, diagnostics)
 }
 
 /// The token-index end of the `define … ;` definition starting at
@@ -477,8 +755,9 @@ pub(crate) fn definition_end_at(tokens: &[Token], start: usize) -> Option<usize>
 
 /// Scan for the definition token shape: `define` `<` name [`'` category]
 /// `>` "pattern" `as` [computed] `{` body `}` `;`.
-fn scan_definitions(tokens: &[Token]) -> Vec<ScannedMacro> {
+fn scan_definitions(tokens: &[Token]) -> (Vec<ScannedMacro>, Vec<MacroDiagnostic>) {
     let mut macros = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut index = 0usize;
     while index < tokens.len() {
         if !matches!(&tokens[index].kind, TokenKind::Keyword(word) if word == "define") {
@@ -490,19 +769,64 @@ fn scan_definitions(tokens: &[Token]) -> Vec<ScannedMacro> {
             continue;
         };
         index = scanned.end;
-        if let Some(terms) = compile_pattern(&scanned.pattern) {
-            macros.push(ScannedMacro {
-                terms,
-                computed: scanned.computed,
-                body: scanned.body,
-            });
+        let pattern_token = &tokens[scanned.pattern_index];
+        match compile_pattern(&scanned.pattern) {
+            Ok((terms, slots)) => {
+                let before = diagnostics.len();
+                if !scanned.computed {
+                    // 15.6: `$n` in a simple body names the n-th match
+                    // element; out of range is an error (computed
+                    // bodies are code, where `$n` may also be a string
+                    // capture, so they are not checked).
+                    for token in &scanned.body {
+                        if let TokenKind::Identifier(word) = &token.kind
+                            && let Some(number) = dollar_index(word)
+                            && (number == 0 || number > slots.len())
+                        {
+                            diagnostics.push(MacroDiagnostic {
+                                code: "E0523",
+                                message: format!(
+                                    "`{word}` refers to a match element the pattern does not have ({} defined)",
+                                    slots.len()
+                                ),
+                                start: token.start,
+                                end: token.end,
+                            });
+                        }
+                    }
+                }
+                if diagnostics.len() == before {
+                    macros.push(ScannedMacro {
+                        terms,
+                        slots,
+                        computed: scanned.computed,
+                        body: scanned.body,
+                    });
+                }
+            }
+            Err((code, message)) => diagnostics.push(MacroDiagnostic {
+                code,
+                message,
+                start: pattern_token.start,
+                end: pattern_token.end,
+            }),
         }
     }
-    macros
+    (macros, diagnostics)
+}
+
+/// `$n` capture reference: the number, when the text is `$` + digits.
+fn dollar_index(word: &str) -> Option<usize> {
+    let digits = word.strip_prefix('$')?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 struct ScannedDefinition {
     pattern: String,
+    pattern_index: usize,
     computed: bool,
     body: Vec<Token>,
     end: usize,
@@ -542,6 +866,7 @@ fn scan_one_definition(tokens: &[Token], start: usize) -> Option<ScannedDefiniti
         return None;
     };
     let pattern = pattern.clone();
+    let pattern_index = cursor;
     cursor += 1;
     if !matches!(kind_at(tokens, cursor)?, TokenKind::Keyword(word) if word == "as") {
         return None;
@@ -586,6 +911,7 @@ fn scan_one_definition(tokens: &[Token], start: usize) -> Option<ScannedDefiniti
     }
     Some(ScannedDefinition {
         pattern,
+        pattern_index,
         computed,
         body,
         end: cursor,
@@ -621,6 +947,15 @@ fn render_body(body: &[Token], parameters: &[(Option<String>, String, Vec<Token>
     let mut output = Vec::with_capacity(body.len());
     let mut index = 0usize;
     while index < body.len() {
+        if let TokenKind::Identifier(word) = &body[index].kind
+            && let Some(number) = dollar_index(word)
+            && number >= 1
+            && let Some((_, _, submatch)) = parameters.get(number - 1)
+        {
+            output.extend(submatch.iter().cloned());
+            index += 1;
+            continue;
+        }
         let is_open = matches!(&body[index].kind, TokenKind::Punctuation(p) if p == "<");
         if !is_open {
             output.push(body[index].clone());
@@ -826,6 +1161,9 @@ fn evaluate_computed_body(
         return None;
     }
     let mut env = HashMap::new();
+    for (index, (_, _, tokens)) in parameters.iter().enumerate() {
+        env.insert(format!("${}", index + 1), render_tokens_text(tokens));
+    }
     // Parameters as string variables: by tag always; by non-terminal
     // kind only when unique (15.6(a): otherwise the reference is
     // undefined). Locals later shadow them by plain assignment.
