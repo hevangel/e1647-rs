@@ -399,6 +399,9 @@ pub struct RuntimeConfig {
     /// The coverage hierarchy configuration recorded by the LANG-16
     /// `covers.*` calls.
     pub coverage_hierarchy: crate::coverage::CoverageHierarchy,
+    /// The `message` category and the messages recorded under it
+    /// (STD-03, `docs/RUNTIME_CONFIG.md`).
+    pub messages: crate::messages::MessageConfig,
 }
 
 impl Default for RuntimeConfig {
@@ -411,6 +414,7 @@ impl Default for RuntimeConfig {
             print_radix: PrintRadix::Dec,
             memory_gc_threshold: None,
             coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
+            messages: crate::messages::MessageConfig::default(),
         }
     }
 }
@@ -1352,6 +1356,8 @@ struct Interp<'a> {
     /// The non-coverage `set_config` categories (29.9).
     print_radix: PrintRadix,
     memory_gc_threshold: Option<u64>,
+    /// The `message` category (STD-03).
+    message_config: crate::messages::MessageConfig,
     /// The `covers.*` coverage hierarchy configuration (LANG-16).
     coverage_hierarchy: crate::coverage::CoverageHierarchy,
     /// `covers.set_unicov_hier()` labels keyed by the unit instance, so
@@ -2027,6 +2033,7 @@ fn run_inner(
         coverage_illegal_pending: Vec::new(),
         print_radix: PrintRadix::Dec,
         memory_gc_threshold: None,
+        message_config: crate::messages::MessageConfig::default(),
         coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
         unicov_units: BTreeMap::new(),
         active_print_radix: None,
@@ -10103,9 +10110,17 @@ impl<'a> Interp<'a> {
             // 24.9.2.14: the message path first calls the receiving
             // instance's user_message_handler() when its type defines
             // one (an empty hook by default; `extend any_unit` refines
-            // it for every unit), then the message text prints — the
-            // severity argument is skipped in this subset (verbosity
-            // filtering is not modeled).
+            // it for every unit), then the message text prints. The
+            // first argument is the level: `set_config(message, ...)`
+            // (STD-03) filters by it, labels, records or silences the
+            // message; a filtered message calls no hook.
+            let level = match values.first() {
+                Some(Value::Int(level)) => Some(*level),
+                _ => None,
+            };
+            if !self.message_config.admit(level) {
+                return Ok(Value::Void);
+            }
             if let Some(index) = me {
                 let type_name = self.instances[index].type_name.clone();
                 if resolve_method_blocks(self.types, &type_name, "user_message_handler", span)
@@ -10115,8 +10130,10 @@ impl<'a> Interp<'a> {
                 }
             }
             let text = self.format_values_checked(&values[1..], span)?;
-            self.output.push_str(&text);
-            self.output.push('\n');
+            if let Some(line) = self.message_config.emit(level, &text) {
+                self.output.push_str(&line);
+                self.output.push('\n');
+            }
             return Ok(Value::Void);
         }
         if name == "append" {
@@ -11309,7 +11326,7 @@ impl<'a> Interp<'a> {
         };
         match category.as_str() {
             "cover" => {}
-            "print" | "memory" => {
+            "print" | "memory" | "message" => {
                 return self.set_auxiliary_config(routine, category, args, frame, me);
             }
             _ => {
@@ -11477,6 +11494,7 @@ impl<'a> Interp<'a> {
         let maximum = routine == "set_config_max";
         let mut radix = self.print_radix;
         let mut gc_threshold = self.memory_gc_threshold;
+        let mut messages = self.message_config.clone();
         for pair in args[1..].as_chunks::<2>().0 {
             let Expr::Ident { name: option, .. } = &pair[0] else {
                 return Err(self.error(
@@ -11506,6 +11524,62 @@ impl<'a> Interp<'a> {
                             ));
                         }
                     };
+                }
+                ("message", "max_count") => {
+                    let Value::Int(count) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            "max_count expects an integer",
+                            pair[1].span(),
+                        ));
+                    };
+                    let count = u64::try_from(count).map_err(|_| {
+                        self.error(
+                            "E0402",
+                            "max_count must be a nonnegative u64 value",
+                            pair[1].span(),
+                        )
+                    })?;
+                    messages.max_count = Some(match messages.max_count {
+                        Some(current) if maximum => current.max(count),
+                        _ => count,
+                    });
+                }
+                ("message", "verbosity" | "show_level" | "log" | "record") if maximum => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("set_config_max expects a numeric option, got '{option}'"),
+                        pair[0].span(),
+                    ));
+                }
+                ("message", "verbosity") => {
+                    let keyword = match &pair[1] {
+                        Expr::Ident { name, .. } => {
+                            crate::messages::MessageVerbosity::from_keyword(name)
+                        }
+                        _ => None,
+                    };
+                    messages.verbosity = keyword.ok_or_else(|| {
+                        self.error(
+                            "E0402",
+                            "message verbosity expects none, low, medium or high",
+                            pair[1].span(),
+                        )
+                    })?;
+                }
+                ("message", flag @ ("show_level" | "log" | "record")) => {
+                    let Value::Bool(enabled) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            format!("message {flag} expects a Boolean value"),
+                            pair[1].span(),
+                        ));
+                    };
+                    match flag {
+                        "show_level" => messages.show_level = enabled,
+                        "log" => messages.log = enabled,
+                        _ => messages.record = enabled,
+                    }
                 }
                 ("memory", "gc_threshold") => {
                     let Value::Int(bytes) = self.eval(&pair[1], frame, me)? else {
@@ -11540,6 +11614,7 @@ impl<'a> Interp<'a> {
         }
         self.print_radix = radix;
         self.memory_gc_threshold = gc_threshold;
+        self.message_config = messages;
         Ok(Value::Void)
     }
 
@@ -11550,6 +11625,7 @@ impl<'a> Interp<'a> {
             print_radix: self.print_radix,
             memory_gc_threshold: self.memory_gc_threshold,
             coverage_hierarchy: self.coverage_hierarchy.clone(),
+            messages: self.message_config.clone(),
         }
     }
 

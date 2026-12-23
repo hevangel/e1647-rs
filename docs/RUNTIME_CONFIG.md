@@ -68,10 +68,54 @@ The interpreter has no garbage collector. The value is validated and
 recorded in `RunResult::runtime_config.memory_gc_threshold` and has no
 other effect. `set_config_max` applies.
 
+### `message`
+
+Controls which `message(level, ...)` actions (24.4.1) reach the run log and
+what is recorded. All options are implementation decisions: no lawful
+source available to this project lists the clause 24.9 message-manager
+option names, so none of them are modeled on a vendor tool.
+
+| Option | Values | Default | Lifecycle |
+| --- | --- | --- | --- |
+| `verbosity` | `none`, `low`, `medium`, `high` | `high` | Any time. Applies to later messages. |
+| `show_level` | Boolean | `FALSE` | Any time. |
+| `log` | Boolean | `TRUE` | Any time. |
+| `record` | Boolean | `FALSE` | Any time. |
+| `max_count` | nonnegative integer | unlimited | Any time. |
+
+A message whose first argument is `LOW`, `MEDIUM` or `HIGH` is admitted
+when the verbosity is at least that detailed: `none` admits no leveled
+message, `low` admits `LOW`, `medium` admits `LOW` and `MEDIUM`, `high`
+admits all three. A first argument that is not a predefined level is not
+filtered by verbosity. `max_count` then admits at most that many messages
+in total; later ones are dropped. `set_config_max` applies to `max_count`
+only and keeps the larger of the current and requested limit. The other
+options are not numeric and report E0402 under `set_config_max`.
+
+A dropped message does not call `user_message_handler()` (24.9.2.14) and
+prints nothing. An admitted message calls the hook, then:
+
+- `show_level` `TRUE` prefixes the logged line with `[LOW] `, `[MEDIUM] `
+  or `[HIGH] ` (no prefix for a non-level first argument).
+- `log` `FALSE` keeps the line out of the run output (`RunResult::output`).
+- `record` `TRUE` appends the admitted message (level name and unprefixed
+  text) to `RunResult::runtime_config.messages.recorded`, whether or not
+  `log` is on.
+
+`runtime_config.messages` (`e1647::messages::MessageConfig`) also reports
+`admitted` and `suppressed` message counts. The `user_transaction_*`
+hooks and the clause 24.9 message-manager helper tables are not driven by
+this category: no transaction recording exists, and those names have no
+sourced semantics (see "Not accepted").
+
+Tests: `tests/message_config.rs` and the fixtures in
+`tests/fixtures/message-config/`.
+
 ## Not accepted
 
 Every other category (for example `gen`) and every other option reports
-E0419. The coverage hierarchy routines below are separate `covers.*` calls
+E0419. Transaction recording and the message-manager tables of clause
+24.9 are not implemented and have no `set_config` category. The coverage hierarchy routines below are separate `covers.*` calls
 and are not part of `set_config`.
 
 Tests: `tests/coverage_config.rs` and the fixtures in

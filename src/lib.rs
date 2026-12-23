@@ -33,6 +33,7 @@ pub mod imports;
 pub mod interp;
 pub mod lexer;
 pub mod macros;
+pub mod messages;
 mod methods;
 pub mod numeral;
 pub mod parser;
