@@ -131,7 +131,12 @@
 //!   to an `in` port, or more than one `out` port in a bound set
 //!   (simple or event ports; `keep bind` sets report it at
 //!   elaboration, `do_bind_unit()` sets when the call binds them,
-//!   LANG-26)
+//!   LANG-26); `do_bind_unit()` checks the whole set, so edges joined
+//!   with `keep bind` or earlier calls count (LANG-28). `emit` on an
+//!   `in` event port is deliberately allowed (an `in` port is
+//!   driven by the HDL side, and e code emitting it stands in for that
+//!   trigger, which tests rely on); `unit-binding/emit_in_event_port`
+//!   pins it
 //! - `E0429` a bound-port element type problem (LANG-22): the members of
 //!   a bound set declare different element types, or a written value
 //!   does not convert to the port's element type
@@ -11092,10 +11097,25 @@ impl<'a> Interp<'a> {
             }
             edges.push(((source, name.clone()), (target, name)));
         }
+        let before = self.unit_port_binds.len();
+        let touched: Vec<(usize, String)> = edges
+            .iter()
+            .flat_map(|(first, second)| [first.clone(), second.clone()])
+            .collect();
         for edge in edges {
             let reversed = (edge.1.clone(), edge.0.clone());
             if !self.unit_port_binds.contains(&edge) && !self.unit_port_binds.contains(&reversed) {
                 self.unit_port_binds.push(edge);
+            }
+        }
+        // LANG-28: the pairwise checks above miss sets that the new edges
+        // join with `keep bind` edges or earlier `do_bind_unit()` edges.
+        // Check each whole set now; a violation undoes this call's edges.
+        for (owner, name) in &touched {
+            let members = self.port_bound_set(*owner, name);
+            if let Err(error) = self.check_whole_bound_set(*owner, name, &members, span) {
+                self.unit_port_binds.truncate(before);
+                return Err(error);
             }
         }
         Ok(Value::Void)
@@ -21608,10 +21628,49 @@ impl<'a> Interp<'a> {
                 .subtype_fields
                 .insert(slot, value.clone());
             if let Value::Object(child) = value {
-                self.gen_object(child, &[])?;
+                let keeps = self.reactivation_keeps(index, &field.name);
+                self.gen_object(child, &keeps)?;
             }
         }
         Ok(())
+    }
+
+    /// GEN-24: the constraints of the parent `index` that reach into the
+    /// reactivated child unit field `child`, rebased onto the child the
+    /// way `gen_unit_tree` does, so a child generated after the fact
+    /// meets the same constraints as one generated with its parent. Only
+    /// the parent's own and active-view constraints are read; the ones
+    /// an enclosing unit passes down are not known here (documented
+    /// limit), and a constraint that cannot be rebased is not enforced
+    /// on the late child (the post-generation check of a full
+    /// `gen_unit_tree` is not rerun).
+    fn reactivation_keeps(&mut self, index: usize, child: &str) -> Vec<KeepConstraint> {
+        let names = self.unit_instance_field_names(index);
+        let path = [child.to_owned()];
+        let directed: Vec<(KeepConstraint, Option<String>)> = self
+            .instance_constraints(index, None, |_, _| true)
+            .into_iter()
+            .map(|keep| (keep, self.declaring_active_view(index, keep)))
+            .filter(|(keep, _)| {
+                !keep.is_bind
+                    && expr_touches_paths(&keep.expr, &names)
+                    && expr_extends_path(&keep.expr, &path)
+            })
+            .map(|(keep, view)| (keep.clone(), view))
+            .collect();
+        let mut keeps = Vec::new();
+        for (keep, view) in directed {
+            let scope = UnitRebase {
+                parent: index,
+                view: view.as_deref(),
+                child,
+                children: &names,
+            };
+            if let Some(expr) = self.rebase_unit_constraint(&scope, &keep.expr) {
+                keeps.push(KeepConstraint { expr, ..keep });
+            }
+        }
+        keeps
     }
 
     fn subtype_field_slot(
@@ -22592,10 +22651,18 @@ impl<'a> Interp<'a> {
             ));
         }
         if drivers.len() > 1 {
+            let kind = if members.iter().any(|(owner, name)| {
+                self.instance_port_declarations(*owner)
+                    .any(|(_, info)| info.name == *name && info.is_event)
+            }) {
+                "event port"
+            } else {
+                "simple port"
+            };
             return Err(self.error(
                 "E0428",
                 format!(
-                    "the bound set of simple port '{port}' of '{}' has {} 'out' ports ({}); \
+                    "the bound set of {kind} '{port}' of '{}' has {} 'out' ports ({}); \
                      at most one port of a bound set may drive it (9.13)",
                     self.instances[index].type_name,
                     drivers.len(),
@@ -22605,6 +22672,43 @@ impl<'a> Interp<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// The whole-set rules of a bound set, for `do_bind_unit()` (LANG-28):
+    /// simple and event ports may not share a set (`E0427`), then the
+    /// element-type and driver rules of [`Interp::check_bound_set_rules`].
+    fn check_whole_bound_set(
+        &self,
+        index: usize,
+        port: &str,
+        members: &[(usize, String)],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let is_event = |owner: usize, name: &str| {
+            self.instance_port_declarations(owner)
+                .find(|(_, info)| info.name == name)
+                .map(|(_, info)| info.is_event)
+        };
+        let events = members
+            .iter()
+            .filter(|(owner, name)| is_event(*owner, name) == Some(true))
+            .count();
+        let simples = members
+            .iter()
+            .filter(|(owner, name)| is_event(*owner, name) == Some(false))
+            .count();
+        if events > 0 && simples > 0 {
+            return Err(self.error(
+                "E0427",
+                format!(
+                    "the bound set of port '{port}' of '{}' mixes simple and event ports; \
+                     a bound set mixing simple and event ports has no shared value (9.13)",
+                    self.instances[index].type_name
+                ),
+                span,
+            ));
+        }
+        self.check_bound_set_rules(index, port, members, span)
     }
 
     /// Where `port$` on instance `index` reads and writes (LANG-20).

@@ -1,0 +1,1 @@
+16:31: error[E0428]: the bound set of simple port 'p' of 'front_u' has 2 'out' ports ('p' of 'front_u', 'q' of 'back_u'); at most one port of a bound set may drive it (9.13)

@@ -1791,8 +1791,9 @@ fn composed_method_layers(
 /// implementation decision for them is the same driver rule, at most
 /// one `out` event port per bound set (`E0428`). These are
 /// implementation decisions, not rules quoted from a reference
-/// simulator. Sets formed by `do_bind_unit()` are checked at run time
-/// when the call binds them.
+/// simulator. A set that mixes simple and event ports reports `E0427`
+/// (LANG-28). Sets formed by `do_bind_unit()`, alone or joined with
+/// `keep bind` edges, are checked at run time when the call binds them.
 fn check_bound_port_sets(elaborated: &Elaborated) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for ty in &elaborated.types {
@@ -1860,6 +1861,28 @@ fn check_bound_port_sets(elaborated: &Elaborated) -> Vec<Diagnostic> {
                         .or_default()
                         .push(format!("'{}'", info.name));
                 }
+            }
+            if infos.iter().any(|info| info.is_event) && infos.iter().any(|info| !info.is_event) {
+                let names = |event: bool| -> Vec<String> {
+                    infos
+                        .iter()
+                        .filter(|info| info.is_event == event)
+                        .map(|info| format!("'{}'", info.name))
+                        .collect()
+                };
+                diagnostics.push(Diagnostic::new(
+                    "E0427",
+                    format!(
+                        "the keep bind set of '{start_port}' in '{}' mixes simple port(s) {} \
+                         with event port(s) {}; a bound set mixing simple and event ports has \
+                         no shared value (9.13)",
+                        ty.name,
+                        names(false).join(", "),
+                        names(true).join(", ")
+                    ),
+                    start,
+                    end,
+                ));
             }
             let kind = if infos.iter().any(|info| info.is_event) {
                 "event port"
