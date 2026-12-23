@@ -26,7 +26,7 @@
 //! constraints); this module reports outcomes, not diagnostics.
 
 use crate::ast::Expr;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One bounded-integer variable of a [`Problem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +223,19 @@ pub fn translate(
     constraints: &[Expr],
     bounds: &BTreeMap<String, (i64, i64)>,
 ) -> Result<Problem, TranslationError> {
+    translate_with_signed(constraints, bounds, &BTreeSet::new())
+}
+
+/// [`translate`] with the names of variables known to be signed even when
+/// their (possibly narrowed) bounds are non-negative. Without that
+/// knowledge a variable whose lower bound is not negative may be an
+/// unsigned field, and constraints that would wrap in the interpreter's
+/// unsigned context are declined.
+pub fn translate_with_signed(
+    constraints: &[Expr],
+    bounds: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> Result<Problem, TranslationError> {
     let mut vars: Vec<BoundedInt> = bounds
         .iter()
         .map(|(name, (lower, upper))| BoundedInt {
@@ -234,12 +247,198 @@ pub fn translate(
     vars.sort_by(|a, b| a.name.cmp(&b.name));
     let mut constraints_nodes = Vec::new();
     for constraint in constraints {
+        if !unsigned_context_safe(constraint, bounds, signed) {
+            return Err(TranslationError::Unsupported(
+                "a possibly negative value meets an unsigned operand",
+            ));
+        }
         constraints_nodes.push(translate_bool(constraint, bounds)?);
     }
     Ok(Problem {
         vars,
         constraints: constraints_nodes,
     })
+}
+
+/// The value interval of an arithmetic expression over the variable
+/// bounds, whether any variable in it may be unsigned, and the lowest
+/// bound of any subexpression. `None` for shapes this analysis does not
+/// model; the translation itself then decides whether they are supported.
+struct ExprRange {
+    low: i128,
+    high: i128,
+    unsigned: bool,
+    lowest: i128,
+    /// The lowest bound among strict subexpressions (`i128::MAX` for a
+    /// leaf): negativity confined to the root of an expression.
+    inner_lowest: i128,
+}
+
+fn expr_range(
+    expr: &Expr,
+    bounds: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> Option<ExprRange> {
+    use crate::ast::{BinaryOp, UnaryOp};
+    let leaf = |low: i128, high: i128, unsigned: bool| ExprRange {
+        low,
+        high,
+        unsigned,
+        lowest: low,
+        inner_lowest: i128::MAX,
+    };
+    let combine = |l: &ExprRange, r: &ExprRange, low: i128, high: i128| ExprRange {
+        low,
+        high,
+        unsigned: l.unsigned || r.unsigned,
+        lowest: low.min(l.lowest).min(r.lowest),
+        inner_lowest: l.lowest.min(r.lowest),
+    };
+    match expr {
+        Expr::IntLiteral { text, .. } | Expr::BitLiteral { text, .. } => {
+            let value = crate::interp::parse_int_literal(text)?;
+            Some(leaf(value, value, false))
+        }
+        Expr::Ident { name, .. } => {
+            let (low, high) = *bounds.get(name)?;
+            // The solver only knows bounds: a variable that cannot be
+            // negative may be an unsigned field (`uint`, `bit`, `nibble`,
+            // `byte`), whose operations the interpreter casts to
+            // unsigned 32 bits (5.6.3 rule (a)).
+            Some(leaf(
+                i128::from(low),
+                i128::from(high),
+                low >= 0 && !signed.contains(name),
+            ))
+        }
+        Expr::Paren { expr, .. } => expr_range(expr, bounds, signed),
+        Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => expr_range(expr, bounds, signed),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+            ..
+        } => {
+            let inner = expr_range(expr, bounds, signed)?;
+            let (low, high) = (-inner.high, -inner.low);
+            Some(ExprRange {
+                low,
+                high,
+                unsigned: inner.unsigned,
+                lowest: low.min(inner.lowest),
+                inner_lowest: inner.lowest,
+            })
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (l, r) = (
+                expr_range(lhs, bounds, signed)?,
+                expr_range(rhs, bounds, signed)?,
+            );
+            match op {
+                BinaryOp::Add => Some(combine(&l, &r, l.low + r.low, l.high + r.high)),
+                BinaryOp::Sub => Some(combine(&l, &r, l.low - r.high, l.high - r.low)),
+                BinaryOp::Mul => {
+                    let products = [
+                        l.low.saturating_mul(r.low),
+                        l.low.saturating_mul(r.high),
+                        l.high.saturating_mul(r.low),
+                        l.high.saturating_mul(r.high),
+                    ];
+                    let low = *products.iter().min()?;
+                    let high = *products.iter().max()?;
+                    Some(combine(&l, &r, low, high))
+                }
+                BinaryOp::Div | BinaryOp::Mod => {
+                    let magnitude = l.low.abs().max(l.high.abs());
+                    let (low, high) = if l.low >= 0 && r.low >= 0 {
+                        (0, magnitude)
+                    } else {
+                        (-magnitude, magnitude)
+                    };
+                    Some(combine(&l, &r, low, high))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether the interpreter's evaluation of this constraint equals the
+/// mathematical integer evaluation as far as signedness is concerned.
+/// Clause 5.6.3 rule (a) computes any operation with an unsigned operand
+/// as unsigned 32-bit, so a negative operand or result next to an
+/// unsigned field wraps to a large positive value. The IR keeps negative
+/// values negative, so such constraints must not be solved by it.
+fn unsigned_context_safe(
+    expr: &Expr,
+    bounds: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> bool {
+    use crate::ast::{BinaryOp, UnaryOp};
+    match expr {
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => unsigned_context_safe(expr, bounds, signed),
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd | BinaryOp::LogicalOr,
+            lhs,
+            rhs,
+            ..
+        } => {
+            unsigned_context_safe(lhs, bounds, signed) && unsigned_context_safe(rhs, bounds, signed)
+        }
+        Expr::Binary {
+            op:
+                op @ (BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge),
+            lhs,
+            rhs,
+            ..
+        } => match (
+            expr_range(lhs, bounds, signed),
+            expr_range(rhs, bounds, signed),
+        ) {
+            (Some(l), Some(r)) => {
+                if !(l.unsigned || r.unsigned) || l.lowest.min(r.lowest) >= 0 {
+                    return true;
+                }
+                // Equality with an operand that stays in `0..2^31` is the
+                // one tolerated case: a negative result wraps to at least
+                // 2^31 and so differs from that operand, exactly as the
+                // negative mathematical value does.
+                let limit = 1i128 << 31;
+                let tolerated = |negative: &ExprRange, other: &ExprRange| {
+                    negative.inner_lowest >= 0
+                        && negative.low >= -limit
+                        && other.lowest >= 0
+                        && other.high < limit
+                };
+                matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                    && (tolerated(&l, &r) || tolerated(&r, &l))
+            }
+            // Shapes outside the analysis are rejected or handled by the
+            // translation itself.
+            _ => true,
+        },
+        // Membership is evaluated without an operand context, but the
+        // arithmetic inside its element still is.
+        Expr::InSet { element, .. } => match expr_range(element, bounds, signed) {
+            Some(range) => !range.unsigned || range.lowest >= 0,
+            None => true,
+        },
+        _ => true,
+    }
 }
 
 /// Whether every value the solver can compute is guaranteed to match the

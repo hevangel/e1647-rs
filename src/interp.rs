@@ -6918,7 +6918,25 @@ impl<'a> Interp<'a> {
                         .max(bounds.0);
                 }
             }
-            let Ok(mut problem) = crate::solve::translate(&expressions, &bounds) else {
+            // Bindings whose field type is signed (or that are list lengths
+            // and selections) may carry narrowed non-negative bounds; the
+            // solver must still treat them as signed operands.
+            let signed: BTreeSet<String> = fields
+                .iter()
+                .filter(|(_, (_, field, kind))| match kind {
+                    JointFieldKind::Integer => self
+                        .generation_int_range(&field.ty)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(low, _)| low < 0),
+                    JointFieldKind::ListLength(_) | JointFieldKind::ListSelection => true,
+                    JointFieldKind::Boolean | JointFieldKind::ListElement { .. } => false,
+                })
+                .map(|(binding, _)| binding.clone())
+                .collect();
+            let Ok(mut problem) =
+                crate::solve::translate_with_signed(&expressions, &bounds, &signed)
+            else {
                 declined = true;
                 continue 'attempt;
             };
