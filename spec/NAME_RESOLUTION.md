@@ -157,6 +157,37 @@ recorded in the migration/task docs. Required cases:
 6. **Remove fallbacks.** Delete ad-hoc resolution only after the relevant
    category is covered by differential and fixture tests.
 
+### Slice status (through wave 37)
+
+- **Slice 1 (shadow model): done.** `ResolveModel` builds type, member,
+  enumerand, method, parameter, local and loop scopes, `like` links and
+  `extend` merging. Expression and statement uses are recorded as
+  references: bare identifiers (value namespace), call callees (method
+  namespace) and `Type::member` accesses. Locals are visible only after
+  their declaration; a declaration's initializer does not see its own
+  name; names fall back to the module enumerand index.
+- **Slice 2 (cross-check): partly done.** Differential tests compare the
+  resolver with the checker's E0203 type universe, the former
+  checker-local enumeral set and the former `typing.rs` enumeral table over
+  every fixture and example. Imports are modelled: `imports::Loaded`
+  carries per-file declaration ranges and import edges, and
+  `ResolveModel::from_loaded` adds module scopes, `module_closure`,
+  `resolve_type_in_module` (own declarations shadow imported ones; two
+  imports declaring one name are ambiguous) and `type_visibility_gaps`
+  (types the merged program resolves but the referencing file does not
+  import). The merged universe is still what the checker uses; the gap
+  list is informational. Not cross-checked yet: static fields, `when`
+  views, templates, keyed lists and event paths against the interpreter.
+- **Slice 3 (checker adoption): partly done.** `check.rs` takes its type
+  universe, duplicate rule (E0201) and `keep` enumeral names (E0204) from
+  the resolver, and `typing.rs` resolves bare enumerals through
+  `ResolveModel::from_enumeral_types`. E0203 messages are still produced at
+  the checker's call sites; the resolver does not yet emit diagnostics, and
+  value-use references (E0203-adjacent unknown identifiers, E0204 roots
+  inside methods, local/field lookups in `typing.rs`) are recorded but not
+  consumed.
+- **Slices 4-6 (elaboration, runtime, fallback removal): not started.**
+
 ## Test matrix
 
 - lexical shadowing: parameters, locals, loop variables, `it`, `inst`;

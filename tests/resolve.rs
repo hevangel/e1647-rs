@@ -635,3 +635,142 @@ fn import_fixtures_agree_with_the_merged_universe() {
     );
     assert!(modular.type_visibility_gaps().is_empty());
 }
+
+/// The set `check.rs` used for bare enumerand names before the resolver
+/// owned it: enumerals of `type` declarations plus inline enumerals of
+/// fields (including those in `when` blocks).
+fn legacy_enumerals(declarations: &[e1647::ast::Declaration]) -> BTreeSet<String> {
+    use e1647::ast::{DeclarationKind, Member, TypeExpr};
+    fn fields(members: &[Member], out: &mut BTreeSet<String>) {
+        for member in members {
+            match member {
+                Member::Field(field) => {
+                    if let TypeExpr::InlineEnum { names, .. } = &field.ty {
+                        out.extend(names.iter().cloned());
+                    }
+                }
+                Member::When(when) => fields(&when.members, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for declaration in declarations {
+        if declaration.kind == DeclarationKind::Type {
+            for member in &declaration.members {
+                if let Member::Enumeral(enumeral) = member {
+                    out.insert(enumeral.name.clone());
+                }
+            }
+        }
+        fields(&declaration.members, &mut out);
+    }
+    out
+}
+
+fn for_each_fixture_source(mut f: impl FnMut(&std::path::Path, &str)) {
+    let mut stack = vec![
+        std::path::PathBuf::from("tests/fixtures"),
+        std::path::PathBuf::from("examples"),
+    ];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("e")
+                && let Ok(source) = fs::read_to_string(&path)
+            {
+                f(&path, &source);
+            }
+        }
+    }
+}
+
+#[test]
+fn resolver_enumerand_names_match_the_checker_enumeral_set() {
+    let mut files = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let m = ResolveModel::from_declarations(&parsed.declarations);
+        let legacy = legacy_enumerals(&parsed.declarations);
+        let resolver: BTreeSet<String> =
+            m.enumerand_names().into_iter().map(str::to_owned).collect();
+        assert_eq!(resolver, legacy, "{}", path.display());
+        files += 1;
+    });
+    assert!(files > 100, "{files}");
+}
+
+/// Differential: the composed-type enumeral lookups in `typing.rs` used a
+/// local table (last declaring type wins, ambiguous when two types
+/// declare a name). The resolver-backed view must agree on every name, on
+/// ambiguity, and on which types count as enumeral types.
+#[test]
+fn composed_enumeral_lookups_match_the_former_typing_table() {
+    use e1647::ast::DeclarationKind;
+    use std::collections::BTreeMap;
+    let mut files = 0;
+    let mut names_checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut table: BTreeMap<String, String> = BTreeMap::new();
+        let mut ambiguous: BTreeSet<String> = BTreeSet::new();
+        for t in &elaborated.types {
+            if t.kind == DeclarationKind::Type {
+                for enumeral in &t.enumerals {
+                    if let Some(previous) = table.insert(enumeral.name.clone(), t.name.clone())
+                        && previous != t.name
+                    {
+                        ambiguous.insert(enumeral.name.clone());
+                    }
+                }
+            }
+        }
+        let m = ResolveModel::from_enumeral_types(&elaborated.types);
+        for (name, ty) in &table {
+            assert_eq!(
+                m.enumerand_type_name(name),
+                Some(ty.as_str()),
+                "{}: {name}",
+                path.display()
+            );
+            assert_eq!(
+                m.is_enumerand_ambiguous(name),
+                ambiguous.contains(name),
+                "{}: {name}",
+                path.display()
+            );
+            names_checked += 1;
+        }
+        assert_eq!(m.enumerand_names().len(), table.len(), "{}", path.display());
+        for t in &elaborated.types {
+            assert_eq!(
+                m.is_enumeral_type(&t.name),
+                table.values().any(|v| *v == t.name),
+                "{}: {}",
+                path.display(),
+                t.name
+            );
+        }
+        assert_eq!(m.enumerand_type_name("not_an_enumeral"), None);
+        files += 1;
+    });
+    assert!(
+        files > 100 && names_checked > 50,
+        "{files} files {names_checked} names"
+    );
+}
+
+#[test]
+fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
+    let parsed = parse("type a: [x, y]; type b: [y, z];");
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let m = ResolveModel::from_enumeral_types(&elaborated.types);
+    assert!(m.is_enumerand_ambiguous("y"));
+    assert!(!m.is_enumerand_ambiguous("x"));
+    assert_eq!(m.enumerand_type_name("y"), Some("b"));
+    assert_eq!(m.enumerand_type_name("x"), Some("a"));
+    assert!(m.is_enumeral_type("a") && m.is_enumeral_type("b"));
+}

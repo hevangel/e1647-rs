@@ -124,6 +124,8 @@ pub struct ResolveModel {
     current_module: usize,
     /// Module of each reference, parallel to `references`.
     reference_modules: Vec<usize>,
+    /// Name of the type declaration behind each type scope.
+    type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
     binding_modules: BTreeMap<BindingId, usize>,
 }
@@ -178,6 +180,7 @@ impl ResolveModel {
             current_module: 0,
             reference_modules: Vec::new(),
             binding_modules: BTreeMap::new(),
+            type_scope_names: BTreeMap::new(),
         }
     }
 
@@ -369,6 +372,9 @@ impl ResolveModel {
                 );
                 model.binding_scopes.insert(binding, scope);
                 model.binding_modules.insert(binding, module);
+                model
+                    .type_scope_names
+                    .insert(scope, declaration.name.clone());
                 model.scope_decl_kinds.insert(scope, declaration.kind);
                 scope
             };
@@ -627,8 +633,7 @@ impl ResolveModel {
                 ScopeKind::Method | ScopeKind::Block => {
                     let visible = data.bindings.get(&key).and_then(|ids| {
                         ids.iter()
-                            .filter(|id| self.bindings[id.0 as usize].span.0.byte < cutoff)
-                            .next_back()
+                            .rfind(|id| self.bindings[id.0 as usize].span.0.byte < cutoff)
                     });
                     if let Some(id) = visible {
                         return Resolution::Resolved(*id);
@@ -705,6 +710,12 @@ impl ResolveModel {
             .collect()
     }
 
+    /// Whether a type name binds at module scope (resolved or ambiguous;
+    /// duplicates are reported separately as `E0201`).
+    pub fn is_type_declared(&self, name: &str) -> bool {
+        self.resolve_type(name) != Resolution::Unresolved
+    }
+
     /// Resolve a type name at module scope.
     pub fn resolve_type(&self, name: &str) -> Resolution {
         self.resolve(self.root(), Namespace::Type, name)
@@ -760,6 +771,82 @@ impl ResolveModel {
             }
         }
         Resolution::Unresolved
+    }
+
+    /// Build the enumerand view of elaborated (composed) `type`
+    /// declarations: one type binding per `type`, one enumerand binding per
+    /// distinct enumeral name. The type checker resolves bare enumerals
+    /// through this model.
+    pub fn from_enumeral_types(types: &[crate::elab::ElaboratedType]) -> Self {
+        let mut model = Self::new();
+        for ty in types.iter().filter(|t| t.kind == DeclarationKind::Type) {
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            // Composed types carry no declaration span of their own.
+            let origin = crate::lexer::Position {
+                byte: 0,
+                line: 1,
+                column: 1,
+            };
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                BindingKind::Type,
+                &ty.name,
+                (origin, origin),
+                None,
+            );
+            model.binding_scopes.insert(binding, scope);
+            model.type_scope_names.insert(scope, ty.name.clone());
+            let mut seen = std::collections::BTreeSet::new();
+            for enumeral in &ty.enumerals {
+                if seen.insert(enumeral.name.as_str()) {
+                    model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                }
+            }
+        }
+        model
+    }
+
+    /// The type that declares an enumerand binding.
+    pub fn enumerand_owner(&self, id: BindingId) -> Option<&str> {
+        let binding = self.binding(id)?;
+        if binding.kind != BindingKind::Enumerand {
+            return None;
+        }
+        self.type_scope_names
+            .get(&binding.declaring_scope)
+            .map(String::as_str)
+    }
+
+    /// The enumeral type a bare enumerand names. A name several types
+    /// declare is [`Resolution::Ambiguous`]; the composed-type checker
+    /// keeps its established behavior of taking the last declaration, so
+    /// that choice is made here and `is_enumerand_ambiguous` tells it apart.
+    pub fn enumerand_type_name(&self, name: &str) -> Option<&str> {
+        match self.resolve_enumerand(name) {
+            Resolution::Resolved(id) => self.enumerand_owner(id),
+            Resolution::Ambiguous(ids) => ids.last().and_then(|id| self.enumerand_owner(*id)),
+            Resolution::Unresolved => None,
+        }
+    }
+
+    /// Whether several types declare this enumerand.
+    pub fn is_enumerand_ambiguous(&self, name: &str) -> bool {
+        matches!(self.resolve_enumerand(name), Resolution::Ambiguous(_))
+    }
+
+    /// Whether the named type declares at least one enumerand.
+    pub fn is_enumeral_type(&self, name: &str) -> bool {
+        self.type_scope(name).is_some_and(|scope| {
+            self.bindings
+                .iter()
+                .any(|b| b.kind == BindingKind::Enumerand && b.declaring_scope == scope)
+        })
+    }
+
+    /// Every enumerand name declared anywhere in the module.
+    pub fn enumerand_names(&self) -> std::collections::BTreeSet<&str> {
+        self.enumerands.keys().map(String::as_str).collect()
     }
 
     /// Resolve a bare enumerand with no type context: unique across the
@@ -1119,11 +1206,9 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
             | Stmt::Start { call: expr, .. }
             | Stmt::Compute { call: expr, .. } => use_expr(model, scope, expr, None),
             Stmt::Wait { cycles, .. } => use_expr(model, scope, cycles, None),
-            Stmt::Return { value, .. } => {
-                if let Some(value) = value {
-                    use_expr(model, scope, value, None);
-                }
-            }
+            Stmt::Return {
+                value: Some(value), ..
+            } => use_expr(model, scope, value, None),
             Stmt::Print { exprs, .. } => {
                 for expr in exprs {
                     use_expr(model, scope, expr, None);

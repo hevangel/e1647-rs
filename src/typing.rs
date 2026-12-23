@@ -291,11 +291,10 @@ struct TypeChecker<'a> {
     /// bodies establish their own contexts instead of inheriting this hint.
     expected_kind: Option<Ty>,
     types: &'a [ElaboratedType],
-    /// Enumerand → its enumeral type name (composed `type` kinds).
-    enumeral_table: BTreeMap<String, String>,
-    /// Enumerand names declared by more than one enumerated type: a bare
-    /// use names no single type.
-    ambiguous_enumerals: BTreeSet<String>,
+    /// The composed `type` declarations' enumerands, resolved through the
+    /// shared name-resolution model (TS-01). A bare enumerand declared by
+    /// more than one enumerated type is ambiguous and names no single type.
+    names: crate::resolve::ResolveModel,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
     /// Append-only during traversal so nested expressions can report all
@@ -314,27 +313,13 @@ impl<'a> TypeChecker<'a> {
     fn new(elaborated: &'a Elaborated) -> Self {
         let types = &elaborated.types;
         let defines = &elaborated.defines;
-        let mut enumeral_table = BTreeMap::new();
-        let mut ambiguous_enumerals = BTreeSet::new();
-        for t in types {
-            if t.kind == DeclarationKind::Type {
-                for enumeral in &t.enumerals {
-                    if let Some(previous) =
-                        enumeral_table.insert(enumeral.name.clone(), t.name.clone())
-                        && previous != t.name
-                    {
-                        ambiguous_enumerals.insert(enumeral.name.clone());
-                    }
-                }
-            }
-        }
+        let names = crate::resolve::ResolveModel::from_enumeral_types(types);
         Self {
             elaborated,
             static_context: None,
             expected_kind: None,
             types,
-            enumeral_table,
-            ambiguous_enumerals,
+            names,
             locals: vec![BTreeMap::new()],
             binding_writes: Vec::new(),
             return_ty: None,
@@ -631,7 +616,7 @@ impl<'a> TypeChecker<'a> {
                 if name == "instance_iterator" {
                     return Ty::Iterator;
                 }
-                if self.enumeral_table.values().any(|t| t == name) {
+                if self.names.is_enumeral_type(name) {
                     // An enumeral type.
                     return Ty::Enum(name.clone());
                 }
@@ -1164,7 +1149,7 @@ impl<'a> TypeChecker<'a> {
             }
             let kind = match inner {
                 Expr::Ident { name, .. } => {
-                    if self.ambiguous_enumerals.contains(name) {
+                    if self.names.is_enumerand_ambiguous(name) {
                         continue;
                     }
                     self.infer_ident(name)
@@ -1371,8 +1356,8 @@ impl<'a> TypeChecker<'a> {
         {
             return kind;
         }
-        if let Some(type_name) = self.enumeral_table.get(name) {
-            return Ty::Enum(type_name.clone());
+        if let Some(type_name) = self.names.enumerand_type_name(name) {
+            return Ty::Enum(type_name.to_owned());
         }
         Ty::Unknown
     }
