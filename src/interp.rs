@@ -10128,6 +10128,14 @@ impl<'a> Interp<'a> {
             // first argument is the level: `set_config(message, ...)`
             // (STD-03) filters by it, labels, records or silences the
             // message; a filtered message calls no hook.
+            if values.is_empty() {
+                return Err(ExecError::new(
+                    "E0402",
+                    "message requires a level argument",
+                    span.0,
+                    span.1,
+                ));
+            }
             let level = match values.first() {
                 Some(Value::Int(level)) => Some(*level),
                 _ => None,
