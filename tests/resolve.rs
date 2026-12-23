@@ -151,6 +151,122 @@ fn lowercase_named_type_in_method_signature_is_a_reference() {
     );
 }
 
+fn only_method_scope(m: &ResolveModel, ty: &str, method: &str) -> e1647::resolve::ScopeId {
+    let scopes = m.method_scopes(ty, method);
+    assert_eq!(scopes.len(), 1, "{ty}.{method}: {scopes:?}");
+    scopes[0]
+}
+
+#[test]
+fn parameters_shadow_fields_and_fall_back_to_members() {
+    let m = model("struct s { v: uint; w: uint; f(v: int) is { return; }; };");
+    let scope = only_method_scope(&m, "s", "f");
+    let param = resolved(m.resolve(scope, Namespace::Value, "v"));
+    let field = resolved(m.resolve_declared("s", Namespace::Value, "v"));
+    assert_ne!(param, field);
+    assert_eq!(
+        resolved(m.resolve(scope, Namespace::Value, "w")),
+        resolved(m.resolve_declared("s", Namespace::Value, "w"))
+    );
+    assert_eq!(
+        m.resolve(scope, Namespace::Value, "nothing"),
+        Resolution::Unresolved
+    );
+}
+
+#[test]
+fn locals_are_block_scoped_and_shadow_parameters() {
+    let m = model(
+        "struct s { f(p: int) is { var x: int = 1; if p == 1 { var p: uint = 2; var y: int = 3; }; }; };",
+    );
+    let scope = only_method_scope(&m, "s", "f");
+    // Method scope: parameter `p` and local `x`; `y` lives in the if block.
+    assert!(matches!(
+        m.resolve(scope, Namespace::Value, "x"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        m.resolve(scope, Namespace::Value, "y"),
+        Resolution::Unresolved
+    );
+    let outer_p = resolved(m.resolve(scope, Namespace::Value, "p"));
+    let blocks = m.child_scopes(scope);
+    assert_eq!(blocks.len(), 1);
+    let inner_p = resolved(m.resolve(blocks[0], Namespace::Value, "p"));
+    assert_ne!(inner_p, outer_p);
+    assert!(matches!(
+        m.resolve(blocks[0], Namespace::Value, "y"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        resolved(m.resolve(blocks[0], Namespace::Value, "x")),
+        resolved(m.resolve(scope, Namespace::Value, "x"))
+    );
+}
+
+#[test]
+fn for_each_binds_it_or_the_named_variable_and_index() {
+    let m = model(
+        "struct s { l: list of int; f() is { for each in l { var a: int = 1; }; for each (e) using index (i) in l { }; for k from 0 to 3 { }; }; };",
+    );
+    let scope = only_method_scope(&m, "s", "f");
+    let blocks = m.child_scopes(scope);
+    assert_eq!(blocks.len(), 3);
+    assert!(matches!(
+        m.resolve(blocks[0], Namespace::Value, "it"),
+        Resolution::Resolved(_)
+    ));
+    assert!(matches!(
+        m.resolve(blocks[0], Namespace::Value, "a"),
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        m.resolve(blocks[1], Namespace::Value, "it"),
+        Resolution::Unresolved
+    );
+    for name in ["e", "i"] {
+        assert!(matches!(
+            m.resolve(blocks[1], Namespace::Value, name),
+            Resolution::Resolved(_)
+        ));
+    }
+    assert!(matches!(
+        m.resolve(blocks[2], Namespace::Value, "k"),
+        Resolution::Resolved(_)
+    ));
+    // Loop variables do not leak into the method scope.
+    assert_eq!(
+        m.resolve(scope, Namespace::Value, "it"),
+        Resolution::Unresolved
+    );
+    assert_eq!(
+        m.resolve(scope, Namespace::Value, "k"),
+        Resolution::Unresolved
+    );
+    // Fields stay visible inside loop bodies.
+    assert!(matches!(
+        m.resolve(blocks[0], Namespace::Value, "l"),
+        Resolution::Resolved(_)
+    ));
+}
+
+#[test]
+fn local_variable_types_are_type_references() {
+    let m = model("struct s { f() is { var x: ghost = 1; var y: s = 1; }; };");
+    let names: Vec<_> = m
+        .unresolved_type_references()
+        .iter()
+        .map(|r| r.name.clone())
+        .collect();
+    assert_eq!(names, vec!["ghost".to_owned()]);
+}
+
+#[test]
+fn extension_bodies_each_get_a_method_scope() {
+    let m = model("struct s { f() is { }; }; extend s { f() is also { var z: int = 1; }; };");
+    assert_eq!(m.method_scopes("s", "f").len(), 2);
+}
+
 /// Differential: over every fixture that parses, each type name the
 /// resolver leaves unresolved in a field/signature position is also an
 /// E0203 from the checker (the checker now draws its universe from the
