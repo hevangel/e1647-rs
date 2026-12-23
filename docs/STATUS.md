@@ -420,7 +420,7 @@ candidates pass natively and CI verifies the runner protocol. Two of them
 use seed-repeated generation summaries (`"observation": "generation_summary"`,
 QUAL-07) so generated objects are compared through constraint-implied
 properties rather than raw values; authoring them exposed native `E0407`
-fallbacks tracked as GEN-16. No licensed
+fallbacks tracked as GEN-16 (closed in wave 36 for the default build). No licensed
 Specman adapter or actual reference comparison of these candidates is qualified
 yet; native-only reports explicitly record reference-not-run. See
 [qualification/README.md](../qualification/README.md).
@@ -503,8 +503,9 @@ reading, nothing else.
   total degree ≤ 4 over capped domain products; wide domains, division
   and modulo still defer to rejection sampling; `chosen_from` and the
   rgf reduced sets are the sampling-side exceptions). Reactivated view units regenerate only on the next generation (GEN-23) and some small
-  relation/list-size shapes that still fall back to `E0407` (GEN-16) are
-  open.
+  relation/list-size shapes that fell back to `E0407` (GEN-16) now use a
+  bounded seeded search and a partial-problem path in the default build
+  (the Pumpkin backend was not exercised).
 - General testbench execution, including scheduled sequences, automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
@@ -513,8 +514,8 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 35,
-71 of its 133 tasks (53.4%) are checked; the 75% goal needs 100.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 36,
+73 of its 133 tasks (54.9%) are checked; the 75% goal needs 100.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

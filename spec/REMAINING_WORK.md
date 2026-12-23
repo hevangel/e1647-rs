@@ -12,13 +12,13 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 35, 71 of 133 tasks (53.4%) are checked. Wave 35
-completed LANG-01 (for a documented profile), LANG-28 and GEN-24, advanced
-TS-01 and GEN-01 without completing them, added test coverage for TMP-01
-without completing it, and added LANG-29 and GEN-25 for the gaps found.
-The 75% goal needs 100 of 133 checked, so 29 more tasks remain, and each
-new task raises that bar. After wave 34 the count was 68 of 131 (51.9%);
-after wave 33 the count was
+**Progress.** After wave 36, 73 of 133 tasks (54.9%) are checked. Wave 36
+completed GEN-25 and GEN-16 (default build only), and advanced LANG-03,
+LANG-04, LANG-11, EX-03, TS-01 and GEN-01 without completing them. No new
+tasks were added. The 75% goal needs 100 of 133 checked, so 27 more tasks
+remain, and each new task raises that bar. After wave 35 the count was
+71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%); after wave 33
+the count was
 64 of 129 (49.6%); after wave 32 it was 59 of 125 (47%); after wave 31 it
 was 54 of 122 (44%).
 
@@ -98,10 +98,15 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   `src/check.rs` now takes its type universe and the E0201 duplicate
   check from the resolver; `tests/resolve.rs` (11 tests) includes a
   differential comparison against E0203 over the fixtures. Remaining:
-  locals, parameters and keyed-list `it` scopes, imports,
-  resolver-owned unresolved/ambiguous diagnostics, the checker's E0203
-  and typing lookups still run their own lookups, and the elaboration and
-  interpreter slices (4-6) of the design.
+  Wave 36 adds method scopes (parameters shadow fields), block-scoped
+  locals, for-each `it`/named/index variables, for-to variables and
+  extension-method scopes (`method_scopes`, `child_scopes`), with local
+  variable types recorded as type references; `tests/resolve.rs` has 16
+  tests. Remaining: value identifier uses are not recorded as references,
+  imports, resolver-owned unresolved/ambiguous diagnostics, the checker's
+  E0203 and typing lookups still run their own lookups (including
+  enumeral lookups), and the elaboration and interpreter slices (4-6) of
+  the design.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -187,11 +192,23 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   full match-expression grammar, `$1`–`$27` captures, repetition and category
   validation. **Done when:** whitespace, literals, non-terminals and
   categories follow one documented matcher rather than v1 approximations.
+  Wave 36 (partial): `src/macros.rs` matches multi-token literals,
+  `$1`-`$27` captures, repetition (`<kind,...>` and plural forms),
+  longest-match with ordered alternatives and continuation, option
+  preferring a match, and a bounded search; macro parameters are stored by
+  slot (bug fix); `expand_macros_with_diagnostics` and E0520-E0524 are new.
+  Tests: `tests/macro_matching.rs` (19), fixtures `macro_matching_ok` and
+  `macro_matching_invalid`. Left open: category checking is token-shape
+  only (no full expression or type grammars) and group repetition
+  `( ... )*` is not implemented because no lawful source defines it. Both
+  gaps stay owned by this task.
 - [ ] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
   documented expression/statement forms or retain explicit decline
   behavior per definition. **Depends:** LANG-03. **Done when:** unsupported
   bodies decline deterministically and supported bodies have golden
-  expansion fixtures.
+  expansion fixtures. Wave 36 (partial): else-if chains and boolean
+  `and`/`or`/`not` are accepted; method calls, `is a`, list expressions and
+  arithmetic are still declined.
 - [x] **LANG-05 (M) — Complete preprocessing composition.** Add rescanned /
   repeated substitution, backtick preprocessor names and cross-import
   include-order visibility while preserving deterministic per-file
@@ -231,7 +248,20 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   Replace the remaining E0405/E0419 fallbacks with implemented routines and
   retain honest stubs only for separately listed candidate features. **Done
   when:** a source-derived inventory of predefined names has no unclassified
-  stubs and each implemented routine has semantic fixtures.
+  stubs and each implemented routine has semantic fixtures. Wave 36
+  (partial): `files.*` queries `file_exists`, `is_dir`, `is_regular`,
+  `is_link`, `is_readable`, `is_writable`, `file_size` and `file_extension`
+  are implemented (`files_query` in `src/builtins.rs`, `call_files_method`
+  in `src/interp.rs`; `tests/files_routines.rs`). Mutating names
+  (`add_file_type`, `file_age`, `file_append`, `file_copy`, `file_delete`,
+  `file_rename`, `get_file_type`, `new_temp_file`, `write_string_list`)
+  report E0540 as a non-goal; that is the owner's decision, and the name
+  list and semantics were written from recollection, so a lawful source
+  must confirm them before the non-goal claim is relied on. Unclassified
+  E0405 fallbacks remain: more `files.*` names, `table_manager`/`table`/
+  `table_row` methods, list pseudo-methods (`slice`, `random_value`, `lsb`,
+  `to_string`, `merge`) and set pseudo-methods (`is_empty`, `copy`,
+  `get_ranges`, `contains`, `is_subset`).
 - [ ] **LANG-12 (M) — Implement declared-type range modifiers.** Support the
   remaining range-modifier forms used by type and `set_of_values` paths.
   **Depends:** TS-02. **Done when:** declared ranges affect typing,
@@ -487,7 +517,7 @@ limits.
   sweep comparing solver and interpreter; three tests in `tests/solve.rs`
   were adjusted for the new declination. Remaining: large-domain joint
   Unsat parity, seed-for-seed equivalence, the conservative declination
-  slows some shapes, the `byte` range mismatch (GEN-25), and the
+  slows some shapes, and the
   `solver-pumpkin` path is unexercised in this environment.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
@@ -606,8 +636,12 @@ limits.
   `nested_view_keeps_make_the_joint_sibling_problem_unsat`). Remaining:
   nested views decided by sibling fields and views over range-generated
   fields (GEN-04), the joint slot/guard caps (GEN-11), and the joint
-  solve's fixed run seed (GEN-20).
-- [ ] **GEN-16 (M): Close native E0407 fallbacks found by generation
+  solve's fixed run seed (GEN-20). Wave 36: `==` and `!=` now translate
+  for `+`, `-` and `*` shapes under a safe-difference rule (the
+  432-predicate sweep passes). Still open: large-domain joint Unsat parity,
+  seed-for-seed equivalence and the `solver-pumpkin` path, which was not
+  exercised.
+- [x] **GEN-16 (M): Close native E0407 fallbacks found by generation
   summaries.** QUAL-07 found native rejection-sampling E0407 failures on
   some seeds for 6-bit integer relations with the default build's `auto`
   solver (no Pumpkin backend), 8-bit relations beyond the enumeration cap
@@ -615,7 +649,15 @@ limits.
   relations with every solver selection. **Depends:** GEN-01, GEN-02.
   **Done when:** these shapes solve for every seed in a fixture sweep or
   report a documented resource bound, and the qualification summary cases
-  no longer need to avoid them.
+  no longer need to avoid them. Wave 36 (default build only; the Pumpkin
+  backend was not exercised): when the backend returns Unsupported,
+  `solve_by_search` runs a seeded depth-first search with linear bounds
+  propagation under a 200,000-candidate budget, and `translate_partial`
+  applies after 100 rejection attempts. Both limits are heuristics chosen
+  by the implementer, not derived from a source. The
+  `generation-hard-summary` qualification fixture changed (marker
+  `wide_relations=20`; `qualification/cases.json`,
+  `qualification/README.md`). Tests: `tests/generation_fallbacks.rs`.
 - [x] **GEN-17 (M): Generate the remaining instantiated objects.** Unit
   generation skips child units and fields declared only in `when`
   subtypes, rebased parent constraints do not turn enumerated parent
@@ -737,11 +779,15 @@ limits.
   `unit-gen-diag/reactivate_unsat` (test
   `unit_generation_diagnostic_fixtures`) cover the release points and the
   failure.
-- [ ] **GEN-25 (S): Reconcile `byte` ranges between solver and
+- [x] **GEN-25 (S): Reconcile `byte` ranges between solver and
   interpreter.** The solver's `int_bounds` gives `byte` the range 0..255
   while the interpreter's `operand_class` treats it as signed 8-bit
   (found by GEN-01). **Depends:** GEN-01. **Done when:** both use one
-  range, with a differential test over `byte` constraints.
+  range, with a differential test over `byte` constraints. Wave 36:
+  `operand_class` in the interpreter now treats `byte` as unsigned, as the
+  solver does; test `byte_is_unsigned_in_both_engines`; the
+  `bound-port-values/port-types` fixture output changed from `-56 -56` to
+  `200 200`.
 ## 4. Execution and scheduler
 
 Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
@@ -767,7 +813,13 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   traversal position, bindings and mutation semantics across legal
   suspensions in expression-taking list routines. **Depends:** EX-01.
   **Done when:** callback suspension cannot replay completed items or corrupt
-  the list snapshot.
+  the list snapshot. Wave 36 (partial): list callbacks are permanently
+  atomic through `AtomicBoundary::ListCallback`; `wait`/`sync` reached
+  from a callback through a method report E0425 and a blocking clause 33
+  call reports E0421 (`tests/list_callbacks.rs`, fixtures
+  `tests/fixtures/list-callbacks/`). The done-when requires suspension
+  with a preserved traversal position, which needs continuations, so it is
+  not met and the task stays open.
 - [x] **EX-04 (M) — Handle observation and failure-action boundaries.**
   Implement legal continuations, or permanent atomic behavior with precise
   diagnostics, for generation/coverage observation and check-failure
