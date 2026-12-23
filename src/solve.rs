@@ -418,6 +418,27 @@ fn unsigned_context_safe(
                 // 2^31 and so differs from that operand, exactly as the
                 // negative mathematical value does.
                 let limit = 1i128 << 31;
+                // Equality of ring expressions (`+`, `-`, `*`, negation)
+                // is also safe in general: the interpreter compares the
+                // two sides modulo 2^32, and when the true difference of
+                // the sides lies strictly inside (-2^32, 2^32) congruence
+                // modulo 2^32 means mathematical equality. Division and
+                // remainder are not ring operations (a wrapped numerator
+                // changes the quotient), so they stay declined. A side
+                // computed without any unsigned operand keeps its signed
+                // result (`a + b == b + 1` compares a wrapped sum with
+                // `b + 1` unwrapped), so each non-leaf side must itself
+                // involve a possibly-unsigned variable.
+                if matches!(op, BinaryOp::Eq | BinaryOp::NotEq)
+                    && ring_only(lhs)
+                    && ring_only(rhs)
+                    && (l.unsigned || is_leaf(lhs))
+                    && (r.unsigned || is_leaf(rhs))
+                    && l.low - r.high > -(limit << 1)
+                    && l.high - r.low < (limit << 1)
+                {
+                    return true;
+                }
                 let tolerated = |negative: &ExprRange, other: &ExprRange| {
                     negative.inner_lowest >= 0
                         && negative.low >= -limit
@@ -438,6 +459,52 @@ fn unsigned_context_safe(
             None => true,
         },
         _ => true,
+    }
+}
+
+fn is_leaf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => is_leaf(expr),
+        Expr::Ident { .. } | Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => true,
+        _ => false,
+    }
+}
+
+fn mentions_variable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident { .. } => true,
+        Expr::Paren { expr, .. } | Expr::Unary { expr, .. } => mentions_variable(expr),
+        Expr::Binary { lhs, rhs, .. } => mentions_variable(lhs) || mentions_variable(rhs),
+        _ => false,
+    }
+}
+
+/// Whether an arithmetic expression uses only variables, literals, `+`, `-`,
+/// `*` and negation, the operations that commute with reduction modulo 2^32.
+fn ring_only(expr: &Expr) -> bool {
+    use crate::ast::{BinaryOp, UnaryOp};
+    match expr {
+        Expr::IntLiteral { .. } | Expr::BitLiteral { .. } | Expr::Ident { .. } => true,
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => ring_only(expr),
+        // A negated literal is not wrapped by the interpreter (`a + b ==
+        // -1` has no solution there), so negation must reach a variable.
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+            ..
+        } => ring_only(expr) && mentions_variable(expr),
+        Expr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => ring_only(lhs) && ring_only(rhs),
+        _ => false,
     }
 }
 

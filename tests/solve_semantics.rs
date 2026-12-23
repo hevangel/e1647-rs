@@ -149,6 +149,15 @@ fn mixed_width_and_signedness_comparisons_agree() {
         // to at least 2^31 in the interpreter and is unequal in the IR.
         "a == b",
         "a != b",
+        // Ring-only equality is safe even when a side can be negative:
+        // both sides compare modulo 2^32 and their true difference stays
+        // inside (-2^32, 2^32).
+        "a + b == c",
+        "a + b != c",
+        "a * 2 - b * 3 == c",
+        "a - b * c == 3",
+        "-a == b",
+        "a - 7 == b",
     ] {
         assert!(check(predicate, MIXED), "{predicate} must translate");
     }
@@ -170,11 +179,14 @@ fn negative_values_beside_unsigned_fields_are_declined() {
         "a > -1",
         "a >= c || b < c",
         "a * 2 - b * 3 < c",
-        "a + b == c",
-        "a * 2 - b * 3 == c",
-        "-a == b",
-        "-b == a",
         "a - 1 in [0 .. 3]",
+        // Division is not a ring operation: a wrapped numerator changes
+        // the quotient even under equality.
+        "(a - 3) / 2 == b",
+        // The negated side has no unsigned operand, so it stays signed.
+        "-b == a",
+        "a + b == b + 1",
+        "(a + b) % 3 == c",
     ] {
         assert!(!check(predicate, MIXED), "{predicate} must fall back");
     }
@@ -278,10 +290,10 @@ fn small_fields_of_every_base_agree() {
     ] {
         assert!(check(predicate, vars), "{predicate}");
     }
-    // `z` is signed but meets unsigned `y`.
-    for predicate in ["y - z == 17", "z - y == -17"] {
-        assert!(!check(predicate, vars), "{predicate}");
-    }
+    // `z` is signed but meets unsigned `y`: ring equality is safe, a
+    // negative literal is not wrapped by the interpreter.
+    assert!(check("y - z == 17", vars));
+    assert!(!check("z - y == -17", vars));
 }
 
 #[test]
@@ -431,10 +443,11 @@ fn byte_is_unsigned_in_both_engines() {
         "a == b",
         "a != b",
         "b < 0 && a > 250",
+        "a + b == 3",
     ] {
         assert!(check(predicate, vars), "{predicate} must translate");
     }
-    for predicate in ["a < b", "a - 200 < 0", "a + b == 3", "a > -1"] {
+    for predicate in ["a < b", "a - 200 < 0", "a + b > 3", "a > -1", "a + b == -1"] {
         assert!(!check(predicate, vars), "{predicate} must fall back");
     }
     // A byte never holds a negative value in the interpreter.
