@@ -23496,9 +23496,12 @@ fn operand_class(ty: Option<&TypeExpr>) -> OperandClass {
             bits: 1,
             signed: false,
         },
+        // `byte` is an unsigned 8-bit scalar: the generation range, the
+        // method-signature shape and the solver's `int_bounds` all use
+        // 0..255 (GEN-25).
         ScalarBase::Byte => OperandClass::Int {
             bits: 8,
-            signed: true,
+            signed: false,
         },
         ScalarBase::Nibble => OperandClass::Int {
             bits: 4,

@@ -414,3 +414,32 @@ fn generated_predicate_sweep_agrees_or_falls_back() {
     assert!(translated >= 100, "only {translated} translated");
     assert!(declined >= 20, "only {declined} declined");
 }
+
+#[test]
+fn byte_is_unsigned_in_both_engines() {
+    // GEN-25: the solver bounds `byte` to 0..255 and the interpreter's
+    // operand class is unsigned 8-bit, so a negative-capable `int` beside a
+    // `byte` falls back and the rest of the shapes agree.
+    let vars: Vars = &[("a", "byte", (0, 255)), ("b", "int(bits: 3)", (-4, 3))];
+    for predicate in [
+        "a == 200",
+        "a > 127",
+        "a in [10 .. 20]",
+        "a * 2 == 400",
+        "a + 5 == 260",
+        "a / 7 == 3 && a % 7 == 2",
+        "a == b",
+        "a != b",
+        "b < 0 && a > 250",
+    ] {
+        assert!(check(predicate, vars), "{predicate} must translate");
+    }
+    for predicate in ["a < b", "a - 200 < 0", "a + b == 3", "a > -1"] {
+        assert!(!check(predicate, vars), "{predicate} must fall back");
+    }
+    // A byte never holds a negative value in the interpreter.
+    let wrapped = interpreter_solutions("a < 0", &[("a", "byte", (0, 255))]);
+    assert!(wrapped.is_empty());
+    let wrapped = interpreter_solutions("a - 200 < 0", &[("a", "byte", (0, 255))]);
+    assert!(wrapped.is_empty(), "byte subtraction wraps unsigned");
+}
