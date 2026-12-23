@@ -720,7 +720,7 @@ limits.
   qualified assignment and `chosen_from` paths. Fixtures:
   `tests/fixtures/unit-gen/reactivate_method.*` and `when_release.*`
   (second line now depth 5). Remaining: GEN-24.
-- [ ] **GEN-24 (S): Finish view-unit reactivation.** A reactivated child
+- [x] **GEN-24 (S): Finish view-unit reactivation.** A reactivated child
   is generated without the parent's constraints rebased (only a full
   `gen_unit_tree` does that), a generation failure during reactivation
   returns E0407 from the assignment with no fixture, and the qualified
