@@ -123,6 +123,8 @@ the available backends.
   reference-simulator evidence.
 - [docs/RUNTIME_CONFIG.md](docs/RUNTIME_CONFIG.md) - the `set_config`
   categories and options the runtime accepts.
+- [docs/COVERAGE_DATABASE.md](docs/COVERAGE_DATABASE.md) - the project-owned
+  `.ucd` coverage database format.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — lawful access to the IEEE 1647
   standard and external references.
 - [qualification/README.md](qualification/README.md) — the Specman

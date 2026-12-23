@@ -509,13 +509,15 @@ reading, nothing else.
 - General testbench execution, including scheduled sequences, automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
-  sockets, Excel readers, coverage-database files, message-manager
+  sockets, Excel readers, vendor coverage-database interchange (the
+  project-owned `.ucd` format landed in wave 37,
+  [COVERAGE_DATABASE.md](COVERAGE_DATABASE.md)), message-manager
   tables, encryption, the full reflection model) — semaphores moved out
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 36,
-73 of its 133 tasks (54.9%) are checked; the 75% goal needs 100.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 37,
+74 of its 135 tasks (54.8%) are checked; the 75% goal needs 102.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

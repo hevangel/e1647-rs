@@ -358,6 +358,13 @@ Scope follows the field tree under `sys`; shared objects use their first
 visited path, with the existing bounded instance walk. A detached owner
 without the requested containing unit reports an error.
 
+Coverage state can be saved to and restored from a project-owned `.ucd`
+text file with `covers.set_ucd_path`, `write_ucd` and `read_ucd`
+([../docs/COVERAGE_DATABASE.md](../docs/COVERAGE_DATABASE.md), COV-11).
+There are no command-line flags for it yet (COV-14). `set_config(message,
+...)` options are described in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md) (STD-03, partial).
+
 ## HDL bridge
 
 The native HDL bridge has an

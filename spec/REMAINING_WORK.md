@@ -12,15 +12,15 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 36, 73 of 133 tasks (54.9%) are checked. Wave 36
-completed GEN-25 and GEN-16 (default build only), and advanced LANG-03,
-LANG-04, LANG-11, EX-03, TS-01 and GEN-01 without completing them. No new
-tasks were added. The 75% goal needs 100 of 133 checked, so 27 more tasks
-remain, and each new task raises that bar. After wave 35 the count was
-71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%); after wave 33
-the count was
-64 of 129 (49.6%); after wave 32 it was 59 of 125 (47%); after wave 31 it
-was 54 of 122 (44%).
+**Progress.** After wave 37, 74 of 135 tasks (54.8%) are checked. Wave 37
+completed COV-11 (library and `covers.*` surface) and advanced TS-01
+(slices 1-3), TMP-01 (slice 2, partly) and STD-03 without completing them.
+Two tasks were added (COV-14, STD-07) for gaps no existing task owned. The
+75% goal needs 102 of 135 checked, so 28 more tasks remain, and each new
+task raises that bar. After wave 36 the count was 73 of 133 (54.9%); after
+wave 35 it was 71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%);
+after wave 33 it was 64 of 129 (49.6%); after wave 32 it was 59 of 125
+(47%); after wave 31 it was 54 of 122 (44%).
 
 ## How to use this plan
 
@@ -106,7 +106,15 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   imports, resolver-owned unresolved/ambiguous diagnostics, the checker's
   E0203 and typing lookups still run their own lookups (including
   enumeral lookups), and the elaboration and interpreter slices (4-6) of
-  the design.
+  the design. Wave 37 lands slices 1-3: expression uses are recorded as
+  references, imports become module scopes (`imports::Loaded.modules`,
+  `ResolveModel::from_loaded`), and `check.rs`/`typing.rs` take the type
+  universe and enumerals from the resolver (the resolver enumerand set now
+  also covers extend-block and inline-type enumerals); `tests/resolve.rs`
+  has 33 tests. Remaining: elaboration and interpreter binding ids
+  (slices 4-6), resolver-owned unresolved/ambiguous diagnostics, value-use
+  references are not consumed, keep/coverage/expect/typeof uses and the
+  `numeric_type` base are not recorded.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -951,7 +959,16 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   `compound_fixture_shadow_timelines_are_per_instance`. Remaining: design
   slices 2-8 (the interpreter still reads the global `temporal_log`,
   monitors are not on timeline cursors), same-cycle collapse (TMP-03) and
-  `IndexedEventRef` returning `Ok(false)` (TMP-04).
+  `IndexedEventRef` returning `Ok(false)` (TMP-04). Wave 37 appends every
+  event occurrence (including static `emit`) to the global cycle timeline
+  and per-event timelines, answers `temporal_sampling_occurs` and
+  `event_occurred_this_cycle` from timelines with a cross-check against
+  `temporal_log` (public `RunResult::shadow_divergences`, zero over all
+  fixtures), and records the slice status in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Still remaining:
+  monitor cursors, compound-event monitors (`temporal::succeeds`, rule
+  observe), boolean/numeric/edge samples on `temporal_log`, slices 3-8,
+  and retiring the log.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1089,10 +1106,27 @@ plan deferred list.
   placement with a reference simulator. **Depends:** QUAL-01. **Done when:**
   observations and any semantic changes are recorded in
   `docs/VERIFICATION.md`.
-- [ ] **COV-11 (L, candidate) — Implement coverage database (`ucd`) files.**
+- [x] **COV-11 (L, candidate): Implement coverage database (`ucd`) files.**
   Replace the `get_ucd_path()` empty-string stub and define read/write
   behavior. **Done when:** a database round-trip is tested without
-  committing proprietary artifacts.
+  committing proprietary artifacts. Wave 37 (library and `covers.*`
+  surface): a project-owned, versioned plain-text `.ucd` format
+  ([COVERAGE_DATABASE.md](../docs/COVERAGE_DATABASE.md)) in
+  `src/coverage/ucd.rs` (`write_string`, `parse`, `merge_into`,
+  `model_fingerprint`, `write_file`, `read_file`), and
+  `covers.get_ucd_path`, `set_ucd_path`, `write_ucd` and `read_ucd`
+  (new codes E0660-E0665; [RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)).
+  Vendor database interchange is a documented non-goal, so no proprietary
+  artifact is read or written. Tests: `tests/coverage_ucd.rs` (7). Gaps,
+  owned by COV-14: no CLI flags load or save a database, the wasm32
+  branch (E0664) is not compiled in this environment, and per-unit-instance
+  groups fail with E0662 if read before the instance exists.
+- [ ] **COV-14 (S): Finish coverage database command-line and per-instance support.**
+  COV-11 provides `covers.read_ucd`/`write_ucd` only. **Depends:** COV-11.
+  **Done when:** `e1647 run` has flags to load a database before and save it
+  after a run, groups of per-unit instances are read once the instance
+  exists (or the order requirement is a documented diagnostic), and the
+  wasm32 branch (E0664) is compiled and tested, each with a fixture or test.
 - [x] **COV-12 (S): Decide multi-interval `range()` parameters.** A
   coverage `range()` parameter written as a mixed set literal, such as
   `range([0, 3 .. 5], "", 1)`, reports E0224 because a bucket holds a
@@ -1325,7 +1359,22 @@ structs already landed.
 - [ ] **STD-03 (M, candidate) — Implement messages/recording configuration.**
   Complete the clause 24.9 API beyond the three message hooks and
   message-manager tables. **Done when:** configuration affects recording in
-  a tested, documented way.
+  a tested, documented way. Wave 37 adds `set_config(message, ...)` options
+  `verbosity`, `show_level`, `log`, `record` and `max_count`
+  (`src/messages.rs`, decisions in
+  [RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md); `set_config_max` applies
+  to `max_count`; `RunResult.runtime_config.messages`; tests
+  `tests/message_config.rs`, fixtures `tests/fixtures/message-config/`) and
+  makes `message()` with no arguments report E0402 instead of panicking.
+  Remaining: message-manager tables, transaction recording and
+  `user_transaction` handlers (no lawful source yet); `messagef` and
+  non-level first arguments are owned by STD-07.
+- [ ] **STD-07 (S): Complete `message` call forms.** `messagef` is not
+  implemented and a non-level first argument to `message` is never filtered
+  (found by STD-03). **Depends:** STD-03. **Done when:** `messagef` formats
+  and filters like `message`, and a first argument that is not a level has a
+  defined behavior or diagnostic, with fixtures under
+  `tests/fixtures/message-config/`.
 - [ ] **STD-04 (L, candidate) — Implement the full reflection model.** Add
   `rf_*` values, definition elements and the `rf_manager` singleton behind a
   coherent API. **Depends:** TS-01. **Done when:** reflection queries work
