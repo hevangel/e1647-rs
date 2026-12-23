@@ -61,9 +61,11 @@ SITES = {
     ("src/interp.rs", "E0405", 3): (
         "call_files_method",
         "Any files.* method other than the E0419-dispatched names",
-        "LANG-11 for the remaining Part 2 library (flush_log_file is "
-        "implemented); "
-        "non-goal for arbitrary unknown names.",
+        "LANG-11: flush_log_file and the read-only file queries (file_exists, "
+        "file_is_dir, file_is_regular, file_is_link, file_is_readable, "
+        "file_is_writable, file_size, file_extension) are implemented; the "
+        "file-mutating names in builtins::FILES_NON_GOAL report E0540 "
+        "(non-goal); non-goal for arbitrary unknown names.",
     ),
     ("src/interp.rs", "E0405", 4): (
         "call_instance_iterator_method",
