@@ -182,3 +182,38 @@ fn diagnostics_surface_through_the_parser() {
     let result = e1647::parser::parse(r#"define <a'exp> "BAD [x" as { 1 };"#);
     assert!(result.diagnostics.iter().any(|d| d.code == "E0520"));
 }
+
+#[test]
+fn computed_bodies_widen_to_else_if_and_boolean_operators() {
+    let defs = r#"define <k2'exp> "KIND <name>" as { fallback };
+define <k'exp> "KIND <name>" as computed {
+    if $1 == "a" or $1 == "b" {
+        result = "first";
+    } else if not ($1 != "c" ) and TRUE {
+        result = "second";
+    } else {
+        reject_match();
+    };
+};"#;
+    assert_eq!(invoke(defs, "x = KIND a;").0, "x = first ;");
+    assert_eq!(invoke(defs, "x = KIND b;").0, "x = first ;");
+    assert_eq!(invoke(defs, "x = KIND c;").0, "x = second ;");
+    // Neither branch applies: the body rejects and the lower-priority
+    // definition takes the match.
+    assert_eq!(invoke(defs, "x = KIND d;").0, "x = fallback ;");
+}
+
+#[test]
+fn unsupported_computed_bodies_decline_to_the_lower_priority_definition() {
+    // The later computed definition calls an unknown routine; it
+    // declines deterministically and the simple definition applies.
+    let defs = r#"define <low'exp> "Q <name>" as { simple };
+define <high'exp> "Q <name>" as computed { result = to_upper($1); };"#;
+    assert_eq!(invoke(defs, "x = Q v;").0, "x = simple ;");
+    // `and` does not evaluate its right operand when the left decides.
+    let defs = r#"define <low'exp> "R <name>" as { simple };
+define <high'exp> "R <name>" as computed {
+    if FALSE and unknown() { result = "no"; } else { result = "yes"; };
+};"#;
+    assert_eq!(invoke(defs, "x = R v;").0, "x = yes ;");
+}

@@ -52,7 +52,7 @@
 //!
 //! Remaining v1 limits: the computed-body interpreter reads only a
 //! restricted statement subset (see `evaluate_computed_body`), so
-//! method-style calls, `is a` checks, `else if` chains, and list/number
+//! method-style calls, `is a` checks, and list/number
 //! expressions are not evaluated and such bodies decline; category
 //! grammars beyond the token-shape checks above are not enforced.
 
@@ -1041,14 +1041,15 @@ fn resolve_reference(
 // The interpreter reads a restricted statement subset: `var name :=
 // expr;` (also `var name = expr;` and `var name: type = expr;`),
 // assignments, `if cond { .. } [else { .. }]`, `return expr;`, and
-// expression statements (`reject_match();`). Expressions are string
+// expression statements (`reject_match();`), `else if` chains and
+// boolean `and`/`or`/`not` (also `&&`, `||`, `!`). Expressions are string
 // literals, the implicit boolean literals TRUE/FALSE, `<...>` parameter
 // references (their matched text as a string), variables (locals and
 // parameters by name), `+` concatenation, `==`/`!=` comparisons, parenthesized
 // expressions, and calls — of which only `reject_match()` is known.
 //
 // Anything else — a call to another routine (`rf_manager`, `out`, method
-// calls like `s.to_string()`), an `is a` check, an `else if` chain, a
+// calls like `s.to_string()`), an `is a` check, a
 // number/list expression — makes the evaluation fail. A failing body, a
 // body executing `reject_match()`, a non-string `return`, and an empty
 // or lexically illegal result ALL decline the definition: the matcher
@@ -1094,6 +1095,10 @@ enum CompExpr {
     /// `==` / `!=` on two same-kind values.
     Equal(Box<CompExpr>, Box<CompExpr>),
     NotEqual(Box<CompExpr>, Box<CompExpr>),
+    /// `and` / `&&`, `or` / `||` (short-circuit) and `not` / `!` on booleans.
+    And(Box<CompExpr>, Box<CompExpr>),
+    Or(Box<CompExpr>, Box<CompExpr>),
+    Not(Box<CompExpr>),
     /// A call; only `reject_match()` with no arguments is known.
     Call {
         name: String,
@@ -1259,6 +1264,25 @@ fn eval_expr(expr: &CompExpr, env: &HashMap<String, String>) -> Result<CompValue
             };
             Ok(CompValue::Bool(equal != negate))
         }
+        CompExpr::And(left, right) | CompExpr::Or(left, right) => {
+            let is_and = matches!(expr, CompExpr::And(..));
+            let CompValue::Bool(a) = eval_expr(left, env)? else {
+                return Err(CompFail::Error);
+            };
+            // Short-circuit: the right operand (which may reject the
+            // match) only runs when the left does not decide.
+            if a != is_and {
+                return Ok(CompValue::Bool(a));
+            }
+            match eval_expr(right, env)? {
+                CompValue::Bool(b) => Ok(CompValue::Bool(b)),
+                CompValue::Str(_) => Err(CompFail::Error),
+            }
+        }
+        CompExpr::Not(inner) => match eval_expr(inner, env)? {
+            CompValue::Bool(value) => Ok(CompValue::Bool(!value)),
+            CompValue::Str(_) => Err(CompFail::Error),
+        },
         CompExpr::Call { name, args } => {
             // Arguments evaluate first, so a nested reject_match()
             // declines even inside an unknown call.
@@ -1394,10 +1418,15 @@ impl<'a> CompParser<'a> {
             self.expect_punct("}")?;
             let mut else_body = None;
             if self.take_keyword("else") {
-                self.expect_punct("{")?;
-                let body = self.parse_statement_list(false)?;
-                self.expect_punct("}")?;
-                else_body = Some(body);
+                if self.at_keyword("if") {
+                    // `else if` chain: the else branch is the nested if.
+                    else_body = Some(vec![self.parse_statement()?]);
+                } else {
+                    self.expect_punct("{")?;
+                    let body = self.parse_statement_list(false)?;
+                    self.expect_punct("}")?;
+                    else_body = Some(body);
+                }
             }
             // The corpus style terminates an if with `};` — the
             // semicolon after the block is optional.
@@ -1436,8 +1465,37 @@ impl<'a> CompParser<'a> {
         }
     }
 
-    /// `expr := cmp [('=='|'!=') cmp]` — comparisons bind loosest.
+    /// `expr := and (('or' | '||') and)*` — logical or binds loosest.
     fn parse_expr(&mut self) -> Result<CompExpr, ()> {
+        let mut left = self.parse_and()?;
+        while self.take_keyword("or") || self.take_punct("||") {
+            let right = self.parse_and()?;
+            left = CompExpr::Or(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    /// `and := not (('and' | '&&') not)*`.
+    fn parse_and(&mut self) -> Result<CompExpr, ()> {
+        let mut left = self.parse_not()?;
+        while self.take_keyword("and") || self.take_punct("&&") {
+            let right = self.parse_not()?;
+            left = CompExpr::And(Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    /// `not := ('not' | '!') not | cmp`.
+    fn parse_not(&mut self) -> Result<CompExpr, ()> {
+        if self.take_keyword("not") || self.take_punct("!") {
+            let inner = self.parse_not()?;
+            return Ok(CompExpr::Not(Box::new(inner)));
+        }
+        self.parse_cmp()
+    }
+
+    /// `cmp := concat [('==' | '!=') concat]`.
+    fn parse_cmp(&mut self) -> Result<CompExpr, ()> {
         let left = self.parse_concat()?;
         if self.take_punct("==") {
             let right = self.parse_concat()?;
