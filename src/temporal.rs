@@ -56,6 +56,13 @@ impl State {
         self.occurrence_count(path) != 0
     }
 
+    /// Every recorded event key with its occurrence count, in key order.
+    pub fn occurrence_counts(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.occurred
+            .iter()
+            .map(|(key, count)| (key.as_str(), *count))
+    }
+
     /// Number of times this event fired in the sampling period.
     pub fn occurrence_count(&self, path: &[String]) -> usize {
         self.occurred.get(&path.join(".")).copied().unwrap_or(0)

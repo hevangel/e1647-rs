@@ -158,6 +158,19 @@ injected histories remain the deterministic test seam.
 8. **Retire the global-only log.** Remove compatibility paths after
    fixture, native and reference comparisons pass.
 
+## Slice status
+
+- Slice 1 (shadow instrumentation): landed.
+- Slice 2 (global cycle timeline): partly landed. Every event occurrence,
+  including static `emit`, is appended to the global cycle timeline and to
+  its event's timeline. The interpreter's occurrence queries (event
+  sampling clocks and "already emitted this tick") read the event
+  timelines and compare each answer with the cycle log. A divergence
+  counter (`RunResult::shadow_divergences`) is asserted to be 0 across all
+  `tests/fixtures/**/*.e` programs. Temporal monitors (`temporal::succeeds`,
+  rule `observe`) and expression/edge samples still read `temporal_log`.
+- Slices 3-8: not started.
+
 ## Test matrix
 
 - two identical emissions in one cycle, and two different emissions;

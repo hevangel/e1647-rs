@@ -1,10 +1,10 @@
-//! Shadow event-timeline model (TMP-01, migration slice 1).
+//! Event-timeline model (TMP-01).
 //!
-//! This module is not wired into the interpreter. It defines the
-//! occurrence/sample/timeline identities from
-//! `spec/TEMPORAL_TIMELINES.md` so the runtime can adopt them behind a
-//! comparison phase. The current interpreter still uses its global cycle
-//! log; nothing here changes execution.
+//! Defines the occurrence/sample/timeline identities from
+//! `spec/TEMPORAL_TIMELINES.md`. The interpreter appends every event
+//! occurrence here and answers "did this event occur in this cycle"
+//! from these timelines, cross-checking each answer against its global
+//! cycle log. Compound-event monitors still evaluate over that log.
 
 /// Stable identity of one event firing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,6 +84,12 @@ impl Timeline {
 
     pub fn samples(&self) -> &[Sample] {
         &self.samples
+    }
+
+    /// Number of samples appended in `cycle` (the next within-cycle
+    /// sequence number).
+    pub fn count_in_cycle(&self, cycle: u64) -> usize {
+        self.sequences.get(&cycle).copied().unwrap_or(0) as usize
     }
 
     pub fn get(&self, id: SampleId) -> Option<&Sample> {
