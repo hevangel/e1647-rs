@@ -1,0 +1,1 @@
+6:9: error[E0425]: a temporal 'wait'/'sync' cannot run inside a list pseudo-method item expression (clause 27): the region is atomic and has no continuation, so it cannot suspend or advance time
