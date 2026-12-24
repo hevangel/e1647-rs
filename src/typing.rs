@@ -1569,7 +1569,7 @@ impl<'a> TypeChecker<'a> {
             }
             return match name.as_str() {
                 "append" => Ty::Str,
-                "out" | "outf" | "dut_error" | "error" | "message" | "stop_run"
+                "out" | "outf" | "dut_error" | "error" | "message" | "messagef" | "stop_run"
                 | "raise_objection" | "drop_objection" | "set_check" | "set_check_by_name"
                 | "do_bind" => Ty::Void,
                 "pack" | "swap" | "hdl_get" => Ty::Int,

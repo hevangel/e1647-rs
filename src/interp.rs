@@ -1516,6 +1516,10 @@ struct Interp<'a> {
     /// `covers.set_ucd_path()`, read by `covers.get_ucd_path()`, used by
     /// `covers.write_ucd()` and `covers.read_ucd()`. Empty when unset.
     ucd_path: String,
+    /// Database groups read before their per-unit instance existed
+    /// (COV-14). They are merged when the instance appears; any still
+    /// pending at the end of the run is an E0662 diagnostic.
+    pending_ucd: Vec<crate::coverage::ucd::UcdDatabase>,
     /// The table read-cache (32.3, T9.3): a table read from a file is
     /// cached and read-only — one shared value per (file, tag), so
     /// modifying it is the copy-first runtime error. Keyed by the
@@ -1889,11 +1893,43 @@ pub fn run_with_signals(
     )
 }
 
+/// The coverage database files of one `e1647 run` (COV-14).
+#[derive(Debug, Clone, Default)]
+pub struct UcdRun {
+    /// A database merged into the run's coverage before the run: its counts
+    /// are added once collection is enabled, and groups of per-unit
+    /// instances are added when the instance exists.
+    pub load: Option<crate::coverage::ucd::UcdDatabase>,
+    /// A path the run's coverage database is written to after the run.
+    pub save: Option<String>,
+}
+
+/// [`run_with_solver`] with a coverage database to load before the run and
+/// a path to save it to after the run (docs/COVERAGE_DATABASE.md).
+pub fn run_with_ucd(
+    elaborated: &Elaborated,
+    seed: u64,
+    solver: &dyn crate::solve::SolverBackend,
+    ucd: &UcdRun,
+) -> RunResult {
+    run_inner_ucd(elaborated, seed, solver, None, Some(ucd))
+}
+
 fn run_inner(
     elaborated: &Elaborated,
     seed: u64,
     solver: &dyn crate::solve::SolverBackend,
     hdl: Option<crate::hdl::SignalSource>,
+) -> RunResult {
+    run_inner_ucd(elaborated, seed, solver, hdl, None)
+}
+
+fn run_inner_ucd(
+    elaborated: &Elaborated,
+    seed: u64,
+    solver: &dyn crate::solve::SolverBackend,
+    hdl: Option<crate::hdl::SignalSource>,
+    ucd: Option<&UcdRun>,
 ) -> RunResult {
     // Resolve literal defines and integer constant expressions.
     let defines: std::collections::BTreeMap<String, Value> = elaborated
@@ -2086,6 +2122,7 @@ fn run_inner(
         pending_reruns: Vec::new(),
         overall_grade: None,
         ucd_path: String::new(),
+        pending_ucd: Vec::new(),
         table_cache: BTreeMap::new(),
         deferred_unit_children: Vec::new(),
     };
@@ -2100,6 +2137,11 @@ fn run_inner(
     );
     interp.pending_diagnostics.extend(unconsumed);
     interp.pending_diagnostics.extend(sim_trigger_diagnostics);
+    if let Some(database) = ucd.and_then(|ucd| ucd.load.clone()) {
+        interp.pending_ucd.push(database);
+    }
+    let ucd_save = ucd.and_then(|ucd| ucd.save.clone());
+    let ucd_load = ucd.is_some_and(|ucd| ucd.load.is_some());
     // The static fields are created at declaration (clause 6.9.3):
     // every store entry exists before any instance does, initialised
     // from the init value or the type default. Init values are constant
@@ -2142,6 +2184,7 @@ fn run_inner(
     else {
         // No `sys`: a declarations-only program runs to completion with no
         // output.
+        interp.finish_ucd(ucd_save.as_deref(), ucd_load);
         let coverage = interp.coverage_report();
         return RunResult {
             runtime_config: interp.runtime_config(),
@@ -2457,6 +2500,7 @@ fn run_inner(
     }
     interp.prepare_coverage_instances(true);
     interp.refresh_coverage_effects();
+    interp.finish_ucd(ucd_save.as_deref(), ucd_load);
     // Field init-value failures collected during instance creation
     // (clause 6.9.1/6.9.4) join the run's diagnostics.
     diagnostics.append(&mut interp.pending_diagnostics);
@@ -10115,7 +10159,9 @@ impl<'a> Interp<'a> {
             return Ok(Value::Void);
         }
         if name == "outf" {
-            return self.call_outf(values, span);
+            let text = self.format_outf(&values, "outf", span)?;
+            self.output.push_str(&text);
+            return Ok(Value::Void);
         }
         if name == "dut_error" || name == "error" {
             let text = self.format_values_checked(&values, span)?;
@@ -10131,25 +10177,36 @@ impl<'a> Interp<'a> {
             self.report_check_failure(check_name.as_deref(), Some(&text), name, me);
             return Ok(Value::Void);
         }
-        if name == "message" {
+        if name == "message" || name == "messagef" {
             // 24.9.2.14: the message path first calls the receiving
             // instance's user_message_handler() when its type defines
             // one (an empty hook by default; `extend any_unit` refines
             // it for every unit), then the message text prints. The
             // first argument is the level: `set_config(message, ...)`
             // (STD-03) filters by it, labels, records or silences the
-            // message; a filtered message calls no hook.
+            // message; a filtered message calls no hook. `messagef`
+            // takes a printf-style format string after the level and
+            // otherwise behaves the same (STD-07). A first argument
+            // that is not LOW, MEDIUM or HIGH is an E0402 error.
             if values.is_empty() {
                 return Err(ExecError::new(
                     "E0402",
-                    "message requires a level argument",
+                    format!("{name} requires a level argument"),
                     span.0,
                     span.1,
                 ));
             }
             let level = match values.first() {
-                Some(Value::Int(level)) => Some(*level),
-                _ => None,
+                Some(Value::Int(level)) if crate::messages::level_name(*level).is_some() => {
+                    Some(*level)
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("the first argument of '{name}' must be LOW, MEDIUM or HIGH"),
+                        span,
+                    ));
+                }
             };
             if !self.message_config.admit(level) {
                 return Ok(Value::Void);
@@ -10162,7 +10219,11 @@ impl<'a> Interp<'a> {
                     self.call_method(index, "user_message_handler", Vec::new(), span)?;
                 }
             }
-            let text = self.format_values_checked(&values[1..], span)?;
+            let text = if name == "messagef" {
+                self.format_outf(&values[1..], "messagef", span)?
+            } else {
+                self.format_values_checked(&values[1..], span)?
+            };
             if let Some(line) = self.message_config.emit(level, &text) {
                 self.output.push_str(&line);
                 self.output.push('\n');
@@ -11733,11 +11794,15 @@ impl<'a> Interp<'a> {
                 self.require_ucd_path("read_ucd", span)?;
                 self.prepare_coverage_instances(true);
                 self.refresh_coverage_effects();
+                // Groups of per-unit instances that do not exist yet stay
+                // pending and merge when the instance is created.
                 let merged = crate::coverage::ucd::read_file(&self.ucd_path).and_then(|database| {
-                    crate::coverage::ucd::merge_into(&mut self.coverage, &database)
+                    crate::coverage::ucd::merge_available(&mut self.coverage, &database)
                 });
-                if let Err(error) = merged {
-                    return Err(self.error(error.code, &error.message, span));
+                match merged {
+                    Ok(deferred) if !deferred.is_empty() => self.pending_ucd.push(deferred),
+                    Ok(_) => {}
+                    Err(error) => return Err(self.error(error.code, &error.message, span)),
                 }
                 self.overall_grade = None;
                 Ok(Value::Void)
@@ -15883,20 +15948,25 @@ impl<'a> Interp<'a> {
     /// `outf("format %x", args)` — printf-style output; specs `%x`/`%X`
     /// (hex), `%d` (decimal) and `%s` (value as text) consume arguments in
     /// order; `%%` is a literal percent.
-    fn call_outf(
+    fn format_outf(
         &mut self,
-        values: Vec<Value>,
+        values: &[Value],
+        who: &str,
         span: crate::ast::Span,
-    ) -> Result<Value, ExecError> {
+    ) -> Result<String, ExecError> {
         let Some((format, arguments)) = values.split_first() else {
             return Err(self.error(
                 "E0402",
-                "'outf' expects a format string and arguments",
+                format!("'{who}' expects a format string and arguments"),
                 span,
             ));
         };
         let Value::Str(format) = format else {
-            return Err(self.error("E0402", "'outf' expects a format string first", span));
+            return Err(self.error(
+                "E0402",
+                format!("'{who}' expects a format string first"),
+                span,
+            ));
         };
         let mut argument_index = 0usize;
         let mut rendered = String::new();
@@ -15912,7 +15982,7 @@ impl<'a> Interp<'a> {
                     let Some(value) = arguments.get(argument_index) else {
                         return Err(self.error(
                             "E0402",
-                            format!("'outf': no argument for '%{spec}'"),
+                            format!("'{who}': no argument for '%{spec}'"),
                             span,
                         ));
                     };
@@ -15929,8 +15999,7 @@ impl<'a> Interp<'a> {
                 None => rendered.push('%'),
             }
         }
-        self.output.push_str(&rendered);
-        Ok(Value::Void)
+        Ok(rendered)
     }
 
     fn entry_event_key(
@@ -17589,6 +17658,74 @@ impl<'a> Interp<'a> {
     }
 
     fn prepare_coverage_instances(&mut self, refresh_visibility: bool) {
+        self.prepare_instance_groups(refresh_visibility);
+        self.apply_pending_ucd();
+    }
+
+    /// Merge database groups read before their per-unit instance existed
+    /// (COV-14) now that the instance groups were prepared. A group whose
+    /// instance still does not exist stays pending; any other mismatch is
+    /// an E0662 diagnostic and drops that database.
+    fn apply_pending_ucd(&mut self) {
+        if self.pending_ucd.is_empty() || !self.coverage_was_enabled {
+            return;
+        }
+        for database in std::mem::take(&mut self.pending_ucd) {
+            match crate::coverage::ucd::merge_available(&mut self.coverage, &database) {
+                Ok(deferred) => {
+                    if !deferred.is_empty() {
+                        self.pending_ucd.push(deferred);
+                    }
+                }
+                Err(error) => self.pending_diagnostics.push(ExecError::new(
+                    error.code,
+                    error.message,
+                    origin(),
+                    origin(),
+                )),
+            }
+        }
+        self.overall_grade = None;
+    }
+
+    /// The end-of-run coverage database work (COV-14): report database
+    /// groups whose per-unit instance never existed, then write the
+    /// `--ucd-save` file from the raw coverage state.
+    fn finish_ucd(&mut self, save: Option<&str>, requested_load: bool) {
+        if !self.coverage_was_enabled {
+            if save.is_some() || requested_load {
+                self.pending_diagnostics.push(ExecError::new(
+                    "E0665",
+                    "a coverage database load or save needs collection enabled with set_config(cover, mode, normal)",
+                    origin(),
+                    origin(),
+                ));
+            }
+            return;
+        }
+        for database in std::mem::take(&mut self.pending_ucd) {
+            for name in database.group_names() {
+                self.pending_diagnostics.push(ExecError::new(
+                    "E0662",
+                    format!("group '{name}' from the coverage database is not in this run"),
+                    origin(),
+                    origin(),
+                ));
+            }
+        }
+        if let Some(path) = save
+            && let Err(error) = crate::coverage::ucd::write_file(path, &self.coverage)
+        {
+            self.pending_diagnostics.push(ExecError::new(
+                error.code,
+                error.message,
+                origin(),
+                origin(),
+            ));
+        }
+    }
+
+    fn prepare_instance_groups(&mut self, refresh_visibility: bool) {
         if !self.coverage_was_enabled {
             return;
         }

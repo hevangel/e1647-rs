@@ -72,12 +72,41 @@ the per-event "previous value" state used by transitions.
 | E0664 | File access is unavailable (browser sandbox, `wasm32`). |
 | E0665 | `write_ucd`/`read_ucd` used without collection enabled or without a path. |
 
+## Command line
+
+`e1647 run` accepts two flags (both are `run`-only; `--flag FILE` and
+`--flag=FILE` are both accepted):
+
+- `--ucd-load FILE` reads the database before the run and merges it into
+  the run's coverage. An unreadable or malformed file ends the invocation
+  before the phases start (E0660, E0663 or E0664) with exit status 1.
+- `--ucd-save FILE` writes the run's raw coverage state after the run.
+  With both flags the saved file holds the loaded counts plus the run's,
+  so repeated runs accumulate.
+
+Both need collection enabled in the program with
+`set_config(cover, mode, normal)`; otherwise the run reports E0665. A
+model mismatch (E0661) or an unknown group, item or bucket (E0662) in the
+loaded file is a run diagnostic. The library entry point is
+`e1647::interp::run_with_ucd` with an `e1647::interp::UcdRun`.
+
+## Per-unit-instance groups
+
+A group of a per-unit instance exists only once its unit instance is
+created, which can be after `read_ucd` or `--ucd-load` merges the database.
+Those groups are kept pending, not rejected: they merge at the next point
+where the run's instance groups are prepared (a later `covers.*` call, or
+the end of the run), once the instance exists. Any other mismatch is E0662
+at once. A pending group whose instance never exists in the run is
+reported as E0662 at the end of the run, naming the group and instance.
+
 ## Limits
 
-- No CLI flag reads or writes a database yet; use the `covers.*` routines.
-- Per-unit-instance groups appear only after their instances exist, so
-  `read_ucd` of a file that has them fails with E0662 if called earlier.
-- The wasm behavior (E0664) is compiled only for `wasm32` and was not
-  executed in this repository's native tests.
+- The wasm behavior (E0664) is compiled only for `wasm32`. The wasm32
+  toolchain target is not installed in the development environment, so
+  the `wasm32` build of `read_file`/`write_file` has not been compiled
+  there. Both are two-line stubs that return
+  `ucd::unavailable_error(action, path)`; that function is compiled on
+  every target and tested natively (`tests/coverage_ucd.rs`).
 
 Tests: `tests/coverage_ucd.rs`, with generated files in a temp directory.

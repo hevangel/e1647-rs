@@ -398,6 +398,51 @@ pub fn merge_into(
     coverage: &mut Vec<TypeCoverage>,
     database: &UcdDatabase,
 ) -> Result<(), UcdError> {
+    merge_impl(coverage, database, false).map(|_| ())
+}
+
+/// Like [`merge_into`], but a per-unit-instance group that is not in the
+/// state yet (its unit instance does not exist) is not an error: it is
+/// returned in a database of the deferred groups, to be merged again once
+/// the instance exists (COV-14). Every other mismatch is still E0662, and
+/// the merge stays all-or-nothing. The returned database is empty (see
+/// [`UcdDatabase::is_empty`]) when nothing was deferred.
+pub fn merge_available(
+    coverage: &mut Vec<TypeCoverage>,
+    database: &UcdDatabase,
+) -> Result<UcdDatabase, UcdError> {
+    merge_impl(coverage, database, true)
+}
+
+impl UcdDatabase {
+    /// True when the database names no group at all.
+    pub fn is_empty(&self) -> bool {
+        self.types.iter().all(|ty| ty.groups.is_empty())
+    }
+
+    /// The `type.group[unit instance]` names of the groups it holds.
+    pub fn group_names(&self) -> Vec<String> {
+        self.types
+            .iter()
+            .flat_map(|ty| {
+                ty.groups
+                    .iter()
+                    .map(move |group| match &group.unit_instance {
+                        Some(unit) => {
+                            format!("{}.{} for unit instance '{unit}'", ty.name, group.name)
+                        }
+                        None => format!("{}.{}", ty.name, group.name),
+                    })
+            })
+            .collect()
+    }
+}
+
+fn merge_impl(
+    coverage: &mut Vec<TypeCoverage>,
+    database: &UcdDatabase,
+    defer_instances: bool,
+) -> Result<UcdDatabase, UcdError> {
     let have = model_fingerprint(coverage);
     if have != database.model {
         return fail(
@@ -409,6 +454,10 @@ pub fn merge_into(
         );
     }
     let mut merged = coverage.clone();
+    let mut deferred = UcdDatabase {
+        model: database.model,
+        types: Vec::new(),
+    };
     for ty in &database.types {
         let Some(entry) = merged.iter_mut().find(|e| e.type_name == ty.name) else {
             return fail("E0662", format!("type '{}' is not in this run", ty.name));
@@ -419,6 +468,16 @@ pub fn merge_into(
                 .iter_mut()
                 .find(|g| g.name == group.name && g.unit_instance == group.unit_instance)
             else {
+                if defer_instances && group.unit_instance.is_some() {
+                    match deferred.types.last_mut() {
+                        Some(last) if last.name == ty.name => last.groups.push(group.clone()),
+                        _ => deferred.types.push(UcdType {
+                            name: ty.name.clone(),
+                            groups: vec![group.clone()],
+                        }),
+                    }
+                    continue;
+                }
                 let place = group
                     .unit_instance
                     .as_deref()
@@ -478,7 +537,7 @@ pub fn merge_into(
         }
     }
     *coverage = merged;
-    Ok(())
+    Ok(deferred)
 }
 
 /// Write the database for `coverage` to `path`. The browser sandbox has
@@ -505,22 +564,24 @@ pub fn read_file(path: &str) -> Result<UcdDatabase, UcdError> {
     }
 }
 
+/// The E0664 error returned where file access does not exist (`wasm32`).
+/// It is compiled on every target so the native tests exercise the exact
+/// message; the `wasm32` stubs below only forward to it.
+pub fn unavailable_error(action: &str, path: &str) -> UcdError {
+    UcdError {
+        code: "E0664",
+        message: format!(
+            "cannot {action} coverage database '{path}': file access is unavailable in the browser sandbox"
+        ),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn write_file(path: &str, _coverage: &[TypeCoverage]) -> Result<(), UcdError> {
-    fail(
-        "E0664",
-        format!(
-            "cannot write coverage database '{path}': file access is unavailable in the browser sandbox"
-        ),
-    )
+    Err(unavailable_error("write", path))
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn read_file(path: &str) -> Result<UcdDatabase, UcdError> {
-    fail(
-        "E0664",
-        format!(
-            "cannot read coverage database '{path}': file access is unavailable in the browser sandbox"
-        ),
-    )
+    Err(unavailable_error("read", path))
 }
