@@ -774,3 +774,339 @@ fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
     assert_eq!(m.enumerand_type_name("x"), Some("a"));
     assert!(m.is_enumeral_type("a") && m.is_enumeral_type("b"));
 }
+
+// ---- Slice 4: elaboration queries resolve through the binding model ----
+
+use e1647::ast::{Declaration, DeclarationKind, Member, TypeExpr};
+
+/// Every parseable `.e` file under the fixture and example trees.
+fn fixture_programs() -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
+    fixture_programs_with(false)
+}
+
+/// As [`fixture_programs`]; `invalid` also keeps files whose parse or
+/// check reported diagnostics (the negative fixtures).
+fn fixture_programs_with(invalid: bool) -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![
+        std::path::PathBuf::from("tests/fixtures"),
+        std::path::PathBuf::from("examples"),
+    ];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("e") {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let parsed = parse(&source);
+            if invalid || parsed.diagnostics.is_empty() {
+                out.push((path, parsed.declarations));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The elaborator's former declaration scans, kept as the oracle.
+fn scan_underlying<'d>(name: &str, declarations: &'d [Declaration]) -> Option<&'d TypeExpr> {
+    declarations
+        .iter()
+        .find(|d| d.kind == DeclarationKind::Type && d.name == name)
+        .and_then(|d| d.underlying.as_ref())
+}
+
+fn scan_enumerated(name: &str, declarations: &[Declaration]) -> bool {
+    declarations.iter().any(|d| {
+        d.kind == DeclarationKind::Type
+            && d.name == name
+            && d.members.iter().any(|m| matches!(m, Member::Enumeral(_)))
+    })
+}
+
+fn scan_kind(name: &str, is_struct: bool, declarations: &[Declaration]) -> bool {
+    declarations.iter().any(|d| {
+        d.name == name
+            && if is_struct {
+                matches!(d.kind, DeclarationKind::Struct | DeclarationKind::Unit)
+            } else {
+                d.kind == DeclarationKind::Unit
+            }
+    })
+}
+
+#[test]
+fn declaration_category_queries_match_the_former_scans() {
+    let programs = fixture_programs();
+    assert!(programs.len() > 50, "only {} programs", programs.len());
+    let mut names_checked = 0;
+    for (path, declarations) in &programs {
+        let model = ResolveModel::from_declarations(declarations);
+        let mut names: BTreeSet<&str> = declarations.iter().map(|d| d.name.as_str()).collect();
+        names.insert("no_such_type_anywhere");
+        for name in names {
+            assert_eq!(
+                model.type_underlying(name),
+                scan_underlying(name, declarations),
+                "{}: underlying of {name}",
+                path.display()
+            );
+            assert_eq!(
+                model.type_is_enumerated(name),
+                scan_enumerated(name, declarations),
+                "{}: enumerated {name}",
+                path.display()
+            );
+            for is_struct in [true, false] {
+                assert_eq!(
+                    model.type_declared_as(name, |kind| if is_struct {
+                        matches!(kind, DeclarationKind::Struct | DeclarationKind::Unit)
+                    } else {
+                        kind == DeclarationKind::Unit
+                    }),
+                    scan_kind(name, is_struct, declarations),
+                    "{}: kind of {name} (struct={is_struct})",
+                    path.display()
+                );
+            }
+            names_checked += 1;
+        }
+    }
+    assert!(names_checked > 100, "only {names_checked} names compared");
+}
+
+#[test]
+fn composed_member_and_enumerand_queries_match_the_former_scans() {
+    let mut fields_checked = 0;
+    let mut enumerands_checked = 0;
+    for (path, declarations) in fixture_programs() {
+        let elaborated = e1647::elab::elaborate(&declarations);
+        let types = &elaborated.types;
+        let fields = ResolveModel::from_composed_fields(types);
+        let enums = ResolveModel::from_enumeral_types(types);
+        let type_names: BTreeSet<&str> = types.iter().map(|t| t.name.as_str()).collect();
+        let mut words: BTreeSet<&str> = types
+            .iter()
+            .flat_map(|t| t.enumerals.iter().map(|e| e.name.as_str()))
+            .collect();
+        words.insert("no_such_enumerand");
+        let mut field_names: BTreeSet<&str> = types
+            .iter()
+            .flat_map(|t| t.fields.iter().map(|f| f.name.as_str()))
+            .collect();
+        field_names.insert("no_such_field");
+        for name in type_names {
+            for field in &field_names {
+                let oracle = types
+                    .iter()
+                    .find(|t| t.name == name)
+                    .and_then(|t| t.fields.iter().find(|f| f.name == *field))
+                    .map(|f| &f.ty);
+                assert_eq!(
+                    fields.composed_field_type(name, field),
+                    oracle,
+                    "{}: {name}.{field}",
+                    path.display()
+                );
+                fields_checked += 1;
+            }
+            for word in &words {
+                let oracle = types.iter().any(|t| {
+                    t.name == name
+                        && t.kind == DeclarationKind::Type
+                        && t.enumerals.iter().any(|e| e.name == *word)
+                });
+                assert_eq!(
+                    enums.type_has_enumerand(name, word),
+                    oracle,
+                    "{}: {name}::{word}",
+                    path.display()
+                );
+                // The runtime's enumerand numbering (slice 5).
+                let first_position = types
+                    .iter()
+                    .find(|t| t.name == name && t.kind == DeclarationKind::Type)
+                    .and_then(|t| t.enumerals.iter().position(|e| e.name == *word));
+                assert_eq!(
+                    enums.enumerand_ordinal(name, word),
+                    first_position,
+                    "{}: ordinal of {name}::{word}",
+                    path.display()
+                );
+                enumerands_checked += 1;
+            }
+        }
+    }
+    assert!(
+        fields_checked > 500,
+        "only {fields_checked} fields compared"
+    );
+    assert!(
+        enumerands_checked > 100,
+        "only {enumerands_checked} enumerands compared"
+    );
+}
+
+// ---- Reference sites beyond statements and field types ----
+
+fn type_refs<'a>(m: &'a ResolveModel, name: &str) -> Vec<&'a e1647::resolve::Reference> {
+    m.references()
+        .filter(|r| r.namespace == Namespace::Type && r.name == name)
+        .collect()
+}
+
+#[test]
+fn keep_constraints_record_value_uses_but_bind_constraints_do_not() {
+    let m = model("struct s { a: uint; b: uint; keep a == b + missing; keep bind(a, b); };");
+    assert_eq!(uses(&m, "a").len(), 1);
+    assert_eq!(uses(&m, "b").len(), 1);
+    assert!(matches!(
+        uses(&m, "a")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "missing").len(), 1);
+    assert_eq!(uses(&m, "missing")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn coverage_groups_record_event_item_type_and_sampled_expression_uses() {
+    let m = model(
+        "type mode_t: [fast, slow]; unit u { sample_e: event; v: uint; \
+         cover sample_e is { item x: mode_t = v; item y: nowhere_t = v; }; };",
+    );
+    assert!(matches!(
+        uses(&m, "sample_e")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "v").len(), 2);
+    assert!(
+        uses(&m, "v")
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert!(matches!(
+        type_refs(&m, "mode_t")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        type_refs(&m, "nowhere_t")[0].resolution,
+        Resolution::Unresolved
+    );
+}
+
+#[test]
+fn expect_rules_record_operand_and_else_body_uses() {
+    let m = model(
+        "unit u { ready: bool; ev: event; \
+         expect @ev => {true(ready); true(absent)} else { dut_error(ready); }; };",
+    );
+    assert!(uses(&m, "ready").len() >= 2);
+    assert!(
+        uses(&m, "ready")
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert_eq!(uses(&m, "absent")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn typeof_arguments_are_value_uses_in_the_declaring_scope() {
+    let m = model("struct s { head: uint; g(): uint is { var t: typeof(head); return 0; }; };");
+    let first = uses(&m, "head");
+    assert_eq!(first.len(), 1);
+    assert!(matches!(first[0].resolution, Resolution::Resolved(_)));
+}
+
+#[test]
+fn numeric_type_and_type_declarations_reference_their_base() {
+    let m = model(
+        "struct impl_s { v: uint; }; numeric_type nt: impl_s; numeric_type bad: nope_s; type alias: impl_s;",
+    );
+    let impl_refs = type_refs(&m, "impl_s");
+    assert_eq!(impl_refs.len(), 2);
+    assert!(
+        impl_refs
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert_eq!(
+        type_refs(&m, "nope_s")[0].resolution,
+        Resolution::Unresolved
+    );
+}
+
+// ---- Resolver-owned unknown-type diagnostics ----
+
+fn unknown_type_messages(
+    diagnostics: &[e1647::diagnostic::Diagnostic],
+) -> BTreeSet<(usize, usize, String)> {
+    diagnostics
+        .iter()
+        .filter(|d| d.code == "E0203")
+        .filter(|d| {
+            (d.message.starts_with("unknown type '") && !d.message.ends_with("in like clause"))
+                || d.message.starts_with("unknown template '")
+        })
+        .map(|d| (d.start.byte, d.end.byte, d.message.clone()))
+        .collect()
+}
+
+/// Differential: the resolver's unknown-type and unknown-template
+/// diagnostics equal the checker's (which still emits them at its own call
+/// sites) in span and message over every fixture, including the negative
+/// ones. The checker has not adopted them yet because it emits in
+/// walk order and a span-keyed lookup is unsound across merged imports.
+#[test]
+fn resolver_unknown_type_diagnostics_are_the_checker_unknown_type_errors() {
+    let mut with_errors = 0;
+    for (path, declarations) in fixture_programs_with(true) {
+        let model = ResolveModel::from_declarations(&declarations);
+        let resolver: BTreeSet<_> = unknown_type_messages(&model.unknown_type_diagnostics());
+        let checker = unknown_type_messages(&check_declarations(&declarations));
+        assert_eq!(resolver, checker, "{}", path.display());
+        if !checker.is_empty() {
+            with_errors += 1;
+        }
+    }
+    assert!(
+        with_errors >= 3,
+        "only {with_errors} fixtures had unknown types"
+    );
+}
+
+#[test]
+fn duplicate_type_diagnostics_are_the_checker_e0201_set() {
+    let m = model(
+        "struct a {}; struct a {}; struct b {}; extend b { x: uint; }; extend b { y: uint; };",
+    );
+    let diagnostics = m.duplicate_type_diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "E0201");
+    assert_eq!(diagnostics[0].message, "duplicate declaration 'a'");
+    let mut flagged = 0;
+    for (path, declarations) in fixture_programs_with(true) {
+        let model = ResolveModel::from_declarations(&declarations);
+        let from_checker: Vec<_> = check_declarations(&declarations)
+            .into_iter()
+            .filter(|d| d.code == "E0201")
+            .collect();
+        assert_eq!(
+            model.duplicate_type_diagnostics(),
+            from_checker,
+            "{}",
+            path.display()
+        );
+        flagged += from_checker.len();
+    }
+    assert!(flagged >= 1, "no fixture exercised E0201");
+}

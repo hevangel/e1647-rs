@@ -48,6 +48,21 @@ pub enum BindingKind {
     Enumerand,
 }
 
+/// Where a type-namespace reference was written. Only type positions and
+/// template names produce resolver-owned diagnostics; `like` and `extend`
+/// targets keep their checker messages (interface and annotation cases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeRefSite {
+    /// A field, parameter, return, local, cover item or base-type position.
+    Position,
+    /// The name of a template instantiation (`name of (...)`).
+    Template,
+    /// A `like` clause base.
+    Like,
+    /// An `extend` target.
+    ExtendTarget,
+}
+
 /// The kind of scope in the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -124,6 +139,12 @@ pub struct ResolveModel {
     current_module: usize,
     /// Module of each reference, parallel to `references`.
     reference_modules: Vec<usize>,
+    /// Declaration-order position of each enumerand of a composed `type`
+    /// (the first spelling of a name), for the numbering the runtime's
+    /// set model uses.
+    enumerand_ordinals: BTreeMap<BindingId, usize>,
+    /// Non-default write sites of type references (absent: `Position`).
+    type_ref_sites: BTreeMap<ReferenceId, TypeRefSite>,
     /// Name of the type declaration behind each type scope.
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
@@ -174,6 +195,8 @@ impl ResolveModel {
             enumerands: BTreeMap::new(),
             method_scopes: BTreeMap::new(),
             pending_local_types: Vec::new(),
+            type_ref_sites: BTreeMap::new(),
+            enumerand_ordinals: BTreeMap::new(),
             pending_uses: Vec::new(),
             scope_decl_kinds: BTreeMap::new(),
             modules: Vec::new(),
@@ -403,12 +426,13 @@ impl ResolveModel {
                 // `extend global` targets the predefined global struct
                 // (LANG-06), which has no declaration to bind to.
                 if declaration.name != "global" {
-                    model.reference(
+                    let id = model.reference(
                         model.root(),
                         Namespace::Type,
                         &declaration.name,
                         declaration.name_span,
                     );
+                    model.type_ref_sites.insert(id, TypeRefSite::ExtendTarget);
                 }
             }
             let scope = *base_scope;
@@ -425,6 +449,7 @@ impl ResolveModel {
             if let Some(like) = &declaration.like {
                 let span = declaration.like_span.unwrap_or(declaration.name_span);
                 let reference = model.reference(model.root(), Namespace::Type, like, span);
+                model.type_ref_sites.insert(reference, TypeRefSite::Like);
                 if let Some(Resolution::Resolved(base)) = model
                     .reference_result(reference)
                     .map(|r| r.resolution.clone())
@@ -450,8 +475,18 @@ impl ResolveModel {
         }
         for ((declaration, scope), &module) in declarations.iter().zip(&scopes).zip(decl_modules) {
             model.current_module = module;
+            // `type n: other;` and `numeric_type n: impl_struct;` name a
+            // base type (5.8.4); both are type-position references.
+            if matches!(
+                declaration.kind,
+                DeclarationKind::Type | DeclarationKind::NumericType
+            ) && let Some(underlying) = &declaration.underlying
+            {
+                reference_type(&mut model, *scope, underlying);
+            }
             for member in &declaration.members {
                 reference_member_types(&mut model, *scope, member);
+                use_member_exprs(&mut model, *scope, member);
             }
         }
         // Slice 4: expression uses, resolved against the finished graph.
@@ -798,9 +833,10 @@ impl ResolveModel {
             model.binding_scopes.insert(binding, scope);
             model.type_scope_names.insert(scope, ty.name.clone());
             let mut seen = std::collections::BTreeSet::new();
-            for enumeral in &ty.enumerals {
+            for (position, enumeral) in ty.enumerals.iter().enumerate() {
                 if seen.insert(enumeral.name.as_str()) {
-                    model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                    let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                    model.enumerand_ordinals.insert(id, position);
                 }
             }
         }
@@ -871,6 +907,121 @@ impl ResolveModel {
         }
     }
 
+    /// Every type-namespace binding with this name at module scope, in
+    /// declaration order (one entry unless `E0201` applies).
+    fn type_candidates(&self, name: &str) -> Vec<BindingId> {
+        match self.resolve_type(name) {
+            Resolution::Resolved(id) => vec![id],
+            Resolution::Ambiguous(ids) => ids,
+            Resolution::Unresolved => Vec::new(),
+        }
+    }
+
+    /// Whether some declaration named `name` has a kind accepted by
+    /// `accept` (the elaborator's `struct`/`unit` category checks).
+    pub fn type_declared_as(&self, name: &str, accept: impl Fn(DeclarationKind) -> bool) -> bool {
+        self.type_candidates(name)
+            .into_iter()
+            .any(|id| self.declaration_kind(id).is_some_and(&accept))
+    }
+
+    /// The underlying representation of the first `type` declaration
+    /// named `name` (clause 5's record-only `type n: <type>` form).
+    pub fn type_underlying(&self, name: &str) -> Option<&TypeExpr> {
+        let id = self
+            .type_candidates(name)
+            .into_iter()
+            .find(|id| self.declaration_kind(*id) == Some(DeclarationKind::Type))?;
+        self.binding(id)?.type_expr.as_ref()
+    }
+
+    /// Whether some `type` declaration named `name` declares at least one
+    /// enumerand (its own or through an `extend`).
+    pub fn type_is_enumerated(&self, name: &str) -> bool {
+        self.type_candidates(name).into_iter().any(|id| {
+            self.declaration_kind(id) == Some(DeclarationKind::Type)
+                && self.binding_scopes.get(&id).is_some_and(|scope| {
+                    self.bindings
+                        .iter()
+                        .any(|b| b.kind == BindingKind::Enumerand && b.declaring_scope == *scope)
+                })
+        })
+    }
+
+    /// Whether some type named `name` declares the enumerand `word` itself
+    /// (not through a `like` parent).
+    pub fn type_has_enumerand(&self, name: &str, word: &str) -> bool {
+        self.type_candidates(name).into_iter().any(|id| {
+            self.binding_scopes.get(&id).is_some_and(|scope| {
+                self.scopes[scope.0 as usize]
+                    .bindings
+                    .get(&(Namespace::Value, word.to_owned()))
+                    .is_some_and(|ids| {
+                        ids.iter().any(|candidate| {
+                            self.binding(*candidate)
+                                .is_some_and(|b| b.kind == BindingKind::Enumerand)
+                        })
+                    })
+            })
+        })
+    }
+
+    /// The declaration-order position of an enumerand within the first
+    /// composed `type` named `type_name` (only models built by
+    /// [`Self::from_enumeral_types`] carry ordinals).
+    pub fn enumerand_ordinal(&self, type_name: &str, name: &str) -> Option<usize> {
+        let first = self.type_candidates(type_name).into_iter().next()?;
+        let scope = self.binding_scopes.get(&first)?;
+        let ids = self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(Namespace::Value, name.to_owned()))?;
+        ids.iter()
+            .find_map(|id| self.enumerand_ordinals.get(id).copied())
+    }
+
+    /// Build the member view of elaborated (composed) types: one type
+    /// binding per composed type and one value binding per composed
+    /// field, carrying the field's type. `typeof()` resolution reads
+    /// member types through [`Self::composed_field_type`].
+    pub fn from_composed_fields(types: &[crate::elab::ElaboratedType]) -> Self {
+        let mut model = Self::new();
+        for ty in types {
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                BindingKind::Type,
+                &ty.name,
+                ty.span,
+                None,
+            );
+            model.binding_scopes.insert(binding, scope);
+            model.type_scope_names.insert(scope, ty.name.clone());
+            for field in &ty.fields {
+                model.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+            }
+        }
+        model
+    }
+
+    /// The type of the first field `field` of the first composed type
+    /// named `type_name` (the `Type.field` member rule of `typeof()`).
+    pub fn composed_field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
+        let first = self.type_candidates(type_name).into_iter().next()?;
+        let scope = self.binding_scopes.get(&first)?;
+        let ids = self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(Namespace::Value, field.to_owned()))?;
+        self.binding(*ids.first()?)?.type_expr.as_ref()
+    }
+
     /// Method scopes declared for `method` in the named type itself
     /// (several when `is also`/`is first` extensions each add a body).
     pub fn method_scopes(&self, type_name: &str, method: &str) -> Vec<ScopeId> {
@@ -906,6 +1057,63 @@ impl ResolveModel {
             .collect()
     }
 
+    /// Where the type reference was written.
+    pub fn type_ref_site(&self, id: ReferenceId) -> TypeRefSite {
+        self.type_ref_sites
+            .get(&id)
+            .copied()
+            .unwrap_or(TypeRefSite::Position)
+    }
+
+    /// The unknown-type and unknown-template diagnostics (`E0203`) for
+    /// type positions and template instantiations, with the messages the
+    /// checker has always used. `like` and `extend` targets are left to
+    /// the checker, whose interface and annotation cases differ.
+    pub fn unknown_type_diagnostics(&self) -> Vec<crate::diagnostic::Diagnostic> {
+        use crate::diagnostic::Diagnostic;
+        self.references
+            .iter()
+            .filter(|r| r.namespace == Namespace::Type && r.resolution == Resolution::Unresolved)
+            .filter_map(|r| {
+                let message = match self.type_ref_site(r.id) {
+                    TypeRefSite::Position if !crate::builtins::is_builtin_type(&r.name) => {
+                        format!("unknown type '{}'", r.name)
+                    }
+                    TypeRefSite::Template => format!("unknown template '{}'", r.name),
+                    _ => return None,
+                };
+                Some(Diagnostic::new("E0203", message, r.span.0, r.span.1))
+            })
+            .collect()
+    }
+
+    /// `E0201` for every base declaration that repeats an earlier module
+    /// scope type name, in binding order. This is the resolver's report of
+    /// an ambiguous module-scope type; `extend` blocks are not bindings,
+    /// so legal repeated extensions never appear.
+    pub fn duplicate_type_diagnostics(&self) -> Vec<crate::diagnostic::Diagnostic> {
+        let mut ids: Vec<BindingId> = self
+            .duplicate_bindings()
+            .into_iter()
+            .filter(|(scope, namespace, _, _)| {
+                *scope == self.root() && *namespace == Namespace::Type
+            })
+            .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.binding(id))
+            .map(|binding| {
+                crate::diagnostic::Diagnostic::new(
+                    "E0201",
+                    format!("duplicate declaration '{}'", binding.name),
+                    binding.span.0,
+                    binding.span.1,
+                )
+            })
+            .collect()
+    }
+
     /// Names declared more than once in one scope and namespace, as
     /// `(scope kind, namespace, name, candidates)`. `extend` blocks add to
     /// the base scope, so a member repeated across them shows up here;
@@ -936,10 +1144,88 @@ fn reference_type(model: &mut ResolveModel, scope: ScopeId, ty: &TypeExpr) {
         TypeExpr::List { element, .. } => reference_type(model, scope, element),
         TypeExpr::WhenQualified { base, .. } => reference_type(model, scope, base),
         TypeExpr::TemplateRef { name, args, span } => {
-            model.reference(scope, Namespace::Type, name, *span);
+            let id = model.reference(scope, Namespace::Type, name, *span);
+            model.type_ref_sites.insert(id, TypeRefSite::Template);
             for arg in args {
                 reference_type(model, scope, arg);
             }
+        }
+        // `typeof(exp)` / `typeof_item(exp)` (5.9): the argument is an
+        // ordinary expression whose names resolve in the declaring scope.
+        TypeExpr::TypeOf { expr, .. } | TypeExpr::TypeOfItem { expr, .. } => {
+            use_expr(model, scope, expr, None);
+        }
+        _ => {}
+    }
+}
+
+/// Record the expression uses of members whose bodies are not statement
+/// blocks: `keep` constraints, coverage groups (event, item types and
+/// sampled expressions) and `expect`/`assume` rules (their operand
+/// expressions and `else` failure actions). `bind` constraints name HDL
+/// paths, not program names, so they are skipped. A `when` view's own
+/// members live in a nested scope and are not recorded here.
+fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
+    match member {
+        Member::Constraint(constraint) if !constraint.is_bind => {
+            use_expr(model, scope, &constraint.expr, None);
+        }
+        Member::Cover(group) => {
+            use_expr(model, scope, &group.event, None);
+            for item in &group.items {
+                if let Some(ty) = &item.ty {
+                    reference_type(model, scope, ty);
+                }
+                if let Some(expr) = &item.expr {
+                    use_expr(model, scope, expr, None);
+                }
+            }
+        }
+        Member::Expect(rule) => {
+            use_temporal(model, scope, &rule.te);
+            let block = model.push_scope(scope, ScopeKind::Method);
+            declare_block(model, block, &rule.else_body);
+        }
+        _ => {}
+    }
+}
+
+/// The value expressions inside a temporal expression. Event paths name
+/// events, not values, so they are not uses; unknown forms are skipped.
+fn use_temporal(model: &mut ResolveModel, scope: ScopeId, te: &crate::ast::TemporalExpr) {
+    use crate::ast::TemporalExpr as T;
+    match te {
+        T::True { expr } | T::EdgeSample { expr, .. } => use_expr(model, scope, expr, None),
+        T::IndexedEventRef { target } => use_expr(model, scope, target, None),
+        T::Sequence { items } => {
+            for item in items {
+                use_temporal(model, scope, item);
+            }
+        }
+        T::Yield { lhs, rhs } => {
+            use_temporal(model, scope, lhs);
+            use_temporal(model, scope, rhs);
+        }
+        T::And(a, b) | T::Or(a, b) => {
+            use_temporal(model, scope, a);
+            use_temporal(model, scope, b);
+        }
+        T::Not(inner)
+        | T::Fail(inner)
+        | T::Eventually(inner)
+        | T::Group(inner)
+        | T::Detach(inner) => {
+            use_temporal(model, scope, inner);
+        }
+        T::Repeat { low, high, te, .. } => {
+            for bound in [low, high].into_iter().flatten() {
+                use_expr(model, scope, bound, None);
+            }
+            use_temporal(model, scope, te);
+        }
+        T::Sampled { te, event } => {
+            use_temporal(model, scope, te);
+            use_temporal(model, scope, event);
         }
         _ => {}
     }

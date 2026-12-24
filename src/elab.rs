@@ -424,15 +424,18 @@ pub(crate) fn actual_in_category(
     category: &str,
     declarations: &[Declaration],
 ) -> bool {
+    use crate::resolve::ResolveModel;
+    // The named-type queries resolve through the shared binding model.
+    let names = || ResolveModel::from_declarations(declarations);
     match category {
         "type" => true,
-        "scalar" => actual_is_scalar(actual, declarations),
-        "numeric" => actual_is_numeric(actual, declarations),
-        "enumerated" | "enum" => actual_is_enumerated(actual, declarations),
-        "bool" => actual_is_base(actual, ScalarBaseKind::Bool, declarations),
-        "string" => actual_is_base(actual, ScalarBaseKind::String, declarations),
-        "struct" => actual_is_kind(actual, true, declarations),
-        "unit" => actual_is_kind(actual, false, declarations),
+        "scalar" => actual_is_scalar(actual, &names()),
+        "numeric" => actual_is_base(actual, ScalarBaseKind::Numeric, &names()),
+        "enumerated" | "enum" => actual_is_enumerated(actual, &names()),
+        "bool" => actual_is_base(actual, ScalarBaseKind::Bool, &names()),
+        "string" => actual_is_base(actual, ScalarBaseKind::String, &names()),
+        "struct" => actual_is_kind(actual, true, &names()),
+        "unit" => actual_is_kind(actual, false, &names()),
         specific => actual.render() == specific,
     }
 }
@@ -445,51 +448,40 @@ enum ScalarBaseKind {
     Numeric,
 }
 
-/// Category compliance over declarations: a predefined scalar base of
-/// the kind, an inline enumeral list, or a declared `type` whose
+/// Category compliance over the binding model: a predefined scalar base
+/// of the kind, an inline enumeral list, or a declared `type` whose
 /// underlying representation matches (5.1's reading: scalar types are
 /// the numeric, Boolean and enumerated types).
-fn actual_is_scalar(actual: &TypeExpr, declarations: &[Declaration]) -> bool {
+fn actual_is_scalar(actual: &TypeExpr, names: &crate::resolve::ResolveModel) -> bool {
     match actual {
         TypeExpr::Scalar { base, .. } => !matches!(base, crate::ast::ScalarBase::String),
         TypeExpr::InlineEnum { .. } => true,
-        TypeExpr::Named { name, .. } => {
-            named_type_underlying(name, declarations).is_some_and(|underlying| {
-                matches!(
-                    underlying,
-                    TypeExpr::Scalar { .. } | TypeExpr::InlineEnum { .. }
-                )
-            })
-        }
-        _ => false,
-    }
-}
-
-/// The `numeric` category: the integral and real bases, or a declared
-/// type over them.
-fn actual_is_numeric(actual: &TypeExpr, declarations: &[Declaration]) -> bool {
-    actual_is_base(actual, ScalarBaseKind::Numeric, declarations)
-}
-
-/// The `enumerated` category: an inline enumeral list or a declared
-/// type with enumerals (8.2.1's enumerated-type reading).
-fn actual_is_enumerated(actual: &TypeExpr, declarations: &[Declaration]) -> bool {
-    match actual {
-        TypeExpr::InlineEnum { .. } => true,
-        TypeExpr::Named { name, .. } => declarations.iter().any(|declaration| {
-            declaration.kind == DeclarationKind::Type
-                && declaration.name == *name
-                && declaration
-                    .members
-                    .iter()
-                    .any(|member| matches!(member, Member::Enumeral(_)))
+        TypeExpr::Named { name, .. } => names.type_underlying(name).is_some_and(|underlying| {
+            matches!(
+                underlying,
+                TypeExpr::Scalar { .. } | TypeExpr::InlineEnum { .. }
+            )
         }),
         _ => false,
     }
 }
 
+/// The `enumerated` category: an inline enumeral list or a declared
+/// type with enumerals (8.2.1's enumerated-type reading).
+fn actual_is_enumerated(actual: &TypeExpr, names: &crate::resolve::ResolveModel) -> bool {
+    match actual {
+        TypeExpr::InlineEnum { .. } => true,
+        TypeExpr::Named { name, .. } => names.type_is_enumerated(name),
+        _ => false,
+    }
+}
+
 /// One scalar-base category check (`bool`, `string`, `numeric`).
-fn actual_is_base(actual: &TypeExpr, kind: ScalarBaseKind, declarations: &[Declaration]) -> bool {
+fn actual_is_base(
+    actual: &TypeExpr,
+    kind: ScalarBaseKind,
+    names: &crate::resolve::ResolveModel,
+) -> bool {
     let base_matches = |base: &crate::ast::ScalarBase| match kind {
         ScalarBaseKind::Bool => *base == crate::ast::ScalarBase::Bool,
         ScalarBaseKind::String => *base == crate::ast::ScalarBase::String,
@@ -500,38 +492,29 @@ fn actual_is_base(actual: &TypeExpr, kind: ScalarBaseKind, declarations: &[Decla
     };
     match actual {
         TypeExpr::Scalar { base, .. } => base_matches(base),
-        TypeExpr::Named { name, .. } => named_type_underlying(name, declarations).is_some_and(
-            |underlying| matches!(&underlying, TypeExpr::Scalar { base, .. } if base_matches(base)),
+        TypeExpr::Named { name, .. } => names.type_underlying(name).is_some_and(
+            |underlying| matches!(underlying, TypeExpr::Scalar { base, .. } if base_matches(base)),
         ),
         _ => false,
     }
 }
 
 /// The `struct`/`unit` categories: a declared struct (or unit) type.
-fn actual_is_kind(actual: &TypeExpr, is_struct: bool, declarations: &[Declaration]) -> bool {
+fn actual_is_kind(
+    actual: &TypeExpr,
+    is_struct: bool,
+    names: &crate::resolve::ResolveModel,
+) -> bool {
     let TypeExpr::Named { name, .. } = actual else {
         return false;
     };
-    declarations.iter().any(|declaration| {
-        declaration.name == *name
-            && if is_struct {
-                matches!(
-                    declaration.kind,
-                    DeclarationKind::Struct | DeclarationKind::Unit
-                )
-            } else {
-                declaration.kind == DeclarationKind::Unit
-            }
+    names.type_declared_as(name, |kind| {
+        if is_struct {
+            matches!(kind, DeclarationKind::Struct | DeclarationKind::Unit)
+        } else {
+            kind == DeclarationKind::Unit
+        }
     })
-}
-
-/// The underlying representation of a declared scalar/list `type` (the
-/// record-only clause 5 form), by name.
-fn named_type_underlying<'d>(name: &str, declarations: &'d [Declaration]) -> Option<&'d TypeExpr> {
-    declarations
-        .iter()
-        .find(|declaration| declaration.kind == DeclarationKind::Type && declaration.name == name)
-        .and_then(|declaration| declaration.underlying.as_ref())
 }
 
 /// One elaborated type: a `struct`/`unit` with its composed member lists,
@@ -3281,6 +3264,9 @@ fn resolve_bare_words(
     types: &[ElaboratedType],
 ) -> Option<Vec<(String, String)>> {
     let mut pairs = Vec::new();
+    // The enumeral-type view is built on first use: enumerands resolve
+    // through the binding model, not a scan of the composed types.
+    let mut names: Option<crate::resolve::ResolveModel> = None;
     for word in words {
         let word = *word;
         // A Boolean field named by the word (the bare `TRUE'good` form).
@@ -3300,11 +3286,9 @@ fn resolve_bare_words(
         let mut determinant = None;
         for field in &view.fields {
             let holds = match &field.ty {
-                crate::ast::TypeExpr::Named { name, .. } => types.iter().any(|ty| {
-                    &ty.name == name
-                        && ty.kind == DeclarationKind::Type
-                        && ty.enumerals.iter().any(|enumeral| enumeral.name == word)
-                }),
+                crate::ast::TypeExpr::Named { name, .. } => names
+                    .get_or_insert_with(|| crate::resolve::ResolveModel::from_enumeral_types(types))
+                    .type_has_enumerand(name, word),
                 crate::ast::TypeExpr::InlineEnum { names, .. } => names.iter().any(|n| n == word),
                 _ => false,
             };
@@ -4217,7 +4201,9 @@ fn synthesize_spelled_view(
 /// static type cannot be determined stays — the interpreter's value
 /// model yields nothing for it, and the checker has reported `E0208`.
 fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
-    // Phase 1 (read-only over `types`): the rewritten field types.
+    // Phase 1 (read-only over `types`): the rewritten field types. Member
+    // lookups resolve through the binding model of the composed fields.
+    let names = crate::resolve::ResolveModel::from_composed_fields(types);
     let mut env: BTreeMap<String, crate::ast::TypeExpr> = types[index]
         .fields
         .iter()
@@ -4225,7 +4211,7 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
         .collect();
     let mut new_field_types = Vec::with_capacity(types[index].fields.len());
     for field in &types[index].fields {
-        let resolved = resolve_typeof_in_type(&field.ty, &env, types);
+        let resolved = resolve_typeof_in_type(&field.ty, &env, &names);
         env.insert(field.name.clone(), resolved.clone());
         new_field_types.push(resolved);
     }
@@ -4233,23 +4219,25 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
     for (position, field) in types[index].fields.iter_mut().enumerate() {
         field.ty = new_field_types[position].clone();
     }
-    // Methods: parameters, return type and body locals, in order.
+    // Methods: parameters, return type and body locals, in order. The
+    // model is rebuilt so it sees the rewritten field types.
+    let names = crate::resolve::ResolveModel::from_composed_fields(types);
     let mut new_methods = Vec::with_capacity(types[index].methods.len());
     for method in &types[index].methods {
         let mut method_env = env.clone();
         let mut new_method = method.clone();
         for param in &mut new_method.params {
             if let Some(ty) = &mut param.ty {
-                let resolved = resolve_typeof_in_type(ty, &method_env, types);
+                let resolved = resolve_typeof_in_type(ty, &method_env, &names);
                 method_env.insert(param.name.clone(), resolved.clone());
                 *ty = resolved;
             }
         }
         if let Some(return_type) = &mut new_method.return_type {
-            *return_type = resolve_typeof_in_type(return_type, &method_env, types);
+            *return_type = resolve_typeof_in_type(return_type, &method_env, &names);
         }
         for statement in &mut new_method.body {
-            resolve_statement_typeof(statement, &mut method_env, types);
+            resolve_statement_typeof(statement, &mut method_env, &names);
         }
         new_methods.push(new_method);
     }
@@ -4260,27 +4248,27 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
 fn resolve_typeof_in_type(
     ty: &crate::ast::TypeExpr,
     env: &BTreeMap<String, crate::ast::TypeExpr>,
-    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
 ) -> crate::ast::TypeExpr {
     match ty {
         crate::ast::TypeExpr::TypeOf { expr, .. } => {
-            static_type_of_expr(expr, env, types).unwrap_or_else(|| ty.clone())
+            static_type_of_expr(expr, env, names).unwrap_or_else(|| ty.clone())
         }
         crate::ast::TypeExpr::TypeOfItem { expr, .. } => {
-            match static_type_of_expr(expr, env, types) {
+            match static_type_of_expr(expr, env, names) {
                 Some(crate::ast::TypeExpr::List { element, .. }) => *element,
                 _ => ty.clone(),
             }
         }
         crate::ast::TypeExpr::List { element, key, span } => crate::ast::TypeExpr::List {
-            element: Box::new(resolve_typeof_in_type(element, env, types)),
+            element: Box::new(resolve_typeof_in_type(element, env, names)),
             key: key.clone(),
             span: *span,
         },
         crate::ast::TypeExpr::WhenQualified { value, base, span } => {
             crate::ast::TypeExpr::WhenQualified {
                 value: value.clone(),
-                base: Box::new(resolve_typeof_in_type(base, env, types)),
+                base: Box::new(resolve_typeof_in_type(base, env, names)),
                 span: *span,
             }
         }
@@ -4289,7 +4277,7 @@ fn resolve_typeof_in_type(
                 name: name.clone(),
                 args: args
                     .iter()
-                    .map(|arg| resolve_typeof_in_type(arg, env, types))
+                    .map(|arg| resolve_typeof_in_type(arg, env, names))
                     .collect(),
                 span: *span,
             }
@@ -4305,13 +4293,13 @@ fn resolve_typeof_in_type(
 fn resolve_statement_typeof(
     statement: &mut crate::ast::Stmt,
     env: &mut BTreeMap<String, crate::ast::TypeExpr>,
-    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
 ) {
     match statement {
         crate::ast::Stmt::VarDecl {
             name, ty: Some(ty), ..
         } => {
-            let resolved = resolve_typeof_in_type(ty, env, types);
+            let resolved = resolve_typeof_in_type(ty, env, names);
             env.insert(name.clone(), resolved.clone());
             *ty = resolved;
         }
@@ -4321,49 +4309,49 @@ fn resolve_statement_typeof(
             ..
         } => {
             for inner in then_body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
             if let Some(else_body) = else_body {
                 for inner in else_body {
-                    resolve_statement_typeof(inner, env, types);
+                    resolve_statement_typeof(inner, env, names);
                 }
             }
         }
         crate::ast::Stmt::While { body, .. } => {
             for inner in body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
         }
         crate::ast::Stmt::RepeatUntil { body, .. } => {
             for inner in body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
         }
         crate::ast::Stmt::ForEach { body, .. } => {
             for inner in body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
         }
         crate::ast::Stmt::ForTo { body, .. } => {
             for inner in body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
         }
         crate::ast::Stmt::Case { arms, default, .. } => {
             for (_, body) in arms {
                 for inner in body {
-                    resolve_statement_typeof(inner, env, types);
+                    resolve_statement_typeof(inner, env, names);
                 }
             }
             if let Some(default) = default {
                 for inner in default {
-                    resolve_statement_typeof(inner, env, types);
+                    resolve_statement_typeof(inner, env, names);
                 }
             }
         }
         crate::ast::Stmt::Check { else_body, .. } => {
             for inner in else_body {
-                resolve_statement_typeof(inner, env, types);
+                resolve_statement_typeof(inner, env, names);
             }
         }
         _ => {}
@@ -4377,19 +4365,15 @@ fn resolve_statement_typeof(
 fn static_type_of_expr(
     expr: &crate::ast::Expr,
     env: &BTreeMap<String, crate::ast::TypeExpr>,
-    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
 ) -> Option<crate::ast::TypeExpr> {
     match expr {
         crate::ast::Expr::Ident { name, .. } => env.get(name).cloned(),
-        crate::ast::Expr::Paren { expr, .. } => static_type_of_expr(expr, env, types),
+        crate::ast::Expr::Paren { expr, .. } => static_type_of_expr(expr, env, names),
         crate::ast::Expr::MemberAccess { object, name, .. } => {
-            let base = static_type_of_expr(object, env, types)?;
+            let base = static_type_of_expr(object, env, names)?;
             let type_name = struct_like_name(&base)?;
-            let ty = types.iter().find(|ty| ty.name == type_name)?;
-            ty.fields
-                .iter()
-                .find(|field| &field.name == name)
-                .map(|field| field.ty.clone())
+            names.composed_field_type(&type_name, name).cloned()
         }
         // A literal's static type is its predefined scalar base; the
         // unsized and sized numeric literals are `int` at this stage.
