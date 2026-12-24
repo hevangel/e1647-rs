@@ -48,6 +48,21 @@ pub enum BindingKind {
     Enumerand,
 }
 
+/// Where a type-namespace reference was written. Only type positions and
+/// template names produce resolver-owned diagnostics; `like` and `extend`
+/// targets keep their checker messages (interface and annotation cases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeRefSite {
+    /// A field, parameter, return, local, cover item or base-type position.
+    Position,
+    /// The name of a template instantiation (`name of (...)`).
+    Template,
+    /// A `like` clause base.
+    Like,
+    /// An `extend` target.
+    ExtendTarget,
+}
+
 /// The kind of scope in the graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -124,6 +139,8 @@ pub struct ResolveModel {
     current_module: usize,
     /// Module of each reference, parallel to `references`.
     reference_modules: Vec<usize>,
+    /// Non-default write sites of type references (absent: `Position`).
+    type_ref_sites: BTreeMap<ReferenceId, TypeRefSite>,
     /// Name of the type declaration behind each type scope.
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
@@ -174,6 +191,7 @@ impl ResolveModel {
             enumerands: BTreeMap::new(),
             method_scopes: BTreeMap::new(),
             pending_local_types: Vec::new(),
+            type_ref_sites: BTreeMap::new(),
             pending_uses: Vec::new(),
             scope_decl_kinds: BTreeMap::new(),
             modules: Vec::new(),
@@ -403,12 +421,13 @@ impl ResolveModel {
                 // `extend global` targets the predefined global struct
                 // (LANG-06), which has no declaration to bind to.
                 if declaration.name != "global" {
-                    model.reference(
+                    let id = model.reference(
                         model.root(),
                         Namespace::Type,
                         &declaration.name,
                         declaration.name_span,
                     );
+                    model.type_ref_sites.insert(id, TypeRefSite::ExtendTarget);
                 }
             }
             let scope = *base_scope;
@@ -425,6 +444,7 @@ impl ResolveModel {
             if let Some(like) = &declaration.like {
                 let span = declaration.like_span.unwrap_or(declaration.name_span);
                 let reference = model.reference(model.root(), Namespace::Type, like, span);
+                model.type_ref_sites.insert(reference, TypeRefSite::Like);
                 if let Some(Resolution::Resolved(base)) = model
                     .reference_result(reference)
                     .map(|r| r.resolution.clone())
@@ -1018,6 +1038,63 @@ impl ResolveModel {
             .collect()
     }
 
+    /// Where the type reference was written.
+    pub fn type_ref_site(&self, id: ReferenceId) -> TypeRefSite {
+        self.type_ref_sites
+            .get(&id)
+            .copied()
+            .unwrap_or(TypeRefSite::Position)
+    }
+
+    /// The unknown-type and unknown-template diagnostics (`E0203`) for
+    /// type positions and template instantiations, with the messages the
+    /// checker has always used. `like` and `extend` targets are left to
+    /// the checker, whose interface and annotation cases differ.
+    pub fn unknown_type_diagnostics(&self) -> Vec<crate::diagnostic::Diagnostic> {
+        use crate::diagnostic::Diagnostic;
+        self.references
+            .iter()
+            .filter(|r| r.namespace == Namespace::Type && r.resolution == Resolution::Unresolved)
+            .filter_map(|r| {
+                let message = match self.type_ref_site(r.id) {
+                    TypeRefSite::Position if !crate::builtins::is_builtin_type(&r.name) => {
+                        format!("unknown type '{}'", r.name)
+                    }
+                    TypeRefSite::Template => format!("unknown template '{}'", r.name),
+                    _ => return None,
+                };
+                Some(Diagnostic::new("E0203", message, r.span.0, r.span.1))
+            })
+            .collect()
+    }
+
+    /// `E0201` for every base declaration that repeats an earlier module
+    /// scope type name, in binding order. This is the resolver's report of
+    /// an ambiguous module-scope type; `extend` blocks are not bindings,
+    /// so legal repeated extensions never appear.
+    pub fn duplicate_type_diagnostics(&self) -> Vec<crate::diagnostic::Diagnostic> {
+        let mut ids: Vec<BindingId> = self
+            .duplicate_bindings()
+            .into_iter()
+            .filter(|(scope, namespace, _, _)| {
+                *scope == self.root() && *namespace == Namespace::Type
+            })
+            .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
+            .collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.binding(id))
+            .map(|binding| {
+                crate::diagnostic::Diagnostic::new(
+                    "E0201",
+                    format!("duplicate declaration '{}'", binding.name),
+                    binding.span.0,
+                    binding.span.1,
+                )
+            })
+            .collect()
+    }
+
     /// Names declared more than once in one scope and namespace, as
     /// `(scope kind, namespace, name, candidates)`. `extend` blocks add to
     /// the base scope, so a member repeated across them shows up here;
@@ -1048,7 +1125,8 @@ fn reference_type(model: &mut ResolveModel, scope: ScopeId, ty: &TypeExpr) {
         TypeExpr::List { element, .. } => reference_type(model, scope, element),
         TypeExpr::WhenQualified { base, .. } => reference_type(model, scope, base),
         TypeExpr::TemplateRef { name, args, span } => {
-            model.reference(scope, Namespace::Type, name, *span);
+            let id = model.reference(scope, Namespace::Type, name, *span);
+            model.type_ref_sites.insert(id, TypeRefSite::Template);
             for arg in args {
                 reference_type(model, scope, arg);
             }

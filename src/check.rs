@@ -170,25 +170,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // Annotation declarations bind in the same namespace, so they need no
     // separate insertion.
     let declared = &model;
-    let mut duplicate_ids: Vec<crate::resolve::BindingId> = model
-        .duplicate_bindings()
-        .into_iter()
-        .filter(|(scope, namespace, _, _)| {
-            *scope == model.root() && *namespace == crate::resolve::Namespace::Type
-        })
-        .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
-        .collect();
-    duplicate_ids.sort();
-    for id in duplicate_ids {
-        if let Some(binding) = model.binding(id) {
-            diagnostics.push(Diagnostic::new(
-                "E0201",
-                format!("duplicate declaration '{}'", binding.name),
-                binding.span.0,
-                binding.span.1,
-            ));
-        }
-    }
+    diagnostics.extend(model.duplicate_type_diagnostics());
     // The annotation types (clause 35.2): a struct-like kind in the type
     // namespace. Their names resolve in every type position (the
     // same-module restriction is E0321, a per-file pass — see

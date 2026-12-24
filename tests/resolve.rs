@@ -781,6 +781,12 @@ use e1647::ast::{Declaration, DeclarationKind, Member, TypeExpr};
 
 /// Every parseable `.e` file under the fixture and example trees.
 fn fixture_programs() -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
+    fixture_programs_with(false)
+}
+
+/// As [`fixture_programs`]; `invalid` also keeps files whose parse or
+/// check reported diagnostics (the negative fixtures).
+fn fixture_programs_with(invalid: bool) -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
     let mut out = Vec::new();
     let mut stack = vec![
         std::path::PathBuf::from("tests/fixtures"),
@@ -803,7 +809,7 @@ fn fixture_programs() -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
                 continue;
             };
             let parsed = parse(&source);
-            if parsed.diagnostics.is_empty() {
+            if invalid || parsed.diagnostics.is_empty() {
                 out.push((path, parsed.declarations));
             }
         }
@@ -1026,4 +1032,70 @@ fn numeric_type_and_type_declarations_reference_their_base() {
         type_refs(&m, "nope_s")[0].resolution,
         Resolution::Unresolved
     );
+}
+
+// ---- Resolver-owned unknown-type diagnostics ----
+
+fn unknown_type_messages(
+    diagnostics: &[e1647::diagnostic::Diagnostic],
+) -> BTreeSet<(usize, usize, String)> {
+    diagnostics
+        .iter()
+        .filter(|d| d.code == "E0203")
+        .filter(|d| {
+            (d.message.starts_with("unknown type '") && !d.message.ends_with("in like clause"))
+                || d.message.starts_with("unknown template '")
+        })
+        .map(|d| (d.start.byte, d.end.byte, d.message.clone()))
+        .collect()
+}
+
+/// Differential: the resolver's unknown-type and unknown-template
+/// diagnostics equal the checker's (which still emits them at its own call
+/// sites) in span and message over every fixture, including the negative
+/// ones. The checker has not adopted them yet because it emits in
+/// walk order and a span-keyed lookup is unsound across merged imports.
+#[test]
+fn resolver_unknown_type_diagnostics_are_the_checker_unknown_type_errors() {
+    let mut with_errors = 0;
+    for (path, declarations) in fixture_programs_with(true) {
+        let model = ResolveModel::from_declarations(&declarations);
+        let resolver: BTreeSet<_> = unknown_type_messages(&model.unknown_type_diagnostics());
+        let checker = unknown_type_messages(&check_declarations(&declarations));
+        assert_eq!(resolver, checker, "{}", path.display());
+        if !checker.is_empty() {
+            with_errors += 1;
+        }
+    }
+    assert!(
+        with_errors >= 3,
+        "only {with_errors} fixtures had unknown types"
+    );
+}
+
+#[test]
+fn duplicate_type_diagnostics_are_the_checker_e0201_set() {
+    let m = model(
+        "struct a {}; struct a {}; struct b {}; extend b { x: uint; }; extend b { y: uint; };",
+    );
+    let diagnostics = m.duplicate_type_diagnostics();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "E0201");
+    assert_eq!(diagnostics[0].message, "duplicate declaration 'a'");
+    let mut flagged = 0;
+    for (path, declarations) in fixture_programs_with(true) {
+        let model = ResolveModel::from_declarations(&declarations);
+        let from_checker: Vec<_> = check_declarations(&declarations)
+            .into_iter()
+            .filter(|d| d.code == "E0201")
+            .collect();
+        assert_eq!(
+            model.duplicate_type_diagnostics(),
+            from_checker,
+            "{}",
+            path.display()
+        );
+        flagged += from_checker.len();
+    }
+    assert!(flagged >= 1, "no fixture exercised E0201");
 }
