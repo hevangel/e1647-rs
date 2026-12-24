@@ -3,8 +3,7 @@
 //! Defines the occurrence/sample/timeline identities from
 //! `spec/TEMPORAL_TIMELINES.md`. The interpreter appends every event
 //! occurrence here and answers "did this event occur in this cycle"
-//! from these timelines, cross-checking each answer against its global
-//! cycle log. Compound-event monitors and rules read their sampled
+//! from these timelines. Compound-event monitors and rules read their sampled
 //! path through [`PathCursor`]s over these timelines.
 
 use crate::ast::{EdgeRoutine, Expr};
