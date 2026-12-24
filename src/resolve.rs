@@ -871,6 +871,108 @@ impl ResolveModel {
         }
     }
 
+    /// Every type-namespace binding with this name at module scope, in
+    /// declaration order (one entry unless `E0201` applies).
+    fn type_candidates(&self, name: &str) -> Vec<BindingId> {
+        match self.resolve_type(name) {
+            Resolution::Resolved(id) => vec![id],
+            Resolution::Ambiguous(ids) => ids,
+            Resolution::Unresolved => Vec::new(),
+        }
+    }
+
+    /// Whether some declaration named `name` has a kind accepted by
+    /// `accept` (the elaborator's `struct`/`unit` category checks).
+    pub fn type_declared_as(&self, name: &str, accept: impl Fn(DeclarationKind) -> bool) -> bool {
+        self.type_candidates(name)
+            .into_iter()
+            .any(|id| self.declaration_kind(id).is_some_and(&accept))
+    }
+
+    /// The underlying representation of the first `type` declaration
+    /// named `name` (clause 5's record-only `type n: <type>` form).
+    pub fn type_underlying(&self, name: &str) -> Option<&TypeExpr> {
+        let id = self
+            .type_candidates(name)
+            .into_iter()
+            .find(|id| self.declaration_kind(*id) == Some(DeclarationKind::Type))?;
+        self.binding(id)?.type_expr.as_ref()
+    }
+
+    /// Whether some `type` declaration named `name` declares at least one
+    /// enumerand (its own or through an `extend`).
+    pub fn type_is_enumerated(&self, name: &str) -> bool {
+        self.type_candidates(name).into_iter().any(|id| {
+            self.declaration_kind(id) == Some(DeclarationKind::Type)
+                && self.binding_scopes.get(&id).is_some_and(|scope| {
+                    self.bindings
+                        .iter()
+                        .any(|b| b.kind == BindingKind::Enumerand && b.declaring_scope == *scope)
+                })
+        })
+    }
+
+    /// Whether some type named `name` declares the enumerand `word` itself
+    /// (not through a `like` parent).
+    pub fn type_has_enumerand(&self, name: &str, word: &str) -> bool {
+        self.type_candidates(name).into_iter().any(|id| {
+            self.binding_scopes.get(&id).is_some_and(|scope| {
+                self.scopes[scope.0 as usize]
+                    .bindings
+                    .get(&(Namespace::Value, word.to_owned()))
+                    .is_some_and(|ids| {
+                        ids.iter().any(|candidate| {
+                            self.binding(*candidate)
+                                .is_some_and(|b| b.kind == BindingKind::Enumerand)
+                        })
+                    })
+            })
+        })
+    }
+
+    /// Build the member view of elaborated (composed) types: one type
+    /// binding per composed type and one value binding per composed
+    /// field, carrying the field's type. `typeof()` resolution reads
+    /// member types through [`Self::composed_field_type`].
+    pub fn from_composed_fields(types: &[crate::elab::ElaboratedType]) -> Self {
+        let mut model = Self::new();
+        for ty in types {
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                BindingKind::Type,
+                &ty.name,
+                ty.span,
+                None,
+            );
+            model.binding_scopes.insert(binding, scope);
+            model.type_scope_names.insert(scope, ty.name.clone());
+            for field in &ty.fields {
+                model.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+            }
+        }
+        model
+    }
+
+    /// The type of the first field `field` of the first composed type
+    /// named `type_name` (the `Type.field` member rule of `typeof()`).
+    pub fn composed_field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
+        let first = self.type_candidates(type_name).into_iter().next()?;
+        let scope = self.binding_scopes.get(&first)?;
+        let ids = self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(Namespace::Value, field.to_owned()))?;
+        self.binding(*ids.first()?)?.type_expr.as_ref()
+    }
+
     /// Method scopes declared for `method` in the named type itself
     /// (several when `is also`/`is first` extensions each add a body).
     pub fn method_scopes(&self, type_name: &str, method: &str) -> Vec<ScopeId> {

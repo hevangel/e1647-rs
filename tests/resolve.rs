@@ -774,3 +774,168 @@ fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
     assert_eq!(m.enumerand_type_name("x"), Some("a"));
     assert!(m.is_enumeral_type("a") && m.is_enumeral_type("b"));
 }
+
+// ---- Slice 4: elaboration queries resolve through the binding model ----
+
+use e1647::ast::{Declaration, DeclarationKind, Member, TypeExpr};
+
+/// Every parseable `.e` file under the fixture and example trees.
+fn fixture_programs() -> Vec<(std::path::PathBuf, Vec<Declaration>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![
+        std::path::PathBuf::from("tests/fixtures"),
+        std::path::PathBuf::from("examples"),
+    ];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("e") {
+                continue;
+            }
+            let Ok(source) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let parsed = parse(&source);
+            if parsed.diagnostics.is_empty() {
+                out.push((path, parsed.declarations));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The elaborator's former declaration scans, kept as the oracle.
+fn scan_underlying<'d>(name: &str, declarations: &'d [Declaration]) -> Option<&'d TypeExpr> {
+    declarations
+        .iter()
+        .find(|d| d.kind == DeclarationKind::Type && d.name == name)
+        .and_then(|d| d.underlying.as_ref())
+}
+
+fn scan_enumerated(name: &str, declarations: &[Declaration]) -> bool {
+    declarations.iter().any(|d| {
+        d.kind == DeclarationKind::Type
+            && d.name == name
+            && d.members.iter().any(|m| matches!(m, Member::Enumeral(_)))
+    })
+}
+
+fn scan_kind(name: &str, is_struct: bool, declarations: &[Declaration]) -> bool {
+    declarations.iter().any(|d| {
+        d.name == name
+            && if is_struct {
+                matches!(d.kind, DeclarationKind::Struct | DeclarationKind::Unit)
+            } else {
+                d.kind == DeclarationKind::Unit
+            }
+    })
+}
+
+#[test]
+fn declaration_category_queries_match_the_former_scans() {
+    let programs = fixture_programs();
+    assert!(programs.len() > 50, "only {} programs", programs.len());
+    let mut names_checked = 0;
+    for (path, declarations) in &programs {
+        let model = ResolveModel::from_declarations(declarations);
+        let mut names: BTreeSet<&str> = declarations.iter().map(|d| d.name.as_str()).collect();
+        names.insert("no_such_type_anywhere");
+        for name in names {
+            assert_eq!(
+                model.type_underlying(name),
+                scan_underlying(name, declarations),
+                "{}: underlying of {name}",
+                path.display()
+            );
+            assert_eq!(
+                model.type_is_enumerated(name),
+                scan_enumerated(name, declarations),
+                "{}: enumerated {name}",
+                path.display()
+            );
+            for is_struct in [true, false] {
+                assert_eq!(
+                    model.type_declared_as(name, |kind| if is_struct {
+                        matches!(kind, DeclarationKind::Struct | DeclarationKind::Unit)
+                    } else {
+                        kind == DeclarationKind::Unit
+                    }),
+                    scan_kind(name, is_struct, declarations),
+                    "{}: kind of {name} (struct={is_struct})",
+                    path.display()
+                );
+            }
+            names_checked += 1;
+        }
+    }
+    assert!(names_checked > 100, "only {names_checked} names compared");
+}
+
+#[test]
+fn composed_member_and_enumerand_queries_match_the_former_scans() {
+    let mut fields_checked = 0;
+    let mut enumerands_checked = 0;
+    for (path, declarations) in fixture_programs() {
+        let elaborated = e1647::elab::elaborate(&declarations);
+        let types = &elaborated.types;
+        let fields = ResolveModel::from_composed_fields(types);
+        let enums = ResolveModel::from_enumeral_types(types);
+        let type_names: BTreeSet<&str> = types.iter().map(|t| t.name.as_str()).collect();
+        let mut words: BTreeSet<&str> = types
+            .iter()
+            .flat_map(|t| t.enumerals.iter().map(|e| e.name.as_str()))
+            .collect();
+        words.insert("no_such_enumerand");
+        let mut field_names: BTreeSet<&str> = types
+            .iter()
+            .flat_map(|t| t.fields.iter().map(|f| f.name.as_str()))
+            .collect();
+        field_names.insert("no_such_field");
+        for name in type_names {
+            for field in &field_names {
+                let oracle = types
+                    .iter()
+                    .find(|t| t.name == name)
+                    .and_then(|t| t.fields.iter().find(|f| f.name == *field))
+                    .map(|f| &f.ty);
+                assert_eq!(
+                    fields.composed_field_type(name, field),
+                    oracle,
+                    "{}: {name}.{field}",
+                    path.display()
+                );
+                fields_checked += 1;
+            }
+            for word in &words {
+                let oracle = types.iter().any(|t| {
+                    t.name == name
+                        && t.kind == DeclarationKind::Type
+                        && t.enumerals.iter().any(|e| e.name == *word)
+                });
+                assert_eq!(
+                    enums.type_has_enumerand(name, word),
+                    oracle,
+                    "{}: {name}::{word}",
+                    path.display()
+                );
+                enumerands_checked += 1;
+            }
+        }
+    }
+    assert!(
+        fields_checked > 500,
+        "only {fields_checked} fields compared"
+    );
+    assert!(
+        enumerands_checked > 100,
+        "only {enumerands_checked} enumerands compared"
+    );
+}
