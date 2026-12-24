@@ -139,6 +139,10 @@ pub struct ResolveModel {
     current_module: usize,
     /// Module of each reference, parallel to `references`.
     reference_modules: Vec<usize>,
+    /// Declaration-order position of each enumerand of a composed `type`
+    /// (the first spelling of a name), for the numbering the runtime's
+    /// set model uses.
+    enumerand_ordinals: BTreeMap<BindingId, usize>,
     /// Non-default write sites of type references (absent: `Position`).
     type_ref_sites: BTreeMap<ReferenceId, TypeRefSite>,
     /// Name of the type declaration behind each type scope.
@@ -192,6 +196,7 @@ impl ResolveModel {
             method_scopes: BTreeMap::new(),
             pending_local_types: Vec::new(),
             type_ref_sites: BTreeMap::new(),
+            enumerand_ordinals: BTreeMap::new(),
             pending_uses: Vec::new(),
             scope_decl_kinds: BTreeMap::new(),
             modules: Vec::new(),
@@ -828,9 +833,10 @@ impl ResolveModel {
             model.binding_scopes.insert(binding, scope);
             model.type_scope_names.insert(scope, ty.name.clone());
             let mut seen = std::collections::BTreeSet::new();
-            for enumeral in &ty.enumerals {
+            for (position, enumeral) in ty.enumerals.iter().enumerate() {
                 if seen.insert(enumeral.name.as_str()) {
-                    model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                    let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                    model.enumerand_ordinals.insert(id, position);
                 }
             }
         }
@@ -958,6 +964,19 @@ impl ResolveModel {
                     })
             })
         })
+    }
+
+    /// The declaration-order position of an enumerand within the first
+    /// composed `type` named `type_name` (only models built by
+    /// [`Self::from_enumeral_types`] carry ordinals).
+    pub fn enumerand_ordinal(&self, type_name: &str, name: &str) -> Option<usize> {
+        let first = self.type_candidates(type_name).into_iter().next()?;
+        let scope = self.binding_scopes.get(&first)?;
+        let ids = self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(Namespace::Value, name.to_owned()))?;
+        ids.iter()
+            .find_map(|id| self.enumerand_ordinals.get(id).copied())
     }
 
     /// Build the member view of elaborated (composed) types: one type

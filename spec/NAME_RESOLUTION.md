@@ -186,7 +186,32 @@ recorded in the migration/task docs. Required cases:
   value-use references (E0203-adjacent unknown identifiers, E0204 roots
   inside methods, local/field lookups in `typing.rs`) are recorded but not
   consumed.
-- **Slices 4-6 (elaboration, runtime, fallback removal): not started.**
+- **Slice 4 (elaboration adoption): partly done (wave 38).** `elab.rs`
+  answers these name queries through the resolver, each proven equal to the
+  former scan over every fixture and example: template category checks
+  (`type`-declared underlying, enumerated, struct/unit kind), the
+  enumerand a bare `when` word names, and `typeof()` member lookups
+  (`ResolveModel::from_composed_fields`, `composed_field_type`). Still
+  string lookups in `elab.rs`: composed-type indices (`when` roots, spelled
+  view synthesis), template lookups, interface lookups and the registry
+  keyed by name; the resolver has no composed method/event scopes yet.
+- **Slice 5 (runtime adoption): started.** The interpreter's enumerand
+  numbering (`enumeral_index`) resolves through a `ResolveModel` built from
+  the composed types (`enumerand_ordinal`). Type, field, method, event and
+  static lookups in `interp.rs` (about 170 name comparisons) are unchanged.
+- **Reference sites (wave 38).** `keep` constraints (not `bind`), cover
+  events, item types and sampled expressions, `expect`/`assume` operands and
+  `else` bodies, `typeof()`/`typeof_item()` arguments and the `numeric_type`
+  and `type` base are recorded. Not recorded: members inside `when` views
+  for these forms, temporal event paths, and qualified `Type::event` names.
+- **Diagnostics (wave 38).** `duplicate_type_diagnostics` (`E0201`) is the
+  checker's source. `unknown_type_diagnostics` (`E0203`, "unknown type" and
+  "unknown template") is proven equal in span and message to the checker's
+  over every fixture including the negative ones, but the checker still
+  emits at its call sites to keep its walk order; no new codes.
+- **Slice 6 (fallback removal): not started.** Value-use references are
+  recorded but still not consumed, and no category is complete in the
+  checker, elaborator and runtime, so no fallback has been removed.
 
 ## Test matrix
 

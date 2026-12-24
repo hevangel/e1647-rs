@@ -1263,6 +1263,9 @@ impl GenerationDomains {
 
 struct Interp<'a> {
     types: &'a [crate::elab::ElaboratedType],
+    /// The binding model of the composed `type` declarations: enumerand
+    /// numbering resolves through it (TS-01 slice 5).
+    names: crate::resolve::ResolveModel,
     subtype_ranges: &'a BTreeMap<String, Option<(i128, i128)>>,
     instances: Vec<ObjectInstance>,
     rng: Rng,
@@ -1988,6 +1991,7 @@ fn run_inner(
         .collect();
     let mut interp = Interp {
         types: elaborated.types.as_slice(),
+        names: crate::resolve::ResolveModel::from_enumeral_types(&elaborated.types),
         subtype_ranges: &elaborated.subtype_ranges,
         instances: Vec::new(),
         rng: Rng::new(seed),
@@ -15854,13 +15858,8 @@ impl<'a> Interp<'a> {
     /// The index of an enumerand within its declared type, by
     /// declaration order (the set model's enumerand numbering).
     fn enumeral_index(&self, type_name: &str, name: &str) -> Option<i128> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        types
-            .iter()
-            .find(|t| t.name == type_name && t.kind == DeclarationKind::Type)?
-            .enumerals
-            .iter()
-            .position(|enumeral| enumeral.name == name)
+        self.names
+            .enumerand_ordinal(type_name, name)
             .map(|position| position as i128)
     }
 

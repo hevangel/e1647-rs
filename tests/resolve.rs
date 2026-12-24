@@ -932,6 +932,17 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
                     "{}: {name}::{word}",
                     path.display()
                 );
+                // The runtime's enumerand numbering (slice 5).
+                let first_position = types
+                    .iter()
+                    .find(|t| t.name == name && t.kind == DeclarationKind::Type)
+                    .and_then(|t| t.enumerals.iter().position(|e| e.name == *word));
+                assert_eq!(
+                    enums.enumerand_ordinal(name, word),
+                    first_position,
+                    "{}: ordinal of {name}::{word}",
+                    path.display()
+                );
                 enumerands_checked += 1;
             }
         }
