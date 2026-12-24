@@ -1,0 +1,1 @@
+3:9: error[E0402]: the first argument of 'message' must be LOW, MEDIUM or HIGH

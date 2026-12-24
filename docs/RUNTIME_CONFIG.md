@@ -86,17 +86,27 @@ option names, so none of them are modeled on a vendor tool.
 A message whose first argument is `LOW`, `MEDIUM` or `HIGH` is admitted
 when the verbosity is at least that detailed: `none` admits no leveled
 message, `low` admits `LOW`, `medium` admits `LOW` and `MEDIUM`, `high`
-admits all three. A first argument that is not a predefined level is not
-filtered by verbosity. `max_count` then admits at most that many messages
+admits all three. `max_count` then admits at most that many messages
 in total; later ones are dropped. `set_config_max` applies to `max_count`
 only and keeps the larger of the current and requested limit. The other
 options are not numeric and report E0402 under `set_config_max`.
+
+`messagef(level, format, ...)` filters, labels and records exactly like
+`message`. After the level it takes a printf-style format string with the
+same specifiers and errors as `outf` (`%d`, `%x`, `%X`, `%s`, `%%`; a
+missing argument is E0402). The standard's `messagef` argument rules are
+not available to this project, so this is an implementation decision.
+
+The first argument of `message` and `messagef` must evaluate to `LOW`,
+`MEDIUM` or `HIGH`. Any other first argument (a string, or an integer
+outside those levels) is an E0402 error and the message is neither
+filtered nor printed. A call without arguments is also E0402.
 
 A dropped message does not call `user_message_handler()` (24.9.2.14) and
 prints nothing. An admitted message calls the hook, then:
 
 - `show_level` `TRUE` prefixes the logged line with `[LOW] `, `[MEDIUM] `
-  or `[HIGH] ` (no prefix for a non-level first argument).
+  or `[HIGH] `.
 - `log` `FALSE` keeps the line out of the run output (`RunResult::output`).
 - `record` `TRUE` appends the admitted message (level name and unprefixed
   text) to `RunResult::runtime_config.messages.recorded`, whether or not

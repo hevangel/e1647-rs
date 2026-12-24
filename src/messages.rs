@@ -107,8 +107,10 @@ pub fn level_name(level: i128) -> Option<&'static str> {
 
 impl MessageConfig {
     /// Decide whether a message of `level` is admitted, and count it.
-    /// A first argument that is not a predefined level is not subject to
-    /// the verbosity threshold, but still counts against `max_count`.
+    /// The interpreter rejects a first argument that is not a predefined
+    /// level (E0402) before calling this; a `None` level passed by a
+    /// library client is not subject to the verbosity threshold, but still
+    /// counts against `max_count`.
     pub fn admit(&mut self, level: Option<i128>) -> bool {
         let leveled = level.and_then(|value| level_name(value).map(|_| value));
         let by_verbosity = match leveled {

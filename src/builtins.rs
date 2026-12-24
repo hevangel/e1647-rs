@@ -36,6 +36,9 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     // `message(severity, ...)` prints when verbosity allows; the plain
     // subset always prints the message text.
     "message",
+    // `messagef(level, format, ...)` formats like `outf` and filters like
+    // `message` (STD-07).
+    "messagef",
     // `append(a, b, ...)` concatenates strings (list append is a later
     // milestone).
     "append",

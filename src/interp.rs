@@ -10104,7 +10104,9 @@ impl<'a> Interp<'a> {
             return Ok(Value::Void);
         }
         if name == "outf" {
-            return self.call_outf(values, span);
+            let text = self.format_outf(&values, "outf", span)?;
+            self.output.push_str(&text);
+            return Ok(Value::Void);
         }
         if name == "dut_error" || name == "error" {
             let text = self.format_values_checked(&values, span)?;
@@ -10120,25 +10122,36 @@ impl<'a> Interp<'a> {
             self.report_check_failure(check_name.as_deref(), Some(&text), name, me);
             return Ok(Value::Void);
         }
-        if name == "message" {
+        if name == "message" || name == "messagef" {
             // 24.9.2.14: the message path first calls the receiving
             // instance's user_message_handler() when its type defines
             // one (an empty hook by default; `extend any_unit` refines
             // it for every unit), then the message text prints. The
             // first argument is the level: `set_config(message, ...)`
             // (STD-03) filters by it, labels, records or silences the
-            // message; a filtered message calls no hook.
+            // message; a filtered message calls no hook. `messagef`
+            // takes a printf-style format string after the level and
+            // otherwise behaves the same (STD-07). A first argument
+            // that is not LOW, MEDIUM or HIGH is an E0402 error.
             if values.is_empty() {
                 return Err(ExecError::new(
                     "E0402",
-                    "message requires a level argument",
+                    format!("{name} requires a level argument"),
                     span.0,
                     span.1,
                 ));
             }
             let level = match values.first() {
-                Some(Value::Int(level)) => Some(*level),
-                _ => None,
+                Some(Value::Int(level)) if crate::messages::level_name(*level).is_some() => {
+                    Some(*level)
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("the first argument of '{name}' must be LOW, MEDIUM or HIGH"),
+                        span,
+                    ));
+                }
             };
             if !self.message_config.admit(level) {
                 return Ok(Value::Void);
@@ -10151,7 +10164,11 @@ impl<'a> Interp<'a> {
                     self.call_method(index, "user_message_handler", Vec::new(), span)?;
                 }
             }
-            let text = self.format_values_checked(&values[1..], span)?;
+            let text = if name == "messagef" {
+                self.format_outf(&values[1..], "messagef", span)?
+            } else {
+                self.format_values_checked(&values[1..], span)?
+            };
             if let Some(line) = self.message_config.emit(level, &text) {
                 self.output.push_str(&line);
                 self.output.push('\n');
@@ -15877,20 +15894,25 @@ impl<'a> Interp<'a> {
     /// `outf("format %x", args)` — printf-style output; specs `%x`/`%X`
     /// (hex), `%d` (decimal) and `%s` (value as text) consume arguments in
     /// order; `%%` is a literal percent.
-    fn call_outf(
+    fn format_outf(
         &mut self,
-        values: Vec<Value>,
+        values: &[Value],
+        who: &str,
         span: crate::ast::Span,
-    ) -> Result<Value, ExecError> {
+    ) -> Result<String, ExecError> {
         let Some((format, arguments)) = values.split_first() else {
             return Err(self.error(
                 "E0402",
-                "'outf' expects a format string and arguments",
+                format!("'{who}' expects a format string and arguments"),
                 span,
             ));
         };
         let Value::Str(format) = format else {
-            return Err(self.error("E0402", "'outf' expects a format string first", span));
+            return Err(self.error(
+                "E0402",
+                format!("'{who}' expects a format string first"),
+                span,
+            ));
         };
         let mut argument_index = 0usize;
         let mut rendered = String::new();
@@ -15906,7 +15928,7 @@ impl<'a> Interp<'a> {
                     let Some(value) = arguments.get(argument_index) else {
                         return Err(self.error(
                             "E0402",
-                            format!("'outf': no argument for '%{spec}'"),
+                            format!("'{who}': no argument for '%{spec}'"),
                             span,
                         ));
                     };
@@ -15923,8 +15945,7 @@ impl<'a> Interp<'a> {
                 None => rendered.push('%'),
             }
         }
-        self.output.push_str(&rendered);
-        Ok(Value::Void)
+        Ok(rendered)
     }
 
     fn entry_event_key(
