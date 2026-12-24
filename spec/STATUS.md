@@ -361,7 +361,9 @@ without the requested containing unit reports an error.
 Coverage state can be saved to and restored from a project-owned `.ucd`
 text file with `covers.set_ucd_path`, `write_ucd` and `read_ucd`
 ([../docs/COVERAGE_DATABASE.md](../docs/COVERAGE_DATABASE.md), COV-11).
-There are no command-line flags for it yet (COV-14). `set_config(message,
+`e1647 run --ucd-load FILE` and `--ucd-save FILE` load and save it around
+a run (COV-14; the wasm32 branch is awaiting a CI compile). `messagef` and
+`message` require a LOW, MEDIUM or HIGH first argument (STD-07). `set_config(message,
 ...)` options are described in
 [../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md) (STD-03, partial).
 

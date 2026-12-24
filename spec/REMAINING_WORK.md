@@ -12,15 +12,33 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 37, 74 of 135 tasks (54.8%) are checked. Wave 37
-completed COV-11 (library and `covers.*` surface) and advanced TS-01
-(slices 1-3), TMP-01 (slice 2, partly) and STD-03 without completing them.
-Two tasks were added (COV-14, STD-07) for gaps no existing task owned. The
-75% goal needs 102 of 135 checked, so 28 more tasks remain, and each new
-task raises that bar. After wave 36 the count was 73 of 133 (54.9%); after
+**Progress.** After wave 38, 75 of 135 tasks (55.6%) are checked. Wave 38
+completed STD-07 (`messagef` and level checks) and advanced TS-01 (slices
+4a and 5a), TMP-01 (sample timelines, cursors, `temporal_log` retired) and
+COV-14 (`--ucd-load`/`--ucd-save`) without completing them. No task IDs
+were added. The 85% goal needs 115 of 135 checked (114.75 rounded up), so
+40 more tasks remain; the gap is 29.4 percentage points. Before wave 38 the
+count was 74 of 135 (54.8%); after wave 36 it was 73 of 133 (54.9%); after
 wave 35 it was 71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%);
 after wave 33 it was 64 of 129 (49.6%); after wave 32 it was 59 of 125
 (47%); after wave 31 it was 54 of 122 (44%).
+
+**What blocks 85%.** Counted from this file's task list: 60 tasks are open.
+42 of them have at least one unchecked dependency, and 18 have all
+dependencies met (TS-01, TMP-01, COV-14, GEN-01, EX-03, LANG-03, LANG-11,
+LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01, STD-02,
+STD-03, STD-06). Eleven open tasks wait on things outside the repository:
+QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
+QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security
+review); WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source);
+and LANG-11 (a name audit that needs a lawful source). If every other open
+task were completed, the ceiling would be 124 of 135 (91.9%), so 85% is
+reachable only by finishing nearly all repo-internal work, including the
+large chains behind TS-01 (21 open tasks depend on it, directly or
+transitively) and TMP-01 (9 transitively, 8 directly); together they gate
+29 of the 42 dependency-blocked tasks. Of the 18 tasks ready now, 14 are
+repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
+externally.
 
 ## How to use this plan
 
@@ -114,7 +132,23 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   has 33 tests. Remaining: elaboration and interpreter binding ids
   (slices 4-6), resolver-owned unresolved/ambiguous diagnostics, value-use
   references are not consumed, keep/coverage/expect/typeof uses and the
-  `numeric_type` base are not recorded.
+  `numeric_type` base are not recorded. Wave 38 (slices 4a and 5a):
+  `src/elab.rs` template category checks, bare `when` enumerand resolution
+  and `typeof`/`typeof_item` member lookups use new `ResolveModel` queries
+  (`type_underlying`, `type_is_enumerated`, `type_declared_as`,
+  `type_has_enumerand`, `from_composed_fields`, `composed_field_type`),
+  differentially tested; reference sites are now also recorded for keep,
+  cover, expect/assume, typeof and `numeric_type`/type bases;
+  `duplicate_type_diagnostics()` (E0201) feeds `check.rs`;
+  `unknown_type_diagnostics()` (E0203) is proven equal to the checker's but
+  not wired in; `Interp` holds a `ResolveModel` and `enumeral_index` uses
+  `enumerand_ordinal`. `tests/resolve.rs` has 42 tests. Remaining: elab
+  composed-type indices and template/interface/registry string lookups,
+  about 170 name comparisons in `src/interp.rs`, unconsumed value-use
+  references, no fallback removed yet, references are not recorded inside
+  `when` views or temporal event paths, `actual_in_category` rebuilds a
+  `ResolveModel` on every call, and extend-only enumerands now count as
+  enumerated for template categories.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -968,7 +1002,18 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Still remaining:
   monitor cursors, compound-event monitors (`temporal::succeeds`, rule
   observe), boolean/numeric/edge samples on `temporal_log`, slices 3-8,
-  and retiring the log.
+  and retiring the log. Wave 38 adds sample timelines
+  (`TimelineKind::ContextSamples`, `Timeline::upsert_probe`) and
+  `PathCursor`/`PathSources` in `src/timeline.rs`; `check_expect_rules` and
+  `temporal_wait_succeeded` read through cursors, `temporal_log` is removed
+  after a clean cross-check, and `shadow_divergences` is now an internal
+  consistency counter (zero on all fixtures). Slices 2 and 8 are done.
+  Remaining: slice 3 (event clocks as sample streams), slice 4
+  (per-instance compound timelines; a cursor currently reads every event
+  timeline), slice 5 (same-cycle samples, TMP-03), slices 6 and 7
+  (rebinding/indexed paths, HDL edges), releasing timelines when monitors
+  finish (`Timeline::release` is unused) and sharing materialized states
+  between cursors (each copies them today).
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1127,6 +1172,15 @@ plan deferred list.
   after a run, groups of per-unit instances are read once the instance
   exists (or the order requirement is a documented diagnostic), and the
   wasm32 branch (E0664) is compiled and tested, each with a fixture or test.
+  Wave 38: `e1647 run --ucd-load FILE` and `--ucd-save FILE` (also
+  `--flag=FILE`); per-unit-instance groups are deferred and merged once the
+  instance exists (`ucd::merge_available`, `interp::run_with_ucd`,
+  `interp::UcdRun`), with E0662 at the end of a run if the instance never
+  exists and E0665 if there is no collection. Tests: `tests/coverage_ucd.rs`
+  (12). The wasm32 stubs forward to `ucd::unavailable_error`, which compiles
+  on all targets and has a native test, but the wasm32 build itself was not
+  compiled in this environment. Tick this task after CI's check-wasm job
+  passes on the wave 38 commit.
 - [x] **COV-12 (S): Decide multi-interval `range()` parameters.** A
   coverage `range()` parameter written as a mixed set literal, such as
   `range([0, 3 .. 5], "", 1)`, reports E0224 because a bucket holds a
@@ -1369,12 +1423,17 @@ structs already landed.
   Remaining: message-manager tables, transaction recording and
   `user_transaction` handlers (no lawful source yet); `messagef` and
   non-level first arguments are owned by STD-07.
-- [ ] **STD-07 (S): Complete `message` call forms.** `messagef` is not
+- [x] **STD-07 (S): Complete `message` call forms.** `messagef` is not
   implemented and a non-level first argument to `message` is never filtered
   (found by STD-03). **Depends:** STD-03. **Done when:** `messagef` formats
   and filters like `message`, and a first argument that is not a level has a
   defined behavior or diagnostic, with fixtures under
-  `tests/fixtures/message-config/`.
+  `tests/fixtures/message-config/`. Wave 38: `messagef(level, format, ...)`
+  shares `format_outf` with `outf`; the first argument of `message` and
+  `messagef` must be LOW, MEDIUM or HIGH, otherwise E0402 (an
+  implementation decision recorded in
+  [RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)). Fixtures
+  `tests/fixtures/message-config/{messagef,messagef-max-count,messagef-missing-argument,non-level-string,non-level-integer}`.
 - [ ] **STD-04 (L, candidate) — Implement the full reflection model.** Add
   `rf_*` values, definition elements and the `rf_manager` singleton behind a
   coherent API. **Depends:** TS-01. **Done when:** reflection queries work

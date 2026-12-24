@@ -570,11 +570,13 @@ in the same pull request that lands the work.
       the captured locals frame and a skip-cursor that re-enters `while`
       chains mid-iteration), and a cycle passes when nothing is
       eligible. The clause 12 temporal-engine core
-      (`src/temporal.rs`) is driven by the run loop's event log: `emit`
+      (`src/temporal.rs`) is driven by the run loop's timelines (the global
+      `temporal_log` was retired in wave 38; monitors read through timeline
+      cursors): `emit`
       records occurrences in per-cycle states, temporal `wait`s
       (`@event`, sequences, propositions, event repeats, with 13.2.4's
       readability-only `until`) re-evaluate at every turn against the
-      grown log, a temporal wait unsatisfied for 1,000 cycles (or the
+      grown timelines, a temporal wait unsatisfied for 1,000 cycles (or the
       5,000-cycle shared budget) reports `E0409`, and
       `expect`/`assume` rules (elaborated per type) stream through
       per-rule monitors at finalized cycle boundaries; invariants fail

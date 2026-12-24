@@ -124,7 +124,7 @@ the available backends.
 - [docs/RUNTIME_CONFIG.md](docs/RUNTIME_CONFIG.md) - the `set_config`
   categories and options the runtime accepts.
 - [docs/COVERAGE_DATABASE.md](docs/COVERAGE_DATABASE.md) - the project-owned
-  `.ucd` coverage database format.
+  `.ucd` coverage database format, including `e1647 run --ucd-load/--ucd-save`.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — lawful access to the IEEE 1647
   standard and external references.
 - [qualification/README.md](qualification/README.md) — the Specman

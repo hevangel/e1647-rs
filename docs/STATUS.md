@@ -493,9 +493,11 @@ reading, nothing else.
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
   unsupported. `detach(te)` evaluates on the single global timeline;
-  `delay` and `exec` report specific `E0120` diagnostics (TMP-06). A shadow occurrence/sample/timeline model exists in
-  `src/timeline.rs` and records emissions in `RunResult`, but execution
-  still uses the global cycle log.
+  `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
+  `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
+  expect rules and temporal waits read through timeline cursors; event
+  clocks as sample streams and per-instance compound timelines remain
+  (TMP-01).
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
@@ -516,8 +518,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 37,
-74 of its 135 tasks (54.8%) are checked; the 75% goal needs 102.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 38,
+75 of its 135 tasks (55.6%) are checked; the 85% goal needs 115, a gap of 40
+tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
