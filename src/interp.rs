@@ -790,6 +790,7 @@ struct InstanceRule {
     monitor: crate::temporal::RuleMonitor,
     start: usize,
     retired: bool,
+    path: crate::timeline::PathCursor,
 }
 
 #[derive(Clone, Copy)]
@@ -812,6 +813,7 @@ struct TemporalWaitSampling {
     frame: Frame,
     me: Option<usize>,
     observed: usize,
+    path: crate::timeline::PathCursor,
 }
 
 /// Completed evaluation nodes retain their values across a suspended call.
@@ -1309,6 +1311,8 @@ struct Interp<'a> {
     /// the finer identity information for cross-checking.
     shadow_timelines: crate::timeline::TimelineSet,
     shadow_event_timelines: BTreeMap<String, crate::timeline::TimelineId>,
+    /// Expression-sample timeline of each rule or wait context.
+    sample_timelines: BTreeMap<u64, crate::timeline::TimelineId>,
     shadow_occurrences: u64,
     /// Count of timeline/log disagreements seen by occurrence queries.
     shadow_divergences: std::cell::Cell<u64>,
@@ -2011,6 +2015,7 @@ fn run_inner(
             timelines
         },
         shadow_event_timelines: BTreeMap::new(),
+        sample_timelines: BTreeMap::new(),
         shadow_occurrences: 0,
         shadow_divergences: std::cell::Cell::new(0),
         instance_rules: Vec::new(),
@@ -2505,9 +2510,21 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         let rule = &mut interp.instance_rules[context];
         let end = rule.end.map_or(end, |closed| end.min(closed));
         let start = rule.start.min(end);
-        let verdict = rule
-            .monitor
-            .observe(&interp.temporal_log[start..end], &callbacks);
+        let sources = crate::timeline::PathSources {
+            timelines: &interp.shadow_timelines,
+            events: &interp.shadow_event_timelines,
+            contexts: &interp.sample_timelines,
+        };
+        let path = rule
+            .path
+            .sync(&sources, start as u64, end as u64, interp.cycle);
+        note_path_divergence(
+            &interp.temporal_log,
+            start,
+            path,
+            &interp.shadow_divergences,
+        );
+        let verdict = rule.monitor.observe(path, &callbacks);
         let kind = format!("{:?}", rule.declaration.kind).to_lowercase();
         match verdict {
             Ok(failed) => {
@@ -2853,6 +2870,26 @@ fn resolve_method_blocks<'a>(
 
 /// Select the recorded expression values for one rule or wait. Missing
 /// historical samples do not fall back to present-day field values.
+/// Cross-check a path read through timeline cursors against the global
+/// cycle log it replaces; each disagreeing state counts as a divergence.
+fn note_path_divergence(
+    log: &[crate::temporal::State],
+    from: usize,
+    path: &[crate::temporal::State],
+    divergences: &std::cell::Cell<u64>,
+) {
+    let logged = log.get(from..from + path.len());
+    let clean = logged.is_some_and(|logged| {
+        logged
+            .iter()
+            .zip(path)
+            .all(|(logged, read)| logged.equivalent(read))
+    });
+    if !clean {
+        divergences.set(divergences.get() + 1);
+    }
+}
+
 fn historical_temporal_callbacks(context: u64) -> crate::temporal::EvalCallbacks<'static> {
     crate::temporal::EvalCallbacks {
         context: Some(context),
@@ -16215,6 +16252,7 @@ impl<'a> Interp<'a> {
             end: None,
             last_sampled: None,
             retired,
+            path: crate::timeline::PathCursor::default(),
         });
     }
 
@@ -16255,12 +16293,13 @@ impl<'a> Interp<'a> {
     ) {
         let (booleans, numerics) = self.evaluate_temporal_exprs(te, frame, me);
         self.pad_log();
-        let state = &mut self.temporal_log[self.cycle as usize];
         for (expr, value) in booleans {
-            state.record_boolean(context, expr, value);
+            self.temporal_log[self.cycle as usize].record_boolean(context, expr, value);
+            self.record_probe(context, expr, crate::timeline::ProbeKind::Boolean(value));
         }
         for (expr, value) in numerics {
-            state.record_numeric(context, expr, value);
+            self.temporal_log[self.cycle as usize].record_numeric(context, expr, value);
+            self.record_probe(context, expr, crate::timeline::ProbeKind::Numeric(value));
         }
         self.sample_temporal_edges(te, frame, me, context, false);
     }
@@ -16309,6 +16348,11 @@ impl<'a> Interp<'a> {
                 None => None,
             };
             self.temporal_log[self.cycle as usize].record_edge(context, routine, expr, value);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Edge(routine, value),
+            );
         }
     }
 
@@ -16480,6 +16524,31 @@ impl<'a> Interp<'a> {
             }
         };
         self.shadow_timelines.append(timeline, self.cycle, values());
+    }
+
+    /// Record one expression sample on the context's sample timeline.
+    fn record_probe(
+        &mut self,
+        context: u64,
+        expr: &crate::ast::Expr,
+        kind: crate::timeline::ProbeKind,
+    ) {
+        let timeline = match self.sample_timelines.get(&context) {
+            Some(id) => *id,
+            None => {
+                let id = self
+                    .shadow_timelines
+                    .create(crate::timeline::TimelineKind::ContextSamples(context));
+                self.sample_timelines.insert(context, id);
+                id
+            }
+        };
+        let probe = crate::timeline::Probe {
+            expr: expr.clone(),
+            kind,
+        };
+        self.shadow_timelines
+            .upsert_probe(timeline, self.cycle, probe);
     }
 
     /// How many times `key` occurred in `cycle`, read from the event's
@@ -18029,6 +18098,7 @@ impl<'a> Interp<'a> {
                 frame: frame.clone(),
                 me,
                 observed: 0,
+                path: crate::timeline::PathCursor::default(),
             });
         let result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
         if !matches!(result, Ok(Flow::Suspend)) {
@@ -18054,15 +18124,27 @@ impl<'a> Interp<'a> {
             .temporal_wait_sampling
             .get(&context)
             .map_or(0, |sampling| sampling.observed);
-        let states = &self.temporal_log[start..];
         let callbacks = historical_temporal_callbacks(context);
-        for end in observed.saturating_sub(1)..states.len() {
+        let sources = crate::timeline::PathSources {
+            timelines: &self.shadow_timelines,
+            events: &self.shadow_event_timelines,
+            contexts: &self.sample_timelines,
+        };
+        let mut local = crate::timeline::PathCursor::default();
+        let cursor = match self.temporal_wait_sampling.get_mut(&context) {
+            Some(sampling) => &mut sampling.path,
+            None => &mut local,
+        };
+        let states = cursor.sync(&sources, start as u64, self.cycle + 1, self.cycle);
+        note_path_divergence(&self.temporal_log, start, states, &self.shadow_divergences);
+        let len = states.len();
+        for end in observed.saturating_sub(1)..len {
             if crate::temporal::succeeds(te, &states[..=end], &callbacks)? {
                 return Ok(true);
             }
         }
         if let Some(sampling) = self.temporal_wait_sampling.get_mut(&context) {
-            sampling.observed = states.len();
+            sampling.observed = len;
         }
         Ok(false)
     }

@@ -68,6 +68,29 @@ impl State {
         self.occurred.get(&path.join(".")).copied().unwrap_or(0)
     }
 
+    /// Whether two states hold the same samples, ignoring record order.
+    pub fn equivalent(&self, other: &State) -> bool {
+        fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+            a.len() == b.len() && a.iter().all(|item| b.contains(item))
+        }
+        self.occurred == other.occurred
+            && same(&self.booleans, &other.booleans)
+            && same(&self.numerics, &other.numerics)
+            && same(&self.edges, &other.edges)
+    }
+
+    /// Record one timeline expression sample in this state.
+    pub fn record_probe(&mut self, context: u64, probe: &crate::timeline::Probe) {
+        use crate::timeline::ProbeKind;
+        match probe.kind {
+            ProbeKind::Boolean(value) => self.record_boolean(context, &probe.expr, value),
+            ProbeKind::Numeric(value) => self.record_numeric(context, &probe.expr, value),
+            ProbeKind::Edge(routine, value) => {
+                self.record_edge(context, routine, &probe.expr, value);
+            }
+        }
+    }
+
     /// Record one event occurrence in this state.
     pub fn record(&mut self, path: &str) {
         *self.occurred.entry(path.to_owned()).or_default() += 1;
