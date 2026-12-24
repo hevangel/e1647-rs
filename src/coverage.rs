@@ -636,7 +636,7 @@ impl CoverGroupData {
                 per_type_weight += item.weight as f64;
             }
         }
-        let per_type_grade = (per_type_weight > 0.0).then(|| per_type_sum / per_type_weight);
+        let per_type_grade = (per_type_weight > 0.0).then_some(per_type_sum / per_type_weight);
         let mut weighted_sum = 0.0;
         let mut weight_total = 0.0;
         let mut has_instances = false;
@@ -663,7 +663,7 @@ impl CoverGroupData {
             weighted_sum += grade;
             weight_total += 1.0;
         }
-        (weight_total > 0.0).then(|| weighted_sum / weight_total)
+        (weight_total > 0.0).then_some(weighted_sum / weight_total)
     }
 
     /// The per-instance units (14.4.2) of the group's `per_instance`
