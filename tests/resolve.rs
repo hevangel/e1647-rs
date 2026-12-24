@@ -939,3 +939,91 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
         "only {enumerands_checked} enumerands compared"
     );
 }
+
+// ---- Reference sites beyond statements and field types ----
+
+fn type_refs<'a>(m: &'a ResolveModel, name: &str) -> Vec<&'a e1647::resolve::Reference> {
+    m.references()
+        .filter(|r| r.namespace == Namespace::Type && r.name == name)
+        .collect()
+}
+
+#[test]
+fn keep_constraints_record_value_uses_but_bind_constraints_do_not() {
+    let m = model("struct s { a: uint; b: uint; keep a == b + missing; keep bind(a, b); };");
+    assert_eq!(uses(&m, "a").len(), 1);
+    assert_eq!(uses(&m, "b").len(), 1);
+    assert!(matches!(
+        uses(&m, "a")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "missing").len(), 1);
+    assert_eq!(uses(&m, "missing")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn coverage_groups_record_event_item_type_and_sampled_expression_uses() {
+    let m = model(
+        "type mode_t: [fast, slow]; unit u { sample_e: event; v: uint; \
+         cover sample_e is { item x: mode_t = v; item y: nowhere_t = v; }; };",
+    );
+    assert!(matches!(
+        uses(&m, "sample_e")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "v").len(), 2);
+    assert!(
+        uses(&m, "v")
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert!(matches!(
+        type_refs(&m, "mode_t")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(
+        type_refs(&m, "nowhere_t")[0].resolution,
+        Resolution::Unresolved
+    );
+}
+
+#[test]
+fn expect_rules_record_operand_and_else_body_uses() {
+    let m = model(
+        "unit u { ready: bool; ev: event; \
+         expect @ev => {true(ready); true(absent)} else { dut_error(ready); }; };",
+    );
+    assert!(uses(&m, "ready").len() >= 2);
+    assert!(
+        uses(&m, "ready")
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert_eq!(uses(&m, "absent")[0].resolution, Resolution::Unresolved);
+}
+
+#[test]
+fn typeof_arguments_are_value_uses_in_the_declaring_scope() {
+    let m = model("struct s { head: uint; g(): uint is { var t: typeof(head); return 0; }; };");
+    let first = uses(&m, "head");
+    assert_eq!(first.len(), 1);
+    assert!(matches!(first[0].resolution, Resolution::Resolved(_)));
+}
+
+#[test]
+fn numeric_type_and_type_declarations_reference_their_base() {
+    let m = model(
+        "struct impl_s { v: uint; }; numeric_type nt: impl_s; numeric_type bad: nope_s; type alias: impl_s;",
+    );
+    let impl_refs = type_refs(&m, "impl_s");
+    assert_eq!(impl_refs.len(), 2);
+    assert!(
+        impl_refs
+            .iter()
+            .all(|r| matches!(r.resolution, Resolution::Resolved(_)))
+    );
+    assert_eq!(
+        type_refs(&m, "nope_s")[0].resolution,
+        Resolution::Unresolved
+    );
+}

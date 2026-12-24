@@ -450,8 +450,18 @@ impl ResolveModel {
         }
         for ((declaration, scope), &module) in declarations.iter().zip(&scopes).zip(decl_modules) {
             model.current_module = module;
+            // `type n: other;` and `numeric_type n: impl_struct;` name a
+            // base type (5.8.4); both are type-position references.
+            if matches!(
+                declaration.kind,
+                DeclarationKind::Type | DeclarationKind::NumericType
+            ) && let Some(underlying) = &declaration.underlying
+            {
+                reference_type(&mut model, *scope, underlying);
+            }
             for member in &declaration.members {
                 reference_member_types(&mut model, *scope, member);
+                use_member_exprs(&mut model, *scope, member);
             }
         }
         // Slice 4: expression uses, resolved against the finished graph.
@@ -1042,6 +1052,83 @@ fn reference_type(model: &mut ResolveModel, scope: ScopeId, ty: &TypeExpr) {
             for arg in args {
                 reference_type(model, scope, arg);
             }
+        }
+        // `typeof(exp)` / `typeof_item(exp)` (5.9): the argument is an
+        // ordinary expression whose names resolve in the declaring scope.
+        TypeExpr::TypeOf { expr, .. } | TypeExpr::TypeOfItem { expr, .. } => {
+            use_expr(model, scope, expr, None);
+        }
+        _ => {}
+    }
+}
+
+/// Record the expression uses of members whose bodies are not statement
+/// blocks: `keep` constraints, coverage groups (event, item types and
+/// sampled expressions) and `expect`/`assume` rules (their operand
+/// expressions and `else` failure actions). `bind` constraints name HDL
+/// paths, not program names, so they are skipped. A `when` view's own
+/// members live in a nested scope and are not recorded here.
+fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
+    match member {
+        Member::Constraint(constraint) if !constraint.is_bind => {
+            use_expr(model, scope, &constraint.expr, None);
+        }
+        Member::Cover(group) => {
+            use_expr(model, scope, &group.event, None);
+            for item in &group.items {
+                if let Some(ty) = &item.ty {
+                    reference_type(model, scope, ty);
+                }
+                if let Some(expr) = &item.expr {
+                    use_expr(model, scope, expr, None);
+                }
+            }
+        }
+        Member::Expect(rule) => {
+            use_temporal(model, scope, &rule.te);
+            let block = model.push_scope(scope, ScopeKind::Method);
+            declare_block(model, block, &rule.else_body);
+        }
+        _ => {}
+    }
+}
+
+/// The value expressions inside a temporal expression. Event paths name
+/// events, not values, so they are not uses; unknown forms are skipped.
+fn use_temporal(model: &mut ResolveModel, scope: ScopeId, te: &crate::ast::TemporalExpr) {
+    use crate::ast::TemporalExpr as T;
+    match te {
+        T::True { expr } | T::EdgeSample { expr, .. } => use_expr(model, scope, expr, None),
+        T::IndexedEventRef { target } => use_expr(model, scope, target, None),
+        T::Sequence { items } => {
+            for item in items {
+                use_temporal(model, scope, item);
+            }
+        }
+        T::Yield { lhs, rhs } => {
+            use_temporal(model, scope, lhs);
+            use_temporal(model, scope, rhs);
+        }
+        T::And(a, b) | T::Or(a, b) => {
+            use_temporal(model, scope, a);
+            use_temporal(model, scope, b);
+        }
+        T::Not(inner)
+        | T::Fail(inner)
+        | T::Eventually(inner)
+        | T::Group(inner)
+        | T::Detach(inner) => {
+            use_temporal(model, scope, inner);
+        }
+        T::Repeat { low, high, te, .. } => {
+            for bound in [low, high].into_iter().flatten() {
+                use_expr(model, scope, bound, None);
+            }
+            use_temporal(model, scope, te);
+        }
+        T::Sampled { te, event } => {
+            use_temporal(model, scope, te);
+            use_temporal(model, scope, event);
         }
         _ => {}
     }
