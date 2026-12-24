@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage]\nCommands:\n  tokens  tokenize the source (does not parse)\n  parse   parse the source and print the AST or diagnostics\n  elab    parse and fold like/extend into elaborated types\n  run     parse, elaborate and run the phases: sys.setup, generate,\n          run/extract/check/finalize over the field tree (Table 1,\n          28.3) and the 9.13 generation sub-phases (--seed N for\n          reproducible gen)\n          --solver auto|enumerate|pumpkin selects a constraint solver.\n          Pumpkin requires the solver-pumpkin build feature.\n\n`elab` and `run` check definite type mismatches in methods, field\ninitial values, constraints, on bodies and coverage items/Boolean options. Typed method\nparameters and known local initializer kinds propagate; uncertain types\nstay unchecked. Nested membership, casts, slices, tables, evaluate/new\nbodies, statement values and temporal rule/wait values are traversed.\nKnown list indexes and membership containers/element kinds are checked.\nList containment respects repeated values; set scalar domains remain partial.\nRegistered static fields and qualified call signatures retain declared\nkinds; static bodies are checked in their declaring namespace without me.\nMethod extensions inherit omitted annotations; definite signature mismatches\nreport E0225 after composition and template substitution.\nFirst/also/only bodies share ordering and replacement policies, including\nimplicit result slots and suspended calls; ancestor wrappers are retained.\nBare static method calls are an explicit non-goal; a bare name that resolves to a static method on another type reports E0401 with the required qualified form.\nAliases default through their representation with a 64-alias limit.\nKnown variable/assignment/field/parameter/return contexts type evaluate/new;\nqualified calls and indexed targets supply hints without evaluating paths.\nMethod return metadata persists across TCM suspension. Unresolved contexts\nstill require explicit types. General bidirectional inference remains absent.\n\nList min/max/min_index/max_index accept an optional key expression\nwith it bound to each item; has/count/all/all_indices accept one\nboolean item expression with it bound to each item (clause 27).\nand_all/or_all also accept a Boolean item expression.\nfirst/last and their index forms search for a matching item.\nall_different checks optional keys, unique keeps the first item for each raw or projected key,\nand sort returns a stable copy ordered by scalar values or keys.\nsort_by_field uses a named scalar field on each struct item.\nget_indices selects items in the order of their requested indexes.\nKnown list routine arguments are checked for index, item, list and selector kinds.\nresize(size[, filler[, keep_old]]) changes the list in place.\n\nScheduled instance calls retain frames and completed expression values\nacross suspension, including assignments, conditions, arguments, receivers,\nreturns, print parts and loop headers. Scoped evaluate/constructor actions,\nlist callbacks, static methods and on blocks remain atomic. Generation,\ncoverage observation and check/expect failure actions are permanently\natomic: a wait or sync reached there is E0425 (E0228 when written directly\nin a failure action).\nCompute arguments receive declared parameter contexts. Instance event keys\nisolate owners across bare/dotted/alias spellings; emission receivers and\nhooks/coverage process once. Rule monitors and failure actions belong to each\ncreated instance, including later allocations. Event paths bind at entry;\nactive rebinding and indexed temporal paths remain gaps.\n\nTemporal rules and waits retain sampled proposition and repeat-bound\nvalues. Temporal change/rise/fall sample Boolean, integer and enumeral\nexpressions; general event-specific timelines remain incomplete.\n\nThe native HDL bridge transports signed 32-bit values; wider/MVL transfers\nare rejected. Startup/commands/finish have bounded handshakes and E0408\nerrors. E1647_XEZIM_TIMEOUT_MS sets the deadline (1..300000; default 30000).\nE1647_XEZIM_WAVE=1 enables optional waveform instrumentation. The explicit\nxezim profile does not qualify general e/HDL event ordering.\n\n`run --coverage` prints the coverage groups' buckets and grades after\nthe run (clause 14). Collection starts disabled: enable it with\nset_config(cover, mode, normal). Mode off pauses collection; count_only\nalso collects counts. max_int_buckets accepts 0..65536 before sampling.\nset_config(print, radix, dec|hex|bin) sets the print action's integer\nradix; set_config(memory, gc_threshold, N) is validated and recorded.\nOther configuration categories/options report E0419.\ncovers.set_per_inst_for_struct, set_unicov_hier and\nset_cross_instance_collection configure per-unit splits, report labels and\ncross-instance aggregates; covers.get_top_size_items(n) lists the largest\nitems (docs/RUNTIME_CONFIG.md).\nCover groups support per_unit_instance, group/basic/derived when filters,\nand instance_no_collect with inst bound to the containing unit.\nIntegral ranges accept bucket widths and hit goals; at_least defaults\ncan be configured before sampling. set_config_max raises either numeric\ndefault. Range goals override item/group/global defaults. Zero-goal buckets are ungraded; named enumeral ranges use declaration order. Real ranges accept finite constant bounds.\nBasic-item ignore/illegal predicates exclude values and fully excluded\nbuckets. Instance variants use inst in per-unit groups. Illegal values\nreport after check hooks unless check_illegal_immediately is TRUE.\nCross/transition options run over earlier basic or derived item sources.\nSource order/names/arity are checked; expanded tuples have a 65536 scalar\ncomponent limit. Scalar derived ignore/illegal predicates also bind\nprev_<source> for transitions. Instance variants bind inst. Finite tuple\nclassification uses interval proofs and range splitting, with a 65536\nscalar-domain work limit per item refresh.\nCoverage derived names and range labels accept grouped/concatenated string\nliterals with runtime escape decoding. Supported initialized plain integer/\nstring const fields resolve in names/ranges/goals/weights after composition;\ncyclic or unsupported dependencies report E0224 when used by schemas.\nAliases and known int/uint widths (1..127 or star) resolve when initializers\nalready fit; runtime direct-operand precision shares the representation lookup.\nGeneral storage narrowing, unresolved widths and enums remain gaps.\nInvalid derived names report E0224.\nComposite predicates, general wide classification and full typing remain gaps.\n\nSimple ports joined by keep bind(p, q) or do_bind_unit() share one value:\nthe set's single hdl_path() if it has one, else an interpreter-held value\nwritten to every member. Two different hdl_path()s in one bound set, or an\nevent port bound to a simple port, report E0427. Bound event ports occur\nonce per sampled edge.\n\n`hdl_load(file, top)` uses the platform default simulator. A third\nstring argument selects a backend by name.\n\n`import x;` members, including those nested in when members, resolve to\n`x.e` next to the importing file; imported declarations are spliced before\nthe importing file's own and each file loads once. Missing imports report\nE0205, cyclic imports E0226 and chains deeper than 64 files E0227.";
+const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage] [--ucd-load FILE] [--ucd-save FILE]\nCommands:\n  tokens  tokenize the source (does not parse)\n  parse   parse the source and print the AST or diagnostics\n  elab    parse and fold like/extend into elaborated types\n  run     parse, elaborate and run the phases: sys.setup, generate,\n          run/extract/check/finalize over the field tree (Table 1,\n          28.3) and the 9.13 generation sub-phases (--seed N for\n          reproducible gen)\n          --ucd-load FILE adds the counts of a coverage database (.ucd) to the\n          run; --ucd-save FILE writes the run's database after the run. Both\n          need set_config(cover, mode, normal) (docs/COVERAGE_DATABASE.md).\n          --solver auto|enumerate|pumpkin selects a constraint solver.\n          Pumpkin requires the solver-pumpkin build feature.\n\n`elab` and `run` check definite type mismatches in methods, field\ninitial values, constraints, on bodies and coverage items/Boolean options. Typed method\nparameters and known local initializer kinds propagate; uncertain types\nstay unchecked. Nested membership, casts, slices, tables, evaluate/new\nbodies, statement values and temporal rule/wait values are traversed.\nKnown list indexes and membership containers/element kinds are checked.\nList containment respects repeated values; set scalar domains remain partial.\nRegistered static fields and qualified call signatures retain declared\nkinds; static bodies are checked in their declaring namespace without me.\nMethod extensions inherit omitted annotations; definite signature mismatches\nreport E0225 after composition and template substitution.\nFirst/also/only bodies share ordering and replacement policies, including\nimplicit result slots and suspended calls; ancestor wrappers are retained.\nBare static method calls are an explicit non-goal; a bare name that resolves to a static method on another type reports E0401 with the required qualified form.\nAliases default through their representation with a 64-alias limit.\nKnown variable/assignment/field/parameter/return contexts type evaluate/new;\nqualified calls and indexed targets supply hints without evaluating paths.\nMethod return metadata persists across TCM suspension. Unresolved contexts\nstill require explicit types. General bidirectional inference remains absent.\n\nList min/max/min_index/max_index accept an optional key expression\nwith it bound to each item; has/count/all/all_indices accept one\nboolean item expression with it bound to each item (clause 27).\nand_all/or_all also accept a Boolean item expression.\nfirst/last and their index forms search for a matching item.\nall_different checks optional keys, unique keeps the first item for each raw or projected key,\nand sort returns a stable copy ordered by scalar values or keys.\nsort_by_field uses a named scalar field on each struct item.\nget_indices selects items in the order of their requested indexes.\nKnown list routine arguments are checked for index, item, list and selector kinds.\nresize(size[, filler[, keep_old]]) changes the list in place.\n\nScheduled instance calls retain frames and completed expression values\nacross suspension, including assignments, conditions, arguments, receivers,\nreturns, print parts and loop headers. Scoped evaluate/constructor actions,\nlist callbacks, static methods and on blocks remain atomic. Generation,\ncoverage observation and check/expect failure actions are permanently\natomic: a wait or sync reached there is E0425 (E0228 when written directly\nin a failure action).\nCompute arguments receive declared parameter contexts. Instance event keys\nisolate owners across bare/dotted/alias spellings; emission receivers and\nhooks/coverage process once. Rule monitors and failure actions belong to each\ncreated instance, including later allocations. Event paths bind at entry;\nactive rebinding and indexed temporal paths remain gaps.\n\nTemporal rules and waits retain sampled proposition and repeat-bound\nvalues. Temporal change/rise/fall sample Boolean, integer and enumeral\nexpressions; general event-specific timelines remain incomplete.\n\nThe native HDL bridge transports signed 32-bit values; wider/MVL transfers\nare rejected. Startup/commands/finish have bounded handshakes and E0408\nerrors. E1647_XEZIM_TIMEOUT_MS sets the deadline (1..300000; default 30000).\nE1647_XEZIM_WAVE=1 enables optional waveform instrumentation. The explicit\nxezim profile does not qualify general e/HDL event ordering.\n\n`run --coverage` prints the coverage groups' buckets and grades after\nthe run (clause 14). Collection starts disabled: enable it with\nset_config(cover, mode, normal). Mode off pauses collection; count_only\nalso collects counts. max_int_buckets accepts 0..65536 before sampling.\nset_config(print, radix, dec|hex|bin) sets the print action's integer\nradix; set_config(memory, gc_threshold, N) is validated and recorded.\nOther configuration categories/options report E0419.\ncovers.set_per_inst_for_struct, set_unicov_hier and\nset_cross_instance_collection configure per-unit splits, report labels and\ncross-instance aggregates; covers.get_top_size_items(n) lists the largest\nitems (docs/RUNTIME_CONFIG.md).\nCover groups support per_unit_instance, group/basic/derived when filters,\nand instance_no_collect with inst bound to the containing unit.\nIntegral ranges accept bucket widths and hit goals; at_least defaults\ncan be configured before sampling. set_config_max raises either numeric\ndefault. Range goals override item/group/global defaults. Zero-goal buckets are ungraded; named enumeral ranges use declaration order. Real ranges accept finite constant bounds.\nBasic-item ignore/illegal predicates exclude values and fully excluded\nbuckets. Instance variants use inst in per-unit groups. Illegal values\nreport after check hooks unless check_illegal_immediately is TRUE.\nCross/transition options run over earlier basic or derived item sources.\nSource order/names/arity are checked; expanded tuples have a 65536 scalar\ncomponent limit. Scalar derived ignore/illegal predicates also bind\nprev_<source> for transitions. Instance variants bind inst. Finite tuple\nclassification uses interval proofs and range splitting, with a 65536\nscalar-domain work limit per item refresh.\nCoverage derived names and range labels accept grouped/concatenated string\nliterals with runtime escape decoding. Supported initialized plain integer/\nstring const fields resolve in names/ranges/goals/weights after composition;\ncyclic or unsupported dependencies report E0224 when used by schemas.\nAliases and known int/uint widths (1..127 or star) resolve when initializers\nalready fit; runtime direct-operand precision shares the representation lookup.\nGeneral storage narrowing, unresolved widths and enums remain gaps.\nInvalid derived names report E0224.\nComposite predicates, general wide classification and full typing remain gaps.\n\nSimple ports joined by keep bind(p, q) or do_bind_unit() share one value:\nthe set's single hdl_path() if it has one, else an interpreter-held value\nwritten to every member. Two different hdl_path()s in one bound set, or an\nevent port bound to a simple port, report E0427. Bound event ports occur\nonce per sampled edge.\n\n`hdl_load(file, top)` uses the platform default simulator. A third\nstring argument selects a backend by name.\n\n`import x;` members, including those nested in when members, resolve to\n`x.e` next to the importing file; imported declarations are spliced before\nthe importing file's own and each file loads once. Missing imports report\nE0205, cyclic imports E0226 and chains deeper than 64 files E0227.";
 
 /// Parse `source` and splice in the files it imports through the shared
 /// loader (`e1647::imports`): `import a;` → `a.e` beside the importing
@@ -36,7 +36,20 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
     }
 }
 
-fn run(command: &str, path: &str, seed: u64, coverage_flag: bool, solver: Solver) -> ExitCode {
+/// The coverage database files named by `--ucd-load` and `--ucd-save`.
+struct UcdFiles {
+    load: Option<String>,
+    save: Option<String>,
+}
+
+fn run(
+    command: &str,
+    path: &str,
+    seed: u64,
+    coverage_flag: bool,
+    solver: Solver,
+    ucd_files: UcdFiles,
+) -> ExitCode {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(err) => {
@@ -128,7 +141,20 @@ fn run(command: &str, path: &str, seed: u64, coverage_flag: bool, solver: Solver
                 return ExitCode::FAILURE;
             }
             let show_coverage = coverage_flag;
-            let outcome = e1647::interp::run_with_solver(&elaborated, seed, &solver);
+            let mut ucd = e1647::interp::UcdRun {
+                load: None,
+                save: ucd_files.save,
+            };
+            if let Some(file) = &ucd_files.load {
+                match e1647::coverage::ucd::read_file(file) {
+                    Ok(database) => ucd.load = Some(database),
+                    Err(error) => {
+                        eprintln!("error[{}]: {}", error.code, error.message);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let outcome = e1647::interp::run_with_ucd(&elaborated, seed, &solver, &ucd);
             for diagnostic in &outcome.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
@@ -162,6 +188,10 @@ fn main() -> ExitCode {
     let mut seed: u64 = 1;
     let mut solver = Solver::Auto;
     let mut show_coverage = false;
+    let mut ucd_files = UcdFiles {
+        load: None,
+        save: None,
+    };
     let mut path: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--coverage" {
@@ -185,6 +215,33 @@ fn main() -> ExitCode {
                     eprintln!("invalid seed: {value}");
                     return ExitCode::FAILURE;
                 }
+            }
+        } else if matches!(arg.split('=').next(), Some("--ucd-load" | "--ucd-save")) {
+            let flag = if arg.starts_with("--ucd-load") {
+                "--ucd-load"
+            } else {
+                "--ucd-save"
+            };
+            if command != "run" {
+                eprintln!("{flag} is available only with run");
+                return ExitCode::FAILURE;
+            }
+            let Some(value) = arg
+                .split_once('=')
+                .map(|(_, value)| value.to_owned())
+                .or_else(|| args.next())
+            else {
+                eprintln!("{flag} requires a file name");
+                return ExitCode::FAILURE;
+            };
+            if value.is_empty() {
+                eprintln!("{flag} requires a file name");
+                return ExitCode::FAILURE;
+            }
+            if flag == "--ucd-load" {
+                ucd_files.load = Some(value);
+            } else {
+                ucd_files.save = Some(value);
             }
         } else if arg == "--solver" || arg.starts_with("--solver=") {
             if command != "run" {
@@ -221,7 +278,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    run(&command, &path, seed, show_coverage, solver)
+    run(&command, &path, seed, show_coverage, solver, ucd_files)
 }
 
 fn render_type(ty: &e1647::ast::TypeExpr) -> String {
