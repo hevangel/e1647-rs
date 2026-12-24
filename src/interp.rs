@@ -358,11 +358,11 @@ pub struct RunResult {
     pub output: String,
     pub diagnostics: Vec<Diagnostic>,
     pub coverage: Vec<crate::coverage::TypeCoverage>,
-    /// Shadow occurrence/sample timelines. These are diagnostic evidence
-    /// for TMP-01 and do not affect execution.
+    /// Occurrence and sample timelines (TMP-01); temporal waits and rules
+    /// execute from these.
     pub shadow_timelines: crate::timeline::TimelineSet,
-    /// Disagreements between the event timelines and the global cycle
-    /// log (TMP-01 comparison phase). Always 0 when the two models agree.
+    /// Inconsistencies between the global cycle timeline and the event
+    /// timelines (TMP-01). Always 0 when they agree.
     pub shadow_divergences: u64,
     /// Failed DUT checks, independent of fatal interpreter diagnostics.
     pub dut_errors: usize,
@@ -1301,20 +1301,17 @@ struct Interp<'a> {
     /// The `keep <port>.edge() == <value>` attribute values (9.7.3)
     /// per (type name, port name); the sampling default is `change`.
     port_edges: BTreeMap<(String, String), String>,
-    /// The run's temporal log (clause 12): one state per virtual cycle,
-    /// recording which events occurred in it. `emit` writes here and
-    /// temporal waits and per-instance rules read it. Physical instance
-    /// event keys isolate owners; events still share one global cycle log.
-    temporal_log: Vec<crate::temporal::State>,
-    /// Shadow occurrence/sample timelines (TMP-01 slice 2). The
-    /// interpreter still executes from `temporal_log`; this model records
-    /// the finer identity information for cross-checking.
+    /// Occurrence and sample timelines (clause 12, TMP-01): the global
+    /// cycle timeline, one timeline per physical event key and one
+    /// expression-sample timeline per rule or wait context. Temporal
+    /// waits and per-instance rules read their sampled paths from these
+    /// through cursors.
     shadow_timelines: crate::timeline::TimelineSet,
     shadow_event_timelines: BTreeMap<String, crate::timeline::TimelineId>,
     /// Expression-sample timeline of each rule or wait context.
     sample_timelines: BTreeMap<u64, crate::timeline::TimelineId>,
     shadow_occurrences: u64,
-    /// Count of timeline/log disagreements seen by occurrence queries.
+    /// Count of internal timeline inconsistencies (always 0 when sound).
     shadow_divergences: std::cell::Cell<u64>,
     instance_rules: Vec<InstanceRule>,
     next_rule_instance: usize,
@@ -2008,7 +2005,6 @@ fn run_inner(
         sim_prev: BTreeMap::new(),
         sim_trigger_prev: BTreeMap::new(),
         port_edges: collect_port_edge_attributes(elaborated),
-        temporal_log: Vec::new(),
         shadow_timelines: {
             let mut timelines = crate::timeline::TimelineSet::new();
             timelines.create(crate::timeline::TimelineKind::GlobalCycle);
@@ -2503,9 +2499,9 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         }
         let callbacks = historical_temporal_callbacks(context as u64);
         let end = if at_quit {
-            interp.temporal_log.len()
+            interp.cycle as usize + 1
         } else {
-            (interp.cycle as usize).min(interp.temporal_log.len())
+            interp.cycle as usize
         };
         let rule = &mut interp.instance_rules[context];
         let end = rule.end.map_or(end, |closed| end.min(closed));
@@ -2518,12 +2514,6 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         let path = rule
             .path
             .sync(&sources, start as u64, end as u64, interp.cycle);
-        note_path_divergence(
-            &interp.temporal_log,
-            start,
-            path,
-            &interp.shadow_divergences,
-        );
         let verdict = rule.monitor.observe(path, &callbacks);
         let kind = format!("{:?}", rule.declaration.kind).to_lowercase();
         match verdict {
@@ -2870,26 +2860,6 @@ fn resolve_method_blocks<'a>(
 
 /// Select the recorded expression values for one rule or wait. Missing
 /// historical samples do not fall back to present-day field values.
-/// Cross-check a path read through timeline cursors against the global
-/// cycle log it replaces; each disagreeing state counts as a divergence.
-fn note_path_divergence(
-    log: &[crate::temporal::State],
-    from: usize,
-    path: &[crate::temporal::State],
-    divergences: &std::cell::Cell<u64>,
-) {
-    let logged = log.get(from..from + path.len());
-    let clean = logged.is_some_and(|logged| {
-        logged
-            .iter()
-            .zip(path)
-            .all(|(logged, read)| logged.equivalent(read))
-    });
-    if !clean {
-        divergences.set(divergences.get() + 1);
-    }
-}
-
 fn historical_temporal_callbacks(context: u64) -> crate::temporal::EvalCallbacks<'static> {
     crate::temporal::EvalCallbacks {
         context: Some(context),
@@ -16145,14 +16115,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// The temporal log has one state per cycle up to the current one;
-    /// cycles where nothing was emitted carry empty states.
-    fn pad_log(&mut self) {
-        while self.temporal_log.len() <= self.cycle as usize {
-            self.temporal_log.push(crate::temporal::State::default());
-        }
-    }
-
     /// Freeze rule expressions before closing each global sampling
     /// period, including cycles advanced inside inline waits.
     fn advance_temporal_cycles(&mut self, cycles: u64) {
@@ -16160,7 +16122,6 @@ impl<'a> Interp<'a> {
             self.sample_rule_values();
             self.sample_wait_edge_values();
             self.cycle = self.cycle.saturating_add(1);
-            self.pad_log();
         }
     }
 
@@ -16292,13 +16253,10 @@ impl<'a> Interp<'a> {
         context: u64,
     ) {
         let (booleans, numerics) = self.evaluate_temporal_exprs(te, frame, me);
-        self.pad_log();
         for (expr, value) in booleans {
-            self.temporal_log[self.cycle as usize].record_boolean(context, expr, value);
             self.record_probe(context, expr, crate::timeline::ProbeKind::Boolean(value));
         }
         for (expr, value) in numerics {
-            self.temporal_log[self.cycle as usize].record_numeric(context, expr, value);
             self.record_probe(context, expr, crate::timeline::ProbeKind::Numeric(value));
         }
         self.sample_temporal_edges(te, frame, me, context, false);
@@ -16347,7 +16305,6 @@ impl<'a> Interp<'a> {
                 Some(true) => self.sample_temporal_edge(context, routine, expr, frame, me),
                 None => None,
             };
-            self.temporal_log[self.cycle as usize].record_edge(context, routine, expr, value);
             self.record_probe(
                 context,
                 expr,
@@ -16491,8 +16448,7 @@ impl<'a> Interp<'a> {
     }
 
     /// Append one event occurrence to the global cycle timeline and to
-    /// the event's own timeline. Every `temporal_log` event record has
-    /// a matching call.
+    /// the event's own timeline.
     fn append_shadow_occurrence(&mut self, key: &str, owner: Option<usize>) {
         let occurrence = crate::timeline::OccurrenceId(self.shadow_occurrences);
         self.shadow_occurrences += 1;
@@ -16552,50 +16508,44 @@ impl<'a> Interp<'a> {
     }
 
     /// How many times `key` occurred in `cycle`, read from the event's
-    /// timeline. The answer is cross-checked against the global log.
+    /// timeline.
     fn timeline_occurrences(&self, key: &str, cycle: u64) -> usize {
-        let count = self
-            .shadow_event_timelines
+        self.shadow_event_timelines
             .get(key)
             .and_then(|id| self.shadow_timelines.get(*id))
-            .map_or(0, |timeline| timeline.count_in_cycle(cycle));
-        let logged = self.temporal_log.get(cycle as usize).map_or(0, |state| {
-            state.occurrence_count(&key.split('.').map(str::to_owned).collect::<Vec<_>>())
-        });
-        if count != logged {
-            self.shadow_divergences
-                .set(self.shadow_divergences.get() + 1);
-        }
-        count
+            .map_or(0, |timeline| timeline.count_in_cycle(cycle))
     }
 
-    /// Full comparison at end of run: every logged event record must have
-    /// the same per-cycle count on its timeline, and the timelines must
-    /// not hold occurrences the log lacks.
+    /// End-of-run consistency check: in every cycle, the global cycle
+    /// timeline holds exactly the occurrences the event timelines hold.
     fn final_shadow_divergences(&self) -> u64 {
         let mut divergences = self.shadow_divergences.get();
-        let mut logged_total = 0usize;
-        for (cycle, state) in self.temporal_log.iter().enumerate() {
-            for (key, count) in state.occurrence_counts() {
-                logged_total += count;
-                let seen = self
-                    .shadow_event_timelines
-                    .get(key)
-                    .and_then(|id| self.shadow_timelines.get(*id))
-                    .map_or(0, |timeline| timeline.count_in_cycle(cycle as u64));
-                if seen != count {
-                    divergences += 1;
-                }
-            }
-        }
-        let timeline_total: usize = self
+        let global = self
+            .shadow_timelines
+            .get(crate::timeline::TimelineId(0))
+            .map_or(0, |timeline| timeline.samples().len());
+        let events: usize = self
             .shadow_event_timelines
             .values()
             .filter_map(|id| self.shadow_timelines.get(*id))
             .map(|timeline| timeline.samples().len())
             .sum();
-        if timeline_total != logged_total {
+        if global != events {
             divergences += 1;
+        }
+        for cycle in 0..=self.cycle {
+            let in_global = self
+                .shadow_timelines
+                .get(crate::timeline::TimelineId(0))
+                .map_or(0, |timeline| timeline.count_in_cycle(cycle));
+            let in_events: usize = self
+                .shadow_event_timelines
+                .keys()
+                .map(|key| self.timeline_occurrences(key, cycle))
+                .sum();
+            if in_global != in_events {
+                divergences += 1;
+            }
         }
         divergences
     }
@@ -16621,8 +16571,6 @@ impl<'a> Interp<'a> {
         };
         self.refresh_instance_rules();
         self.emitted.insert(key.clone());
-        self.pad_log();
-        self.temporal_log[self.cycle as usize].record(&key);
         self.append_shadow_occurrence(&key, owner);
         if !self.active_subtype_rules.is_empty() {
             self.sample_active_rules(true);
@@ -18136,7 +18084,6 @@ impl<'a> Interp<'a> {
             None => &mut local,
         };
         let states = cursor.sync(&sources, start as u64, self.cycle + 1, self.cycle);
-        note_path_divergence(&self.temporal_log, start, states, &self.shadow_divergences);
         let len = states.len();
         for end in observed.saturating_sub(1)..len {
             if crate::temporal::succeeds(te, &states[..=end], &callbacks)? {
@@ -18174,7 +18121,6 @@ impl<'a> Interp<'a> {
         sampling: (usize, u64),
     ) -> Result<Flow, ExecError> {
         let (start, context) = sampling;
-        self.pad_log();
         if self.suspend_eligible() {
             self.sample_temporal_values(te, frame, me, context);
             match self.temporal_wait_succeeded(te, start, context) {
@@ -19208,8 +19154,6 @@ impl<'a> Interp<'a> {
         }
         let path = format!("{type_name}::{event_name}");
         self.emitted.insert(path.clone());
-        self.pad_log();
-        self.temporal_log[self.cycle as usize].record(&path);
         self.append_shadow_occurrence(&path, None);
         self.wake_tcm_listeners(&path);
         // The static on blocks: `static on <event>` of the declaring

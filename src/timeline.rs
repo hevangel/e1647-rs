@@ -391,4 +391,84 @@ mod tests {
         assert_eq!(cursor.retained, vec![first, second]);
         assert!(set.poll(&mut cursor).is_empty());
     }
+
+    fn probe(value: Option<bool>) -> Probe {
+        Probe {
+            expr: Expr::IntLiteral {
+                text: "1".to_owned(),
+                span: (
+                    crate::lexer::Position {
+                        byte: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                    crate::lexer::Position {
+                        byte: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                ),
+            },
+            kind: ProbeKind::Boolean(value),
+        }
+    }
+
+    #[test]
+    fn path_cursor_reads_each_timeline_independently() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let b = set.create(TimelineKind::EventClock(OccurrenceId(1)));
+        let ctx = set.create(TimelineKind::ContextSamples(7));
+        set.append(a, 1, Vec::new());
+        set.append(a, 1, Vec::new());
+        set.append(b, 2, Vec::new());
+        set.upsert_probe(ctx, 1, probe(Some(false)));
+        set.upsert_probe(ctx, 1, probe(Some(true)));
+        let events = BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let contexts = BTreeMap::from([(7, ctx)]);
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let mut cursor = PathCursor::default();
+        let path = cursor.sync(&sources, 0, 3, 2);
+        assert_eq!(path.len(), 3);
+        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 2);
+        assert_eq!(path[1].occurrence_count(&["b".to_owned()]), 0);
+        assert_eq!(path[2].occurrence_count(&["b".to_owned()]), 1);
+        let mut expected = State::default();
+        expected.record("a");
+        expected.record("a");
+        expected.record_boolean(7, &probe(None).expr, Some(true));
+        assert!(path[1].equivalent(&expected), "re-sampling replaces");
+    }
+
+    #[test]
+    fn path_cursor_rereads_only_the_open_cycle() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let events = BTreeMap::from([("a".to_owned(), a)]);
+        let contexts = BTreeMap::new();
+        let mut cursor = PathCursor::default();
+        set.append(a, 0, Vec::new());
+        {
+            let sources = PathSources {
+                timelines: &set,
+                events: &events,
+                contexts: &contexts,
+            };
+            assert_eq!(cursor.sync(&sources, 0, 1, 0).len(), 1);
+        }
+        set.append(a, 0, Vec::new());
+        set.append(a, 1, Vec::new());
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let path = cursor.sync(&sources, 0, 2, 1);
+        assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 2);
+        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 1);
+    }
 }
