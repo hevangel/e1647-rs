@@ -137,22 +137,6 @@ fn multipliers_and_character_literals_evaluate() {
 }
 
 #[test]
-fn mvl_literals_are_reported_not_evaluated() {
-    let result = run_source(
-        "extend sys {\n    run() is also {\n        print 8'b10x1;\n    };\n};\n",
-        1,
-    );
-    assert_eq!(
-        result
-            .diagnostics
-            .iter()
-            .map(|d| d.message.clone())
-            .collect::<Vec<_>>(),
-        vec!["MVL literal '8'b10x1' is not evaluated yet".to_string()]
-    );
-}
-
-#[test]
 fn lists_support_push_size_and_indexing() {
     let output = clean_output(
         "extend sys {\n    run() is also {\n        var xs: list of uint;\n        xs.push(3);\n        xs.push(4);\n        print xs.size(), xs[0] + xs[1];\n        xs[1] = 10;\n        print xs[1];\n    };\n};\n",
@@ -863,6 +847,20 @@ fn clause_4_11_4_list_ptr_requires_lists_of_the_same_type() {
 }
 
 #[test]
+fn clause_4_11_4_list_ptr_rejects_unknown_element_types() {
+    // The identity operator must not silently compare lists whose
+    // creation sites did not record an element type.
+    let diagnostics = run_error(
+        "extend sys {\n    run() is also {\n        var a := {};\n        \
+         var b := {};\n        out(a list_ptr== b);\n    };\n};\n",
+    );
+    assert!(
+        diagnostics[0].contains("E0411") && diagnostics[0].contains("known list types"),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
 fn clause_4_6_list_concat_builds_a_fresh_list() {
     // `{ e1; e2; ... }` (clause 4.6, Table 12): a list element
     // contributes its items, a scalar element contributes itself.
@@ -1422,7 +1420,7 @@ fn case_ternary_and_outf_execute() {
 #[test]
 fn compute_calls_tcm_inline_and_waits_advance() {
     let output = clean_output(
-        "unit counter_u {\n    ticks: uint;\n    tick() @sys.any is {\n        var i: uint = 0;\n        while i < 3 {\n            i = i + 1;\n            ticks = ticks + 1;\n            wait cycle;\n        };\n    };\n};\nextend sys {\n    c: counter_u is instance;\n    run() is also {\n        compute c.tick();\n        print c.ticks;\n        emit sys.done;\n    };\n};\n",
+        "unit counter_u {\n    !ticks: uint;\n    tick() @sys.any is {\n        var i: uint = 0;\n        while i < 3 {\n            i = i + 1;\n            ticks = ticks + 1;\n            wait cycle;\n        };\n    };\n};\nextend sys {\n    c: counter_u is instance;\n    run() is also {\n        compute c.tick();\n        print c.ticks;\n        emit sys.done;\n    };\n};\n",
         1,
     );
     // The compute-called TCM runs atomically to its return; its waits
@@ -1527,7 +1525,7 @@ fn blocked_consumers_are_serviced_fifo() {
         "the first blocked consumer is serviced first: {output}"
     );
     assert!(
-        output.find("PRODUCED").is_some(),
+        output.contains("PRODUCED"),
         "the producer completes: {output}"
     );
 }
@@ -1962,16 +1960,101 @@ fn implication_and_not_evaluate_in_constraints() {
 }
 
 #[test]
-fn bind_constraints_are_skipped_by_gen() {
+fn unmodeled_bind_constraints_report_e0424_and_gen_still_runs() {
     // A bind constraint names HDL-side signals; gen must not treat it as
-    // a rejection predicate over e fields.
-    let output = clean_output(
+    // a rejection predicate over e fields. A bind the port model does not
+    // record (here: not a port, `external`) is reported (GEN-07), not
+    // silently skipped, and the value constraint still gates gen.
+    let result = run_source(
         "struct s {\n    v: uint(bits: 8);\n    keep bind (sig_clk, external);\n    \
          keep v < 10;\n};\n\
-         extend sys {\n    run() is {\n        var x: s;\n        gen x;\n        print x.v;\n    };\n};\n",
+         extend sys {\n    run() is {\n        var x: s;\n        gen x;\n        out(x.v < 10);\n    };\n};\n",
         3,
     );
-    assert!(output.contains('\n'), "output: {output}");
+    let rendered: Vec<_> = result.diagnostics.iter().map(|d| d.render()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(rendered[0].starts_with("3:5: error[E0424]"), "{rendered:?}");
+    assert!(rendered[0].contains("keep bind"), "{rendered:?}");
+    assert_eq!(result.output, "TRUE");
+}
+
+/// GEN-07: the recorded binding and attribute forms are consumed — no
+/// diagnostic — and the value constraints beside them gate gen.
+#[test]
+fn recorded_keep_forms_are_consumed_without_diagnostics() {
+    let output = clean_output(
+        "unit u {\n    x: uint;\n    keep x == 5;\n    \
+         p: in simple_port of bit is instance;\n    keep p.hdl_path() == \"top.p\";\n    \
+         q: in simple_port of bit is instance;\n    keep bind(p, q);\n    \
+         r: in simple_port of bit is instance;\n    keep bind(r, empty);\n    \
+         e$: in event_port is instance;\n    keep e$.hdl_path() == \"top.e\";\n    \
+         keep e$.edge() == rise;\n};\n\
+         extend sys {\n    child: u is instance;\n    keep child.pack_options() == packing.low_big_endian;\n    \
+         keep child.per_inst_cover() == DEFAULT;\n    y: uint;\n    keep y == 3;\n    \
+         run() is also {\n        out(y, \" \", child.p.is_connected(), \" \", child.r.is_connected());\n    };\n};\n",
+        1,
+    );
+    assert_eq!(output, "3 TRUE FALSE");
+}
+
+/// GEN-07: each attribute or binding form nothing records reports E0424
+/// at its own position instead of disappearing from gen.
+#[test]
+fn unrecorded_keep_forms_report_e0424() {
+    let result = run_source(
+        "unit u {\n    \
+         p: in simple_port of bit is instance;\n    \
+         keep p.delayed() == FALSE;\n    \
+         keep p.edge() == rise;\n    \
+         keep bind(p, external);\n};\n\
+         extend sys {\n    child: u is instance;\n    \
+         keep child.hdl_path() == \"top\";\n    \
+         y: uint;\n    \
+         keep y == 3 or child.hdl_path() == \"a\";\n    \
+         keep child.pack_options() == packing.low_big_endian or y == 2;\n};\n",
+        1,
+    );
+    let found: Vec<_> = result
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.start.line, d.start.column))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("E0424", 3, 5),
+            ("E0424", 4, 5),
+            ("E0424", 5, 5),
+            ("E0424", 9, 5),
+            ("E0424", 11, 5),
+            ("E0424", 12, 5),
+        ],
+        "{:?}",
+        result.diagnostics
+    );
+    let messages: Vec<_> = result.diagnostics.iter().map(|d| &d.message).collect();
+    assert!(messages[0].contains("delayed() port attribute is not modeled"));
+    assert!(messages[1].contains("<event port>.edge()"));
+    assert!(messages[2].contains("keep bind"));
+    assert!(messages[3].contains("<port>.hdl_path()"));
+    assert!(messages[4].contains("whole-constraint"));
+    assert!(messages[5].contains("pack_options() is recorded only"));
+}
+
+/// GEN-07: a value conjunct beside an unrecorded attribute conjunct
+/// still gates gen; only the attribute part is reported.
+#[test]
+fn value_conjunct_beside_unrecorded_attribute_still_gates_gen() {
+    let result = run_source(
+        "struct s {\n    v: uint(bits: 8);\n    \
+         keep v < 4 and me.hdl_path() == \"x\";\n};\n\
+         extend sys {\n    run() is {\n        var x: s;\n        \
+         for i from 1 to 20 { gen x; if x.v >= 4 { out(\"BAD\") }; };\n        out(\"done\");\n    };\n};\n",
+        7,
+    );
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["E0424"], "{:?}", result.diagnostics);
+    assert_eq!(result.output, "done");
 }
 
 #[test]
@@ -2005,8 +2088,8 @@ fn is_a_checks_enumeral_types_by_name() {
 
 #[test]
 fn string_match_evaluates_case_insensitive_full_string_literals() {
-    // Native string matching (clause 4.12.1) is case insensitive and
-    // always matches the full string; the literal subset compares
+    // Native string matching (clause 4.12.2) is case insensitive and
+    // always matches the full string; a literal pattern compares
     // equal-ignoring-case.
     let output = clean_output(
         "extend sys {\n    run() is also {\n        \
@@ -2018,39 +2101,21 @@ fn string_match_evaluates_case_insensitive_full_string_literals() {
 }
 
 #[test]
-fn string_match_reports_unsupported_pattern_shapes() {
-    // `/.../` selects AWK-style regular expressions (clause 4.12.2) and
-    // native meta-characters are unimplemented; both report E0410.
-    let result = run(
-        &elaborate(
-            &parse(
-                "extend sys {\n    run() is also {\n        print \"x\" ~ \"/ab+/\";\n    };\n};\n",
-            )
-            .declarations,
-        ),
-        1,
-    );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(
-        result.diagnostics[0].render().contains("E0410"),
-        "expected E0410: {:?}",
-        result.diagnostics[0].render()
-    );
-    let result = run(
-        &elaborate(
-            &parse(
-                "extend sys {\n    run() is also {\n        print \"x\" ~ \"a*b\";\n    };\n};\n",
-            )
-            .declarations,
-        ),
-        1,
-    );
-    assert_eq!(result.diagnostics.len(), 1);
-    assert!(
-        result.diagnostics[0].render().contains("E0410"),
-        "expected E0410: {:?}",
-        result.diagnostics[0].render()
-    );
+fn string_match_reports_invalid_and_unsupported_patterns() {
+    // A malformed `/.../` expression (clause 4.12.3) and an AWK escape
+    // outside the implemented set both report E0410.
+    for (pattern, kind) in [("/(ab/", "invalid"), ("/\\\\d/", "unsupported")] {
+        let source = format!(
+            "extend sys {{\n    run() is also {{\n        print \"x\" ~ \"{pattern}\";\n    }};\n}};\n"
+        );
+        let result = run(&elaborate(&parse(&source).declarations), 1);
+        assert_eq!(result.diagnostics.len(), 1);
+        let rendered = result.diagnostics[0].render();
+        assert!(
+            rendered.contains("E0410") && rendered.contains(kind),
+            "expected {kind} E0410: {rendered:?}"
+        );
+    }
 }
 
 #[test]
@@ -2161,6 +2226,25 @@ extend sys { run() is also { var sample: sample_s; gen sample; }; };
 fn gen_retries_with_hard_constraints_when_soft_preferences_conflict() {
     let source = include_str!("fixtures/generation_soft_preferences.e");
     assert_eq!(clean_output(source, 1), "3 3 7 14\n");
+}
+
+#[test]
+fn gen_keeps_the_highest_priority_compatible_soft_subset() {
+    // GEN-05: later soft constraints win, a conflicting high-priority soft
+    // constraint does not drop compatible lower-priority ones, and the
+    // result is the same for every seed. Lines: order (11), subset (code
+    // stays hard-bounded, other keeps its soft 6), groups (a + b == 10 and
+    // b == 2 beat a == 1), tail grouping past the rank bound (12), joint
+    // when-subtype siblings (a == 9 beats both parent preferences) and
+    // explicit chosen_from generation (code == 5 after code == 2 fails).
+    let source = include_str!("fixtures/generation_soft_priorities.e");
+    for seed in [1, 2, 7, 42] {
+        assert_eq!(
+            clean_output(source, seed),
+            "11 TRUE 6 8 2 12\n8 9\n5\n",
+            "seed {seed}"
+        );
+    }
 }
 
 #[test]
@@ -2535,6 +2619,27 @@ fn static_method_rejects_instance_dispatch() {
 }
 
 #[test]
+fn bare_static_call_reports_qualified_form() {
+    // TS-08: a bare call that names a static method on another type
+    // gets an explicit qualified-form diagnostic, not a generic
+    // method-not-found error.
+    let result = run_source(
+        "<'\nstruct math {\n    static twice(a: int): int is { return a * 2; };\n};\nextend sys {\n    run() is also {\n        out(twice(2));\n    };\n};\n'>\n",
+        1,
+    );
+    let rendered = result
+        .diagnostics
+        .iter()
+        .map(|d| d.render())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("E0401") && rendered.contains("must be called as math::twice"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn static_event_fires_both_on_forms_with_no_instance() {
     // T2.3 (clauses 11.1.4.1, 11.2): `emit Type::event` triggers the
     // declaring type's `static on` blocks and every type-qualified
@@ -2579,7 +2684,9 @@ fn select_constraints_are_no_ops_for_the_sampler() {
 }
 
 #[test]
-fn select_expressions_report_an_honest_eval_diagnostic() {
+fn action_select_range_keywords_report_e0426() {
+    // GEN-06: `min` refers to a generated field's legal range, which an
+    // action-position select has not got.
     let result = run(
         &elaborate(
             &parse(
@@ -2591,11 +2698,12 @@ fn select_expressions_report_an_honest_eval_diagnostic() {
         1,
     );
     assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].code, "E0426");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("select distribution expressions are not evaluated yet"),
-        "expected the honest select diagnostic: {:?}",
+            .contains("select choice 'min'"),
+        "{}",
         result.diagnostics[0].render()
     );
 }
@@ -2942,7 +3050,20 @@ fn select_normal_accepts_max_uint_expressions_like_the_corpus() {
 #[test]
 fn select_normal_resolves_named_integer_arguments_and_checks_overflow() {
     let source = include_str!("fixtures/select_named_integer_arguments.e");
-    assert_eq!(clean_output(source, 1), "-14 -1 7\n");
+    assert_eq!(clean_output(source, 1), "-14 -1\n");
+    let overflow = run_source(
+        r#"
+struct sample_s {
+    code: int(bits: 8);
+    keep code == 7;
+    keep soft code == select { 1 : normal(170141183460469231731687303715884105727 + 1, 0); };
+};
+extend sys { run() is also { var sample: sample_s; gen sample; }; };
+"#,
+        1,
+    );
+    assert_eq!(overflow.diagnostics.len(), 1);
+    assert_eq!(overflow.diagnostics[0].code, "E0426");
 }
 
 #[test]
@@ -2980,17 +3101,24 @@ fn select_choice_on_either_operand_side_biases() {
 }
 
 #[test]
-fn select_with_an_unevaluable_choice_keeps_the_field_free() {
-    // An arm whose choice cannot be evaluated (an unknown name) leaves
-    // the domain unwidened — the sampler draws naturally, no error.
-    let output = clean_output(
+fn select_with_an_unevaluable_choice_reports_e0426() {
+    // GEN-06: an arm whose choice cannot be evaluated (an unknown name)
+    // is reported instead of leaving the field silently unbiased.
+    let result = run_source(
         "struct s {\n    v: uint (bits: 8);\n};\n\
          extend s {\n    keep soft v == select {\n        100 : normal(WAT/2, 1);\n    };\n};\n\
-         extend sys {\n    run() is also {\n        var x: s;\n        gen x;\n        \
-         if x.v <= 255 {\n            out(\"OK\\n\");\n        };\n    };\n};\n",
+         extend sys {\n    run() is also {\n        var x: s;\n        gen x;\n    };\n};\n",
         1,
     );
-    assert_eq!(output, "OK\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0426");
+    assert!(
+        result.diagnostics[0]
+            .render()
+            .contains("normal ( WAT / 2 , 1 )"),
+        "{}",
+        result.diagnostics[0].render()
+    );
 }
 
 #[test]
@@ -4616,6 +4744,199 @@ fn sim_events_never_fire_without_a_simulator() {
     assert_eq!(result.output, "END\n");
 }
 
+/// A `sys` program declaring `event` (as written) whose `on` block prints
+/// `E`, and a run phase printing `C <i>` after each of `cycles` cycle
+/// boundaries. A `@sim` fire at a boundary runs before the resumed turn,
+/// so each `E` line precedes the `C` line of its cycle.
+fn sim_trigger_program(event: &str, cycles: u32) -> String {
+    format!(
+        "extend sys {{\n    {event}\n    on e {{\n        out(\"E\\n\");\n    }};\n    \
+         run() is also {{\n        for i from 1 to {cycles} {{\n            wait cycle;\n            \
+         out(\"C \", i, \"\\n\");\n        }};\n    }};\n}};\n"
+    )
+}
+
+#[test]
+fn sim_or_trigger_occurs_once_when_any_item_holds() {
+    // TMP-08: a multi-item `@sim` trigger joined by `or` samples every
+    // item at the same sampling point. `a` rises in cycles 1 and 4, `b`
+    // falls in cycles 2 and 4; cycle 3 has only the opposite edges, and
+    // cycle 4's two holding items are one occurrence.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(0, 1), (1, 1), (1, 0), (0, 1), (1, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is rise('top.a') @sim or fall('top.b') @sim;", 4),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "E\nC 1\nE\nC 2\nC 3\nE\nC 4\n");
+}
+
+#[test]
+fn sim_cycle_and_bare_triggers_occur_at_every_sampling_point() {
+    // TMP-08: `cycle @sim` and a bare `@sim` item hold at every
+    // simulator sampling point (each virtual cycle boundary while an HDL
+    // source is loaded), but not on the cycle-0 baseline pass.
+    for event in ["event e is cycle @sim;", "event e is @sim;"] {
+        let result = run_source_with_signals(
+            &sim_trigger_program(event, 3),
+            1,
+            e1647::hdl::InjectedSignals::new(),
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "E\nC 1\nE\nC 2\nE\nC 3\n", "{event}");
+        // Without an HDL source there is no sampling point at all.
+        let result = run_source(&sim_trigger_program(event, 3), 1);
+        assert_eq!(result.output, "C 1\nC 2\nC 3\n", "{event}");
+    }
+}
+
+#[test]
+fn sim_true_trigger_samples_the_level_at_each_sampling_point() {
+    // TMP-08: `true(exp) @sim` occurs at every sampling point at which
+    // the expression is true, repeating while it stays true (cycles 1, 2
+    // and 4) unlike `change`.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, value) in [2, 2, 2, 0, 2].into_iter().enumerate() {
+        signals.at("top.v", cycle as u64, value);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is true('top.v' == 2) @sim;", 4),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    // The value is already true at the cycle-0 baseline; that pass fires
+    // nothing.
+    assert_eq!(result.output, "E\nC 1\nE\nC 2\nC 3\nE\nC 4\n");
+}
+
+#[test]
+fn sim_grouped_and_guard_requires_every_item_at_one_sampling_point() {
+    // TMP-08: `(rise(clk) and true(en)) @sim` occurs only when both hold
+    // at the same sampling point. `clk` rises in cycles 1, 3 and 5; `en`
+    // is 1 from cycle 3. The edge baseline advances in cycle 1 although
+    // the guard fails there, so cycle 2's fall is no rise.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (clk, en)) in [(0, 0), (1, 0), (0, 0), (1, 1), (0, 1), (1, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        signals
+            .at("top.clk", cycle as u64, clk)
+            .at("top.en", cycle as u64, en);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program(
+            "event e is (rise('top.clk') and true('top.en' == 1)) @sim;",
+            5,
+        ),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "C 1\nC 2\nE\nC 3\nC 4\nE\nC 5\n");
+}
+
+#[test]
+fn sim_grouped_or_guard_occurs_once_when_any_item_holds() {
+    // TMP-08: `(fall(a) or true(b)) @sim` — `a` falls in cycle 1, `b` is
+    // true in cycles 1 and 3; cycle 1's two holding items are one
+    // occurrence.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(1, 0), (0, 1), (0, 0), (0, 1)].into_iter().enumerate() {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        &sim_trigger_program("event e is (fall('top.a') or true('top.b' == 1)) @sim;", 3),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "E\nC 1\nC 2\nE\nC 3\n");
+}
+
+#[test]
+fn sim_multi_item_trigger_wakes_a_waiting_tcm() {
+    // TMP-08: a multi-item trigger's occurrence takes the `emit` path, so
+    // a TCM waiting on the event resumes in the occurrence's cycle.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (cycle, (a, b)) in [(0, 0), (0, 0), (0, 1)].into_iter().enumerate() {
+        signals
+            .at("top.a", cycle as u64, a)
+            .at("top.b", cycle as u64, b);
+    }
+    let result = run_source_with_signals(
+        "extend sys {\n    event e is rise('top.a') @sim or rise('top.b') @sim;\n    \
+         waiter() @sys.any is {\n        wait @e;\n        out(\"WOKE\\n\");\n    };\n    \
+         run() is also {\n        start waiter();\n        for i from 1 to 3 {\n            \
+         wait cycle;\n            out(\"C \", i, \"\\n\");\n        };\n    };\n};\n",
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    // `b` rises in cycle 2: the waiter resumes after cycle 1's turn and
+    // before cycle 3's (same-cycle turn order is the scheduler's queue).
+    let output = &result.output;
+    let woke = output.find("WOKE").expect("the waiter resumes");
+    assert!(output.find("C 1").unwrap() < woke, "{output}");
+    assert!(woke < output.find("C 3").unwrap(), "{output}");
+    assert_eq!(output.matches("WOKE").count(), 1, "{output}");
+}
+
+#[test]
+fn sim_trigger_mixing_and_or_in_one_group_is_reported() {
+    // TMP-08: a grouped guard joining its items with both `and` and `or`
+    // keeps no structure in the parsed item list, so it is reported
+    // (E0402) instead of being read as either operator, and never fires.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals.at("top.a", 0, 0).at("top.a", 1, 1);
+    let result = run_source_with_signals(
+        &sim_trigger_program(
+            "event e is (rise('top.a') and true('top.a' == 1) or fall('top.a')) @sim;",
+            2,
+        ),
+        1,
+        signals,
+    );
+    assert_eq!(result.output, "C 1\nC 2\n");
+    let rendered: Vec<String> = result.diagnostics.iter().map(|d| d.render()).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(
+        rendered[0].contains("E0402") && rendered[0].contains("both 'and' and 'or'"),
+        "{rendered:?}"
+    );
+}
+
+#[test]
+fn sim_trigger_with_a_non_sim_item_is_not_wired() {
+    // A trigger mixing `@sim` with another sampling event stays unwired:
+    // event-to-event triggers are not sampled here, and firing only the
+    // `@sim` half would under-report the event.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals.at("top.a", 0, 0).at("top.a", 1, 1);
+    let result = run_source_with_signals(
+        &format!(
+            "extend sys {{ event other; }};\n{}",
+            sim_trigger_program("event e is rise('top.a') @sim or @other;", 2)
+        ),
+        1,
+        signals,
+    );
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "C 1\nC 2\n");
+}
+
 #[test]
 fn started_tcm_commences_when_its_sampling_event_occurs() {
     // 17.1.2: a TCM implicitly synchronizes on its designated sampling
@@ -5247,29 +5568,30 @@ fn port_disconnect_clears_the_bound_set() {
 }
 
 #[test]
-fn port_connect_and_remap_hdl_path_are_e0419() {
-    // T8.3: the method-port connection and HDL-path remapping calls are
-    // recognised (9.13.5-9.13.12) but not implemented in this stage.
+fn port_connect_and_remap_hdl_path_are_not_e0419_stubs() {
+    // LANG-14 (9.13): connect() on a simple port is an E0402 operand
+    // error (method ports are not modelled); remap_hdl_path() in the
+    // connect_ports() sub-phase gives a pathless port an HDL path.
     let result = run_source(
         "extend sys {\n    \
          p: inout simple_port of bit is instance;\n    \
          run() is also { p.connect(p); };\n};\n",
         1,
     );
-    assert_eq!(result.diagnostics[0].code, "E0419");
-    assert!(result.diagnostics[0].render().contains("'connect()'"));
-    let result = run_source(
-        "extend sys {\n    \
-         p: inout simple_port of bit is instance;\n    \
-         run() is also { p.remap_hdl_path(\"sig\"); };\n};\n",
-        1,
-    );
-    assert_eq!(result.diagnostics[0].code, "E0419");
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("'remap_hdl_path()'")
+            .contains("'connect()' connects method ports")
     );
+    let output = clean_output(
+        "extend sys {\n    \
+         p: inout simple_port of bit is instance;\n    \
+         connect_ports() is also { p.remap_hdl_path(\"sig\"); };\n    \
+         run() is also { out(p.is_connected(), \"\\n\"); };\n};\n",
+        1,
+    );
+    assert_eq!(output, "TRUE\n");
 }
 
 #[test]
@@ -5309,16 +5631,17 @@ fn get_ports_and_get_ports_recursively_return_port_handles() {
 }
 
 #[test]
-fn set_check_accepts_name_and_effect_and_optional_root_unit() {
-    // T8.5 (16.3.6): set_check(name, severity|effect [, root_unit])
-    // parses and arity-checks; the check-effect model is a later
-    // milestone so the accepted call has no effect. set_check_by_name
-    // (16.3.7) is an E0419 stub.
+fn set_check_accepts_match_and_effect_and_optional_root_unit() {
+    // T8.5 (16.3.6/16.3.7): set_check(match, effect [, root_unit]) and
+    // set_check_by_name(name, effect [, root_unit]) take a check effect;
+    // a message verbosity such as LOW is not one (E0402). The effect
+    // semantics are pinned in tests/check_effects.rs.
     let output = clean_output(
         "extend sys {\n    \
          run() is also {\n            \
-         set_check(\"chk\", LOW);\n            \
-         set_check(\"chk\", LOW, sys);\n            \
+         set_check(\"chk\", WARNING);\n            \
+         set_check(\"chk\", IGNORE, sys);\n            \
+         set_check_by_name(\"c\", ERROR_CONTINUE, sys);\n            \
          out(\"checked\\n\");\n        };\n};\n",
         1,
     );
@@ -5327,11 +5650,11 @@ fn set_check_accepts_name_and_effect_and_optional_root_unit() {
         "extend sys {\n    run() is also { set_check_by_name(\"c\", LOW); };\n};\n",
         1,
     );
-    assert_eq!(result.diagnostics[0].code, "E0419");
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
         result.diagnostics[0]
             .render()
-            .contains("'set_check_by_name()' is recognised (clause 16.3.7)")
+            .contains("'set_check_by_name' expects a check effect")
     );
 }
 
@@ -5425,21 +5748,27 @@ fn deep_copy_of_a_struct_is_a_fresh_instance() {
 }
 
 #[test]
-fn files_flush_log_file_is_e0419() {
+fn files_flush_log_file_records_the_flushed_log_prefix() {
     // T8.8 (30.5.16): the files singleton is reachable as a method
-    // receiver; flush_log_file() is recognised but not implemented.
+    // receiver; flush_log_file() records the output length at the call
+    // (the run's log is its captured output).
     let result = run_source(
-        "extend sys {\n    run() is also { files.flush_log_file(); };\n};\n",
+        "extend sys {\n    run() is also { out(\"ab\"); files.flush_log_file(); \
+         out(\"cd\"); files.flush_log_file(); };\n};\n",
         1,
     );
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0419");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "abcd");
+    assert_eq!(result.log_flushes, vec![2, 4]);
+    let result = run_source(
+        "extend sys {\n    run() is also { files.flush_log_file(1); };\n};\n",
+        1,
+    );
+    assert_eq!(result.diagnostics[0].code, "E0402");
     assert!(
-        diagnostic
+        result.diagnostics[0]
             .render()
-            .contains("'flush_log_file()' is recognised (clause 30.5.16)"),
-        "rendered: {}",
-        diagnostic.render()
+            .contains("'flush_log_file' expects 0 argument(s), got 1")
     );
 }
 
@@ -5513,8 +5842,8 @@ fn covers_compute_and_read_the_overall_grade() {
     // T8.9 (14.9.6): compute_overall_grade() computes and stores the
     // normalised grade (the covered-bucket fraction over the collected
     // groups, 0.0-1.0); get_overall_grade() reads the last computed
-    // value. get_ucd_path() (14.9.15-14.9.17) is the empty string — no
-    // coverage database is written in this stage.
+    // value. get_ucd_path() (14.9.15-14.9.17) is the empty string until
+    // covers.set_ucd_path() sets it (COV-11, tests/coverage_ucd.rs).
     let result = run_source_with_coverage(
         "extend sys {\n    \
          event cg;\n    ok: bool;\n    cover cg is { item ok: bool; };\n    \
@@ -5539,19 +5868,20 @@ fn covers_compute_and_read_the_overall_grade() {
 }
 
 #[test]
-fn covers_configuration_calls_are_e0419() {
-    // T8.9 (14.9.15-14.9.17): the coverage-configuration calls are
-    // recognised stubs.
+fn covers_configuration_calls_check_their_argument_shapes() {
+    // 14.9.15-14.9.17 (LANG-16): the coverage-configuration calls are
+    // implemented (tests/coverage_hierarchy.rs); a call whose arguments
+    // do not have the documented shape reports E0402.
     for call in [
         "covers.set_per_inst_for_struct(sys, sys)",
-        "covers.set_unicov_hier(sys, \"u0\")",
+        "covers.set_unicov_hier(n, \"u0\")",
         "covers.set_cross_instance_collection(n, \"p\", TRUE)",
-        "covers.get_top_size_items(3)",
+        "covers.get_top_size_items(\"3\")",
     ] {
         let source =
             format!("extend sys {{\n    n: uint;\n    run() is also {{ {call}; }};\n}};\n");
         let result = run_source(&source, 1);
-        assert_eq!(result.diagnostics[0].code, "E0419", "call: {call}");
+        assert_eq!(result.diagnostics[0].code, "E0402", "call: {call}");
     }
 }
 
@@ -5616,20 +5946,20 @@ fn for_each_over_an_integer_set_literal_and_a_set_value() {
 }
 
 #[test]
-fn rerun_is_e0419() {
-    // T8.1 (28.3.5.1): rerun() — deactivate at the end of the current
-    // tick, reactivate next cycle — has no per-tick struct activation
-    // in the coroutine model, so it is an honest E0419 stub.
-    let result = run_source("extend sys {\n    run() is also { sys.rerun(); };\n};\n", 1);
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0419");
-    assert!(
-        diagnostic
-            .render()
-            .contains("'rerun()' is recognised (clause 28.3.5.1)"),
-        "rendered: {}",
-        diagnostic.render()
+fn rerun_reactivates_sys_in_the_next_cycle() {
+    // LANG-14 (28.3.5.1): sys.rerun() ends sys's run() at the end of
+    // the tick (quit() runs) and calls run() again next cycle.
+    let output = clean_output(
+        "extend sys {\n    \
+         !count: uint;\n    \
+         run() is also {\n        \
+         count += 1;\n        \
+         out(\"run \", count, \"\\n\");\n        \
+         if count < 2 { sys.rerun(); wait cycle; out(\"not reached\\n\"); };\n    };\n    \
+         quit() is also { out(\"quit \", count, \"\\n\"); };\n};\n",
+        1,
     );
+    assert_eq!(output, "run 1\nquit 1\nrun 2\nquit 2\n");
 }
 
 #[test]
@@ -5748,29 +6078,110 @@ fn annotation_api_get_all_annotations_lists_recorded_attachments() {
     );
 }
 
-#[test]
-fn annotation_api_element_surface_is_e0419_stubs() {
-    // The element-taking calls and the definition-element surface are
-    // recognised and arity-checked but report E0419 at run time: there
-    // is no rf_definition_element model in this stage.
-    let imported = "<'\nannotation @development { developer: string; };\n'>";
-    let source = "<'\nimport ann;\n\
-                  @development struct packet_s { x: uint; };\n\
-                  extend sys {\n    run() is {\n        \
-                  out(@development.get_attached_annotation(NULL));\n    \
-                  };\n};\n'>";
-    let result = run_two_modules(imported, source, 1);
+/// Run one statement of the clause 35.4 API against a non-repeatable
+/// `@development` and a repeatable `@reviewed` annotation type and
+/// return the rendered diagnostics and the output.
+fn run_annotation_api_statement(statement: &str) -> (Vec<String>, String) {
+    let imported = "<'\nannotation @development { developer: string; };\n\
+                    repeatable annotation @reviewed { by: string; };\n'>";
+    let source = format!(
+        "<'\nimport ann;\n\
+         @development struct packet_s {{ x: uint; }};\n\
+         extend sys {{\n    run() is {{\n        \
+         var e: rf_definition_element;\n        \
+         {statement}\n    \
+         }};\n}};\n'>"
+    );
+    let result = run_two_modules(imported, &source, 1);
     let rendered = result
         .diagnostics
         .iter()
         .map(|d| d.render())
         .collect::<Vec<_>>();
-    assert_eq!(
-        rendered,
-        vec![
-            "6:13: error[E0419]: 'get_attached_annotation()' is recognised (clause 35.4) but not implemented in this stage"
-        ]
+    (rendered, result.output)
+}
+
+#[test]
+fn annotation_api_is_applicable_returns_the_default_hook_result() {
+    // LANG-17 (clause 35.4): the default is_applicable() hook answers
+    // TRUE; annotation types cannot be extended or declare methods, so
+    // no restricting hook exists.
+    let (diagnostics, output) = run_annotation_api_statement(
+        "out(@development.is_applicable(e), \" \", @reviewed.is_applicable(e));",
     );
+    assert!(diagnostics.is_empty(), "run diagnostics: {diagnostics:?}");
+    assert_eq!(output, "TRUE TRUE");
+}
+
+#[test]
+fn annotation_api_element_lookups_report_precise_diagnostics() {
+    // LANG-17 (clause 35.4): without an rf_definition_element model the
+    // only element value is NULL, which has no attachments to look up;
+    // a non-reflection argument, a wrong arity and the non-repeatable
+    // rule are E0402 argument/type diagnostics, never E0419.
+    let cases = [
+        (
+            "out(@development.get_attached_annotation(e));",
+            "7:13: error[E0402]: '@development.get_attached_annotation()' got a NULL element: there is no definition element to look up (clause 35.4)",
+        ),
+        (
+            "out(@reviewed.get_attached_annotations_list(e).size());",
+            "7:13: error[E0402]: '@reviewed.get_attached_annotations_list()' got a NULL element: there is no definition element to look up (clause 35.4)",
+        ),
+        (
+            "out(@development.get_attached_annotations_list(5));",
+            "7:13: error[E0402]: '@development.get_attached_annotations_list()' expects an rf_definition_element argument, got a number",
+        ),
+        (
+            "out(@development.is_applicable(\"packet_s\"));",
+            "7:13: error[E0402]: '@development.is_applicable()' expects an rf_definition_element argument, got a string",
+        ),
+        (
+            "out(@development.get_attached_annotation());",
+            "7:13: error[E0402]: 'get_attached_annotation()' expects one argument, got 0",
+        ),
+        (
+            "out(@reviewed.get_attached_annotation(e));",
+            "7:13: error[E0402]: 'get_attached_annotation()' is defined only for non-repeatable annotation types (clause 35.4); '@reviewed' is repeatable; use 'get_attached_annotations_list()'",
+        ),
+        (
+            "out(@development.get_definition_element());",
+            "7:13: error[E0402]: 'get_definition_element()' is an instance method of an annotation (clause 35.4) and cannot be called on the annotation type '@development'; this stage records annotations as metadata, not instance values",
+        ),
+        (
+            "out(is_applicable(e));",
+            "7:13: error[E0402]: 'is_applicable()' is a method of an annotation type (clause 35.4); call it on the type, as '@name.is_applicable(element)'",
+        ),
+        (
+            "out(get_definition_element());",
+            "7:13: error[E0402]: 'get_definition_element()' is an instance method of an annotation (clause 35.4) and needs an annotation receiver; this stage records annotations as metadata, not instance values",
+        ),
+    ];
+    for (statement, expected) in cases {
+        let (diagnostics, _) = run_annotation_api_statement(statement);
+        assert_eq!(diagnostics, vec![expected.to_owned()], "{statement}");
+    }
+}
+
+#[test]
+fn user_method_named_like_the_annotation_api_wins() {
+    // LANG-17: the clause 35.4 names are builtins only for `@T.name()`
+    // and the bare-call diagnostic; a struct's own method of the same
+    // name is an ordinary method, bare or through a receiver.
+    let source = "<'\nstruct s {\n    is_applicable(x: int): bool is { result = x > 1; };\n    \
+                  check() is also { out(is_applicable(0)); };\n};\n\
+                  extend sys {\n    o: s;\n    run() is also { out(o.is_applicable(3)); };\n};\n'>";
+    let result = run_source(source, 1);
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.output, "TRUEFALSE");
 }
 
 #[test]
@@ -7141,4 +7552,120 @@ fn precision_rules_wrap_signed_32_bit_results() {
     // not a variable context (static_type_of does not resolve a
     // literal), so it computes unbounded and prints the full value.
     assert_eq!(output, "TRUE2147483648");
+}
+
+#[test]
+fn indexed_and_escaped_hdl_paths_round_trip_injected_signals() {
+    // LANG-02: the quoted path text is the simulator-side key, so the
+    // injected history can exercise indexes and escaped identifiers
+    // without the container-only xezim binary.
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals
+        .at("top.bus[3]", 0, 41)
+        .at("top.dut.\\g_core[0]", 0, 7);
+    let result = run_source_with_signals(
+        "extend sys {\n    run() is also {\n        \
+         var a: uint = 'top.bus[3]';\n        \
+         var b: uint = 'top.dut.\\g_core[0]';\n        \
+         'top.bus[3]' = a + 1;\n        \
+         var c: uint = 'top.bus[3]';\n        \
+         out(a, \" \", b, \" \", c, \"\\n\");\n    \
+         };\n};\n",
+        1,
+        signals,
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(result.output, "41 7 42\n");
+}
+
+#[test]
+fn sim_events_sample_indexed_and_escaped_hdl_paths() {
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals
+        .at("top.bus[3]", 0, 0)
+        .at("top.bus[3]", 1, 1)
+        .at("top.dut.\\g_core[0]", 0, 0)
+        .at("top.dut.\\g_core[0]", 1, 1)
+        .at("top.dut.\\g_core[0]", 2, 0);
+    let result = run_source_with_signals(
+        "extend sys {\n    \
+         event indexed is rise('top.bus[3]') @sim;\n    \
+         event escaped is rise('top.dut.\\g_core[0]') @sim;\n    \
+         on indexed { out(\"INDEXED\\n\"); };\n    \
+         on escaped { out(\"ESCAPED\\n\"); };\n    \
+         run() is also {\n        \
+         wait [3]*cycle;\n        \
+         out(\"END\\n\");\n    \
+         };\n};\n",
+        1,
+        signals,
+    );
+    assert!(
+        result.diagnostics.is_empty(),
+        "run diagnostics: {:?}",
+        result
+            .diagnostics
+            .iter()
+            .map(|d| d.render())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        result.output.matches("INDEXED\n").count(),
+        1,
+        "{}",
+        result.output
+    );
+    assert_eq!(
+        result.output.matches("ESCAPED\n").count(),
+        1,
+        "{}",
+        result.output
+    );
+    assert!(result.output.ends_with("END\n"), "{}", result.output);
+}
+
+#[test]
+fn hdl_run_rejects_negative_delays_before_loading_a_simulator() {
+    let diagnostics = run_error("extend sys { run() is also { hdl_run(-1); } };\n");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|line| line.contains("E0402") && line.contains("non-negative delay")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn base_typed_subtype_fields_are_revalidated_at_runtime() {
+    let result = run_source(
+        r#"
+        type mode_t: [a, b];
+        struct base_s { m: mode_t; };
+        struct derived_s like base_s {
+            when a'm { !x: uint = 7; };
+            when b'm { !y: uint = 8; };
+        };
+        extend sys {
+            run() is also {
+                var base: base_s = new derived_s;
+                base.m = a;
+                out(base.a'x, "\n");
+                base.m = b;
+                out(base.a'x, "\n");
+            };
+        };
+        "#,
+        1,
+    );
+    assert_eq!(result.output, "7\n");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0413");
 }

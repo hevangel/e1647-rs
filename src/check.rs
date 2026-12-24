@@ -56,6 +56,26 @@
 //!   `dut_error`/`dut_errorf`, `message`/`messagef`) inside a static
 //!   method (clauses 10.6.2, 16.3.2.1, 16.3.3, 16.3.4, 24.4.1; the
 //!   same restriction applies in the static `on` forms)
+//! - `E0228` a `wait`, temporal `wait` or `sync` at any depth of a
+//!   `check that` failure action (16.3.2.1) or an `expect`/`assume`
+//!   failure action (11.4), including bodies embedded in its expressions
+//!   (`evaluate { .. }`, `new .. with { .. }`), in its `select` choices
+//!   and in the operands of its temporal expressions. The failure forms are a
+//!   `dut_error` report;
+//!   general action bodies are accepted, but they run atomically with no
+//!   continuation (EX-04), so a time-consuming action in one is rejected.
+//!   A suspension reached through a called method is `E0425` at run time
+//! - `E0229` a `wait`, temporal `wait` or `sync` at any depth of an
+//!   action body embedded in an operand of an `expect`/`assume` temporal
+//!   expression (11.4) or an `event` definition (11.1.3), including
+//!   bodies in parsed `select` choices (EX-11). These operands are
+//!   evaluated while the expression is sampled (clause 12), atomically
+//!   and outside any TCM; `start` stays legal
+//! - `E0123` (the parser's evaluate-body code, clause 4.17.7) for a
+//!   `return`, `wait` or `sync` in an `evaluate` body inside a `select`
+//!   choice: choices are recorded as raw tokens, so the parser does not
+//!   see these bodies and the run would reject the choice (`E0426`) only
+//!   when it is drawn (EX-11)
 //! - `E0217` reserved ("static method 'f' can only be extended in the
 //!   struct that declares it" is reported as `E0309`, see below)
 //! - `E0218` a keyed-list key that is a static field or of list/set
@@ -102,6 +122,7 @@
 //! - `E0305` a static field declared physical (`%`) or
 //!   range-generated (`~`) (clause 6.9.3: a static field's one value
 //!   is neither packed nor generated per instance)
+//! - `E0230` an `is inline` field of unit type (use `is instance`)
 //! - `E0306` a static field of unit-instance type, or a list of unit
 //!   instances (clauses 6.9.3, 7.2.2, 7.2.4: a unit instance belongs
 //!   to its parent instance)
@@ -131,7 +152,7 @@
 
 use crate::ast::{
     Declaration, DeclarationKind, Expr, Field, KeepConstraint, Member, MethodDecl, ScalarBase,
-    Stmt, TypeExpr,
+    Stmt, TemporalExpr, TypeExpr,
 };
 use crate::diagnostic::Diagnostic;
 use std::collections::BTreeMap;
@@ -139,23 +160,17 @@ use std::collections::BTreeSet;
 
 pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    let waiting_methods = waiting_method_names(declarations);
     // Single-file scope: base `struct`/`unit`/`type` declarations are the
     // visible type universe. Multiple `extend` blocks of the same target are
     // legal, so duplicates are checked only among base declarations.
-    let mut declared: BTreeSet<&str> = BTreeSet::new();
-    for declaration in declarations {
-        if declaration.kind == DeclarationKind::Extend {
-            continue;
-        }
-        if !declared.insert(declaration.name.as_str()) {
-            diagnostics.push(Diagnostic::new(
-                "E0201",
-                format!("duplicate declaration '{}'", declaration.name),
-                declaration.name_span.0,
-                declaration.name_span.1,
-            ));
-        }
-    }
+    // The universe and the duplicate rule come from the shared resolver
+    // (TS-01): base declarations bind in the module scope's type namespace.
+    let model = crate::resolve::ResolveModel::from_declarations(declarations);
+    // Annotation declarations bind in the same namespace, so they need no
+    // separate insertion.
+    let declared = &model;
+    diagnostics.extend(model.duplicate_type_diagnostics());
     // The annotation types (clause 35.2): a struct-like kind in the type
     // namespace. Their names resolve in every type position (the
     // same-module restriction is E0321, a per-file pass — see
@@ -166,9 +181,6 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         .filter(|declaration| matches!(declaration.kind, DeclarationKind::Annotation { .. }))
         .map(|declaration| (declaration.name.as_str(), declaration))
         .collect();
-    for name in annotation_decls.keys() {
-        declared.insert(name);
-    }
     // The interface tables (clause 6.13, 6.3): which names are
     // interfaces, and the effective implemented-interface set per
     // struct/unit type name (like-chain bases and extend blocks
@@ -222,24 +234,9 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // Enumerals live in the file-global namespace once their `type` is
     // declared, so any `keep` constraint may reference them. Inline
     // enumerals (`kind : [imm, reg]`) contribute the same way.
-    let mut enumerals: BTreeSet<&str> = declarations
-        .iter()
-        .filter(|declaration| declaration.kind == DeclarationKind::Type)
-        .flat_map(|declaration| declaration.members.iter())
-        .filter_map(|member| match member {
-            Member::Enumeral(enumeral) => Some(enumeral.name.as_str()),
-            _ => None,
-        })
-        .collect();
-    for declaration in declarations {
-        for_each_field(&declaration.members, &mut |field| {
-            if let crate::ast::TypeExpr::InlineEnum { names, .. } = &field.ty {
-                for name in names {
-                    enumerals.insert(name.as_str());
-                }
-            }
-        });
-    }
+    // The names come from the shared resolver's enumerand index; a
+    // differential test pins them to the former checker-local set.
+    let enumerals: BTreeSet<&str> = model.enumerand_names();
     // The declaration-kind map of the unit-instance-type restriction
     // (E0306): which named types are `unit` declarations.
     let kinds: BTreeMap<&str, DeclarationKind> = declarations
@@ -275,14 +272,14 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     for declaration in declarations {
         check_extend_target(
             declaration,
-            &declared,
+            declared,
             &interfaces,
             &annotation_decls,
             &mut diagnostics,
         );
         check_like_target(
             declaration,
-            &declared,
+            declared,
             &interfaces,
             &annotation_decls,
             &mut diagnostics,
@@ -295,7 +292,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
             check_interface_inherited_conflicts(declaration, &interfaces, &mut diagnostics);
         }
         if let Some(underlying) = &declaration.underlying {
-            check_named_type(underlying, &declared, &templates, &mut diagnostics);
+            check_named_type(underlying, declared, &templates, &mut diagnostics);
             check_long_subtype(
                 underlying,
                 declaration.subtype_range.is_some(),
@@ -314,7 +311,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         }
         check_fields(
             declaration,
-            &declared,
+            declared,
             &struct_fields,
             &DeclCtx {
                 declarations,
@@ -327,7 +324,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         check_enumerals(declaration, &mut diagnostics);
         check_methods(
             declaration,
-            &declared,
+            declared,
             &struct_fields,
             &rgf_fields,
             &iface,
@@ -337,6 +334,9 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
         );
         check_static_members_in_whens(declaration, &mut diagnostics);
         check_static_method_extensions(declaration, declarations, &mut diagnostics);
+        check_failure_actions(&declaration.members, &mut diagnostics);
+        check_sampled_operand_bodies(&declaration.members, &waiting_methods, &mut diagnostics);
+        check_select_choice_evaluate_bodies(&declaration.members, &mut diagnostics);
         for_each_on(&declaration.members, &mut |on| {
             let mut seen: BTreeSet<&str> = BTreeSet::new();
             let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
@@ -346,7 +346,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
             let own_rgf = own_rgf_names(declaration);
             let mut locals: BTreeMap<&str, &TypeExpr> = own_fields.clone();
             let scope = StatementScope {
-                declared: &declared,
+                declared,
                 struct_fields: &struct_fields,
                 own_fields: &own_fields,
                 iface: &iface,
@@ -408,7 +408,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
 
 fn check_extend_target(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     interfaces: &BTreeMap<&str, &Declaration>,
     annotation_decls: &BTreeMap<&str, &Declaration>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -447,7 +447,7 @@ fn check_extend_target(
         ));
         return;
     }
-    if !declared.contains(declaration.name.as_str())
+    if !declared.is_type_declared(declaration.name.as_str())
         && !crate::builtins::is_builtin_unit(declaration.name.as_str())
         // `any_unit` is the predefined base unit whose members compose
         // into every unit (the 24.9.2.14 message hooks are extendable on
@@ -469,7 +469,7 @@ fn check_extend_target(
 
 fn check_like_target(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     interfaces: &BTreeMap<&str, &Declaration>,
     annotation_decls: &BTreeMap<&str, &Declaration>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -503,7 +503,7 @@ fn check_like_target(
             like_span.0,
             like_span.1,
         ));
-    } else if !declared.contains(like.as_str()) && !crate::builtins::is_builtin_base(like) {
+    } else if !declared.is_type_declared(like.as_str()) && !crate::builtins::is_builtin_base(like) {
         diagnostics.push(Diagnostic::new(
             "E0203",
             format!("unknown type '{like}' in like clause"),
@@ -1041,7 +1041,8 @@ fn struct_interface_sets(declarations: &[Declaration]) -> BTreeMap<&str, Vec<Str
                 DeclarationKind::Extend => declaration.template_extend.is_none(),
                 DeclarationKind::Type
                 | DeclarationKind::Interface
-                | DeclarationKind::NumericType => false,
+                | DeclarationKind::NumericType
+                | DeclarationKind::MethodType => false,
                 // An annotation type composes through neither `like`
                 // nor `implementing` (clause 35.2: it cannot be
                 // inherited from — E0320).
@@ -1497,7 +1498,7 @@ struct DeclCtx<'d> {
 
 fn check_fields(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
     decl_ctx: &DeclCtx,
     kinds: &BTreeMap<&str, DeclarationKind>,
@@ -1554,6 +1555,7 @@ fn check_fields(
         check_range_gen_field(field, kinds, diagnostics);
         if !annotation_body {
             check_unit_instance_static_field(field, kinds, diagnostics);
+            check_unit_inline_field(field, kinds, diagnostics);
             check_keyed_list_key(&field.ty, decl_ctx.declarations, diagnostics);
         }
         if let Some(init) = &field.init {
@@ -1740,6 +1742,29 @@ fn check_unit_instance_static_field(
     }
 }
 
+/// `is inline` marks a struct field generated in place; a unit-typed
+/// field is a unit instance or reference and may not carry it (`E0230`).
+fn check_unit_inline_field(
+    field: &Field,
+    kinds: &BTreeMap<&str, DeclarationKind>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !field.is_inline {
+        return;
+    }
+    if let Some(unit_name) = unit_instance_type(&field.ty, kinds) {
+        diagnostics.push(Diagnostic::new(
+            "E0230",
+            format!(
+                "field '{}' of unit type '{unit_name}' cannot be 'is inline' (use 'is instance')",
+                field.name
+            ),
+            field.name_span.0,
+            field.name_span.1,
+        ));
+    }
+}
+
 /// The unit-instance type a type expression denotes, if any: a named
 /// `unit` (or a builtin unit such as `sys`), through a when-qualified
 /// spelling, or as a list element.
@@ -1784,7 +1809,7 @@ fn check_enumerals(declaration: &Declaration, diagnostics: &mut Vec<Diagnostic>)
 #[allow(clippy::too_many_arguments)]
 fn check_methods(
     declaration: &Declaration,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
     rgf_fields: &BTreeMap<&str, BTreeSet<&str>>,
     iface: &IfaceCtx,
@@ -2332,7 +2357,8 @@ fn keyed_list_key_field(key: &Expr) -> Option<&str> {
 /// nested `if` bodies — they are treated as one flat scope for now.
 /// 11.3's restriction: an `on` action block shall not contain any
 /// time-consuming actions or TCMs — `wait`, temporal `wait`, `sync`,
-/// `start` and `compute` at any depth of the block are rejected.
+/// `start` and `compute` at any depth of the block are rejected,
+/// including inside `evaluate { .. }` and `new .. with { .. }` bodies.
 fn check_on_body_time_consumption(
     statements: &[Stmt],
     on_path: &str,
@@ -2357,30 +2383,516 @@ fn check_on_body_time_consumption(
                 span.1,
             ));
         }
-        match statement {
-            Stmt::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                check_on_body_time_consumption(then_body, on_path, diagnostics);
-                if let Some(else_body) = else_body {
-                    check_on_body_time_consumption(else_body, on_path, diagnostics);
-                }
-            }
-            Stmt::While { body, .. } | Stmt::ForEach { body, .. } | Stmt::ForTo { body, .. } => {
-                check_on_body_time_consumption(body, on_path, diagnostics);
-            }
-            Stmt::Case { arms, default, .. } => {
-                for (_, body) in arms {
-                    check_on_body_time_consumption(body, on_path, diagnostics);
-                }
-                if let Some(default) = default {
-                    check_on_body_time_consumption(default, on_path, diagnostics);
+        // Every nested statement body (if/else, while, repeat..until,
+        // for, case arms, check failure bodies, evaluate and new..with
+        // bodies, including those in select choices and temporal
+        // expressions) is part of the block.
+        for_each_nested_body(statement, &mut |body| {
+            check_on_body_time_consumption(body, on_path, diagnostics)
+        });
+    }
+}
+
+/// Call `f` on each statement body nested directly in `statement`:
+/// every `Stmt` variant that carries a statement list, then the action
+/// bodies embedded in its own expressions (`evaluate { .. }`, `new ..
+/// with { .. }`). The embedded bodies are searched for in the
+/// statement's expressions, the expressions of its `wait`/`sync`
+/// temporal expression (EX-10) and the choices of every `select` among
+/// them, which are recorded as raw tokens and parsed here the way the
+/// run parses them (EX-10). Keep this exhaustive so the depth walkers
+/// (`E0210`, `E0228`) see every nested action.
+fn for_each_nested_body(statement: &Stmt, f: &mut dyn FnMut(&[Stmt])) {
+    let bodies = statement_bodies(statement);
+    for body in &bodies {
+        f(body);
+    }
+    let mut found: Vec<&Expr> = Vec::new();
+    for_each_stmt_expr(statement, &mut |expr| found.push(expr));
+    let te = match statement {
+        Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => Some(te),
+        _ => None,
+    };
+    if let Some(te) = te {
+        let mut roots = Vec::new();
+        temporal_operands(te, &mut roots);
+        for root in roots {
+            for_each_sub_expr(root, &mut |expr| found.push(expr));
+        }
+    }
+    for_each_embedded_body(&found, &bodies, f);
+}
+
+/// Call `f` on each `evaluate`/`new .. with` body among `found` (an
+/// expression walk) that lies outside `containers` and outside the
+/// other found bodies, then recurse into the parsed choices of each
+/// such `select`. A deeper body or `select` is reached when the walker
+/// descends into its container, so each body is visited exactly once.
+fn for_each_embedded_body(found: &[&Expr], containers: &[&[Stmt]], f: &mut dyn FnMut(&[Stmt])) {
+    let mut deeper: Vec<&Expr> = Vec::new();
+    let bodies = found.iter().filter_map(|expr| match expr {
+        Expr::Evaluate { body, .. } => Some(body.as_slice()),
+        Expr::New { inits, .. } => Some(inits.as_slice()),
+        _ => None,
+    });
+    for container in containers.iter().copied().chain(bodies) {
+        for_each_stmt_exprs(container, &mut |expr| deeper.push(expr));
+    }
+    for expr in found {
+        if deeper.iter().any(|inner| std::ptr::eq(*inner, *expr)) {
+            continue;
+        }
+        match expr {
+            Expr::Evaluate { body, .. } => f(body),
+            Expr::New { inits, .. } => f(inits),
+            // The weights are already in `found`; a choice is parsed
+            // only when the arm is drawn, as a value, `normal()` or a
+            // range list (GEN-06).
+            Expr::Select { arms, .. } => {
+                for arm in arms {
+                    let operands = crate::interp::select_choice_operands(&arm.choice);
+                    let mut inner: Vec<&Expr> = Vec::new();
+                    for operand in &operands {
+                        for_each_sub_expr(operand, &mut |expr| inner.push(expr));
+                    }
+                    for_each_embedded_body(&inner, &[], f);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// The expression operands of a temporal expression (`true(..)`, edge
+/// samples, indexed event receivers and repeat bounds), at any depth.
+fn temporal_operands<'a>(te: &'a TemporalExpr, out: &mut Vec<&'a Expr>) {
+    match te {
+        TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
+        TemporalExpr::IndexedEventRef { target } => out.push(target),
+        TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => out.push(expr),
+        TemporalExpr::Sequence { items } => {
+            for item in items {
+                temporal_operands(item, out);
+            }
+        }
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs)
+        | TemporalExpr::Sampled {
+            te: lhs,
+            event: rhs,
+        } => {
+            temporal_operands(lhs, out);
+            temporal_operands(rhs, out);
+        }
+        TemporalExpr::Not(te)
+        | TemporalExpr::Fail(te)
+        | TemporalExpr::Eventually(te)
+        | TemporalExpr::Group(te)
+        | TemporalExpr::Detach(te) => temporal_operands(te, out),
+        TemporalExpr::Repeat { low, high, te, .. } => {
+            out.extend(low.iter().chain(high.iter()));
+            temporal_operands(te, out);
+        }
+    }
+}
+
+/// The statement lists a `Stmt` variant carries directly.
+fn statement_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
+    match statement {
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            let mut bodies = vec![then_body.as_slice()];
+            if let Some(else_body) = else_body {
+                bodies.push(else_body);
+            }
+            bodies
+        }
+        Stmt::While { body, .. }
+        | Stmt::RepeatUntil { body, .. }
+        | Stmt::ForEach { body, .. }
+        | Stmt::ForTo { body, .. } => vec![body.as_slice()],
+        Stmt::Case { arms, default, .. } => {
+            let mut bodies: Vec<&[Stmt]> = arms.iter().map(|(_, body)| body.as_slice()).collect();
+            if let Some(default) = default {
+                bodies.push(default);
+            }
+            bodies
+        }
+        Stmt::Check { else_body, .. } => vec![else_body.as_slice()],
+        // Listed rather than `_`, so a new statement kind with a body
+        // cannot silently escape the walkers.
+        Stmt::VarDecl { .. }
+        | Stmt::Assign { .. }
+        | Stmt::RgfAssign { .. }
+        | Stmt::ExprStmt { .. }
+        | Stmt::Return { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Print { .. }
+        | Stmt::Gen { .. }
+        | Stmt::StopRun { .. }
+        | Stmt::SeqDo { .. }
+        | Stmt::Wait { .. }
+        | Stmt::WaitTemporal { .. }
+        | Stmt::Sync { .. }
+        | Stmt::Emit { .. }
+        | Stmt::Start { .. }
+        | Stmt::Compute { .. } => Vec::new(),
+    }
+}
+
+/// EX-04: check and rule failure actions are permanently atomic (see
+/// `E0228` in the module docs). Visits every method, `on` block and
+/// `expect`/`assume` member, descending into `when` subtype members.
+fn check_failure_actions(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+    for member in members {
+        match member {
+            Member::Method(method) => find_check_failure_actions(&method.body, diagnostics),
+            Member::On(on) => find_check_failure_actions(&on.body, diagnostics),
+            Member::Expect(expect) => {
+                let what = match expect.kind {
+                    crate::ast::ExpectKind::Expect => "an 'expect' failure action (11.4)",
+                    crate::ast::ExpectKind::Assume => "an 'assume' failure action (11.4)",
+                };
+                reject_failure_action_waits(&expect.else_body, what, diagnostics);
+            }
+            Member::When(when) => check_failure_actions(&when.members, diagnostics),
+            _ => {}
+        }
+    }
+}
+
+/// Find every `check that` in `statements` and reject the time-consuming
+/// actions of its failure body.
+fn find_check_failure_actions(statements: &[Stmt], diagnostics: &mut Vec<Diagnostic>) {
+    for statement in statements {
+        if let Stmt::Check { else_body, .. } = statement {
+            // The failure walk covers nested checks in the body too.
+            reject_failure_action_waits(
+                else_body,
+                "a 'check that' failure action (16.3.2.1)",
+                diagnostics,
+            );
+            continue;
+        }
+        for_each_nested_body(statement, &mut |body| {
+            find_check_failure_actions(body, diagnostics)
+        });
+    }
+}
+
+/// `E0228` for each `wait`, temporal `wait` or `sync` at any depth of a
+/// failure action body.
+fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mut Vec<Diagnostic>) {
+    reject_atomic_waits(
+        statements,
+        "E0228",
+        what,
+        "failure actions run atomically and cannot contain time-consuming actions",
+        diagnostics,
+    );
+}
+
+/// EX-11: the expression operands of a temporal expression outside any
+/// TCM (an `expect`/`assume` rule's or an `event` definition's) are
+/// evaluated while the expression is sampled, atomically and with no
+/// continuation. A `wait`, temporal `wait` or `sync` in an action body
+/// embedded in them (`evaluate { .. }`, which already reports `E0123`
+/// for these, and `new .. with { .. }`, at any depth and in parsed
+/// `select` choices) is `E0229`. `start` stays legal, as in a failure
+/// action. Descends into `when` subtype members.
+fn check_sampled_operand_bodies(
+    members: &[Member],
+    waiting: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for member in members {
+        let mut roots: Vec<&Expr> = Vec::new();
+        let what = match member {
+            Member::Expect(expect) => {
+                temporal_operands(&expect.te, &mut roots);
+                match expect.kind {
+                    crate::ast::ExpectKind::Expect => {
+                        "an 'expect' temporal expression (11.4)".to_owned()
+                    }
+                    crate::ast::ExpectKind::Assume => {
+                        "an 'assume' temporal expression (11.4)".to_owned()
+                    }
+                }
+            }
+            Member::Event(event) => {
+                roots.extend(
+                    event
+                        .trigger
+                        .iter()
+                        .flat_map(|trigger| &trigger.items)
+                        .filter_map(|item| item.condition.as_ref()),
+                );
+                format!("the '{}' event definition (11.1.3)", event.name)
+            }
+            Member::When(when) => {
+                check_sampled_operand_bodies(&when.members, waiting, diagnostics);
+                continue;
+            }
+            _ => continue,
+        };
+        let mut found: Vec<&Expr> = Vec::new();
+        for root in roots {
+            for_each_sub_expr(root, &mut |expr| found.push(expr));
+        }
+        // EX-13: a call, by method name, to a method that waits or syncs
+        // (directly or through other such calls) is the same error.
+        // `start` stays legal: its call is not an atomic-region call.
+        let mut started = Vec::new();
+        for expr in &found {
+            match expr {
+                Expr::Evaluate { body, .. } => collect_start_calls(body, &mut started),
+                Expr::New { inits, .. } => collect_start_calls(inits, &mut started),
+                _ => {}
+            }
+        }
+        for expr in &found {
+            if let Expr::Call { callee, span, .. } = expr
+                && !started.contains(span)
+                && let Some(name) = called_method_name(callee)
+                && waiting.contains(name)
+            {
+                diagnostics.push(Diagnostic::new(
+                    "E0229",
+                    format!(
+                        "{what} calls '{name}', which contains a time-consuming action; temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)"
+                    ),
+                    span.0,
+                    span.1,
+                ));
+            }
+        }
+        for_each_embedded_body(&found, &[], &mut |body| {
+            reject_atomic_waits(
+                body,
+                "E0229",
+                &what,
+                "temporal expressions are sampled atomically, outside any TCM, and cannot contain time-consuming actions (clause 12)",
+                diagnostics,
+            )
+        });
+    }
+}
+
+/// The method name a call expression names: a bare identifier or the
+/// last segment of a member access.
+fn called_method_name(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Ident { name, .. } | Expr::MemberAccess { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+/// Whether `statements` hold a `wait`, temporal `wait` or `sync` at any
+/// statement depth.
+fn body_waits(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| {
+        matches!(
+            statement,
+            Stmt::Wait { .. } | Stmt::WaitTemporal { .. } | Stmt::Sync { .. }
+        ) || statement_bodies(statement).into_iter().any(body_waits)
+    })
+}
+
+fn collect_start_calls(statements: &[Stmt], out: &mut Vec<crate::ast::Span>) {
+    for statement in statements {
+        if let Stmt::Start { call, .. } = statement {
+            out.push(call.span());
+        }
+        for body in statement_bodies(statement) {
+            collect_start_calls(body, out);
+        }
+    }
+}
+
+fn collect_methods<'a>(members: &'a [Member], out: &mut Vec<&'a MethodDecl>) {
+    for member in members {
+        match member {
+            Member::Method(method) => out.push(method),
+            Member::When(when) => collect_methods(&when.members, out),
+            _ => {}
+        }
+    }
+}
+
+/// EX-13: the names of methods that wait or sync, directly or through a
+/// call to another such method (a fixed point over method names). A name
+/// counts only when every method of that name waits, so an unrelated
+/// non-waiting method of the same name in another type is not blamed.
+/// Calls are matched by name only (no receiver typing), and a call
+/// reached through a `select` choice or a dynamic dispatch the name
+/// cannot tell apart is not followed; the run still reports it as `E0425`.
+fn waiting_method_names(declarations: &[Declaration]) -> BTreeSet<String> {
+    let mut methods: Vec<&MethodDecl> = Vec::new();
+    for declaration in declarations {
+        collect_methods(&declaration.members, &mut methods);
+    }
+    let mut waiting: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut names: BTreeMap<&str, bool> = BTreeMap::new();
+        for method in &methods {
+            let mut waits = body_waits(&method.body);
+            if !waits {
+                for_each_stmt_exprs(&method.body, &mut |expr| {
+                    if let Expr::Call { callee, .. } = expr
+                        && called_method_name(callee).is_some_and(|name| waiting.contains(name))
+                    {
+                        waits = true;
+                    }
+                });
+            }
+            let all = names.entry(method.name.as_str()).or_insert(true);
+            *all &= waits;
+        }
+        let next: BTreeSet<String> = names
+            .into_iter()
+            .filter(|(_, all)| *all)
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if next == waiting {
+            return waiting;
+        }
+        waiting = next;
+    }
+}
+
+/// EX-11: `E0123` for each `return`, `wait` or `sync` in an `evaluate`
+/// body of a `select` choice anywhere in `members` (see
+/// [`crate::interp::select_choice_evaluate_errors`]). The parser checks
+/// the evaluate bodies it parses; a choice is recorded as raw tokens
+/// and parsed only when the run draws it, so the check parses every
+/// choice here, nested choices included.
+fn check_select_choice_evaluate_bodies(members: &[Member], diagnostics: &mut Vec<Diagnostic>) {
+    for member in members {
+        let mut found: Vec<&Expr> = Vec::new();
+        let mut statements: &[Stmt] = &[];
+        match member {
+            Member::Field(field) => found.extend(&field.init),
+            Member::Constraint(constraint) => found.push(&constraint.expr),
+            Member::Enumeral(enumeral) => found.extend(&enumeral.value),
+            Member::Define { value, .. } => found.extend(value),
+            Member::Method(method) => {
+                found.extend(&method.tcm_event);
+                statements = &method.body;
+            }
+            Member::On(on) => statements = &on.body,
+            Member::Event(event) => found.extend(
+                event
+                    .trigger
+                    .iter()
+                    .flat_map(|trigger| &trigger.items)
+                    .filter_map(|item| item.condition.as_ref()),
+            ),
+            Member::Cover(cover) => {
+                found.push(&cover.event);
+                found.extend(cover.items.iter().filter_map(|item| item.expr.as_ref()));
+            }
+            Member::Expect(expect) => {
+                temporal_operands(&expect.te, &mut found);
+                statements = &expect.else_body;
+            }
+            Member::When(when) => {
+                check_select_choice_evaluate_bodies(&when.members, diagnostics);
+                continue;
+            }
+            Member::Port(_) | Member::Import { .. } | Member::Macro(_) => continue,
+        }
+        let mut exprs: Vec<&Expr> = Vec::new();
+        for root in found {
+            for_each_sub_expr(root, &mut |expr| exprs.push(expr));
+        }
+        for_each_stmt_exprs(statements, &mut |expr| exprs.push(expr));
+        push_temporal_sub_exprs(statements, &mut exprs);
+        reject_select_choice_evaluate_actions(exprs, diagnostics);
+    }
+}
+
+/// The `E0123` walk over `exprs`, a full expression walk that does not
+/// reach temporal expressions or `select` choices yet. Each embedded
+/// body adds the operands of its `wait`/`sync` temporal expressions,
+/// and each `select` choice is parsed and walked in turn, so every
+/// choice is checked once.
+fn reject_select_choice_evaluate_actions(mut exprs: Vec<&Expr>, diagnostics: &mut Vec<Diagnostic>) {
+    let mut next = 0;
+    while let Some(&expr) = exprs.get(next) {
+        next += 1;
+        match expr {
+            Expr::Evaluate { body, .. } | Expr::New { inits: body, .. } => {
+                push_temporal_sub_exprs(body, &mut exprs)
+            }
+            Expr::Select { arms, .. } => {
+                for arm in arms {
+                    let (operands, errors) =
+                        crate::interp::select_choice_evaluate_errors(&arm.choice);
+                    diagnostics.extend(errors);
+                    let mut inner: Vec<&Expr> = Vec::new();
+                    for operand in &operands {
+                        for_each_sub_expr(operand, &mut |expr| inner.push(expr));
+                    }
+                    reject_select_choice_evaluate_actions(inner, diagnostics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Push every sub-expression of the temporal expressions of the
+/// `wait`/`sync` statements in `statements` and their nested statement
+/// bodies. Bodies embedded in expressions are left to the caller, which
+/// finds each of them once through its expression walk.
+fn push_temporal_sub_exprs<'a>(statements: &'a [Stmt], out: &mut Vec<&'a Expr>) {
+    for statement in statements {
+        if let Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } = statement {
+            let mut operands = Vec::new();
+            temporal_operands(te, &mut operands);
+            for operand in operands {
+                for_each_sub_expr(operand, &mut |expr| out.push(expr));
+            }
+        }
+        for body in statement_bodies(statement) {
+            push_temporal_sub_exprs(body, out);
+        }
+    }
+}
+
+/// `code` for each `wait`, temporal `wait` or `sync` at any depth of an
+/// atomic action body; `what` names the region and `rule` the reason.
+fn reject_atomic_waits(
+    statements: &[Stmt],
+    code: &'static str,
+    what: &str,
+    rule: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for statement in statements {
+        let action = match statement {
+            Stmt::Wait { .. } => Some("'wait'"),
+            Stmt::WaitTemporal { .. } => Some("a temporal 'wait'"),
+            Stmt::Sync { .. } => Some("'sync'"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let span = statement.span();
+            diagnostics.push(Diagnostic::new(
+                code,
+                format!("{what} contains {action}; {rule}"),
+                span.0,
+                span.1,
+            ));
+        }
+        for_each_nested_body(statement, &mut |body| {
+            reject_atomic_waits(body, code, what, rule, diagnostics)
+        });
     }
 }
 
@@ -2392,7 +2904,7 @@ fn check_on_body_time_consumption(
 /// target rule (18.6, E0130): per declaration name, the set of its
 /// range-generated field names, plus the enclosing declaration's own.
 struct StatementScope<'a> {
-    declared: &'a BTreeSet<&'a str>,
+    declared: &'a crate::resolve::ResolveModel,
     struct_fields: &'a BTreeMap<&'a str, Vec<(&'a str, &'a TypeExpr)>>,
     own_fields: &'a BTreeMap<&'a str, &'a TypeExpr>,
     iface: &'a IfaceCtx<'a>,
@@ -2841,13 +3353,14 @@ fn check_type_static_types(ty: &TypeExpr, scope: &TypeScope, diagnostics: &mut V
 
 fn check_named_type(
     ty: &TypeExpr,
-    declared: &BTreeSet<&str>,
+    declared: &crate::resolve::ResolveModel,
     templates: &TemplateCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     match ty {
         TypeExpr::Named { name, span } => {
-            if !declared.contains(name.as_str()) && !crate::builtins::is_builtin_type(name) {
+            if !declared.is_type_declared(name.as_str()) && !crate::builtins::is_builtin_type(name)
+            {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
                     format!("unknown type '{name}'"),
@@ -2871,7 +3384,7 @@ fn check_named_type(
         // comply with the parameter's category (8.5.3), and the whole
         // instance must satisfy the declaration's `conditions`.
         TypeExpr::TemplateRef { name, args, span } => {
-            if !declared.contains(name.as_str()) {
+            if !declared.is_type_declared(name.as_str()) {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
                     format!("unknown template '{name}'"),
@@ -3389,7 +3902,7 @@ fn for_each_stmt_expr<'a>(statement: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
 /// embedded in expressions (`new`'s type, casts, `typeof` arguments'
 /// type grammar) contribute their expression children only where the
 /// grammar stores one (`typeof`/`typeof_item` arguments).
-fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+pub(crate) fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     f(expr);
     match expr {
         Expr::IntLiteral { .. }
@@ -3450,17 +3963,8 @@ fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         }
         Expr::InSet { element, set, .. } => {
             for_each_sub_expr(element, f);
-            match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    for item in items {
-                        for_each_sub_expr(item, f);
-                    }
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    for_each_sub_expr(low, f);
-                    for_each_sub_expr(high, f);
-                }
-                crate::ast::InSetExpr::Expr(expr) => for_each_sub_expr(expr, f),
+            for sub in set.sub_exprs() {
+                for_each_sub_expr(sub, f);
             }
         }
         Expr::IsA { expr, .. } => for_each_sub_expr(expr, f),
@@ -3472,17 +3976,10 @@ fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
                 for element in row {
                     match element {
                         crate::ast::TableElem::Scalar(expr) => for_each_sub_expr(expr, f),
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            for item in items {
-                                for_each_sub_expr(item, f);
+                        crate::ast::TableElem::Set(set) => {
+                            for sub in set.sub_exprs() {
+                                for_each_sub_expr(sub, f);
                             }
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            for_each_sub_expr(low, f);
-                            for_each_sub_expr(high, f);
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            for_each_sub_expr(expr, f)
                         }
                         crate::ast::TableElem::TypeSet { .. } => {}
                     }
@@ -3604,32 +4101,11 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
             collect_root_identifiers(high, roots);
             collect_root_identifiers(low, roots);
         }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Items(items),
-            ..
-        } => {
+        Expr::InSet { element, set, .. } => {
             collect_root_identifiers(element, roots);
-            for item in items {
-                collect_root_identifiers(item, roots);
+            for sub in set.sub_exprs() {
+                collect_root_identifiers(sub, roots);
             }
-        }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Range(low, high),
-            ..
-        } => {
-            collect_root_identifiers(element, roots);
-            collect_root_identifiers(low, roots);
-            collect_root_identifiers(high, roots);
-        }
-        Expr::InSet {
-            element,
-            set: crate::ast::InSetExpr::Expr(expr),
-            ..
-        } => {
-            collect_root_identifiers(element, roots);
-            collect_root_identifiers(expr, roots);
         }
         Expr::IsA { expr, .. } => collect_root_identifiers(expr, roots),
         // A 10.5.8 chosen_from constraint names its target path and the
@@ -3650,17 +4126,10 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
                         crate::ast::TableElem::Scalar(expr) => {
                             collect_root_identifiers(expr, roots)
                         }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            for item in items {
-                                collect_root_identifiers(item, roots);
+                        crate::ast::TableElem::Set(set) => {
+                            for sub in set.sub_exprs() {
+                                collect_root_identifiers(sub, roots);
                             }
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            collect_root_identifiers(low, roots);
-                            collect_root_identifiers(high, roots);
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            collect_root_identifiers(expr, roots)
                         }
                         crate::ast::TableElem::TypeSet { .. } => {}
                     }
@@ -3698,27 +4167,11 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
         // A set_of_values argument names a type, not a variable.
         Expr::SetOfValues { .. } => {}
         // A set literal's bounds are ordinary sub-expressions.
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Items(items),
-            ..
-        } => {
-            for item in items {
-                collect_root_identifiers(item, roots);
+        Expr::SetLiteral { items, .. } => {
+            for sub in items.sub_exprs() {
+                collect_root_identifiers(sub, roots);
             }
         }
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Range(low, high),
-            ..
-        } => {
-            collect_root_identifiers(low, roots);
-            collect_root_identifiers(high, roots);
-        }
-        // A general set expression inside a set literal (recorded by the
-        // parser only for bracket literals; walked for completeness).
-        Expr::SetLiteral {
-            items: crate::ast::InSetExpr::Expr(expr),
-            ..
-        } => collect_root_identifiers(expr, roots),
         // A list concat's elements are ordinary sub-expressions.
         Expr::ListConcat { items, .. } => {
             for item in items {

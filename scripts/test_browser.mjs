@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const { chromium } = createRequire(new URL("../browser/package.json", import.meta.url))("playwright");
+const { chromium, firefox, webkit } = createRequire(new URL("../browser/package.json", import.meta.url))("playwright");
 const files = new Map(["index.html", "style.css", "main.js", "client.js", "worker.js", "e1647.wasm"].map(name => [`/${name}`, name]));
 const mime = { html: "text/html", css: "text/css", js: "text/javascript", wasm: "application/wasm" };
 // Tiny independently authored modules isolate synchronous WASM timeout/trap
@@ -35,7 +35,15 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser;
 const checks = [];
 try {
-  browser = await chromium.launch({ headless: true, ...(process.env.E1647_BROWSER_CHANNEL ? { channel: process.env.E1647_BROWSER_CHANNEL } : {}) });
+  const engineName = process.env.E1647_BROWSER_ENGINE ?? "chromium";
+const engines = { chromium, firefox, webkit };
+const engine = engines[engineName];
+if (!engine) throw new Error(`unknown E1647_BROWSER_ENGINE: ${engineName}`);
+const channel = process.env.E1647_BROWSER_CHANNEL;
+browser = await engine.launch({
+  headless: true,
+  ...(channel && engineName === "chromium" ? { channel } : {}),
+});
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -63,7 +71,48 @@ try {
   assert.equal(dut.ok, false); assert.equal(dut.dutErrors, 1);
   const imported = await request(await fixture("import"), { operation: "run" });
   assert.equal(imported.error.code, "unsupported_import");
-  checks.push("spanned syntax/type diagnostics, DUT failure and import rejection");
+  const nestedImport = await request("struct s { k: [A, B]; when A s { import lib; }; };", { operation: "parse" });
+  assert.equal(nestedImport.error.code, "unsupported_import"); assert.equal(nestedImport.files, undefined);
+  checks.push("spanned syntax/type diagnostics, DUT failure and single-source import rejection");
+  // WEB-01: source bundles resolve imports only against their own paths.
+  const bundleDirectory = resolve(root, "tests/fixtures/wasm-api/bundle");
+  const bundleFiles = {};
+  for (const name of ["main.e", "lib.e", "helper.e"]) bundleFiles[name] = await readFile(resolve(bundleDirectory, name), "utf8");
+  const bundled = await request({ entry: "main.e", files: bundleFiles }, { operation: "run", seed: "18446744073709551615" });
+  assert.equal(bundled.ok, true, JSON.stringify(bundled.diagnostics));
+  assert.equal(bundled.output, await readFile(resolve(bundleDirectory, "main.out"), "utf8"));
+  assert.equal(bundled.entry, "main.e"); assert.deepEqual(bundled.files, ["helper.e", "lib.e", "main.e"]);
+  const reordered = Object.fromEntries(Object.entries(bundleFiles).reverse());
+  assert.deepEqual(await request({ entry: "main.e", files: reordered }, { operation: "run", seed: "18446744073709551615" }), bundled);
+  const nestedFiles = Object.fromEntries(Object.entries(bundleFiles).map(([path, text]) => [`src/${path}`, text]));
+  const nestedRun = await request({ entry: "src/main.e", files: nestedFiles }, { operation: "run" });
+  assert.equal(nestedRun.ok, true); assert.deepEqual(nestedRun.files, ["src/helper.e", "src/lib.e", "src/main.e"]);
+  checks.push("deterministic multi-file bundle runs with when-nested and shared imports");
+  for (const path of ["../main.e", "/main.e", "a/../main.e", "./main.e", "a\\main.e"]) {
+    const escaped = await request({ entry: path, files: { [path]: "" } }, { operation: "parse" });
+    assert.equal(escaped.ok, false); assert.equal(escaped.error.code, "invalid_path", path);
+  }
+  const confined = await request({ entry: "src/main.e", files: { "src/main.e": "import lib;", "lib.e": "struct s {};" } }, { operation: "parse" });
+  assert.equal(confined.ok, false); assert.deepEqual(confined.files, ["src/main.e"]);
+  assert.deepEqual(confined.diagnostics.map(d => [d.code, d.file, d.start.line, d.start.column]), [["E0205", "src/main.e", 1, 1]]);
+  const cyclic = await request({ entry: "a.e", files: { "a.e": "import b;", "b.e": "import a;" } }, { operation: "run" });
+  assert.equal(cyclic.ok, false);
+  assert.deepEqual(cyclic.diagnostics.map(d => [d.code, d.file, d.message]),
+    [["E0226", "b.e", "cyclic import of module 'a' is not supported: a.e -> b.e -> a.e"]]);
+  const bundleErrors = await page.evaluate(async () => {
+    const { Sandbox } = await import("/client.js");
+    const code = promise => promise.then(() => "unexpected_success", error => error.code);
+    const many = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`f${i}.e`, ""]));
+    return {
+      entry: await code(new Sandbox().request({ entry: "x.e", files: { "a.e": "" } })),
+      count: await code(new Sandbox().request({ entry: "f0.e", files: many })),
+      shape: await code(new Sandbox().request({ entry: "a.e", files: [["a.e", ""]] })),
+      text: await code(new Sandbox().request({ entry: "a.e", files: { "a.e": 1 } })),
+      size: await code(new Sandbox().request({ entry: "a.e", files: { "a.e": "", "b.e": "x".repeat(262144) } })),
+    };
+  });
+  assert.deepEqual(bundleErrors, { entry: "missing_entry", count: "bundle_limit", shape: "invalid_source", text: "invalid_source", size: "input_limit" });
+  checks.push("bundle path confinement, missing/cyclic import diagnostics and bundle quotas");
   const guardSource = await readFile(resolve(root, "tests/fixtures/typing-bindings/guards.e"), "utf8");
   const guards = await request(guardSource, { operation: "check" });
   assert.equal(guards.ok, false); assert.equal(guards.diagnostics.length, 10);
@@ -210,6 +259,9 @@ try {
     const read = handle => JSON.parse(new TextDecoder().decode(new Uint8Array(api.memory.buffer, api.e1647_result_ptr(handle), api.e1647_result_len(handle))));
     const execute = (p, n, op = 0) => { const h = api.e1647_execute(p, n, op, 0xffffffff, 0xffffffff); const r = read(h); api.e1647_result_free(h); return r; };
     const invalid = execute(1, 5).error.code;
+    const malformedPointer = api.e1647_alloc(3);
+    const bundleHandle = api.e1647_execute_bundle(malformedPointer, 3, 0, 0, 0);
+    const malformed = read(bundleHandle).error.code; api.e1647_result_free(bundleHandle); api.e1647_free(malformedPointer);
     const pointer = api.e1647_alloc(1); new Uint8Array(api.memory.buffer)[pointer] = 255;
     const utf8 = execute(pointer, 1).error.code;
     const length = execute(pointer, 0).error.code;
@@ -229,11 +281,12 @@ try {
     api.memory.grow(2048 - api.memory.buffer.byteLength / 65536);
     let capped = false; try { api.memory.grow(1); } catch (error) { capped = error instanceof RangeError; }
     return { imports: WebAssembly.Module.imports(module), version: api.e1647_api_version(),
+      revision: api.e1647_abi_revision(), fileLimit: api.e1647_bundle_file_limit(), malformed,
       invalid, utf8, length, operation, freed, inputLimit, oversize, resultLimit, validResults, invalidResult, reused, capped };
   });
-  assert.deepEqual(abi, { imports: [], version: 1, invalid: "invalid_buffer", utf8: "invalid_utf8", length: "invalid_buffer",
+  assert.deepEqual(abi, { imports: [], version: 1, revision: 2, fileLimit: 64, malformed: "invalid_bundle", invalid: "invalid_buffer", utf8: "invalid_utf8", length: "invalid_buffer",
     operation: "invalid_operation", freed: "invalid_buffer", inputLimit: 0, oversize: 0, resultLimit: 0, validResults: true, invalidResult: 0, reused: true, capped: true });
-  checks.push("zero host imports, ABI validation/quotas/releases and 128 MiB memory cap");
+  checks.push("zero host imports, ABI revision 2 bundle export, validation/quotas/releases and 128 MiB memory cap");
   await page.locator('#source').fill(good);
   await page.locator('[data-operation="run"]').click();
   await page.waitForFunction(() => document.querySelector('#status').textContent === "Completed");
@@ -247,7 +300,13 @@ try {
   assert.deepEqual(errors, []);
   const evidence = resolve(root, "local/browser-sandbox"); await mkdir(evidence, { recursive: true });
   await page.screenshot({ path: resolve(evidence, "demo.png"), fullPage: true });
-  await writeFile(resolve(evidence, "report.json"), JSON.stringify({ browser: browser.version(), channel: process.env.E1647_BROWSER_CHANNEL ?? "chromium", checks }, null, 2) + "\n");
+  const report = {
+    engine: engineName,
+    browser: browser.version(),
+    channel: process.env.E1647_BROWSER_CHANNEL ?? null,
+    checks,
+  };
+  await writeFile(resolve(evidence, "report.json"), JSON.stringify(report, null, 2) + "\n");
   console.log(`PASS: ${checks.length} browser check groups (${browser.version()})`);
 } finally {
   await browser?.close();

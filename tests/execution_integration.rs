@@ -12,6 +12,7 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-joint-rgf",
         "dynamic-when-siblings",
         "dynamic-when-coupled-fields",
+        "dynamic-when-wrapped-joint",
         "dynamic-when-coupled-booleans",
         "dynamic-when-sibling-ranges",
         "dynamic-when-inherited-range",
@@ -32,6 +33,8 @@ fn integrated_execution_fixtures_pass_typing_and_native_cli() {
         "dynamic-when-index-multiple-offsets",
         "dynamic-when-three-generated-index-operands",
         "dynamic-when-generated-index-stride",
+        "dynamic-when-enclosing-constraints",
+        "dynamic-when-nested-sibling-keeps",
         "nested-edges",
         "entry-alias",
         "coverage-owners",
@@ -235,6 +238,168 @@ fn incompatible_coupled_siblings_restore_the_previous_assignment() {
             .message
             .contains("active when subtypes")
     );
+}
+
+#[test]
+fn whole_object_retries_reseed_the_joint_sibling_solve() {
+    // GEN-20: before per-solve seeds, seeds 1, 2, 5, 6, 7 and 10 repeated
+    // a rejected joint pick on every unit-tree retry and reported E0407.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-joint-retry-seeds.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let mut solvers = vec![e1647::solve::Solver::Auto, e1647::solve::Solver::Enumerate];
+    if cfg!(feature = "solver-pumpkin") {
+        solvers.push(e1647::solve::Solver::Pumpkin);
+    }
+    for solver in solvers {
+        for seed in 1..=16 {
+            let result = e1647::interp::run_with_solver(&elaborated, seed, &solver);
+            assert_eq!(
+                result.output, "11 11 12 11\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.diagnostics.is_empty(),
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn joint_sibling_solve_defers_child_unit_constraints() {
+    // GEN-21: before the deferral, the child-unit conjuncts made the joint
+    // solve decline, and the per-view fallback reported E0407 for
+    // 'alpha top_u' on every seed.
+    let directory =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/execution-integration");
+    let load = |name: &str| {
+        let source = fs::read_to_string(directory.join(name)).unwrap();
+        let parsed = e1647::parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let typing = e1647::typing::check_types(&elaborated);
+        assert!(typing.is_empty(), "{typing:?}");
+        elaborated
+    };
+    let solved = load("dynamic-when-joint-child-unit.e");
+    let unsat = load("dynamic-when-joint-child-unit-unsat.e");
+    let mut solvers = vec![e1647::solve::Solver::Auto, e1647::solve::Solver::Enumerate];
+    if cfg!(feature = "solver-pumpkin") {
+        solvers.push(e1647::solve::Solver::Pumpkin);
+    }
+    for solver in solvers {
+        for seed in 1..=8 {
+            let result = e1647::interp::run_with_solver(&solved, seed, &solver);
+            assert_eq!(
+                result.output, "47 7 0 48 50\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            assert!(
+                result.diagnostics.is_empty(),
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+            // The implicit gen reports its failure in the run output.
+            let result = e1647::interp::run_with_solver(&unsat, seed, &solver);
+            assert_eq!(
+                result.output,
+                "implicit gen: 9:1: error[E0407]: the constraints of active when subtypes of 'top_u' are unsatisfiable\n",
+                "{solver:?} seed {seed}: {:?}",
+                result.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
+fn nested_view_keeps_make_the_joint_sibling_problem_unsat() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-nested-sibling-keeps-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    for seed in 1..=4 {
+        let result = e1647::interp::run(&elaborated, seed);
+        let lines: Vec<_> = result.output.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", result.output);
+        assert_eq!(
+            lines[0], lines[1],
+            "the failed gen keeps the previous values"
+        );
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0407");
+        assert!(
+            result.diagnostics[0]
+                .message
+                .contains("active when subtypes of 'packet_s'"),
+            "{}",
+            result.diagnostics[0].message
+        );
+    }
+}
+
+#[test]
+fn explicit_gen_cannot_bypass_an_active_when_view_constraint() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-enclosing-constraints-unsat.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let result = e1647::interp::run(&elaborated, 1);
+    assert_eq!(result.output, "");
+    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+    assert_eq!(result.diagnostics[0].code, "E0407");
+}
+
+#[test]
+fn sibling_view_struct_fields_keep_their_own_enclosing_constraints() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution-integration/dynamic-when-enclosing-view-fields.e");
+    let parsed = e1647::parser::parse(&fs::read_to_string(path).unwrap());
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let typing = e1647::typing::check_types(&elaborated);
+    assert!(typing.is_empty(), "{typing:?}");
+    let result = e1647::interp::run(&elaborated, 1);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(result.output, "x 3\ny 5\n".repeat(3));
 }
 
 #[test]
@@ -850,13 +1015,29 @@ fn library_generation_accepts_an_external_solver_backend() {
 }
 
 #[test]
-fn unsupported_constraint_declines_the_whole_translation() {
-    use e1647::solve::{Problem, SolveOutcome, SolverBackend};
+fn unsupported_constraint_reaches_the_solver_only_as_a_checked_partial_problem() {
+    use e1647::solve::{BoolNode, Problem, SolveOutcome, SolverBackend};
 
-    struct UnexpectedSolver;
-    impl SolverBackend for UnexpectedSolver {
+    // GEN-16: the translatable `keep b in [1 .. 3]` goes to the solver on
+    // its own, never the division constraint or the unsigned comparison.
+    // The rejection sampler still checks every constraint, so a value the
+    // solver offers for `b` that the full constraint list rejects (here
+    // `b == 3` with `a + b == 3 && a / b == 2`) is redrawn.
+    struct PartialSolver(std::cell::Cell<u64>);
+    impl SolverBackend for PartialSolver {
         fn solve(&self, problem: &Problem, _: u64) -> SolveOutcome {
-            panic!("partially translated constraint reached the solver: {problem:?}");
+            assert_eq!(problem.vars.len(), 1, "{problem:?}");
+            assert_eq!(problem.vars[0].name, "b");
+            assert!(
+                problem
+                    .constraints
+                    .iter()
+                    .all(|node| matches!(node, BoolNode::All(_) | BoolNode::Atom(_))),
+                "{problem:?}"
+            );
+            let call = self.0.get();
+            self.0.set(call + 1);
+            SolveOutcome::Solved(vec![i128::from(call % 3) + 1])
         }
     }
 
@@ -866,7 +1047,7 @@ fn unsupported_constraint_declines_the_whole_translation() {
     assert!(parsed.diagnostics.is_empty());
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
     assert!(elaborated.diagnostics.is_empty());
-    let result = e1647::interp::run_with_solver(&elaborated, 0, &UnexpectedSolver);
+    let result = e1647::interp::run_with_solver(&elaborated, 0, &PartialSolver(Default::default()));
     assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     assert_eq!(
         result.output,

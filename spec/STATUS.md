@@ -33,9 +33,11 @@ implicit result slots and retained suspension state in the tested subset.
 
 An experimental [browser sandbox](../docs/BROWSER_SANDBOX.md) exposes
 single-source parse/check/run, diagnostics, output and basic/derived coverage
-through a local demo and versioned WASM API. Disposable workers provide
-cancellation and deadlines. Chromium runtime tests cover the shipped
-default-feature build; imports and native HDL are unavailable in the browser.
+through a local demo and versioned WASM API; the API also accepts multi-file
+source bundles. Disposable workers provide cancellation and deadlines. Chromium, Firefox and WebKit runtime tests cover
+the shipped default-feature build. Single-source requests reject imports;
+ABI revision 2 bundles resolve imports only against the bundle's own paths
+(WEB-01). Native HDL is unavailable in the browser.
 Coverage derived names and range labels support grouped/concatenated string
 literals with runtime escape decoding. Supported initialized integer/string
 const fields resolve in coverage schema options and fold to runtime
@@ -47,24 +49,47 @@ enums and dynamic constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound values,
 so later state matching uses the recorded values. Temporal `change`/`rise`/`fall`
-also sample Boolean, integer, enumeral and finite real expressions. The event
-log retains occurrence counts within a cycle, and matching evaluates one state
-per cycle.
+also sample Boolean, integer, enumeral and finite real expressions;
+non-finite real samples are not retained. The event log retains occurrence
+counts within a cycle, and matching evaluates one state per cycle (TMP-03
+tracks distinct same-cycle samples). This is expression-result history,
+not arbitrary variable snapshots (TMP-02) or event-specific timelines
+(TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
+edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
 and declarations without instances create no monitors. Event paths bind when
-waits/rules begin; rebinding during an active attempt, full event-specific
-timelines and multiple distinct samples within one cycle remain gaps.
+waits/rules begin; rebinding during an active attempt and indexed temporal
+paths (TMP-04), full event-specific and per-instance compound timelines
+(TMP-01), and multiple distinct samples within one cycle (TMP-03) remain gaps.
+`detach(te)` evaluates on that single global timeline; `delay` and `exec`
+parse and report specific E0120 diagnostics until TMP-01 lands (TMP-06).
+Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
+edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
+`and`/`or` guards. A group that mixes `and` and `or` reports E0402, and
+triggers that combine `@sim` items with other items are not wired. The
+injected-history tests pass and the live-HDL fixture passed in CI
+(TMP-08); mixed triggers are tracked as TMP-10.
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
 arguments, receivers and return expressions. Completed expression values,
 operator results and formatted print parts survive resumption without replay.
-Scoped `evaluate`/constructor actions, list callbacks, generation/coverage
-observation, static methods, `on` blocks and check failure actions remain
-atomic and are outside this scheduled value-call support. Static methods are
-not TCMs, and on actions prohibit time-consuming actions. Compute arguments
+Scoped `evaluate`/constructor actions, list callbacks, static methods and
+`on` blocks remain atomic and are outside this scheduled value-call support.
+Generation, coverage observation and check/expect failure actions are
+permanently atomic: a `wait` or `sync` reached there reports E0425, and one
+written directly in a failure action reports E0228 at check time (EX-04).
+A `wait`, `sync` or `return` in a `select` choice's `evaluate` body reports
+E0123 at check time, and a `wait` or `sync` in an action body inside an
+`expect`/`assume` temporal expression or an `event` definition reports
+E0229; a time-consuming method called from such an operand reports E0425 or
+E0421 at run time (EX-11, EX-12); other evaluation errors there are
+still swallowed and E0229 does not follow calls (EX-13). The
+[suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
+classifies each boundary. Static methods are not TCMs, and on actions
+prohibit time-consuming actions. Compute arguments
 now receive the same declared parameter contexts as ordinary/started calls.
 Instance events use physical owner identities: bare, dotted and object-alias
 references resolve to the same event, while same-named events on different
@@ -80,7 +105,9 @@ bit-slice and table-test results retain known kinds. Selected list routines
 retain item and list kinds and diagnose definite argument mismatches.
 Registered `Type::field` accesses and `Type::method(...)` signatures also
 retain kinds, and static bodies use their declaring namespace without an
-instance. Bare static method calls remain unsupported; use the qualified form.
+instance. Bare static method calls are an explicit non-goal; a bare name
+that resolves to a static method on another type reports E0401 with the
+required qualified form.
 
 Explicit `is a T(name)` bindings retain their matched types along proven
 Boolean guard paths, including short-circuit operands and guarded branches.
@@ -115,6 +142,89 @@ Scalar/list/reference aliases default through their declared representation.
 Defaulting more than 64 aliases reports a bounded diagnostic; cyclic default
 chains are rejected by that bound.
 
+## String matching, checks and soft constraints
+
+`~` and `!~` evaluate native patterns (case-insensitive whole-string match,
+`...` and `*`) and `/.../` AWK-style regular expressions through a
+linear-time matcher. Malformed or unpinned pattern forms report E0410. The
+semantics are independently authored and not reference-qualified. A
+successful `~` sets the `$0`–`$N` captures, which read as strings;
+assigning to one reports E0402 (LANG-18).
+
+`check <name> that` names a check, and a failing check counts once.
+`set_check` and `set_check_by_name` install effect rules (ERROR,
+ERROR_CONTINUE, ERROR_BREAK_RUN, WARNING, IGNORE); the last matching rule
+wins. `ERROR_AUTOMATIC` reports E0419. `raise_objection`/`drop_objection`
+keep one run-wide `TEST_DONE` count; per-unit counters and drain time are
+not modelled. Expect-rule and coverage `illegal` failures are not routed
+through check-effect rules.
+
+Soft constraints relax by priority: later-declared soft constraints win and
+each generation site keeps the best satisfiable subset, exact up to five
+soft constraints. This rule awaits reference-simulator confirmation.
+
+`select` choices accept values, range lists, `min`, `max`, `edges`,
+`others`, `normal` and `pass`. Each draw stays within the field's legal
+range and repeats on every attempt, and a `select` ranks below the other
+soft constraints (an implementation decision awaiting qualification). An
+action-position `select` evaluates at runtime. Unevaluable choices, bad
+weights and unsupported field types report E0426 (GEN-06). `min`, `max`
+and `others` do not consider constraints that relate several fields.
+Mixed set literals such as `x in [3, 7 .. 9]` also parse and evaluate in
+`keep` and action expressions, in solver membership and in coverage
+filters (LANG-21). A set literal that mixes enumerands of two enumerated
+types reports E0223, and list-size constraints narrow through mixed sets
+(LANG-24). Parts typed by field, qualified, list-item and method-call
+paths such as `x.c` join that check; compound parts such as ternaries and
+`as` casts are skipped (LANG-25).
+
+An inline `do ... keeping` block constrains the item through `it.f`, `.f`
+or a bare field name and reads outer names as snapshots; a constraint on
+the whole `it` reports E0402. Event ports joined by `keep bind` share
+occurrences, and event-port edges sample 9-state MVL values; an integer
+read of an X value reports E0408 (LANG-13). The MVL edge rules are an
+implementation decision, not reference-checked. Bound simple ports share
+one value, the set's single `hdl_path()` or an interpreter-held value; two
+different HDL paths in a set, or an event port bound into a simple port's
+set, report E0427, and a bound event-port set occurs once per sampled
+edge (LANG-20). These rules are implementation decisions awaiting
+qualification. Elaboration keeps port direction and element type: a
+write to an `in` port or a second `out` port in a bound set reports
+E0428, and mismatched element types or a wrongly typed write report
+E0429 (LANG-22, implementation decisions awaiting qualification;
+elaboration-time checks are LANG-26). Method ports are modelled:
+declaration errors report E0430, connection and call conflicts E0431
+(LANG-19, implementation decisions awaiting qualification; gaps are
+LANG-27). Event-port sampling reads the path set by
+`remap_hdl_path()`, an implementation decision awaiting qualification
+(LANG-23).
+
+Every `keep` is a value constraint, a recorded binding/attribute (port
+`hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
+`keep bind` between the unit's own ports or to `empty`), or an unsupported
+form that reports E0424 at run start (GEN-07). `is instance` unit fields
+below `sys` are generated after their parent under their types'
+constraints. A parent constraint that reaches into a child is rebased onto
+the child and re-checked, and the tree retries up to 32 times before E0407
+(GEN-13). `is instance` units declared only in `when` subtypes, `is
+inline` fields and the MAIN sequence started for a driver are generated as
+well; an Unsat MAIN sequence reports E0407 and its body does not start
+(GEN-17). View unit fields without `is instance` get a default unit object that is
+never generated, deactivated views release their child units, and `is
+inline` on a unit-typed field reports E0230 (GEN-18; reactivated child
+regeneration is GEN-23). The MAIN sequence's `pre_generate()` and `post_generate()` run
+around its generation (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+co-constraints apply the instance's active `when` views' constraints
+(GEN-10). Under `solver-pumpkin`, solves after the first in a run use
+per-solve seeds, so sub-object retries reach enclosing constraints
+(GEN-14). The joint sibling solve includes the keeps of active nested
+views (GEN-15) and draws a per-solve seed on each call (GEN-20).
+Conjuncts over child-unit paths are left out of the joint solve and
+checked after the children are generated (GEN-21). A child unit whose
+generation fails reports E0407 but keeps a violating value, and the run
+continues, an implementation decision awaiting qualification (GEN-22;
+stopping the run is GEN-23).
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional
@@ -123,7 +233,8 @@ original item or its index; the latest item wins a tie.
 
 List queries `has`, `count`, `all` and `all_indices` accept one boolean
 expression with `it` bound to each item. Filtering preserves order and
-returns a fresh list; implicit index bindings remain unsupported.
+returns a fresh list; item expressions bind both `it` and the zero-based
+`index` snapshot, including in `all_indices`, `count`, and `apply`.
 `and_all` and `or_all` also accept an expression and reduce its Boolean
 results across the list.
 `first`, `last` and their index forms stop at the first match in the
@@ -157,8 +268,23 @@ Declarative options outside the supported group or item scope report `E0224`.
 `run --coverage` reports collected data. Mode `off` pauses collection
 without clearing counts; `count_only` also collects counts. Boolean
 values can enable or disable collection. The bucket limit accepts
-0–65536 and can change before the first sampling event. Other
-configuration categories/options remain unsupported.
+0–65536 and can change before the first sampling event.
+`set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
+radix; `set_config(memory, gc_threshold, N)` is validated and recorded
+without effect. Each call commits atomically. Other configuration
+categories/options report E0419 (COV-07,
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)). Item, cross and
+transition `using also` overrides in `cover ... is also` extensions
+replace the earlier item's options, with `prev` composing its filters;
+`never` and parenthesised `using also (...)` remain unsupported (COV-01).
+`covers.set_per_inst_for_struct`, `covers.set_unicov_hier`,
+`covers.set_cross_instance_collection` and `covers.get_top_size_items`
+store and query a coverage hierarchy (`RunResult::runtime_config`), and
+`run --coverage` prints cross-instance aggregates of basic items. These
+semantics are implementation decisions documented in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md), not
+reference-checked; the browser JSON does not include the aggregates
+(LANG-16).
 `set_config(cover, at_least, N)` sets the default hit goal before sampling.
 `set_config_max(cover, ...)` raises `max_int_buckets` and `at_least`
 before sampling and accepts a lower or equal request as a no-op.
@@ -168,6 +294,11 @@ Integral ranges support a bucket width and per-range goal, for example
 with goal 2. A named range uses `UNDEF` for its width. Zero-goal buckets
 retain counts but do not contribute to bucket grades or show holes.
 Explicit range construction is limited to 65536 buckets per item.
+An integral `range()` written as a mixed set literal, such as
+`range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
+width splits each part separately and `ignore`/`illegal` apply per part
+(COV-12, an implementation decision awaiting qualification). Real items
+take the same union form, and reports print each interval (COV-13).
 Enumeral ranges use declaration order, including aliases and inline
 field types. Real items accept finite constant bounds and positive
 widths, including supported arithmetic over initialized const fields.
@@ -226,6 +357,15 @@ transitions. See `examples/coverage_units.e` for a runnable unit example.
 Scope follows the field tree under `sys`; shared objects use their first
 visited path, with the existing bounded instance walk. A detached owner
 without the requested containing unit reports an error.
+
+Coverage state can be saved to and restored from a project-owned `.ucd`
+text file with `covers.set_ucd_path`, `write_ucd` and `read_ucd`
+([../docs/COVERAGE_DATABASE.md](../docs/COVERAGE_DATABASE.md), COV-11).
+`e1647 run --ucd-load FILE` and `--ucd-save FILE` load and save it around
+a run (COV-14; CI's check-wasm job compiles the wasm32 branch). `messagef` and
+`message` require a LOW, MEDIUM or HIGH first argument (STD-07). `set_config(message,
+...)` options are described in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md) (STD-03, partial).
 
 ## HDL bridge
 

@@ -1,0 +1,4 @@
+8:63: error[E0224]: unsupported coverage item option 'never' (14.2-14.5)
+13:30: error[E0224]: unsupported coverage item option 'never' (14.2-14.5)
+10:29: error[E0224]: unsupported coverage cross option 'never' (14.2-14.5)
+14:31: error[E0224]: unsupported coverage transition option 'never' (14.2-14.5)

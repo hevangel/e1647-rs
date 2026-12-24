@@ -1,0 +1,15 @@
+[packet.done.kind]
+coverage for packet:
+  unit instance top.tx_agent:
+  cover done (done): 1 samples, grade 50%
+    item kind: 1/2 buckets, 1 samples, 0 ungradeable
+      0 "FALSE": 0/1 hits
+      1 "TRUE": 1/1 hits
+  unit instance sys.rx:
+  cover done (done): 2 samples, grade 50%
+    item kind: 1/2 buckets, 2 samples, 0 ungradeable
+      0 "FALSE": 2/1 hits
+      1 "TRUE": 0/1 hits
+  cross-instance done.kind over "..." (2 instances): 2/2 buckets, 3 samples, grade 100%
+      0 "FALSE": 2/1 hits
+      1 "TRUE": 1/1 hits

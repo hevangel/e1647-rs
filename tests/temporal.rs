@@ -393,6 +393,10 @@ fn monitor_matches_rule_failed_over_random_logs() {
         "{[2]*cycle; @b}",
         "not (@a and @b)",
         "@a => {[1]*cycle; @b} or @c",
+        "{@a; detach({@b; @c})}",
+        "@a => {@b; detach({@a; @c})}",
+        "@a => detach({@b; @c})",
+        "not {@b; detach({@a; @c})}",
     ]
     .iter()
     .map(|text| parse_temporal_expression(text).expect("parses"))
@@ -439,4 +443,178 @@ fn monitor_matches_rule_failed_over_random_logs() {
             );
         }
     }
+}
+
+#[test]
+fn first_match_repeats_work_outside_sequence_position() {
+    let booleans = std::collections::BTreeMap::new();
+    let numerics = std::collections::BTreeMap::new();
+    let callbacks = callbacks(&booleans, &numerics);
+    let unbounded = parse_temporal_expression("{[..]*@a}").expect("parses");
+    assert!(
+        succeeds(
+            &unbounded,
+            &[State::new(&["b"]), State::new(&["b"])],
+            &callbacks
+        )
+        .unwrap(),
+        "a zero lower bound is trivially satisfied"
+    );
+    let two = parse_temporal_expression("{[2..3]*@a}").expect("parses");
+    assert!(
+        succeeds(
+            &two,
+            &[State::new(&["a"]), State::new(&["a"]), State::new(&["b"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+    assert!(
+        !succeeds(
+            &two,
+            &[State::new(&["a"]), State::new(&["b"]), State::new(&["a"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+    let impossible = parse_temporal_expression("{[3..2]*@a}").expect("parses");
+    assert!(
+        !succeeds(
+            &impossible,
+            &[State::new(&["a"]), State::new(&["a"]), State::new(&["a"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn detach_parses_and_keeps_context_sampling() {
+    let te = parse_temporal_expression("{@a; detach({@b; @c})}").expect("parses");
+    let TemporalExpr::Sequence { items } = &te else {
+        panic!("expected a sequence: {te:?}");
+    };
+    assert!(matches!(&items[1], TemporalExpr::Detach(_)));
+    // The context sampling event propagates into the detached operand
+    // like any other sub-expression.
+    let q = event("q");
+    let normal = sampled_normal_form(&parse_temporal_expression("detach(@b)").unwrap(), &q);
+    let TemporalExpr::Detach(inner) = &normal else {
+        panic!("expected the detach kept: {normal:?}");
+    };
+    assert!(matches!(&**inner, TemporalExpr::Sampled { .. }));
+    for text in ["detach @b", "detach(@b", "detach()"] {
+        let error = parse_temporal_expression(text).expect_err(text);
+        assert!(
+            error.contains("E0109") || error.contains("E0110") || error.contains("E0120"),
+            "{text}: {error}"
+        );
+    }
+}
+
+#[test]
+fn detached_operand_is_not_delayed_by_the_preceding_item() {
+    let booleans = std::collections::BTreeMap::new();
+    let numerics = std::collections::BTreeMap::new();
+    let callbacks = callbacks(&booleans, &numerics);
+    let detached = parse_temporal_expression("{@a; detach({@b; @c})}").unwrap();
+    let attached = parse_temporal_expression("{@a; {@b; @c}}").unwrap();
+    // `b` fires with `a`: only the detached operand may start there.
+    let together = [State::new(&["a", "b"]), State::new(&["c"])];
+    assert!(succeeds(&detached, &together, &callbacks).unwrap());
+    assert!(!succeeds(&attached, &together, &callbacks).unwrap());
+    // The detach succeeds where its operand succeeds, so it is not a
+    // later sequence item: `b` then `c` after `a` matches only the
+    // attached form at the last point.
+    let after = [State::new(&["a"]), State::new(&["b"]), State::new(&["c"])];
+    assert!(succeeds(&attached, &after, &callbacks).unwrap());
+    assert!(!succeeds(&detached, &after, &callbacks).unwrap());
+    assert!(holds_tightly(&detached, &together, &callbacks).unwrap());
+    assert!(!holds_tightly(&detached, &after, &callbacks).unwrap());
+}
+
+#[test]
+fn detached_operand_starts_with_the_enclosing_attempt() {
+    let booleans = std::collections::BTreeMap::new();
+    let numerics = std::collections::BTreeMap::new();
+    let callbacks = callbacks(&booleans, &numerics);
+    let te = parse_temporal_expression("{@a; [..]*cycle; detach({@b; [..]*cycle; @c})}").unwrap();
+    // `b` before `a` belongs to no attempt that starts with `a`.
+    let early = [State::new(&["b"]), State::new(&["a"]), State::new(&["c"])];
+    assert!(!succeeds(&te, &early, &callbacks).unwrap());
+    let with_start = [
+        State::new(&["a", "b"]),
+        State::default(),
+        State::new(&["c"]),
+    ];
+    assert!(succeeds(&te, &with_start, &callbacks).unwrap());
+    // A nested detach starts with each attempt of its enclosing operand.
+    let nested = parse_temporal_expression("{@a; detach({@b; detach(@c)})}").unwrap();
+    let path = [State::new(&["a", "b"]), State::new(&["c"])];
+    assert!(succeeds(&nested, &path, &callbacks).unwrap());
+    // `not detach(..)` negates the detached success at that point.
+    let negated = parse_temporal_expression("{@a; not detach(@b)}").unwrap();
+    assert!(
+        succeeds(
+            &negated,
+            &[State::new(&["a"]), State::default()],
+            &callbacks
+        )
+        .unwrap()
+    );
+    assert!(
+        !succeeds(
+            &negated,
+            &[State::new(&["a"]), State::new(&["b"])],
+            &callbacks
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn detached_yield_rhs_continues_the_lhs_attempt() {
+    let booleans = std::collections::BTreeMap::new();
+    let numerics = std::collections::BTreeMap::new();
+    let callbacks = callbacks(&booleans, &numerics);
+    let detached = parse_temporal_expression("@a => detach({@b; @c})").unwrap();
+    let attached = parse_temporal_expression("@a => {@b; @c}").unwrap();
+    let log = [State::new(&["a", "b"]), State::new(&["c"])];
+    assert!(!e1647::temporal::rule_failed(&detached, &log, &callbacks).unwrap());
+    assert!(e1647::temporal::rule_failed(&attached, &log, &callbacks).unwrap());
+    let early = [State::new(&["b"]), State::new(&["a"]), State::new(&["c"])];
+    let gap = parse_temporal_expression("@a => detach({@b; [..]*cycle; @c})").unwrap();
+    assert!(e1647::temporal::rule_failed(&gap, &early, &callbacks).unwrap());
+    for (te, log) in [
+        (&detached, &log[..]),
+        (&attached, &log[..]),
+        (&gap, &early[..]),
+    ] {
+        let mut monitor = e1647::temporal::RuleMonitor::new(te);
+        for end in 1..=log.len() {
+            monitor.observe(&log[..end], &callbacks).unwrap();
+        }
+        assert_eq!(
+            monitor.failed_at_end(),
+            e1647::temporal::rule_failed(te, log, &callbacks).unwrap(),
+            "{te:?}"
+        );
+    }
+}
+
+#[test]
+fn delay_and_exec_report_precise_unsupported_diagnostics() {
+    let delay = parse_temporal_expression("{@a; delay(10)}").expect_err("delay");
+    assert!(
+        delay.contains("E0120") && delay.contains("'delay(exp)'"),
+        "{delay}"
+    );
+    let exec = parse_temporal_expression("{@a; @b} exec { out(\"x\"); }").expect_err("exec");
+    assert!(exec.contains("E0120") && exec.contains("'exec'"), "{exec}");
+    // An unrelated unsupported construct keeps the generic message.
+    let other = parse_temporal_expression("{@a; 3}").expect_err("other");
+    assert!(
+        other.contains("E0120") && other.contains("unsupported or unexpected"),
+        "{other}"
+    );
 }

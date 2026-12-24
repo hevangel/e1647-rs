@@ -1,0 +1,7 @@
+sys.cg samples=2 grade=0.333
+n buckets=2 graded=2 grade=1.000 samples=2 weight=2 per_instance=false
+  0 [0..0] goal=1 hits=1 excluded=false
+  1 [1..1] goal=1 hits=1 excluded=false
+flag buckets=2 graded=2 grade=0.000 samples=2 weight=4 per_instance=false
+  FALSE [0..0] goal=3 hits=1 excluded=false
+  TRUE [1..1] goal=3 hits=1 excluded=false

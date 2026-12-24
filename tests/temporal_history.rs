@@ -10,6 +10,11 @@ fn temporal_edge_fixtures() {
     check_fixture_directory("temporal-edges");
 }
 
+#[test]
+fn temporal_detach_fixtures() {
+    check_fixture_directory("temporal-detach");
+}
+
 fn check_fixture_directory(name: &str) {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")

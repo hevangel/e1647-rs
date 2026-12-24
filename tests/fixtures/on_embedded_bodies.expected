@@ -1,0 +1,10 @@
+46:41: error[E0123]: 'sync' is not allowed in an evaluate block (clause 4.17.7)
+31:17: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'sync'; failure actions run atomically and cannot contain time-consuming actions
+45:47: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'wait'; failure actions run atomically and cannot contain time-consuming actions
+46:41: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'sync'; failure actions run atomically and cannot contain time-consuming actions
+13:37: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+17:28: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+21:43: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+25:33: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+31:17: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+38:17: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)

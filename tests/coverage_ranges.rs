@@ -18,6 +18,17 @@ fn real_ranges_reject_invalid_bounds_and_widths() {
             "range([0.0..1.0], \"named\", 0.25);",
             "require an empty name",
         ),
+        // Multi-interval real ranges validate every part (COV-13).
+        ("range([0.0, 2.0..1e999]);", "finite numeric constants"),
+        ("range([0.0, 2.0..1.0]);", "lower bound exceeds upper bound"),
+        (
+            "range([0.0, 1.0..2.0], \"named\", 0.25);",
+            "require an empty name",
+        ),
+        (
+            "range([0.0, 1.0..2.0], \"\", 0.0);",
+            "bucket width must be positive",
+        ),
     ] {
         let source = format!(
             "extend sys {{ event cg; cover cg is {{ item n: real using ranges = {{ {range} }}; }}; }};"
@@ -122,8 +133,18 @@ fn coverage_range_fixtures() {
                         }
                         let (lo, hi) = bucket.bounds_text();
                         let end = if bucket.upper_inclusive() { ']' } else { ')' };
+                        let intervals = bucket.interval_texts();
+                        let parts = if intervals.len() > 1 {
+                            let parts: Vec<_> = intervals
+                                .iter()
+                                .map(|(lo, hi)| format!("{lo}..{hi}"))
+                                .collect();
+                            format!(" parts={}", parts.join(","))
+                        } else {
+                            String::new()
+                        };
                         report.push_str(&format!(
-                            "{} [{lo}..{hi}{end} goal={} hits={}\n",
+                            "{} [{lo}..{hi}{end}{parts} goal={} hits={}\n",
                             bucket.label, bucket.goal, bucket.hits
                         ));
                     }
@@ -152,6 +173,27 @@ fn coverage_range_fixtures() {
             "{path:?}"
         );
     }
+}
+
+#[test]
+fn cli_prints_multi_interval_bucket_parts() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/coverage-ranges/multi-interval.e");
+    let result = Command::new(env!("CARGO_BIN_EXE_e1647"))
+        .args(["run", "--coverage", "--seed", "1"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        stdout.contains("[7, 9..10] \"[7, 9..10]\": 4/2 hits"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[20..23, 30] \"named\": 2/2 hits"),
+        "{stdout}"
+    );
 }
 
 #[test]

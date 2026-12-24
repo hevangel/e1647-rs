@@ -18,7 +18,8 @@ pub const BUILTIN_UNITS: &[&str] = &["sys"];
 /// path, `hdl_run` advances time, `hdl_finish` ends the simulation.
 pub const BUILTIN_ROUTINES: &[&str] = &[
     // Clause 29.9: keyword category/options are handled before value
-    // dispatch. The implemented category is coverage.
+    // dispatch. The implemented categories are cover, print and memory
+    // (docs/RUNTIME_CONFIG.md).
     "set_config",
     "set_config_max",
     "out",
@@ -35,6 +36,9 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     // `message(severity, ...)` prints when verbosity allows; the plain
     // subset always prints the message text.
     "message",
+    // `messagef(level, format, ...)` formats like `outf` and filters like
+    // `message` (STD-07).
+    "messagef",
     // `append(a, b, ...)` concatenates strings (list append is a later
     // milestone).
     "append",
@@ -44,14 +48,20 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     // `pack(NULL, item)` concatenates the item's physical fields
     // MSB-first into one integer.
     "pack",
-    // eRM objection protocol: raise/drop coordinate end-of-test; the
-    // inline execution subset treats them as no-ops.
+    // The objection protocol for the TEST_DONE kind: raise/drop keep
+    // one run-wide count; the drop that returns it to zero ends the
+    // scheduling of TCMs (the post-run phases still run). Dropping an
+    // objection that was never raised is a run-time error.
     "raise_objection",
     "drop_objection",
-    // `set_check(name, effect [, root_unit])` (16.3.6): sets the check
-    // effect of a named check action. The check-effect model is a later
-    // milestone; the call is accepted (arity-checked) and ignored.
+    // `set_check(match, effect [, root_unit])` (16.3.6) and
+    // `set_check_by_name(name, effect [, root_unit])` (16.3.7) install
+    // a check-effect rule (ERROR, ERROR_CONTINUE, ERROR_BREAK_RUN,
+    // WARNING or IGNORE) matched against later check failures by
+    // message text or by check name; the interpreter documents the
+    // subset (ERROR_AUTOMATIC reports E0419).
     "set_check",
+    "set_check_by_name",
     // `do_bind()` (9.13.3.2): performs the declarative port bindings.
     // Legal only in the connect_ports() generation sub-phase (9.13.3);
     // elsewhere the interpreter reports E0420.
@@ -71,10 +81,13 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     "rgf_get_range",
     "rgf_was_reduced",
     // The clause 35.4 annotation API's element-taking calls and the
-    // definition-element surface (T10.3): recognised, arity-checked,
-    // E0419 at run time — only `@T.get_all_annotations()` is
-    // implemented, dispatched in the interpreter on the annotation-type
-    // receiver.
+    // definition-element surface (T10.3, LANG-17). On the `@T`
+    // receiver the interpreter dispatches them ahead of this table:
+    // `is_applicable` returns the default hook's TRUE, the
+    // element-taking lookups report E0402 for the NULL element (there
+    // is no rf_definition_element model) and `get_definition_element`
+    // reports E0402 for the type receiver. A bare call is listed here
+    // so it reports the E0402 receiver diagnostic.
     "get_attached_annotation",
     "get_attached_annotations_list",
     "get_definition_element",
@@ -277,4 +290,81 @@ pub(crate) fn sort_field_name(expr: &crate::ast::Expr) -> Option<&str> {
 
 pub fn is_builtin_routine(name: &str) -> bool {
     BUILTIN_ROUTINES.contains(&name)
+}
+
+/// A `files.*` query result (LANG-11): the three value kinds the
+/// read-only file-system queries produce.
+#[derive(Debug, PartialEq)]
+pub(crate) enum FilesResult {
+    Bool(bool),
+    Int(i128),
+    Str(String),
+}
+
+/// `files.*` routines that mutate the host file system or keep file
+/// handles. They are a documented non-goal (E0540): the run's only
+/// output channels are its captured output and the `table_manager`
+/// readers, and the browser sandbox exposes no file system at all
+/// (docs/BROWSER_SANDBOX.md). The list holds the names this stage
+/// recognizes; it is a diagnostic aid and does not claim to be the
+/// complete standard surface.
+pub(crate) const FILES_NON_GOAL: &[&str] = &[
+    "add_file_type",
+    "file_age",
+    "file_append",
+    "file_copy",
+    "file_delete",
+    "file_rename",
+    "get_file_type",
+    "new_temp_file",
+    "write_string_list",
+];
+
+/// The read-only `files.*` queries over a path string: `file_exists`,
+/// `file_is_dir`, `file_is_regular`, `file_is_link`, `file_is_readable`,
+/// `file_is_writable`, `file_size` (bytes) and `file_extension` (the text
+/// after the last `.` of the final path component, or empty). `None`
+/// when `name` is not one of them; `Err` carries the failure text of
+/// `file_size` on a path that cannot be examined. Queries on a path that
+/// does not exist answer FALSE (the extension query is purely textual).
+/// The semantics are this stage's reading of the routine names, not
+/// reference-checked.
+pub(crate) fn files_query(name: &str, path: &str) -> Option<Result<FilesResult, String>> {
+    use std::fs;
+    let result = match name {
+        "file_exists" => Ok(FilesResult::Bool(fs::metadata(path).is_ok())),
+        "file_is_dir" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| meta.is_dir()),
+        )),
+        "file_is_regular" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| meta.is_file()),
+        )),
+        "file_is_link" => Ok(FilesResult::Bool(
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()),
+        )),
+        "file_is_readable" => Ok(FilesResult::Bool(fs::metadata(path).is_ok_and(|meta| {
+            if meta.is_dir() {
+                fs::read_dir(path).is_ok()
+            } else {
+                fs::File::open(path).is_ok()
+            }
+        }))),
+        "file_is_writable" => Ok(FilesResult::Bool(
+            fs::metadata(path).is_ok_and(|meta| !meta.permissions().readonly()),
+        )),
+        "file_size" => fs::metadata(path)
+            .map(|meta| FilesResult::Int(i128::from(meta.len())))
+            .map_err(|err| format!("cannot examine '{path}': {err}")),
+        "file_extension" => {
+            let component = path.rsplit('/').next().unwrap_or(path);
+            Ok(FilesResult::Str(
+                component
+                    .rsplit_once('.')
+                    .map(|(_, extension)| extension.to_owned())
+                    .unwrap_or_default(),
+            ))
+        }
+        _ => return None,
+    };
+    Some(result)
 }

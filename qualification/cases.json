@@ -43,6 +43,105 @@
         "constructor": "7",
         "returned": "9"
       }
+    },
+    {
+      "id": "list-queries",
+      "source": "tests/fixtures/qualification/list-queries.e",
+      "seed": 1,
+      "clauses": [
+        "27"
+      ],
+      "expected": {
+        "count_one": "2",
+        "unique_count": "3",
+        "sorted_first": "1",
+        "sorted_last": "3",
+        "all_positive": "1"
+      }
+    },
+    {
+      "id": "method-composition",
+      "source": "tests/fixtures/qualification/method-composition.e",
+      "seed": 1,
+      "clauses": [
+        "6.3",
+        "17.1"
+      ],
+      "expected": {
+        "bumped": "4"
+      }
+    },
+    {
+      "id": "interface-dispatch",
+      "source": "tests/fixtures/qualification/interface-dispatch.e",
+      "seed": 1,
+      "clauses": [
+        "6.3",
+        "6.13"
+      ],
+      "expected": {
+        "twice": "14"
+      }
+    },
+    {
+      "id": "static-members",
+      "source": "tests/fixtures/qualification/static-members.e",
+      "seed": 1,
+      "clauses": [
+        "6.9.3",
+        "17.2"
+      ],
+      "expected": {
+        "static_total": "5",
+        "static_get": "5"
+      }
+    },
+    {
+      "id": "generation-hard-summary",
+      "source": "tests/fixtures/qualification/generation-hard-summary.e",
+      "seed": 1,
+      "observation": "generation_summary",
+      "summary_seeds": [
+        2,
+        3,
+        1647,
+        18446744073709551615
+      ],
+      "clauses": [
+        "10"
+      ],
+      "expected": {
+        "samples": "20",
+        "addr_in_range": "20",
+        "next_follows": "20",
+        "data_below_addr": "20",
+        "words_sized": "20",
+        "words_in_range": "20",
+        "kind_allowed": "20",
+        "wide_relations": "20"
+      }
+    },
+    {
+      "id": "generation-soft-summary",
+      "source": "tests/fixtures/qualification/generation-soft-summary.e",
+      "seed": 1,
+      "observation": "generation_summary",
+      "summary_seeds": [
+        2,
+        3,
+        1647,
+        18446744073709551615
+      ],
+      "clauses": [
+        "10"
+      ],
+      "expected": {
+        "samples": "20",
+        "soft_kept": "20",
+        "hard_over_soft": "20",
+        "soft_range_narrowed": "20",
+        "later_soft_wins": "20"
+      }
     }
   ]
 }

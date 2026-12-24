@@ -1,0 +1,2 @@
+10:34: error[E0223]: the left operand of the arithmetic operator is 'bool' — a number is required
+10:34: error[E0220]: coverage when: a value of kind 'int' cannot be stored into 'bool'

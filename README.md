@@ -31,8 +31,8 @@ backed by tests; the detailed inventory is in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Two experimental companions sit beside the CLI: a
-[browser sandbox](docs/BROWSER_SANDBOX.md) (single-source parse/check/run via a
-WASM API, no imports or native HDL) and a native HDL bridge with an
+[browser sandbox](docs/BROWSER_SANDBOX.md) (parse/check/run of one source or an
+in-memory multi-file bundle via a WASM API, no native HDL) and a native HDL bridge with an
 [explicit xezim qualification profile](docs/HDL_QUALIFICATION.md).
 
 ## Goals
@@ -121,6 +121,10 @@ the available backends.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — staged plan and migration checkboxes.
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) — verification log and
   reference-simulator evidence.
+- [docs/RUNTIME_CONFIG.md](docs/RUNTIME_CONFIG.md) - the `set_config`
+  categories and options the runtime accepts.
+- [docs/COVERAGE_DATABASE.md](docs/COVERAGE_DATABASE.md) - the project-owned
+  `.ucd` coverage database format, including `e1647 run --ucd-load/--ucd-save`.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — lawful access to the IEEE 1647
   standard and external references.
 - [qualification/README.md](qualification/README.md) — the Specman

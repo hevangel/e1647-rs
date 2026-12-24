@@ -272,6 +272,14 @@ const PREDEFINED_MEMBERS: &[&str] = &[
     "edge",
     "pack_options",
     "per_inst_cover",
+    // The objection methods; the interpreter routes them to the builtin
+    // table whatever the receiver.
+    "raise_objection",
+    "drop_objection",
+    // `rerun()` (28.3.5.1) on any struct and `do_bind_unit()` (9.13.5),
+    // dispatched by the runtime's predefined-method fallback (LANG-14).
+    "rerun",
+    "do_bind_unit",
 ];
 
 /// The statement/expression checker for one method body.
@@ -283,8 +291,10 @@ struct TypeChecker<'a> {
     /// bodies establish their own contexts instead of inheriting this hint.
     expected_kind: Option<Ty>,
     types: &'a [ElaboratedType],
-    /// Enumerand → its enumeral type name (composed `type` kinds).
-    enumeral_table: BTreeMap<String, String>,
+    /// The composed `type` declarations' enumerands, resolved through the
+    /// shared name-resolution model (TS-01). A bare enumerand declared by
+    /// more than one enumerated type is ambiguous and names no single type.
+    names: crate::resolve::ResolveModel,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
     /// Append-only during traversal so nested expressions can report all
@@ -303,20 +313,13 @@ impl<'a> TypeChecker<'a> {
     fn new(elaborated: &'a Elaborated) -> Self {
         let types = &elaborated.types;
         let defines = &elaborated.defines;
-        let mut enumeral_table = BTreeMap::new();
-        for t in types {
-            if t.kind == DeclarationKind::Type {
-                for enumeral in &t.enumerals {
-                    enumeral_table.insert(enumeral.name.clone(), t.name.clone());
-                }
-            }
-        }
+        let names = crate::resolve::ResolveModel::from_enumeral_types(types);
         Self {
             elaborated,
             static_context: None,
             expected_kind: None,
             types,
-            enumeral_table,
+            names,
             locals: vec![BTreeMap::new()],
             binding_writes: Vec::new(),
             return_ty: None,
@@ -471,6 +474,46 @@ impl<'a> TypeChecker<'a> {
         self.types.iter().find(|t| t.name == name)
     }
 
+    /// The `method_type` signature a call `port$(args)` through an `out`
+    /// method port of `type_name` is checked against (9.13), with the
+    /// port and method_type names. A call to an `in` port's `port$` is
+    /// the ordinary call of its implementing method, found elsewhere.
+    fn out_method_port_signature(
+        &self,
+        type_name: &str,
+        callee: &str,
+    ) -> Option<(&'a MethodDecl, &'a str, &'a str)> {
+        let port_name = callee.strip_suffix('$')?;
+        let ty = self.find_type(type_name)?;
+        let port = ty.ports.iter().find(|port| port.name == port_name)?;
+        let info = port.method.as_ref().filter(|info| !info.is_in)?;
+        let signature = self.elaborated.method_types.get(&info.type_name)?;
+        Some((signature, port.name.as_str(), info.type_name.as_str()))
+    }
+
+    /// The argument count of a call through an `out` method port must
+    /// equal the `method_type`'s parameter count (`E0431`, decision).
+    fn check_method_port_arity(
+        &mut self,
+        signature: &MethodDecl,
+        port: &str,
+        type_name: &str,
+        args: &[Expr],
+        span: crate::ast::Span,
+    ) {
+        if signature.params.len() != args.len() {
+            self.diagnostics.push(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' (method_type '{type_name}') expects {} argument(s), got {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+    }
+
     /// Walk retained type-position expressions without letting the surrounding
     /// value's expected kind or compile-time bindings leak in/out. Named aliases
     /// are checked at their declaration rather than expanded here.
@@ -573,7 +616,7 @@ impl<'a> TypeChecker<'a> {
                 if name == "instance_iterator" {
                     return Ty::Iterator;
                 }
-                if self.enumeral_table.values().any(|t| t == name) {
+                if self.names.is_enumeral_type(name) {
                     // An enumeral type.
                     return Ty::Enum(name.clone());
                 }
@@ -800,9 +843,17 @@ impl<'a> TypeChecker<'a> {
                 if let Ty::Object(owner) = self.infer_ident(item)
                     && let Some(ty) = self.find_type(&owner)
                 {
-                    let original_owner = self.me_type.replace(&ty.name);
-                    let original_scopes =
-                        std::mem::replace(&mut self.locals, vec![BTreeMap::new()]);
+                    // The interpreter's keeping scope: `it` is the item,
+                    // a bare item field names the item's field, and the
+                    // `do`'s own scope (body locals, `me` and its fields)
+                    // stays visible underneath for generation inputs.
+                    let mut scope = BTreeMap::new();
+                    for field in &ty.fields {
+                        scope.insert(field.name.clone(), self.type_of(&field.ty));
+                    }
+                    scope.insert("it".to_owned(), Ty::Object(ty.name.clone()));
+                    let original_scopes = self.locals.clone();
+                    self.locals.push(scope);
                     for constraint in keeping {
                         let kind = self.infer(&constraint.expr);
                         self.check_assignable(
@@ -813,7 +864,6 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     self.locals = original_scopes;
-                    self.me_type = original_owner;
                 }
             }
             Stmt::StopRun { .. }
@@ -1075,6 +1125,77 @@ impl<'a> TypeChecker<'a> {
             Ty::List(item) => item.as_ref(),
             kind => kind,
         };
+        self.check_membership_set(element, item, set, span);
+        self.check_set_enum_types(set);
+    }
+
+    /// A bracket set literal's named values (single values and range
+    /// bounds, across every part of a mixed literal) are enumerals of
+    /// one enumerated type: `[red, small .. large]` mixing `color_t`
+    /// with `size_t` is rejected (4.11.6, 5.2.12). Names and member
+    /// paths (`x.c`, `x.l[0]`, `x.f()`) take their declared kind; an
+    /// enumerand declared by several types names none, and other
+    /// expressions (whose kind may come from such an enumerand) are
+    /// skipped.
+    fn check_set_enum_types(&mut self, set: &crate::ast::InSetExpr) {
+        if matches!(set, crate::ast::InSetExpr::Expr(_)) {
+            return;
+        }
+        let mut first: Option<String> = None;
+        for expr in set.sub_exprs() {
+            let mut inner = expr;
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let kind = match inner {
+                Expr::Ident { name, .. } => {
+                    if self.names.is_enumerand_ambiguous(name) {
+                        continue;
+                    }
+                    self.infer_ident(name)
+                }
+                Expr::MemberAccess { .. }
+                | Expr::QualifiedField { .. }
+                | Expr::Index { .. }
+                | Expr::Call { .. } => {
+                    // The set's parts were already checked; re-inference
+                    // is static, so drop its repeated diagnostics.
+                    let before = self.diagnostics.len();
+                    let writes = self.binding_writes.len();
+                    let kind = self.infer_with_hint(None, inner);
+                    self.diagnostics.truncate(before);
+                    self.binding_writes.truncate(writes);
+                    kind
+                }
+                _ => continue,
+            };
+            let Ty::Enum(type_name) = kind else {
+                continue;
+            };
+            match &first {
+                None => first = Some(type_name),
+                Some(expected) if *expected != type_name => {
+                    let message = format!(
+                        "the set literal mixes enumerals of '{expected}' and '{type_name}'"
+                    );
+                    self.diagnostics
+                        .push(self.error("E0223", message, expr.span()));
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// [`Self::check_membership`] over one set shape, with `item` the
+    /// element's scalar kind (a contained list's item kind).
+    fn check_membership_set(
+        &mut self,
+        element: &Expr,
+        item: &Ty,
+        set: &crate::ast::InSetExpr,
+        span: crate::ast::Span,
+    ) {
         match set {
             crate::ast::InSetExpr::Items(items) => {
                 for value in items {
@@ -1091,6 +1212,12 @@ impl<'a> TypeChecker<'a> {
                     (&high_kind, high.span()),
                 ] {
                     self.check_set_scalar(kind, location);
+                }
+            }
+            // A mixed literal (`[3, 7 .. 9]`): each part as written.
+            crate::ast::InSetExpr::Union(parts) => {
+                for part in parts {
+                    self.check_membership_set(element, item, part, span);
                 }
             }
             crate::ast::InSetExpr::Expr(container) => {
@@ -1122,20 +1249,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_set(&mut self, set: &crate::ast::InSetExpr) {
-        match set {
-            crate::ast::InSetExpr::Items(items) => {
-                for item in items {
-                    self.infer(item);
-                }
-            }
-            crate::ast::InSetExpr::Range(low, high) => {
-                self.infer(low);
-                self.infer(high);
-            }
-            crate::ast::InSetExpr::Expr(expr) => {
-                self.infer(expr);
-            }
+        for expr in set.sub_exprs() {
+            self.infer(expr);
         }
+        self.check_set_enum_types(set);
     }
 
     /// Traverse temporal value children without inventing an event type or
@@ -1176,6 +1293,7 @@ impl<'a> TypeChecker<'a> {
             TemporalExpr::Not(te)
             | TemporalExpr::Fail(te)
             | TemporalExpr::Eventually(te)
+            | TemporalExpr::Detach(te)
             | TemporalExpr::Group(te) => self.check_temporal(te),
             TemporalExpr::IndexedEventRef { target } => {
                 if let Expr::MemberAccess { object, .. } = target {
@@ -1208,6 +1326,10 @@ impl<'a> TypeChecker<'a> {
         if name.ends_with('$') {
             return Ty::Unknown;
         }
+        // `$0`-`$N`, the string-match captures (clause 4.12).
+        if crate::string_match::capture_variable(name).is_some() {
+            return Ty::Str;
+        }
         if let Some(expr) = self.defines.get(name) {
             return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
                 Some(crate::elab::Const::Int(_)) => Ty::Int,
@@ -1234,8 +1356,8 @@ impl<'a> TypeChecker<'a> {
         {
             return kind;
         }
-        if let Some(type_name) = self.enumeral_table.get(name) {
-            return Ty::Enum(type_name.clone());
+        if let Some(type_name) = self.names.enumerand_type_name(name) {
+            return Ty::Enum(type_name.to_owned());
         }
         Ty::Unknown
     }
@@ -1304,6 +1426,12 @@ impl<'a> TypeChecker<'a> {
         if !t.whens.is_empty() {
             return Ty::Unknown;
         }
+        // A subtype of this receiver may declare the member in a `when`
+        // view. The runtime revalidates the live determinants before the
+        // access, so the conservative answer is unknown, not E0221.
+        if self.subtype_declares_member(type_name, name) {
+            return Ty::Unknown;
+        }
         // The predefined any-instance members are not declared per type.
         if PREDEFINED_MEMBERS.contains(&name) {
             return Ty::Unknown;
@@ -1314,6 +1442,32 @@ impl<'a> TypeChecker<'a> {
             span,
         ));
         Ty::Unknown
+    }
+
+    fn subtype_declares_member(&self, type_name: &str, name: &str) -> bool {
+        self.types.iter().any(|ty| {
+            if ty.name == type_name {
+                return false;
+            }
+            let mut base = ty.base.as_deref();
+            let mut descendant = false;
+            while let Some(current) = base {
+                if current == type_name {
+                    descendant = true;
+                    break;
+                }
+                base = self
+                    .types
+                    .iter()
+                    .find(|candidate| candidate.name == current)
+                    .and_then(|candidate| candidate.base.as_deref());
+            }
+            descendant
+                && (ty.fields.iter().any(|field| field.name == name)
+                    || ty.methods.iter().any(|method| method.name == name)
+                    || ty.events.iter().any(|event| event.name == name)
+                    || ty.ports.iter().any(|port| port.name == name))
+        })
     }
 
     fn infer_call(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {
@@ -1415,8 +1569,9 @@ impl<'a> TypeChecker<'a> {
             }
             return match name.as_str() {
                 "append" => Ty::Str,
-                "out" | "outf" | "dut_error" | "error" | "message" | "stop_run"
-                | "raise_objection" | "drop_objection" | "set_check" | "do_bind" => Ty::Void,
+                "out" | "outf" | "dut_error" | "error" | "message" | "messagef" | "stop_run"
+                | "raise_objection" | "drop_objection" | "set_check" | "set_check_by_name"
+                | "do_bind" => Ty::Void,
                 "pack" | "swap" | "hdl_get" => Ty::Int,
                 _ => Ty::Unknown,
             };
@@ -1434,6 +1589,23 @@ impl<'a> TypeChecker<'a> {
                             .find(|m| m.name == *name && m.modifier.is_none())
                             .or_else(|| t.methods.iter().find(|m| m.name == *name))
                     });
+                let port_signature = if method.is_none() {
+                    me_name
+                        .as_deref()
+                        .and_then(|type_name| self.out_method_port_signature(type_name, name))
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let method = method.or_else(|| {
                     let owner = crate::elab::inherited_static_method_owner(
                         &self.elaborated.types,
@@ -1633,6 +1805,21 @@ impl<'a> TypeChecker<'a> {
                         .find(|method| method.name == *name && method.modifier.is_none())
                         .or_else(|| ty.methods.iter().find(|method| method.name == *name))
                 });
+                let port_signature = if method.is_none() && matches!(object_ty, Ty::Object(_)) {
+                    self.out_method_port_signature(type_name_of(&object_ty), name)
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let argument_types = self.infer_arguments(args, method);
                 match &object_ty {
                     Ty::Object(_) => {

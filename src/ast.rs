@@ -30,6 +30,11 @@ pub enum DeclarationKind {
     /// numeric_type operator machinery itself is a later milestone
     /// (the migration plan's T7.1).
     NumericType,
+    /// `method_type name(params) [: type];` (clause 9.13): a named
+    /// method signature that `method_port` declarations reference. The
+    /// signature is the declaration's single body-less
+    /// [`Member::Method`].
+    MethodType,
     /// `[package] interface name [like base, ...] { signature; ... }`
     /// (clause 6.13): a named collection of method signatures. No object
     /// is *of* an interface type; a value of interface type points at an
@@ -354,7 +359,8 @@ pub struct EventTrigger {
     pub items: Vec<EventTriggerItem>,
     /// A Boolean combination guarding the whole trigger (`is
     /// (fall(a) and true(b)) @clk`) — the joined sample conditions are
-    /// stored in the items, the combination operator here.
+    /// stored in the items, the combination operator here: `and`, `or`,
+    /// or `mixed` when the group joins its items with both.
     pub group_op: Option<String>,
 }
 
@@ -382,6 +388,10 @@ pub struct PortDecl {
     pub name_span: Span,
     pub direction: PortDirection,
     pub element: TypeExpr,
+    /// `of <method_type>` of a `method_port` (9.13): the referenced
+    /// `method_type` name and its span. `None` for simple and event
+    /// ports.
+    pub method_type: Option<(String, Span)>,
     /// `@name(...)` attachments written immediately before the member
     /// (clause 35.3), recorded only.
     pub annotations: Vec<Annotation>,
@@ -410,6 +420,14 @@ pub struct Field {
     /// (T2.1): the value lives in the interpreter's per-type static
     /// store, never in an instance.
     pub is_static: bool,
+    /// `is instance` suffix (clause 9.2): a unit-typed field written
+    /// with it is a unit instance of the tree, which generation
+    /// generates below its parent (GEN-13); without it the field is a
+    /// unit reference.
+    pub is_instance: bool,
+    /// `is inline` suffix (clause 6.9.8): a struct field generated in place;
+    /// a unit-typed field may not carry it (GEN-18, `E0230`).
+    pub is_inline: bool,
     /// `= init-value` suffix (clause 6.9.1/6.9.2), as written. Allowed
     /// only where a value is not generated (a `!` or `const` field, or
     /// a `static` field, whose value is created at declaration) and
@@ -698,10 +716,12 @@ pub enum Stmt {
         keeping: Vec<KeepConstraint>,
         span: Span,
     },
-    /// `check that <cond> else { .. }` — on a false condition the else
-    /// body runs (usually a `dut_error` call) and the DUT-error counter
-    /// increments; the run itself continues.
+    /// `check [<name>] that <cond> else { .. }`: on a false condition
+    /// the else body runs (usually a `dut_error` call, which reports the
+    /// failure under the check's effect) and the failure counts once;
+    /// the optional name is the handle `set_check_by_name` matches.
     Check {
+        name: Option<String>,
         condition: Expr,
         else_body: Vec<Stmt>,
         span: Span,
@@ -1255,7 +1275,8 @@ pub enum Expr {
         else_expr: Box<Expr>,
         span: Span,
     },
-    /// A quoted hierarchical HDL path (`'memory_tb.address'`) — read or
+    /// A quoted hierarchical HDL path (`'memory_tb.address'`,
+    /// `'top.bus[3]'`, or an escaped HDL identifier) — read or
     /// assigned through the simulator bridge ([`crate::hdl`]).
     HdlPath {
         path: String,
@@ -1427,10 +1448,45 @@ pub enum InSetExpr {
     Items(Vec<Expr>),
     /// `[low .. high]` — inclusive numeric range.
     Range(Box<Expr>, Box<Expr>),
+    /// `[a, lo .. hi, b]` — a bracket literal mixing single values and
+    /// inclusive ranges (clause 5.2.12's range list): matches when any
+    /// part matches. The parser builds it only when the literal mixes
+    /// the two forms, so each part is an [`InSetExpr::Items`] (a run of
+    /// consecutive single values) or an [`InSetExpr::Range`], never
+    /// another `Union` or an `Expr`. Pure value lists stay `Items` and a
+    /// lone range stays `Range`.
+    Union(Vec<InSetExpr>),
     /// Any other set expression (clause 4.11.6's set-exp): a value that
     /// evaluates to a set (or a list — membership by item equality).
     /// The bracket-literal forms above keep their dedicated evaluation.
     Expr(Box<Expr>),
+}
+
+impl InSetExpr {
+    /// The expressions written in the set, in source order: the items,
+    /// the range bounds (low then high), the general set expression, or
+    /// a union's parts in turn.
+    pub fn sub_exprs(&self) -> Vec<&Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts.iter().flat_map(InSetExpr::sub_exprs).collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
+
+    /// [`Self::sub_exprs`], mutably.
+    pub fn sub_exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter_mut().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts
+                .iter_mut()
+                .flat_map(InSetExpr::sub_exprs_mut)
+                .collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
 }
 
 /// One element of an `in_table` row (clause 4.11.8): a scalar expression
@@ -1506,6 +1562,11 @@ pub enum TemporalExpr {
     },
     /// `( te )` — grouping.
     Group(Box<TemporalExpr>),
+    /// `detach(te)` — the operand is evaluated as an independent attempt
+    /// stream that starts with the enclosing expression's attempt, not at
+    /// the position where the enclosing sequence reaches it. The operand
+    /// inherits the context sampling like any other sub-expression.
+    Detach(Box<TemporalExpr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,74 +1,55 @@
-use e1647::ast::Member;
 use e1647::solve::Solver;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage]\nCommands:\n  tokens  tokenize the source (does not parse)\n  parse   parse the source and print the AST or diagnostics\n  elab    parse and fold like/extend into elaborated types\n  run     parse, elaborate and run the phases: sys.setup, generate,\n          run/extract/check/finalize over the field tree (Table 1,\n          28.3) and the 9.13 generation sub-phases (--seed N for\n          reproducible gen)\n          --solver auto|enumerate|pumpkin selects a constraint solver.\n          Pumpkin requires the solver-pumpkin build feature.\n\n`elab` and `run` check definite type mismatches in methods, field\ninitial values, constraints, on bodies and coverage items/Boolean options. Typed method\nparameters and known local initializer kinds propagate; uncertain types\nstay unchecked. Nested membership, casts, slices, tables, evaluate/new\nbodies, statement values and temporal rule/wait values are traversed.\nKnown list indexes and membership containers/element kinds are checked.\nList containment respects repeated values; set scalar domains remain partial.\nRegistered static fields and qualified call signatures retain declared\nkinds; static bodies are checked in their declaring namespace without me.\nMethod extensions inherit omitted annotations; definite signature mismatches\nreport E0225 after composition and template substitution.\nFirst/also/only bodies share ordering and replacement policies, including\nimplicit result slots and suspended calls; ancestor wrappers are retained.\nBare static method calls remain unsupported; use Type::method(...).\nAliases default through their representation with a 64-alias limit.\nKnown variable/assignment/field/parameter/return contexts type evaluate/new;\nqualified calls and indexed targets supply hints without evaluating paths.\nMethod return metadata persists across TCM suspension. Unresolved contexts\nstill require explicit types. General bidirectional inference remains absent.\n\nList min/max/min_index/max_index accept an optional key expression\nwith it bound to each item; has/count/all/all_indices accept one\nboolean item expression with it bound to each item (clause 27).\nand_all/or_all also accept a Boolean item expression.\nfirst/last and their index forms search for a matching item.\nall_different checks optional keys, unique keeps the first item for each raw or projected key,\nand sort returns a stable copy ordered by scalar values or keys.\nsort_by_field uses a named scalar field on each struct item.\nget_indices selects items in the order of their requested indexes.\nKnown list routine arguments are checked for index, item, list and selector kinds.\nresize(size[, filler[, keep_old]]) changes the list in place.\n\nScheduled instance calls retain frames and completed expression values\nacross suspension, including assignments, conditions, arguments, receivers,\nreturns, print parts and loop headers. Scoped evaluate/constructor actions,\nlist callbacks, generation/coverage observation, static methods, on blocks\nand check failure actions remain atomic.\nCompute arguments receive declared parameter contexts. Instance event keys\nisolate owners across bare/dotted/alias spellings; emission receivers and\nhooks/coverage process once. Rule monitors and failure actions belong to each\ncreated instance, including later allocations. Event paths bind at entry;\nactive rebinding and indexed temporal paths remain gaps.\n\nTemporal rules and waits retain sampled proposition and repeat-bound\nvalues. Temporal change/rise/fall sample Boolean, integer and enumeral\nexpressions; general event-specific timelines remain incomplete.\n\nThe native HDL bridge transports signed 32-bit values; wider/MVL transfers\nare rejected. Startup/commands/finish have bounded handshakes and E0408\nerrors. E1647_XEZIM_TIMEOUT_MS sets the deadline (1..300000; default 30000).\nE1647_XEZIM_WAVE=1 enables optional waveform instrumentation. The explicit\nxezim profile does not qualify general e/HDL event ordering.\n\n`run --coverage` prints the coverage groups' buckets and grades after\nthe run (clause 14). Collection starts disabled: enable it with\nset_config(cover, mode, normal). Mode off pauses collection; count_only\nalso collects counts. max_int_buckets accepts 0..65536 before sampling.\nOther configuration categories/options remain unsupported.\nCover groups support per_unit_instance, group/basic/derived when filters,\nand instance_no_collect with inst bound to the containing unit.\nIntegral ranges accept bucket widths and hit goals; at_least defaults\ncan be configured before sampling. set_config_max raises either numeric\ndefault. Range goals override item/group/global defaults. Zero-goal buckets are ungraded; named enumeral ranges use declaration order. Real ranges accept finite constant bounds.\nBasic-item ignore/illegal predicates exclude values and fully excluded\nbuckets. Instance variants use inst in per-unit groups. Illegal values\nreport after check hooks unless check_illegal_immediately is TRUE.\nCross/transition options run over earlier basic or derived item sources.\nSource order/names/arity are checked; expanded tuples have a 65536 scalar\ncomponent limit. Scalar derived ignore/illegal predicates also bind\nprev_<source> for transitions. Instance variants bind inst. Finite tuple\nclassification uses interval proofs and range splitting, with a 65536\nscalar-domain work limit per item refresh.\nCoverage derived names and range labels accept grouped/concatenated string\nliterals with runtime escape decoding. Supported initialized plain integer/\nstring const fields resolve in names/ranges/goals/weights after composition;\ncyclic or unsupported dependencies report E0224 when used by schemas.\nAliases and known int/uint widths (1..127 or star) resolve when initializers\nalready fit; runtime direct-operand precision shares the representation lookup.\nGeneral storage narrowing, unresolved widths and enums remain gaps.\nInvalid derived names report E0224.\nComposite predicates, general wide classification and full typing remain gaps.\n\n`hdl_load(file, top)` uses the platform default simulator. A third\nstring argument selects a backend by name.\n\n`import x.y;` members resolve to `x/y.e` (or `x.y.e`) next to the source\nfile; imported declarations are spliced before the importing file's own.";
+const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage] [--ucd-load FILE] [--ucd-save FILE]\nCommands:\n  tokens  tokenize the source (does not parse)\n  parse   parse the source and print the AST or diagnostics\n  elab    parse and fold like/extend into elaborated types\n  run     parse, elaborate and run the phases: sys.setup, generate,\n          run/extract/check/finalize over the field tree (Table 1,\n          28.3) and the 9.13 generation sub-phases (--seed N for\n          reproducible gen)\n          --ucd-load FILE adds the counts of a coverage database (.ucd) to the\n          run; --ucd-save FILE writes the run's database after the run. Both\n          need set_config(cover, mode, normal) (docs/COVERAGE_DATABASE.md).\n          --solver auto|enumerate|pumpkin selects a constraint solver.\n          Pumpkin requires the solver-pumpkin build feature.\n\n`elab` and `run` check definite type mismatches in methods, field\ninitial values, constraints, on bodies and coverage items/Boolean options. Typed method\nparameters and known local initializer kinds propagate; uncertain types\nstay unchecked. Nested membership, casts, slices, tables, evaluate/new\nbodies, statement values and temporal rule/wait values are traversed.\nKnown list indexes and membership containers/element kinds are checked.\nList containment respects repeated values; set scalar domains remain partial.\nRegistered static fields and qualified call signatures retain declared\nkinds; static bodies are checked in their declaring namespace without me.\nMethod extensions inherit omitted annotations; definite signature mismatches\nreport E0225 after composition and template substitution.\nFirst/also/only bodies share ordering and replacement policies, including\nimplicit result slots and suspended calls; ancestor wrappers are retained.\nBare static method calls are an explicit non-goal; a bare name that resolves to a static method on another type reports E0401 with the required qualified form.\nAliases default through their representation with a 64-alias limit.\nKnown variable/assignment/field/parameter/return contexts type evaluate/new;\nqualified calls and indexed targets supply hints without evaluating paths.\nMethod return metadata persists across TCM suspension. Unresolved contexts\nstill require explicit types. General bidirectional inference remains absent.\n\nList min/max/min_index/max_index accept an optional key expression\nwith it bound to each item; has/count/all/all_indices accept one\nboolean item expression with it bound to each item (clause 27).\nand_all/or_all also accept a Boolean item expression.\nfirst/last and their index forms search for a matching item.\nall_different checks optional keys, unique keeps the first item for each raw or projected key,\nand sort returns a stable copy ordered by scalar values or keys.\nsort_by_field uses a named scalar field on each struct item.\nget_indices selects items in the order of their requested indexes.\nKnown list routine arguments are checked for index, item, list and selector kinds.\nresize(size[, filler[, keep_old]]) changes the list in place.\n\nScheduled instance calls retain frames and completed expression values\nacross suspension, including assignments, conditions, arguments, receivers,\nreturns, print parts and loop headers. Scoped evaluate/constructor actions,\nlist callbacks, static methods and on blocks remain atomic. Generation,\ncoverage observation and check/expect failure actions are permanently\natomic: a wait or sync reached there is E0425 (E0228 when written directly\nin a failure action).\nCompute arguments receive declared parameter contexts. Instance event keys\nisolate owners across bare/dotted/alias spellings; emission receivers and\nhooks/coverage process once. Rule monitors and failure actions belong to each\ncreated instance, including later allocations. Event paths bind at entry;\nactive rebinding and indexed temporal paths remain gaps.\n\nTemporal rules and waits retain sampled proposition and repeat-bound\nvalues. Temporal change/rise/fall sample Boolean, integer and enumeral\nexpressions; general event-specific timelines remain incomplete.\n\nThe native HDL bridge transports signed 32-bit values; wider/MVL transfers\nare rejected. Startup/commands/finish have bounded handshakes and E0408\nerrors. E1647_XEZIM_TIMEOUT_MS sets the deadline (1..300000; default 30000).\nE1647_XEZIM_WAVE=1 enables optional waveform instrumentation. The explicit\nxezim profile does not qualify general e/HDL event ordering.\n\n`run --coverage` prints the coverage groups' buckets and grades after\nthe run (clause 14). Collection starts disabled: enable it with\nset_config(cover, mode, normal). Mode off pauses collection; count_only\nalso collects counts. max_int_buckets accepts 0..65536 before sampling.\nset_config(print, radix, dec|hex|bin) sets the print action's integer\nradix; set_config(memory, gc_threshold, N) is validated and recorded.\nOther configuration categories/options report E0419.\ncovers.set_per_inst_for_struct, set_unicov_hier and\nset_cross_instance_collection configure per-unit splits, report labels and\ncross-instance aggregates; covers.get_top_size_items(n) lists the largest\nitems (docs/RUNTIME_CONFIG.md).\nCover groups support per_unit_instance, group/basic/derived when filters,\nand instance_no_collect with inst bound to the containing unit.\nIntegral ranges accept bucket widths and hit goals; at_least defaults\ncan be configured before sampling. set_config_max raises either numeric\ndefault. Range goals override item/group/global defaults. Zero-goal buckets are ungraded; named enumeral ranges use declaration order. Real ranges accept finite constant bounds.\nBasic-item ignore/illegal predicates exclude values and fully excluded\nbuckets. Instance variants use inst in per-unit groups. Illegal values\nreport after check hooks unless check_illegal_immediately is TRUE.\nCross/transition options run over earlier basic or derived item sources.\nSource order/names/arity are checked; expanded tuples have a 65536 scalar\ncomponent limit. Scalar derived ignore/illegal predicates also bind\nprev_<source> for transitions. Instance variants bind inst. Finite tuple\nclassification uses interval proofs and range splitting, with a 65536\nscalar-domain work limit per item refresh.\nCoverage derived names and range labels accept grouped/concatenated string\nliterals with runtime escape decoding. Supported initialized plain integer/\nstring const fields resolve in names/ranges/goals/weights after composition;\ncyclic or unsupported dependencies report E0224 when used by schemas.\nAliases and known int/uint widths (1..127 or star) resolve when initializers\nalready fit; runtime direct-operand precision shares the representation lookup.\nGeneral storage narrowing, unresolved widths and enums remain gaps.\nInvalid derived names report E0224.\nComposite predicates, general wide classification and full typing remain gaps.\n\nSimple ports joined by keep bind(p, q) or do_bind_unit() share one value:\nthe set's single hdl_path() if it has one, else an interpreter-held value\nwritten to every member. Two different hdl_path()s in one bound set, or an\nevent port bound to a simple port, report E0427. Bound event ports occur\nonce per sampled edge.\n\n`hdl_load(file, top)` uses the platform default simulator. A third\nstring argument selects a backend by name.\n\n`import x;` members, including those nested in when members, resolve to\n`x.e` next to the importing file; imported declarations are spliced before\nthe importing file's own and each file loads once. Missing imports report\nE0205, cyclic imports E0226 and chains deeper than 64 files E0227.";
 
-/// Parse `source` and splice in the files it imports (`import a.b;` →
-/// `a/b.e` or `a.b.e` beside the source), depth-first, one level wide.
-/// Imported declarations precede the importing file's own, mirroring
-/// Specman's load order. Unresolvable imports stay in the AST (the
-/// existing E0101/E0203 diagnostics name them) — no silent drops.
+/// Parse `source` and splice in the files it imports through the shared
+/// loader (`e1647::imports`): `import a;` → `a.e` beside the importing
+/// file, including imports nested in `when` members. Imported
+/// declarations precede the importing file's own, mirroring Specman's
+/// load order; each file loads once. Unresolvable (E0205), cyclic (E0226)
+/// and too deep (E0227) imports report diagnostics, no silent drops.
 fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
-    let result = e1647::parser::parse_unchecked(source);
-    let mut declarations = Vec::new();
-    // Imported files' diagnostics come first (their declarations precede
-    // ours); spans carry no file name yet, so they render under the
-    // importing file's path — a known limitation of the flat ParseResult.
-    let mut diagnostics = Vec::new();
-    let dir = std::path::Path::new(path)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
-    for declaration in &result.declarations {
-        for member in &declaration.members {
-            let Member::Import { names, .. } = member else {
-                continue;
-            };
-            for name in names {
-                let candidates = [
-                    dir.join(format!("{name}.e")),
-                    dir.join(name.replace('.', "/")).with_extension("e"),
-                    dir.join(name.replace('.', "-")).with_extension("e"),
-                ];
-                let mut loaded = false;
-                for candidate in &candidates {
-                    let Ok(imported) = fs::read_to_string(candidate) else {
-                        continue;
-                    };
-                    let imported =
-                        parse_with_imports(candidate.to_string_lossy().as_ref(), &imported);
-                    diagnostics.extend(imported.diagnostics);
-                    declarations.extend(imported.declarations);
-                    loaded = true;
-                    break;
-                }
-                if !loaded {
-                    let (start, end) = declaration.span;
-                    diagnostics.push(e1647::diagnostic::Diagnostic::new(
-                        "E0205",
-                        format!("no file found for imported module '{name}'"),
-                        start,
-                        end,
-                    ));
-                }
-            }
-        }
-    }
-    declarations.extend(result.declarations);
-    diagnostics.extend(result.diagnostics);
+    let loaded = e1647::imports::load(path, source, |importer, candidate| {
+        let candidate = std::path::Path::new(importer)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new(""))
+            .join(candidate);
+        let text = fs::read_to_string(&candidate).ok()?;
+        Some((candidate.to_string_lossy().into_owned(), text))
+    });
+    // Spans carry no file name in the flat ParseResult, so imported files'
+    // diagnostics render under the entry file's path (a known limitation).
+    let mut diagnostics: Vec<_> = loaded
+        .diagnostics
+        .into_iter()
+        .map(|entry| entry.diagnostic)
+        .collect();
     // The well-formedness pass runs once over the MERGED declaration set
     // so cross-file references (imports) resolve.
-    diagnostics.extend(e1647::check::check_declarations(&declarations));
+    diagnostics.extend(e1647::check::check_declarations(&loaded.declarations));
     e1647::parser::ParseResult {
-        declarations,
+        declarations: loaded.declarations,
         diagnostics,
     }
 }
 
-fn run(command: &str, path: &str, seed: u64, coverage_flag: bool, solver: Solver) -> ExitCode {
+/// The coverage database files named by `--ucd-load` and `--ucd-save`.
+struct UcdFiles {
+    load: Option<String>,
+    save: Option<String>,
+}
+
+fn run(
+    command: &str,
+    path: &str,
+    seed: u64,
+    coverage_flag: bool,
+    solver: Solver,
+    ucd_files: UcdFiles,
+) -> ExitCode {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(err) => {
@@ -160,7 +141,20 @@ fn run(command: &str, path: &str, seed: u64, coverage_flag: bool, solver: Solver
                 return ExitCode::FAILURE;
             }
             let show_coverage = coverage_flag;
-            let outcome = e1647::interp::run_with_solver(&elaborated, seed, &solver);
+            let mut ucd = e1647::interp::UcdRun {
+                load: None,
+                save: ucd_files.save,
+            };
+            if let Some(file) = &ucd_files.load {
+                match e1647::coverage::ucd::read_file(file) {
+                    Ok(database) => ucd.load = Some(database),
+                    Err(error) => {
+                        eprintln!("error[{}]: {}", error.code, error.message);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            let outcome = e1647::interp::run_with_ucd(&elaborated, seed, &solver, &ucd);
             for diagnostic in &outcome.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
@@ -194,6 +188,10 @@ fn main() -> ExitCode {
     let mut seed: u64 = 1;
     let mut solver = Solver::Auto;
     let mut show_coverage = false;
+    let mut ucd_files = UcdFiles {
+        load: None,
+        save: None,
+    };
     let mut path: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--coverage" {
@@ -217,6 +215,33 @@ fn main() -> ExitCode {
                     eprintln!("invalid seed: {value}");
                     return ExitCode::FAILURE;
                 }
+            }
+        } else if matches!(arg.split('=').next(), Some("--ucd-load" | "--ucd-save")) {
+            let flag = if arg.starts_with("--ucd-load") {
+                "--ucd-load"
+            } else {
+                "--ucd-save"
+            };
+            if command != "run" {
+                eprintln!("{flag} is available only with run");
+                return ExitCode::FAILURE;
+            }
+            let Some(value) = arg
+                .split_once('=')
+                .map(|(_, value)| value.to_owned())
+                .or_else(|| args.next())
+            else {
+                eprintln!("{flag} requires a file name");
+                return ExitCode::FAILURE;
+            };
+            if value.is_empty() {
+                eprintln!("{flag} requires a file name");
+                return ExitCode::FAILURE;
+            }
+            if flag == "--ucd-load" {
+                ucd_files.load = Some(value);
+            } else {
+                ucd_files.save = Some(value);
             }
         } else if arg == "--solver" || arg.starts_with("--solver=") {
             if command != "run" {
@@ -253,7 +278,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    run(&command, &path, seed, show_coverage, solver)
+    run(&command, &path, seed, show_coverage, solver, ucd_files)
 }
 
 fn render_type(ty: &e1647::ast::TypeExpr) -> String {
@@ -432,6 +457,7 @@ fn print_elaborated_type(elaborated_type: &e1647::elab::ElaboratedType) {
         DeclarationKind::Extend => "extend",
         DeclarationKind::Interface => "interface",
         DeclarationKind::NumericType => "numeric_type",
+        DeclarationKind::MethodType => "method_type",
         // An annotation type produces no elaborated type view (its
         // attachments record in the clause 35.4 registry); this arm is
         // defensive for the shared printer.
@@ -498,7 +524,7 @@ fn print_elaborated_type(elaborated_type: &e1647::elab::ElaboratedType) {
 fn print_coverage(coverage: &[e1647::coverage::TypeCoverage]) {
     let mut printed = false;
     for entry in coverage {
-        if entry.groups.is_empty() {
+        if entry.groups.is_empty() && entry.cross_instance.is_empty() {
             continue;
         }
         println!("coverage for {}:", entry.type_name);
@@ -551,24 +577,7 @@ fn print_coverage(coverage: &[e1647::coverage::TypeCoverage]) {
                         instance.name, instance.hits, instance.goal,
                     );
                 }
-                for bucket in &item.buckets {
-                    let (lo, hi) = bucket.bounds_text();
-                    let range_text = if lo == hi {
-                        lo
-                    } else {
-                        let end = if bucket.upper_inclusive() { ']' } else { ')' };
-                        format!("[{lo}..{hi}{end}")
-                    };
-                    let label = if bucket.label.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" \"{}\"", bucket.label)
-                    };
-                    println!(
-                        "      {range_text}{label}: {}/{} hits",
-                        bucket.hits, bucket.goal
-                    );
-                }
+                print_buckets(&item.buckets);
             }
             // Derived items (14.4/14.5): crosses and transitions.
             for derived in &group.derived {
@@ -589,9 +598,68 @@ fn print_coverage(coverage: &[e1647::coverage::TypeCoverage]) {
                 }
             }
         }
+        // covers.set_cross_instance_collection() aggregates: report
+        // views over matching unit instances, outside every grade.
+        for aggregate in &entry.cross_instance {
+            let item = &aggregate.item;
+            let covered = item
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.goal > 0 && bucket.hits >= bucket.goal)
+                .count();
+            let grade = match item.grade() {
+                Some(grade) => format!("{:.0}%", grade * 100.0),
+                None => "no grade".to_owned(),
+            };
+            println!(
+                "  cross-instance {}.{} over \"{}\" ({} instances): {covered}/{} buckets, {} samples, grade {grade}",
+                aggregate.group,
+                item.name,
+                aggregate.pattern,
+                aggregate.instances.len(),
+                item.graded_bucket_count(),
+                item.samples
+            );
+            print_buckets(&item.buckets);
+        }
         printed = true;
     }
     if !printed {
         println!("coverage: no cover groups declared");
+    }
+}
+
+/// Print an item's buckets with hits against goals.
+fn print_buckets(buckets: &[e1647::coverage::CoverBucket]) {
+    for bucket in buckets {
+        let (lo, hi) = bucket.bounds_text();
+        let intervals = bucket.interval_texts();
+        let range_text = if intervals.len() > 1 {
+            let parts: Vec<_> = intervals
+                .iter()
+                .map(|(lo, hi)| {
+                    if lo == hi {
+                        lo.to_string()
+                    } else {
+                        format!("{lo}..{hi}")
+                    }
+                })
+                .collect();
+            format!("[{}]", parts.join(", "))
+        } else if lo == hi {
+            lo
+        } else {
+            let end = if bucket.upper_inclusive() { ']' } else { ')' };
+            format!("[{lo}..{hi}{end}")
+        };
+        let label = if bucket.label.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", bucket.label)
+        };
+        println!(
+            "      {range_text}{label}: {}/{} hits",
+            bucket.hits, bucket.goal
+        );
     }
 }

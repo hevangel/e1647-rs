@@ -30,8 +30,9 @@ in the same pull request that lands the work.
       those segments is skipped, and a file with no begin marker is all
       code. Decimal `K`/`M` multipliers, `0c"..."` character literals,
       and MVL digits in non-decimal based literals are tokenized.
-      Not yet the complete lexical grammar: MVL literals are not
-      evaluated, and the 32-bit default width is not applied
+      Based and MVL literals now evaluate under the `src/numeral.rs`
+      profile (LANG-01); vector operators and static typing remain
+      (LANG-29)
 - [x] Build AST and parser for a declared subset: `struct`/`unit`/`extend`/
       `type` with `like` (when-modifier prefixes recorded on the
       declaration; user `extend global` is rejected per clause 4.4.2.2),
@@ -61,8 +62,9 @@ in the same pull request that lands the work.
       Table 12, including `is [not] a <type> [(name)]` (runtime check is
       exact-name or `like`-chain; a true match binds `(name)`) and the
       `~` / `!~` string-match operators (runtime
-      evaluation is the case-insensitive full-string literal subset;
-      meta-characters and `/.../` AWK patterns report `E0410`).
+      evaluation covers native patterns and `/.../` AWK-style regular
+      expressions with a linear-time matcher; malformed or unpinned
+      pattern forms report `E0410`; `$0`–`$N` captures are not set).
       Template type declarations (clause 8.2) parse: `template
       [package] struct|unit name of <params> [like base] { .. }` with
       `<tag'category>` parameters and defaults — formals
@@ -153,8 +155,9 @@ in the same pull request that lands the work.
       (`TemporalExpr`: `@event` atoms, `cycle`, `true(exp)`,
       `change/rise/fall(exp)` edge samples, `{;}` sequences, `=>`
       yield, `and`/`or`/`not`/`fail`/`eventually`, `[n]*`/`~[l..h]*`/
-      `[l..h]*` repeats, and the `te @event` sampling operator;
-      `detach`/`delay`/`exec` report `E0120`) with the `else` failure
+      `[l..h]*` repeats, the `te @event` sampling operator and
+      `detach(te)`; `delay`/`exec` parse and report specific `E0120`
+      diagnostics) with the `else` failure
       body parsed as ordinary actions, and temporal `wait` statements
       parse the same grammar (13.2.4, including the readability-only
       `until`), as do the `sync` synchronization actions (13.2.3, bare
@@ -163,8 +166,9 @@ in the same pull request that lands the work.
       normal form (12.1.4) and evaluates tight satisfaction (12.1.1.2)
       and last-point success (12.1.1.12) over explicit finite paths
       (12.3) through caller-supplied expression callbacks — the
-      interpreter drives it over the run's event log (see M3); a
-      simulation clock with TCM suspension is a later milestone.
+      interpreter drives it over the run's event log under the clause
+      13.2.2 scheduler (see M3); the remaining timeline boundaries are
+      TMP-01–TMP-09.
       `select { weight : choice; .. }`
       distribution
       expressions (clause 10) parse — weights structurally, choices
@@ -175,16 +179,21 @@ in the same pull request that lands the work.
       evaluate constant integer expressions over the recorded tokens,
       including `define` names and predefined integers. Weight totals
       use checked arithmetic and support draws beyond 64 bits.
-      Unevaluable choices leave the field unwidened. In action position (`var x = select ...`)
-      the select still reports the honest not-evaluated diagnostic.
+      Choices also accept values, range lists and `pass`, draw within
+      the field's legal range and redraw on each attempt; a `select`
+      ranks below the other soft constraints. Unevaluable choices
+      report `E0426`, and an action-position select (`var x = select
+      ...`) evaluates at runtime (GEN-06).
       Preprocessor directives (clause 21): `#ifdef` / `#ifndef` /
       `#define` / `#undef` / `#else` in statement, struct-member and
       action positions — `#define` records the flag and applies the
       21.3 replacement rules as a token pre-pass (the replacement
       text substitutes for every occurrence of the name in subsequent
       code, except inside string literals and the directives
-      themselves; single-pass, per-file), `#else` flips the included
-      side of a conditional (both `} #else { .. };` and `}; #else {
+      themselves; substitution is rescanned with cycle/depth bounds,
+      backtick names normalize to plain rule keys, and imported files
+      share replacement/flag state in include order), `#else` flips the
+      included side of a conditional (both `} #else { .. };` and `}; #else {
       .. };` spellings; the 21.3 syntax examples are images in the
       local redline copy, so only the prose is implemented), and
       excluded branches are skipped without parsing. Spanned
@@ -203,12 +212,16 @@ in the same pull request that lands the work.
       beyond coverage mode, `max_int_buckets`, `at_least` and
       `check_illegal_immediately` —
       the clause 12/13 temporal
-      engine's remaining simulation integration — the scheduler runs
+      engine's remaining simulation integration (the scheduler itself
+      has landed; see [STATUS.md](STATUS.md) and the next M3 item) —
+      the scheduler runs
       started TCMs concurrently and waits/sync suspend, `@`-triggered
       TCM invocation gates the entry on the declared sampling event's
       occurrence (17.1.2), and `@sim`/event-port edge sampling
       (11.1.4.2, 9.7.3) fires at the scheduler's cycle boundaries
-      through a real session or the injected signal-history test seam —
+      through a real session or the injected signal-history test seam,
+      including `@sim`-only `or` lists, `cycle`, `true(exp)` and grouped
+      guards (TMP-08, live-HDL check passed in CI) —
       suspension re-entry reaches every compound statement now (waits
       inside `if`/`case`/`for`/`for each`/`repeat until` bodies suspend
       and resume through the statement-path cursor), while re-entry
@@ -217,15 +230,16 @@ in the same pull request that lands the work.
       recursive helpers and blocking resource calls. Scheduled instance
       calls in value expressions retain completed operands, receivers,
       arguments and results across suspension, including runtime-resolved
-      receivers. Scoped action/list callbacks and observation remain atomic —
-      `detach`/`delay`/`exec` TEs, select
+      receivers. Scoped action/list callbacks and observation remain atomic
+      (classified in the
+      [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)) —
+      `delay`/`exec` TEs (`detach` evaluates on the single global
+      timeline), select
       choice policies beyond the constant-expression subset (the
       full choice-expression grammar and soft-order interactions),
-      `$1`-`$27` match captures,
-      the preprocessor's rescanned/repeated substitution (replacement
-      rules apply in one pass; the backtick Verilog-style names of
-      4.1.5.4 and the cross-file include-order visibility of B.5 are
-      not modeled)
+      `$1`-`$27` match captures, and cross-file include-order visibility now
+      shares replacement/flag state in include order. Remaining preprocessor
+      limits are the documented cycle/depth bounds.
 - [x] Disambiguate adjacent tick-qualified names from apostrophe numerals:
       `when active_state'flag` and numeric-looking suffixes such as
       `p.active_state'hFF` retain separate tick/name tokens. Complete standalone
@@ -303,7 +317,7 @@ in the same pull request that lands the work.
       16 deterministic observations from the arithmetic and methods case
       and the literal and completion observations from the generation
       example. New candidates can run through the manifest-driven reference
-      adapter. The three newer candidates still await live Specman
+      adapter. The seven candidates still await live Specman
       comparisons. See [qualification/README.md](../qualification/README.md).
 
 ## M2 — Elaboration and randomization
@@ -323,7 +337,20 @@ in the same pull request that lands the work.
       [is instance];` (9.5), the `$` access operator names the port's
       event (9.5.2), `emit p$;` triggers the port, and the 11.3
       restriction holds — wait/sync/start/compute inside an `on`
-      action block report `E0210`. `when` subtypes (6.7) resolve:
+      action block report `E0210`, at any statement depth including
+      `repeat ... until` bodies (EX-08) and `evaluate`/`new ... with`
+      bodies (EX-09), including bodies in `select` choices and temporal
+      operands (EX-10); `select` choice `evaluate` bodies report
+      `E0123` and waits in sampled temporal operands report `E0229` at
+      check time (EX-11). Event ports joined by `keep bind` share
+      occurrences, once per sampled edge, and event-port edges sample
+      9-state MVL values (LANG-13). Bound simple ports share one value;
+      conflicting HDL paths or an event port in a simple port's bound
+      set report `E0427` (LANG-20). Event-port sampling honors
+      `remap_hdl_path()` (LANG-23). Port direction and element type are
+      checked (`E0428`/`E0429`, LANG-22) and method ports connect
+      (`E0430`/`E0431`, LANG-19).
+      `when` subtypes (6.7) resolve:
       each block (`when BUSY'kind`, the corpus's `when NO_CONSTRAINT
       env` space form, or a chained `when LO'kind HI'sel`) synthesizes
       a subtype view named with its values space-joined before the
@@ -403,8 +430,18 @@ in the same pull request that lands the work.
       Implication uses runtime evaluation. The IR models mathematical
       integers. Matching every interpreter precision and signedness rule
       remains open, along with wide domains, general division and modulo,
-      and global constraints. `keep bind` and
-      `hdl_path()` / `delayed()` constraints do not gate `gen`.
+      and global constraints. Every `keep` is classified (GEN-07): value
+      constraints gate `gen`; port `hdl_path()`, event-port `edge()`,
+      `pack_options()`/`per_inst_cover()` and `keep bind` between the
+      unit's own ports (or to `empty`) are recorded bindings/attributes;
+      any other `keep bind`, `delayed()`, unit `hdl_path()`, non-event
+      `edge()` and mixed attribute expressions report `E0424` at run start.
+      `is instance` child units are generated after their parent under
+      their types' constraints, with parent constraints rebased into the
+      child and up to 32 tree attempts (GEN-13); `is instance` units in
+      `when` views, `is inline` fields and the MAIN sequence started for a
+      driver are generated too (GEN-17), with its `pre_generate()` and
+      `post_generate()` hooks (GEN-19).
       `keep` predicates resolve literal defines, integer constant
       expressions in defines, and predefined integer constants. The solver
       folds named integer operands before translation.
@@ -413,7 +450,17 @@ in the same pull request that lands the work.
       constraints that reference it — `p.v == select { .. }` rebases to
       `v == select { .. }` (depth-two paths; other shapes drop until
       full CFS lands), so when-view distribution policies drive field
-      generation. Exhaustive small-domain tests compare the translated
+      generation. Explicit `gen p`, `gen o.p`, scalar `gen` and
+      `chosen_from` co-constraints also apply the instance's active `when`
+      views' constraints (GEN-10). Under `solver-pumpkin`, later solves use
+      per-solve seeds so sub-object retries reach enclosing constraints
+      (GEN-14); the joint sibling solve includes active nested views'
+      keeps (GEN-15), is reseeded per call (GEN-20) and leaves
+      child-unit-path conjuncts to the unit-tree pass (GEN-21). Mixed set
+      literals (`[3, 7 .. 9]`) work in `keep` and action expressions
+      (LANG-21); cross-type enumerands report `E0223` and list sizes
+      narrow through them (LANG-24), including member-path parts
+      (LANG-25). Exhaustive small-domain tests compare the translated
       solution sets with the interpreter. An execution fixture verifies that
       a mixed supported and unsupported constraint uses runtime sampling
       and enforces the full predicate.
@@ -456,10 +503,12 @@ in the same pull request that lands the work.
       `select` distributions use these bounds when choosing values.
       A `keep` conjunction can combine `select` with hard constraints;
       the fallback sampler verifies the hard conjuncts for each candidate.
-      Generation tries ordinary `keep soft` predicates and distributions
-      together, then retries with only the hard constraints if the
-      preferred pass finds no solution. Individual soft priorities and
-      selection of compatible subsets remain open.
+      Generation relaxes `keep soft` predicates and distributions by
+      priority (GEN-05): later-declared soft constraints win, and each
+      site keeps the best satisfiable subset by priority, exact up to five
+      soft constraints (earlier ones are grouped beyond that; at most 33
+      passes per site including the final hard-only pass). The priority
+      rule awaits reference-simulator confirmation.
       Explicit `gen` on a `chosen_from` target can also relax soft
       co-constraints using the same evaluated candidate list.
       Data fields are implicitly generated before `run()`
@@ -490,12 +539,14 @@ in the same pull request that lands the work.
       no-argument `sum`/`product`/`and_all`/`or_all` aggregates with
       their stated empty-list results, and `is_a_permutation`; the
       numeric expression aggregates and the predicate queries `has`,
-      `count`, `all` and `all_indices`; other expression-taking forms
-      remain documented gaps reporting `E0405`),
+      `count`, `all` and `all_indices`; the complete current list-query
+      subset is in [../spec/STATUS.md](../spec/STATUS.md#list-queries),
+      and remaining `E0405` fallbacks belong to EX-06/LANG-11),
       list containment with duplicate counts (4.11.6), scalar/list membership
       in integer/Boolean/enumeral sets, and
       struct instances, sequence `do` (generates the struct item in place
-      with optional `keeping` predicates in its field scope), and `gen`. The optional `do`
+      with optional `keeping` predicates over `it.f`, `.f` and bare item
+      fields, LANG-13), and `gen`. The optional `do`
       sugar on `if`/`while` — including the one-statement
       `if cond do <statement>;` form — parses and runs. Entry point is
       the built-in `sys` unit's `run()` methods, and implicit
@@ -504,8 +555,9 @@ in the same pull request that lands the work.
       Integers are stored unbounded `i128`; the 5.6.3 precision rules
       (the 2019 migration's Phase 7) truncate binary results to the
       32/64-bit modes where the operand static types pin them (untyped
-      operand pairs stay unbounded). No
-      event-driven scheduling
+      operand pairs stay unbounded). The clause 13.2.2 event-driven
+      scheduler runs started TCMs concurrently (see the next item and
+      [STATUS.md](STATUS.md)); general testbench execution remains EX-05
 - [~] Events, temporal expressions and time-consuming methods — started:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause
@@ -518,11 +570,13 @@ in the same pull request that lands the work.
       the captured locals frame and a skip-cursor that re-enters `while`
       chains mid-iteration), and a cycle passes when nothing is
       eligible. The clause 12 temporal-engine core
-      (`src/temporal.rs`) is driven by the run loop's event log: `emit`
+      (`src/temporal.rs`) is driven by the run loop's timelines (the global
+      `temporal_log` was retired in wave 38; monitors read through timeline
+      cursors): `emit`
       records occurrences in per-cycle states, temporal `wait`s
       (`@event`, sequences, propositions, event repeats, with 13.2.4's
       readability-only `until`) re-evaluate at every turn against the
-      grown log, a temporal wait unsatisfied for 1,000 cycles (or the
+      grown timelines, a temporal wait unsatisfied for 1,000 cycles (or the
       5,000-cycle shared budget) reports `E0409`, and
       `expect`/`assume` rules (elaborated per type) stream through
       per-rule monitors at finalized cycle boundaries; invariants fail
@@ -534,15 +588,18 @@ in the same pull request that lands the work.
       closes and at quit, and waits sample at each check, preserving
       their local context. Later matching uses recorded values. Raw
       `change`/`rise`/`fall` expressions sample Boolean, integer, enumeral
-      and finite real values, including explicit event-clock gating and
-      late-arriving clock samples for suspended waits. Numeric rise/fall
-      compare magnitude. The first observation establishes a baseline.
+      and finite real values; non-finite real samples are not retained.
+      Explicit event-clock gating and
+      late-arriving clock samples for suspended waits are supported.
+      Numeric rise/fall compare magnitude. The first observation establishes
+      a baseline.
       Template value arguments substitute into temporal waits, syncs and
       rules, including failure actions and rules on matching template
       extensions. The log retains event occurrence counts per virtual
-      cycle. Matching still evaluates one state per cycle. MVL/custom-numeric
-      edges, static edge-width checks and general event-specific and
-      per-instance histories remain gaps.
+      cycle. Matching still evaluates one state per cycle. This is
+      expression-result history, not arbitrary variable snapshots
+      (TMP-02). MVL/custom-numeric edges, static edge-width checks and
+      general event-specific and per-instance histories remain gaps.
       Suspension re-enters compound
       statements, including `if`/`case`/`for`/`for each`/`repeat until`;
       statement-position calls and `compute` carry call-stack
@@ -550,8 +607,10 @@ in the same pull request that lands the work.
       also carry evaluation continuations through assignments, conditions,
       arguments, receivers, returns, print parts and loop headers. Completed
       operator/formatting results do not replay. Scoped evaluate/constructor
-      actions, list callbacks, generation/coverage observation, static methods,
-      `on` blocks and check failure actions remain atomic. Combined execution/typing fixtures verify saved parameter
+      actions, list callbacks, static methods and `on` blocks remain atomic;
+      generation, coverage observation and check/expect failure actions are
+      permanently atomic with `E0425`/`E0228` (EX-04); see the
+      [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix). Combined execution/typing fixtures verify saved parameter
       and return metadata through nested waits, resource calls, entry events
       and composed bodies. Compute arguments receive parameter hints. Physical
       event identities isolate owners across waits/entry clocks/edge sampling;
@@ -633,6 +692,8 @@ in the same pull request that lands the work.
       const fields, including aliases and qualified static references.
       Positive widths subdivide real ranges with exclusive upper bounds
       until the final bucket, which includes the range endpoint.
+      An integral `range()` given as a mixed set literal makes one bucket
+      over the union of its parts (COV-12); real items too (COV-13).
       Direct constant comparisons and Boolean combinations classify basic
       real buckets, including their open endpoints.
       Cross and transition predicates compare direct real sources using
@@ -840,7 +901,7 @@ the work.
       `extract`/`check`/`finalize`, generation sub-phases, port
       binding methods, unit queries, coverage API additions, message
       hooks, numeric list pseudo-methods, `deep_copy`, honest `E0419`
-      stubs (`rerun()` included)
+      stubs (`rerun()` was later implemented by LANG-14)
 - [x] Phase 9 — Tables (T9.1–T9.3): the `table … with { … }` preprocessor,
       `table from` operators + `csv_to_table`, the `table_manager` API
 - [x] Phase 10 — Annotations (T10.1–T10.3): `annotation @name`, attaching

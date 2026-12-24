@@ -19,12 +19,24 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
   edge driven by e triggers both immediate and one-tick-delayed nonblocking
   assignments in SystemVerilog. The trace checks the edge's simulation tick
   as well as the values seen by e.
+- Every wired `@sim` trigger form sampled from a live session at the
+  virtual cycle boundaries (`sim-triggers`, TMP-08): an `or` list of edge
+  items, `cycle @sim`, a `true(exp)` level on a simulated counter, and
+  grouped `and`/`or` guards, with exact per-step output. The same fixture
+  runs against an injected history in tests/hdl_profile.rs and must print
+  the same `.out`.
 - Both repository counter examples, including simple_port access, with exact
   five-cycle output. A printed MISMATCH cannot pass just because exit was zero.
 - Missing signals, X/Z reads, wide signals, out-of-range writes and whitespace/
   newline paths, with exact E0408 diagnostics and nonzero exit codes.
 - Raw bridge rejection of invalid integers/delays, trailing arguments and
-  overlong command lines. Rejected writes leave the initial value unchanged.
+  overlong command lines, with the same session-negotiated reply framing
+  used by Rust. Rejected writes leave the initial value unchanged.
+- Reserved-looking design output (untagged READY/OK/VAL/ERR/BYE text,
+  wrong-tag frames, and an unterminated final line) cannot satisfy or
+  corrupt the native transport handshake.
+- Owned simulator descendants are cleaned up on timeout, transport error,
+  Drop and checked finish in ordinary standalone sessions.
 - VCD declarations, widths, one-picosecond timescale, exact clock/counter/word
   transitions and final tick 9. HDL code coverage must show nine covered
   statements, three executions of the always block and three clock rises/falls.
@@ -120,19 +132,30 @@ the Dockerfile's PATH and hide otherwise installed tools.
 
 ## Bridge contract and limits
 
-The UTF-8 line protocol reserves READY, OK, VAL, ERR and BYE as first tokens.
-Other log lines are ignored. Token prefixes such as READYING are not replies;
-malformed or out-of-order reserved replies fail. The untagged protocol cannot
-distinguish a design printing an exact reserved reply from a bridge reply;
-such output is outside this profile.
+The UTF-8 line protocol starts with a `SESSION <tag>` negotiation on stdin.
+The tag is random per native Rust session. Every bridge reply is then framed
+as `E1647/1 <tag> <payload>` and preceded by a newline so an unterminated
+line of design output cannot share the frame's line. `READY`, `OK`, `VAL`,
+`ERR` and `BYE` are payloads inside this namespace, not bare line prefixes.
+Untagged design output is ignored even when it exactly resembles a legacy
+reserved reply; only a malformed or out-of-order frame carrying this
+session's tag is a protocol error.
+
+The tag defends against design output, including accidental reserved-looking
+text; it is not an authentication boundary against a design that
+deliberately reads the simulator's stdin. Commands and the handshake share
+that stdin channel.
 
 Startup and each complete command handshake have a 30-second deadline.
 `E1647_XEZIM_TIMEOUT_MS` accepts 1..300000. RUN's OK and READY share a deadline;
 ERR fails immediately. A line is limited to 16 KiB, skipped/response text per
 exchange to 1 MiB, and the reader queue to eight lines. Transport/bridge errors
 close and reap the owned child and preserve the failure for later operations.
-The session does not manage descendant process trees. The qualification runner
-adds process-group cleanup; ordinary standalone sessions do not.
+On Unix each session is spawned into its own process group and timeout, error,
+Drop and checked-finish paths kill that group, so owned simulator descendants
+do not survive. Non-Unix targets use the direct-child kill/reap fallback and
+do not promise descendant-tree cleanup. The qualification runner also keeps
+its independent outer process-group timeout.
 
 For the pinned xezim backend, RUN acknowledges registration with OK. READY
 comes from `cbReadWriteSynch` at the target tick, after active work and due
@@ -143,20 +166,48 @@ updates due there. A read immediately after driving a clock, before any
 step, can still observe the previous value. The e virtual scheduler advances
 independently.
 
+### Event-ordering contract (HDL-04)
+
+The `event-ordering` fixture pins the observable ordering across several
+signals in one snapshot:
+
+- a write before `hdl_run(0)` is not visible to an immediate read;
+- the first zero-delay step settles due active/NBA work at the current tick;
+- a repeated zero-delay step is idempotent;
+- `hdl_run(1)` advances to the next tick and exposes updates due there,
+  including delayed nonblocking assignments;
+- a write after a tick, followed by a one-tick step, exposes the next edge's
+  values at the same post-NBA checkpoint.
+
+The fixture is part of the real xezim profile. It does not claim general
+IEEE 1647/1800 event ordering, and mixed temporal trigger wiring remains
+tracked separately as TMP-10.
+
 Signal paths contain 1..511 printable ASCII bytes without whitespace. The
 bridge transports vpiIntVal, explicitly rejecting signals outside 1..32 bits,
 X/Z reads and writes outside signed 32-bit range. A 32-bit high bit is read as
 a signed integer; this is not a general packed-vector/MVL transport. Rejected
 local paths/values send no command. The C bridge preserves the high/low halves
 of unsigned 64-bit delays, while the current e CLI accepts nonnegative i64
-delays. Actual large-delay behavior beyond the profile's 0/1 steps is not
+delays. Actual simulator behavior beyond the profile's 0/1 steps is not
 qualified here, including the simulator's own maximum-time limits.
+
+**Delay boundary (HDL-05).** The e-level API accepts nonnegative `i64`
+delays and rejects negative values with E0402 before contacting a
+simulator. The C bridge preserves unsigned 64-bit delay halves, and the
+session protocol test pins both `0` and `u64::MAX` framing. Values above
+the simulator's own maximum time are a simulator-specific failure outside
+this profile's claims; the profile does not pretend to qualify them.
 
 `E1647_XEZIM_WAVE=1` enables xezim's waveform instrumentation; 0/unset leaves
 it off. The HDL design still selects its dump path. The profile uses owned
 $dumpfile/$dumpvars actions and XEZIM_CODE_COVERAGE/XEZIM_COV_DB settings.
 `hdl_finish` checks BYE and successful child exit, reports failure as E0408 and
-reaps the process; the older Rust finish() cleanup entry point remains available
-without returning errors. Static methods, on-action restrictions, general
+reaps the process. The public native shutdown surface is checked-only:
+`HdlSession::finish_checked`, `SignalSource::finish_checked` and
+`Simulator::finish_checked`; the legacy error-ignoring Rust `finish()` entries
+are removed. `NullSimulator` returns `Ok(())` from checked finish. `Drop` is
+only a best-effort cleanup safety net because it cannot report diagnostics.
+Static methods, on-action restrictions, general
 HDL event ordering, VHDL/VHPI, arbitrary signal types and browser runtime support
 remain outside this qualification.

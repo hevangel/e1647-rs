@@ -7,6 +7,11 @@ fn tick_literal_language_fixtures_match_expected() {
 }
 
 #[test]
+fn hdl_path_language_fixtures_match_expected() {
+    check_fixture_directory("fixtures/hdl-paths");
+}
+
+#[test]
 fn tick_qualifiers_and_based_literals_execute_together() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tick-literals");
     for command in ["elab", "run"] {
@@ -708,5 +713,39 @@ fn list_aggregate_crc_arguments_and_defines_report_definite_type_mismatches() {
             .map(|diagnostic| diagnostic.code)
             .collect::<Vec<_>>(),
         ["E0220", "E0220", "E0223", "E0223"]
+    );
+}
+
+#[test]
+fn base_typed_receivers_allow_subtype_members_for_runtime_revalidation() {
+    let source = r#"
+        type mode_t: [a, b];
+        struct base_s { m: mode_t; };
+        struct derived_s like base_s {
+            when a'm { !x: uint = 7; };
+            when b'm { !y: uint = 8; };
+        };
+        extend sys {
+            run() is also {
+                var base: base_s = new derived_s;
+                base.m = a;
+                out(base.a'x, "\n");
+                base.m = b;
+                out(base.a'x, "\n");
+            };
+        };
+    "#;
+    let parsed = e1647::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let diagnostics = e1647::typing::check_types(&elaborated);
+    assert!(
+        diagnostics.is_empty(),
+        "base-typed subtype members must stay runtime-checkable: {diagnostics:?}"
     );
 }
