@@ -12,20 +12,20 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 38, 75 of 135 tasks (55.6%) are checked. Wave 38
-completed STD-07 (`messagef` and level checks) and advanced TS-01 (slices
-4a and 5a), TMP-01 (sample timelines, cursors, `temporal_log` retired) and
-COV-14 (`--ucd-load`/`--ucd-save`) without completing them. No task IDs
-were added. The 85% goal needs 115 of 135 checked (114.75 rounded up), so
-40 more tasks remain; the gap is 29.4 percentage points. Before wave 38 the
-count was 74 of 135 (54.8%); after wave 36 it was 73 of 133 (54.9%); after
+**Progress.** After wave 38 and the COV-14 tick, 76 of 135 tasks (56.3%) are checked.
+Wave 38 completed STD-07 (`messagef` and level checks) and COV-14, and
+advanced TS-01 (slices 4a and 5a) and TMP-01 (sample timelines, cursors,
+`temporal_log` retired). No task IDs were added. The 85% goal needs 115 of
+135 checked (114.75 rounded up), so 39 more tasks remain; the gap is 28.7
+percentage points. Before the COV-14 tick the count was 75 of 135 (55.6%);
+before wave 38 the count was 74 of 135 (54.8%); after wave 36 it was 73 of 133 (54.9%); after
 wave 35 it was 71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%);
 after wave 33 it was 64 of 129 (49.6%); after wave 32 it was 59 of 125
 (47%); after wave 31 it was 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 60 tasks are open.
-42 of them have at least one unchecked dependency, and 18 have all
-dependencies met (TS-01, TMP-01, COV-14, GEN-01, EX-03, LANG-03, LANG-11,
+**What blocks 85%.** Counted from this file's task list: 59 tasks are open.
+42 of them have at least one unchecked dependency, and 17 have all
+dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03, LANG-11,
 LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01, STD-02,
 STD-03, STD-06). Eleven open tasks wait on things outside the repository:
 QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
@@ -36,7 +36,7 @@ task were completed, the ceiling would be 124 of 135 (91.9%), so 85% is
 reachable only by finishing nearly all repo-internal work, including the
 large chains behind TS-01 (21 open tasks depend on it, directly or
 transitively) and TMP-01 (9 transitively, 8 directly); together they gate
-29 of the 42 dependency-blocked tasks. Of the 18 tasks ready now, 14 are
+29 of the 42 dependency-blocked tasks. Of the 17 tasks ready now, 13 are
 repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
 externally.
 
@@ -1164,9 +1164,10 @@ plan deferred list.
   Vendor database interchange is a documented non-goal, so no proprietary
   artifact is read or written. Tests: `tests/coverage_ucd.rs` (7). Gaps,
   owned by COV-14: no CLI flags load or save a database, the wasm32
-  branch (E0664) is not compiled in this environment, and per-unit-instance
-  groups fail with E0662 if read before the instance exists.
-- [ ] **COV-14 (S): Finish coverage database command-line and per-instance support.**
+  branch (E0664) was not compiled in this environment, and per-unit-instance
+  groups failed with E0662 if read before the instance existed (all three
+  resolved in COV-14).
+- [x] **COV-14 (S): Finish coverage database command-line and per-instance support.**
   COV-11 provides `covers.read_ucd`/`write_ucd` only. **Depends:** COV-11.
   **Done when:** `e1647 run` has flags to load a database before and save it
   after a run, groups of per-unit instances are read once the instance
@@ -1178,9 +1179,13 @@ plan deferred list.
   `interp::UcdRun`), with E0662 at the end of a run if the instance never
   exists and E0665 if there is no collection. Tests: `tests/coverage_ucd.rs`
   (12). The wasm32 stubs forward to `ucd::unavailable_error`, which compiles
-  on all targets and has a native test, but the wasm32 build itself was not
-  compiled in this environment. Tick this task after CI's check-wasm job
-  passes on the wave 38 commit.
+  on all targets and has a native test. Evidence: GitHub Actions runs
+  51682133837 and 51682128104 for commit 2f5e52d are green, including the
+  three `check-wasm` jobs (chromium, firefox, webkit), which run
+  `cargo check --target wasm32-unknown-unknown --all-targets` and so
+  compile the wasm32 E0664 stubs. The wave 38 first push (ac286ee) failed
+  CI only on two clippy `unnecessary_lazy_evaluations` lints in
+  `src/coverage.rs` (CI clippy 1.101), fixed in 2f5e52d.
 - [x] **COV-12 (S): Decide multi-interval `range()` parameters.** A
   coverage `range()` parameter written as a mixed set literal, such as
   `range([0, 3 .. 5], "", 1)`, reports E0224 because a bucket holds a

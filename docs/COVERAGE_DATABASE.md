@@ -102,10 +102,10 @@ reported as E0662 at the end of the run, naming the group and instance.
 
 ## Limits
 
-- The wasm behavior (E0664) is compiled only for `wasm32`. The wasm32
-  toolchain target is not installed in the development environment, so
-  the `wasm32` build of `read_file`/`write_file` has not been compiled
-  there. Both are two-line stubs that return
+- The wasm behavior (E0664) is compiled only for `wasm32`. CI's
+  `check-wasm` jobs (`cargo check --target wasm32-unknown-unknown
+  --all-targets`) compile it; the wasm32 target is not installed in the
+  development environment. Both stubs are two-line functions that return
   `ucd::unavailable_error(action, path)`; that function is compiled on
   every target and tested natively (`tests/coverage_ucd.rs`).
 
