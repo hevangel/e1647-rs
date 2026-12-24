@@ -3,8 +3,12 @@
 //! Defines the occurrence/sample/timeline identities from
 //! `spec/TEMPORAL_TIMELINES.md`. The interpreter appends every event
 //! occurrence here and answers "did this event occur in this cycle"
-//! from these timelines, cross-checking each answer against its global
-//! cycle log. Compound-event monitors still evaluate over that log.
+//! from these timelines. Compound-event monitors and rules read their sampled
+//! path through [`PathCursor`]s over these timelines.
+
+use crate::ast::{EdgeRoutine, Expr};
+use crate::temporal::State;
+use std::collections::BTreeMap;
 
 /// Stable identity of one event firing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,8 +31,42 @@ pub struct SampleId {
 pub enum TimelineKind {
     GlobalCycle,
     EventClock(OccurrenceId),
-    InstanceEvent { instance: u64, event: OccurrenceId },
+    InstanceEvent {
+        instance: u64,
+        event: OccurrenceId,
+    },
     SimulatorEdge(String),
+    /// Expression samples (propositions, numeric bounds, edge results)
+    /// recorded for one rule or wait context.
+    ContextSamples(u64),
+}
+
+/// One recorded expression sample (12.2.4, 12.2.18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub expr: Expr,
+    pub kind: ProbeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeKind {
+    Boolean(Option<bool>),
+    Numeric(Option<i128>),
+    Edge(EdgeRoutine, Option<bool>),
+}
+
+impl Probe {
+    /// Two probes name the same sample slot when the expression and kind
+    /// (and edge routine) match; a later value replaces the earlier one.
+    fn same_slot(&self, other: &Probe) -> bool {
+        self.expr == other.expr
+            && match (&self.kind, &other.kind) {
+                (ProbeKind::Boolean(_), ProbeKind::Boolean(_))
+                | (ProbeKind::Numeric(_), ProbeKind::Numeric(_)) => true,
+                (ProbeKind::Edge(a, _), ProbeKind::Edge(b, _)) => a == b,
+                _ => false,
+            }
+    }
 }
 
 /// A value captured at a sampling point. The runtime's full `Value` type
@@ -47,6 +85,7 @@ pub enum SampleValue {
 pub struct Sample {
     pub id: SampleId,
     pub values: Vec<(String, SampleValue)>,
+    pub probes: Vec<Probe>,
 }
 
 /// One independent sampling timeline.
@@ -78,12 +117,52 @@ impl Timeline {
             sequence: *sequence,
         };
         *sequence += 1;
-        self.samples.push(Sample { id, values });
+        self.samples.push(Sample {
+            id,
+            values,
+            probes: Vec::new(),
+        });
         id
+    }
+
+    /// Record an expression sample at `cycle`. A cycle has one sample
+    /// per context timeline; re-sampling the same slot in the same cycle
+    /// replaces the earlier value.
+    pub fn upsert_probe(&mut self, cycle: u64, probe: Probe) {
+        if self
+            .samples
+            .last()
+            .is_none_or(|last| last.id.cycle != cycle)
+        {
+            self.append(cycle, Vec::new());
+        }
+        let Some(last) = self.samples.last_mut() else {
+            return;
+        };
+        match last.probes.iter_mut().find(|held| held.same_slot(&probe)) {
+            Some(held) => *held = probe,
+            None => last.probes.push(probe),
+        }
     }
 
     pub fn samples(&self) -> &[Sample] {
         &self.samples
+    }
+
+    /// Samples whose cycle lies in `from..to`. Samples are appended in
+    /// cycle order, so this is a binary search.
+    pub fn range(&self, from: u64, to: u64) -> &[Sample] {
+        let lo = self
+            .samples
+            .partition_point(|sample| sample.id.cycle < from);
+        let hi = self.samples.partition_point(|sample| sample.id.cycle < to);
+        &self.samples[lo..hi.max(lo)]
+    }
+
+    /// Drop every sample (a finished monitor releasing what it owned).
+    pub fn release(&mut self) {
+        self.samples = Vec::new();
+        self.sequences.clear();
     }
 
     /// Number of samples appended in `cycle` (the next within-cycle
@@ -154,6 +233,13 @@ impl TimelineSet {
         Some(self.get_mut(timeline)?.append(cycle, values))
     }
 
+    /// Record an expression sample on a context timeline.
+    pub fn upsert_probe(&mut self, timeline: TimelineId, cycle: u64, probe: Probe) {
+        if let Some(timeline) = self.get_mut(timeline) {
+            timeline.upsert_probe(cycle, probe);
+        }
+    }
+
     /// Consume samples appended since the cursor's last position. The
     /// cursor records the sample IDs it retained, so a later attempt
     /// cannot silently switch to newer values.
@@ -165,6 +251,75 @@ impl TimelineSet {
         cursor.position = timeline.samples.len();
         cursor.retained.extend(new.iter().map(|sample| sample.id));
         new
+    }
+}
+
+/// A monitor's materialized sampling path: the states of cycles
+/// `from..from + states.len()`, built by reading only the timeline samples
+/// appended since the previous [`PathCursor::sync`]. Cycles before the
+/// open cycle are final and are consumed once; the open cycle is re-read
+/// because more samples can still be appended to it.
+#[derive(Debug, Clone, Default)]
+pub struct PathCursor {
+    from: u64,
+    states: Vec<State>,
+    final_len: usize,
+}
+
+/// The timelines a path is read from: event timelines keyed by event
+/// path, and expression-sample timelines keyed by rule/wait context.
+pub struct PathSources<'a> {
+    pub timelines: &'a TimelineSet,
+    pub events: &'a BTreeMap<String, TimelineId>,
+    pub contexts: &'a BTreeMap<u64, TimelineId>,
+}
+
+impl PathCursor {
+    pub fn new(from: u64) -> Self {
+        Self {
+            from,
+            states: Vec::new(),
+            final_len: 0,
+        }
+    }
+
+    /// Bring the path up to cycle `end` (exclusive). `open` is the
+    /// current cycle: states before it never change again.
+    pub fn sync(&mut self, sources: &PathSources, from: u64, end: u64, open: u64) -> &[State] {
+        if from != self.from {
+            *self = Self::new(from);
+        }
+        self.states.truncate(self.final_len);
+        let begin = from + self.final_len as u64;
+        if end > begin {
+            let mut fresh: Vec<State> = (begin..end).map(|_| State::default()).collect();
+            for (key, id) in sources.events {
+                let Some(timeline) = sources.timelines.get(*id) else {
+                    continue;
+                };
+                for sample in timeline.range(begin, end) {
+                    fresh[(sample.id.cycle - begin) as usize].record(key);
+                }
+            }
+            for (context, id) in sources.contexts {
+                let Some(timeline) = sources.timelines.get(*id) else {
+                    continue;
+                };
+                for sample in timeline.range(begin, end) {
+                    let state = &mut fresh[(sample.id.cycle - begin) as usize];
+                    for probe in &sample.probes {
+                        state.record_probe(*context, probe);
+                    }
+                }
+            }
+            self.states.extend(fresh);
+        }
+        self.final_len = self.states.len().min(open.saturating_sub(from) as usize);
+        &self.states
+    }
+
+    pub fn states(&self) -> &[State] {
+        &self.states
     }
 }
 
@@ -234,5 +389,85 @@ mod tests {
         assert_eq!(polled[1].id, second);
         assert_eq!(cursor.retained, vec![first, second]);
         assert!(set.poll(&mut cursor).is_empty());
+    }
+
+    fn probe(value: Option<bool>) -> Probe {
+        Probe {
+            expr: Expr::IntLiteral {
+                text: "1".to_owned(),
+                span: (
+                    crate::lexer::Position {
+                        byte: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                    crate::lexer::Position {
+                        byte: 0,
+                        line: 1,
+                        column: 1,
+                    },
+                ),
+            },
+            kind: ProbeKind::Boolean(value),
+        }
+    }
+
+    #[test]
+    fn path_cursor_reads_each_timeline_independently() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let b = set.create(TimelineKind::EventClock(OccurrenceId(1)));
+        let ctx = set.create(TimelineKind::ContextSamples(7));
+        set.append(a, 1, Vec::new());
+        set.append(a, 1, Vec::new());
+        set.append(b, 2, Vec::new());
+        set.upsert_probe(ctx, 1, probe(Some(false)));
+        set.upsert_probe(ctx, 1, probe(Some(true)));
+        let events = BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let contexts = BTreeMap::from([(7, ctx)]);
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let mut cursor = PathCursor::default();
+        let path = cursor.sync(&sources, 0, 3, 2);
+        assert_eq!(path.len(), 3);
+        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 2);
+        assert_eq!(path[1].occurrence_count(&["b".to_owned()]), 0);
+        assert_eq!(path[2].occurrence_count(&["b".to_owned()]), 1);
+        let mut expected = State::default();
+        expected.record("a");
+        expected.record("a");
+        expected.record_boolean(7, &probe(None).expr, Some(true));
+        assert!(path[1].equivalent(&expected), "re-sampling replaces");
+    }
+
+    #[test]
+    fn path_cursor_rereads_only_the_open_cycle() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let events = BTreeMap::from([("a".to_owned(), a)]);
+        let contexts = BTreeMap::new();
+        let mut cursor = PathCursor::default();
+        set.append(a, 0, Vec::new());
+        {
+            let sources = PathSources {
+                timelines: &set,
+                events: &events,
+                contexts: &contexts,
+            };
+            assert_eq!(cursor.sync(&sources, 0, 1, 0).len(), 1);
+        }
+        set.append(a, 0, Vec::new());
+        set.append(a, 1, Vec::new());
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let path = cursor.sync(&sources, 0, 2, 1);
+        assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 2);
+        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 1);
     }
 }

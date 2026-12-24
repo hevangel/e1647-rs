@@ -161,15 +161,36 @@ injected histories remain the deterministic test seam.
 ## Slice status
 
 - Slice 1 (shadow instrumentation): landed.
-- Slice 2 (global cycle timeline): partly landed. Every event occurrence,
+- Slice 2 (global cycle timeline): landed. Every event occurrence,
   including static `emit`, is appended to the global cycle timeline and to
-  its event's timeline. The interpreter's occurrence queries (event
-  sampling clocks and "already emitted this tick") read the event
-  timelines and compare each answer with the cycle log. A divergence
-  counter (`RunResult::shadow_divergences`) is asserted to be 0 across all
-  `tests/fixtures/**/*.e` programs. Temporal monitors (`temporal::succeeds`,
-  rule `observe`) and expression/edge samples still read `temporal_log`.
-- Slices 3-8: not started.
+  its event's timeline. Boolean, numeric and edge samples live on one
+  sample timeline per rule/wait context (`TimelineKind::ContextSamples`,
+  one sample per cycle, re-sampling a slot replaces its value).
+  `temporal::succeeds` waits and rule `observe` read their sampled path
+  through a `PathCursor`: closed cycles are consumed from the timelines
+  once, and only the open cycle is re-read. The occurrence queries (event
+  sampling clocks, "already emitted this tick") also read the event
+  timelines.
+- Slice 8 (retire the global-only log): landed for the log itself. While
+  both existed, every cursor path and occurrence answer was compared with
+  the old per-cycle `temporal_log`, and the comparison was clean over all
+  `tests/fixtures/**/*.e` programs and the unit tests. The log was then
+  removed. `RunResult::shadow_divergences` now counts timeline
+  inconsistencies (global cycle timeline versus the sum of event
+  timelines, per cycle); it is 0 on all fixtures.
+- Slice 3 (event clocks) and slice 4 (per-instance compound timelines):
+  partly. Event keys are physical instance keys, so each instance's event
+  has its own timeline and compound events do not share matches across
+  instances. A path cursor still reads every event timeline instead of
+  only the operands' timelines, and explicit event clocks still select
+  cycles (`temporal_sampling_occurs`) rather than being sample streams of
+  their own.
+- Slice 5 (same-cycle samples, TMP-03): not started. `PathCursor` folds
+  the occurrences of one cycle into one `State` with a count, so
+  occurrences in one cycle are still collapsed for temporal evaluation.
+  Splitting them needs the path to carry one state per `(cycle, sequence)`
+  and a decision on how cycle-based operators count them.
+- Slices 6 and 7 (rebinding/indexed paths, HDL edges): not started.
 
 ## Test matrix
 
