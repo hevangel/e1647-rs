@@ -1,0 +1,3 @@
+5:13: error[E0780]: bit slice [8:4] is outside the 8-bit MVL vector
+-- output --
+4'b10x1

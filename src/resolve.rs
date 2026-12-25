@@ -1391,7 +1391,7 @@ fn use_expr(model: &mut ResolveModel, scope: ScopeId, expr: &Expr, cutoff: Optio
             use_expr(model, scope, element, cutoff);
             use_set(model, scope, set, cutoff);
         }
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             for item in items {
                 use_expr(model, scope, item, cutoff);
             }

@@ -14495,14 +14495,32 @@ impl<'a> Interp<'a> {
                     ..
                 }
             );
-            let known = integer
-                .then(|| {
-                    vector
-                        .known_value()
-                        .ok()
-                        .and_then(|v| i128::try_from(v).ok())
-                })
-                .flatten();
+            // Width on store (LANG-29): an explicitly sized slot
+            // (`uint(bits: N)`, `bit`, `byte`, `nibble`) needs every bit
+            // above its size to be a known zero.
+            if integer
+                && let Some(slot_bits) = mvl_slot_bits(ty)
+                && vector.significant_width() > slot_bits
+            {
+                return Err(self.error(
+                    "E0781",
+                    format!(
+                        "MVL value {} needs {} bits but the slot holds {slot_bits}; \
+                         truncation is not performed",
+                        vector.render(),
+                        vector.significant_width()
+                    ),
+                    span,
+                ));
+            }
+            let known = if integer {
+                match vector.integer_value() {
+                    crate::numeral::IntegerRead::Value(known) => Some(known),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             return match known {
                 Some(known) => Ok(Value::Int(known)),
                 None => Err(self.error(
@@ -20314,6 +20332,22 @@ impl<'a> Interp<'a> {
                             Some(TypeExpr::Scalar { base: ScalarBase::Int, width: None, span: index.span() }),
                             index, frame, me,
                         )?;
+                if let (Value::Mvl(vector), Value::Int(i)) = (&base_value, &index_value) {
+                    return usize::try_from(*i)
+                        .ok()
+                        .and_then(|bit| vector.bit(bit))
+                        .map(Value::Mvl)
+                        .ok_or_else(|| {
+                            self.error(
+                                "E0780",
+                                format!(
+                                    "bit index {i} is outside the {}-bit MVL vector",
+                                    vector.width()
+                                ),
+                                *span,
+                            )
+                        });
+                }
                 let (Value::List(list), Value::Int(i)) = (&base_value, &index_value) else {
                     return Err(self.error(
                         "E0402",
@@ -20403,8 +20437,18 @@ impl<'a> Interp<'a> {
                     let lhs_ty = self.static_type_of(lhs, frame, me);
                     let rhs_ty = self.static_type_of(rhs, frame, me);
                     let precision = precision_context(lhs_ty.as_ref(), rhs_ty.as_ref());
-                    let l = self.eval(lhs, frame, me)?;
-                    let r = self.eval(rhs, frame, me)?;
+                    let mut l = self.eval(lhs, frame, me)?;
+                    let mut r = self.eval(rhs, frame, me)?;
+                    // A sized literal beside a vector in a bitwise operator
+                    // is read at its declared width (LANG-29), so a mask
+                    // such as `8'hF0` combines with an 8-bit vector.
+                    if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+                        if matches!(l, Value::Mvl(_)) && matches!(r, Value::Int(_)) {
+                            r = sized_literal_vector(rhs).map_or(r, Value::Mvl);
+                        } else if matches!(r, Value::Mvl(_)) && matches!(l, Value::Int(_)) {
+                            l = sized_literal_vector(lhs).map_or(l, Value::Mvl);
+                        }
+                    }
                     self.apply_binary(*op, l, r, *span, &precision)
                 }
             },
@@ -20420,6 +20464,7 @@ impl<'a> Interp<'a> {
                     (UnaryOp::Negate, Value::Real(r)) => Ok(Value::Real(-r)),
                     (UnaryOp::Plus, value @ (Value::Int(_) | Value::Real(_))) => Ok(value),
                     (UnaryOp::BitNot, Value::Int(i)) => Ok(Value::Int(!i)),
+                    (UnaryOp::BitNot, Value::Mvl(vector)) => Ok(Value::Mvl(vector.complement())),
                     // The clause 31 unary shapes on a custom numeric
                     // value (T7.3): numeric_unary_minus/plus/bit_not
                     // write into a fresh result instance. A logical
@@ -20527,6 +20572,61 @@ impl<'a> Interp<'a> {
                 }
                 Ok(value)
             }
+            Expr::BitConcat { items, span } => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut inner = item;
+                    while let Expr::Paren { expr, .. } = inner {
+                        inner = expr;
+                    }
+                    // A sized based literal contributes its declared width
+                    // even when it has no logic letter.
+                    if let Expr::BitLiteral { text, .. } = inner
+                        && !text.starts_with("0c")
+                        && !text.starts_with("0C")
+                    {
+                        match crate::numeral::parse_based_vector(text) {
+                            Ok(vector) => parts.push(vector),
+                            Err(error) => {
+                                return Err(self.error(error.code(), error.message(text), inner.span()));
+                            }
+                        }
+                        continue;
+                    }
+                    match self.eval_with_hint(None, item, frame, me)? {
+                        Value::Mvl(vector) => parts.push(vector),
+                        Value::Bool(bit) => parts.push(crate::numeral::MvlVector {
+                            bits: vec![if bit {
+                                crate::hdl::Mvl::One
+                            } else {
+                                crate::hdl::Mvl::Zero
+                            }],
+                        }),
+                        other => {
+                            return Err(self.error(
+                                "E0783",
+                                format!(
+                                    "a bit concatenation operand needs a known width, but this is {}",
+                                    self.value_kind(&other)
+                                ),
+                                item.span(),
+                            ));
+                        }
+                    }
+                }
+                crate::numeral::MvlVector::concat(&parts)
+                    .map(Value::Mvl)
+                    .ok_or_else(|| {
+                        self.error(
+                            "E0784",
+                            format!(
+                                "the bit concatenation is wider than {} bits",
+                                crate::numeral::MAX_WIDTH
+                            ),
+                            *span,
+                        )
+                    })
+            }
             Expr::SetOfValues { ty, full, .. } => {
                 Ok(Value::Set(vec![self.reflected_type_range(ty, *full)?]))
             }
@@ -20536,14 +20636,34 @@ impl<'a> Interp<'a> {
                 low,
                 span,
             } => {
-                let Value::Int(value) = self.eval(base, frame, me)? else {
-                    return Err(self.error("E0402", "bit slice expects an integer", *span));
-                };
+                let base_value = self.eval(base, frame, me)?;
                 let Value::Int(h) = self.eval(high, frame, me)? else {
                     return Err(self.error("E0402", "slice bound must be an integer", *span));
                 };
                 let Value::Int(l) = self.eval(low, frame, me)? else {
                     return Err(self.error("E0402", "slice bound must be an integer", *span));
+                };
+                // A vector slice keeps the nine states (LANG-29); bit 0 is
+                // the least significant bit.
+                if let Value::Mvl(vector) = &base_value {
+                    return match (usize::try_from(h), usize::try_from(l)) {
+                        (Ok(h), Ok(l)) => vector.slice(h, l),
+                        _ => None,
+                    }
+                    .map(Value::Mvl)
+                    .ok_or_else(|| {
+                        self.error(
+                            "E0780",
+                            format!(
+                                "bit slice [{h}:{l}] is outside the {}-bit MVL vector",
+                                vector.width()
+                            ),
+                            *span,
+                        )
+                    });
+                }
+                let Value::Int(value) = base_value else {
+                    return Err(self.error("E0402", "bit slice expects an integer", *span));
                 };
                 if l < 0 || h < l || h >= 127 {
                     return Err(self.error("E0402", "bit slice range invalid", *span));
@@ -21740,22 +21860,21 @@ impl<'a> Interp<'a> {
         let Value::Mvl(vector) = value else {
             return Ok(value);
         };
-        match vector.known_value() {
-            Ok(known) => i128::try_from(known).map(Value::Int).map_err(|_| {
-                self.error(
-                    "E0507",
-                    format!(
-                        "MVL value {} is wider than a 127-bit integer",
-                        vector.render()
-                    ),
-                    span,
-                )
-            }),
-            Err(_) => Err(self.error(
+        match vector.integer_value() {
+            crate::numeral::IntegerRead::Value(known) => Ok(Value::Int(known)),
+            crate::numeral::IntegerRead::TooWide => Err(self.error(
                 "E0507",
                 format!(
-                    "MVL value {} has unknown bits; only == and != between MVL values are \
-                     defined for it",
+                    "MVL value {} is wider than a 127-bit integer",
+                    vector.render()
+                ),
+                span,
+            )),
+            crate::numeral::IntegerRead::Unknown(_) => Err(self.error(
+                "E0507",
+                format!(
+                    "MVL value {} has unknown bits; only ==, !=, the bitwise operators, shifts, \
+                     slices and concatenation accept an MVL value with unknown bits",
                     vector.render()
                 ),
                 span,
@@ -21789,6 +21908,41 @@ impl<'a> Interp<'a> {
         // the nine states exactly; anything else needs every bit to be a
         // known level and then reads the vector as that unsigned integer.
         let (lhs, rhs) = if matches!(lhs, Value::Mvl(_)) || matches!(rhs, Value::Mvl(_)) {
+            // Vector bitwise operators and shifts (LANG-29): bit by bit
+            // through the nine-state tables; the operand widths agree.
+            if let (Value::Mvl(a), Value::Mvl(b), BitAnd | BitOr | BitXor) = (&lhs, &rhs, op) {
+                let which = match op {
+                    BitAnd => crate::numeral::BitwiseOp::And,
+                    BitOr => crate::numeral::BitwiseOp::Or,
+                    _ => crate::numeral::BitwiseOp::Xor,
+                };
+                return a.bitwise(b, which).map(Value::Mvl).ok_or_else(|| {
+                    self.error(
+                        "E0782",
+                        format!(
+                            "the operands of a bitwise operator on MVL vectors must have the same \
+                             width, found {} and {} bits",
+                            a.width(),
+                            b.width()
+                        ),
+                        span,
+                    )
+                });
+            }
+            if let (Value::Mvl(a), Value::Int(count), ShiftLeft | ShiftRight) = (&lhs, &rhs, op) {
+                let Ok(count) = usize::try_from(*count) else {
+                    return Err(self.error(
+                        "E0780",
+                        format!("shift count {count} of an MVL vector is negative"),
+                        span,
+                    ));
+                };
+                return Ok(Value::Mvl(if op == ShiftLeft {
+                    a.shift_left(count)
+                } else {
+                    a.shift_right(count)
+                }));
+            }
             if let (Value::Mvl(a), Value::Mvl(b), Eq | NotEq | IdentityEq | IdentityNe) =
                 (&lhs, &rhs, op)
             {
@@ -23534,6 +23688,39 @@ fn insert_row_at(
     Ok(())
 }
 
+/// A based literal (possibly parenthesised) as a vector of its declared
+/// width, for a bitwise operator beside an MVL vector.
+fn sized_literal_vector(expr: &Expr) -> Option<crate::numeral::MvlVector> {
+    match expr {
+        Expr::Paren { expr, .. } => sized_literal_vector(expr),
+        Expr::BitLiteral { text, .. } if !text.starts_with("0c") && !text.starts_with("0C") => {
+            crate::numeral::parse_based_vector(text).ok()
+        }
+        _ => None,
+    }
+}
+
+/// The explicit bit size of a scalar slot type for the MVL width check on
+/// store (LANG-29): `uint(bits: N)` with a literal `N`, or the fixed
+/// `bit`, `byte` and `nibble`. Other slots are not width-checked.
+fn mvl_slot_bits(ty: &TypeExpr) -> Option<usize> {
+    let TypeExpr::Scalar { base, width, .. } = ty else {
+        return None;
+    };
+    match width.as_deref() {
+        Some(Expr::IntLiteral { text, .. }) => parse_int_literal(text)
+            .and_then(|bits| usize::try_from(bits).ok())
+            .filter(|bits| *bits > 0),
+        Some(_) => None,
+        None => match base {
+            ScalarBase::Bit => Some(1),
+            ScalarBase::Nibble => Some(4),
+            ScalarBase::Byte => Some(8),
+            _ => None,
+        },
+    }
+}
+
 fn width_bits(width: &Option<Box<Expr>>, default_bits: u32) -> u32 {
     match width.as_deref() {
         Some(Expr::IntLiteral { text, .. }) => parse_int_literal(text)
@@ -24196,7 +24383,7 @@ fn rgf_field_refs(expr: &Expr, rgf: &BTreeSet<String>) -> Vec<String> {
             refs.extend(rgf_field_refs(low, rgf));
             refs
         }
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             let mut refs = Vec::new();
             for item in items {
                 refs.extend(rgf_field_refs(item, rgf));
@@ -24293,7 +24480,9 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
         Expr::BitSlice {
             base, high, low, ..
         } => rgf_exp_generative(base) || rgf_exp_generative(high) || rgf_exp_generative(low),
-        Expr::ListConcat { items, .. } => items.iter().any(rgf_exp_generative),
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(rgf_exp_generative)
+        }
         Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(rgf_exp_generative),
         _ => false,
     }
@@ -24662,7 +24851,9 @@ fn expr_extends_path(expr: &Expr, prefix: &[String]) -> bool {
         }
         Expr::IsA { expr: inner, .. } => expr_extends_path(inner, prefix),
         Expr::QualifiedField { base, .. } => expr_extends_path(base, prefix),
-        Expr::ListConcat { items, .. } => items.iter().any(|item| expr_extends_path(item, prefix)),
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(|item| expr_extends_path(item, prefix))
+        }
         _ => false,
     }
 }
@@ -26391,7 +26582,9 @@ fn expr_needs_context(expr: &Expr) -> bool {
                     })
                 })
         }
-        Expr::ListConcat { items, .. } => items.iter().any(expr_needs_context),
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(expr_needs_context)
+        }
         Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(expr_needs_context),
         _ => false,
     }

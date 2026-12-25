@@ -115,6 +115,11 @@ pub enum Ty {
     Int,
     Real,
     Str,
+    /// A nine-state vector of the given width (LANG-29): a based literal
+    /// with a logic letter, a slice or concatenation of vectors. It reads
+    /// as a number where an integer is accepted, but keeps its width for
+    /// the bitwise operators and concatenation.
+    Mvl(usize),
     /// An enumerand of the named enumeral type; numerically it
     /// coerces to an integer.
     Enum(String),
@@ -141,6 +146,7 @@ impl Ty {
             Ty::Int => "int".to_owned(),
             Ty::Real => "real".to_owned(),
             Ty::Str => "string".to_owned(),
+            Ty::Mvl(width) => format!("MVL vector ({width} bits)"),
             Ty::Enum(type_name) => type_name.clone(),
             Ty::List(element) => format!("list of {}", element.name()),
             Ty::Set => "set".to_owned(),
@@ -175,7 +181,7 @@ fn has_opinion(ty: &Ty) -> bool {
 /// The numeric family: enumerals coerce to integers, integers promote
 /// to reals (the 5.6.3 precision contexts).
 fn numeric(ty: &Ty) -> bool {
-    matches!(ty, Ty::Int | Ty::Real | Ty::Enum(_))
+    matches!(ty, Ty::Int | Ty::Real | Ty::Enum(_) | Ty::Mvl(_))
 }
 
 /// A kind shared by both alternatives. An unknown or differing kind
@@ -888,7 +894,12 @@ impl<'a> TypeChecker<'a> {
     /// member/index/operator rules along the way.
     fn infer(&mut self, expr: &Expr) -> Ty {
         match expr {
-            Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => Ty::Int,
+            Expr::IntLiteral { .. } => Ty::Int,
+            Expr::BitLiteral { text, .. } => match crate::numeral::parse_based(text) {
+                Ok(crate::numeral::Based::Mvl(vector)) => Ty::Mvl(vector.width()),
+                _ => Ty::Int,
+            },
+            Expr::BitConcat { items, span } => self.infer_bit_concat(items, *span),
             Expr::RealLiteral { .. } => Ty::Real,
             Expr::BoolLiteral { .. } => Ty::Bool,
             Expr::StringLiteral { .. } => Ty::Str,
@@ -908,7 +919,19 @@ impl<'a> TypeChecker<'a> {
             Expr::Index { base, index, span } => {
                 let base_ty = self.infer_with_hint(None, base);
                 let index_ty = self.infer_with_hint(Some(Ty::Int), index);
-                if let Ty::List(element) = base_ty {
+                if matches!(base_ty, Ty::Mvl(_)) {
+                    if has_opinion(&index_ty) && !matches!(index_ty, Ty::Int | Ty::Enum(_)) {
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            format!(
+                                "bit index has kind '{}' — an integer is required",
+                                index_ty.name()
+                            ),
+                            index.span(),
+                        ));
+                    }
+                    Ty::Mvl(1)
+                } else if let Ty::List(element) = base_ty {
                     if has_opinion(&index_ty) && !matches!(index_ty, Ty::Int | Ty::Enum(_)) {
                         self.diagnostics.push(self.error(
                             "E0223",
@@ -1041,10 +1064,27 @@ impl<'a> TypeChecker<'a> {
             Expr::BitSlice {
                 base, high, low, ..
             } => {
-                self.infer(base);
+                let base_ty = self.infer(base);
                 self.infer(high);
                 self.infer(low);
-                Ty::Int
+                match (base_ty, constant_bound(high), constant_bound(low)) {
+                    (Ty::Mvl(width), Some(high_bit), Some(low_bit)) => {
+                        if low_bit > high_bit || high_bit >= width as i128 {
+                            self.diagnostics.push(self.error(
+                                "E0780",
+                                format!(
+                                    "bit slice [{high_bit}:{low_bit}] is outside the \
+                                     {width}-bit MVL vector"
+                                ),
+                                expr.span(),
+                            ));
+                            Ty::Unknown
+                        } else {
+                            Ty::Mvl((high_bit - low_bit + 1) as usize)
+                        }
+                    }
+                    _ => Ty::Int,
+                }
             }
             Expr::InTable { tuple, rows, .. } => {
                 for expr in tuple {
@@ -1919,8 +1959,17 @@ impl<'a> TypeChecker<'a> {
         span: crate::ast::Span,
     ) -> Ty {
         use crate::ast::BinaryOp;
-        let lhs_ty = self.infer(lhs);
-        let rhs_ty = self.infer(rhs);
+        let mut lhs_ty = self.infer(lhs);
+        let mut rhs_ty = self.infer(rhs);
+        // A sized literal beside a vector in a bitwise operator is read at
+        // its declared width (see the runtime rule).
+        if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+            if matches!(lhs_ty, Ty::Mvl(_)) && rhs_ty == Ty::Int {
+                rhs_ty = literal_vector_ty(rhs).unwrap_or(rhs_ty);
+            } else if matches!(rhs_ty, Ty::Mvl(_)) && lhs_ty == Ty::Int {
+                lhs_ty = literal_vector_ty(lhs).unwrap_or(lhs_ty);
+            }
+        }
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 for (side, operand_ty) in [("left", &lhs_ty), ("right", &rhs_ty)] {
@@ -1985,6 +2034,27 @@ impl<'a> TypeChecker<'a> {
                             span,
                         ));
                     }
+                }
+                if let (Ty::Mvl(left), Ty::Mvl(right)) = (&lhs_ty, &rhs_ty)
+                    && !matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
+                {
+                    if left != right {
+                        self.diagnostics.push(self.error(
+                            "E0782",
+                            format!(
+                                "the operands of a bitwise operator on MVL vectors must have \
+                                 the same width, found {left} and {right} bits"
+                            ),
+                            span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    return lhs_ty;
+                }
+                if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
+                    && matches!(lhs_ty, Ty::Mvl(_))
+                {
+                    return lhs_ty;
                 }
                 if lhs_ty == Ty::Unknown || rhs_ty == Ty::Unknown {
                     Ty::Unknown
@@ -2060,10 +2130,63 @@ impl<'a> TypeChecker<'a> {
                 }
                 if inner == Ty::Unknown {
                     Ty::Unknown
+                } else if matches!(inner, Ty::Mvl(_)) {
+                    inner
                 } else {
                     Ty::Int
                 }
             }
+        }
+    }
+
+    /// `%{a, b, ...}`: every operand needs a known width (an MVL vector, a
+    /// sized based literal or a `bool`); the result is a vector of the
+    /// summed width. An operand of unknown kind makes the width unknown.
+    fn infer_bit_concat(&mut self, items: &[Expr], span: crate::ast::Span) -> Ty {
+        let mut total = Some(0usize);
+        for item in items {
+            let mut inner = item;
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let width = if let Expr::BitLiteral { text, .. } = inner
+                && let Ok(vector) = crate::numeral::parse_based_vector(text)
+            {
+                Some(vector.width())
+            } else {
+                match self.infer(item) {
+                    Ty::Mvl(width) => Some(width),
+                    Ty::Bool => Some(1),
+                    Ty::Unknown => None,
+                    other => {
+                        self.diagnostics.push(self.error(
+                            "E0783",
+                            format!(
+                                "a bit concatenation operand needs a known width, but this is '{}'",
+                                other.name()
+                            ),
+                            item.span(),
+                        ));
+                        None
+                    }
+                }
+            };
+            total = total.zip(width).map(|(sum, width)| sum + width);
+        }
+        match total {
+            Some(sum) if sum > crate::numeral::MAX_WIDTH => {
+                self.diagnostics.push(self.error(
+                    "E0784",
+                    format!(
+                        "the bit concatenation is wider than {} bits",
+                        crate::numeral::MAX_WIDTH
+                    ),
+                    span,
+                ));
+                Ty::Unknown
+            }
+            Some(sum) if sum > 0 => Ty::Mvl(sum),
+            _ => Ty::Unknown,
         }
     }
 
@@ -2404,4 +2527,26 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
     }
     checker.static_context = None;
     checker.diagnostics
+}
+
+/// The value of a slice bound that is a plain integer literal.
+fn constant_bound(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::IntLiteral { text, .. } => text.replace('_', "").parse().ok(),
+        Expr::Paren { expr, .. } => constant_bound(expr),
+        _ => None,
+    }
+}
+
+/// The vector type of a based literal read at its declared width.
+fn literal_vector_ty(expr: &Expr) -> Option<Ty> {
+    match expr {
+        Expr::Paren { expr, .. } => literal_vector_ty(expr),
+        Expr::BitLiteral { text, .. } if !text.starts_with("0c") && !text.starts_with("0C") => {
+            crate::numeral::parse_based_vector(text)
+                .ok()
+                .map(|vector| Ty::Mvl(vector.width()))
+        }
+        _ => None,
+    }
 }

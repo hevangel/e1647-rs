@@ -3040,7 +3040,7 @@ fn validate_effect(
             validate_effect(base, allowed, derived, per_unit, constants)?;
             validate_effect(index, allowed, derived, per_unit, constants)
         }
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             for expr in items {
                 validate_effect(expr, allowed, derived, per_unit, constants)?;
             }
@@ -3085,7 +3085,9 @@ pub(crate) fn uses_item(expr: &Expr, item: &str) -> bool {
             else_expr,
             ..
         } => uses_item(cond, item) || uses_item(then_expr, item) || uses_item(else_expr, item),
-        Expr::ListConcat { items, .. } => items.iter().any(|expr| uses_item(expr, item)),
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(|expr| uses_item(expr, item))
+        }
         Expr::InSet { element, set, .. } => {
             uses_item(element, item)
                 || inset_expressions(set)

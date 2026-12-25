@@ -4,7 +4,9 @@
 use e1647::elab::elaborate;
 use e1647::hdl::Mvl;
 use e1647::interp::run;
-use e1647::numeral::{Based, NumeralError, parse_based};
+use e1647::numeral::{
+    Based, BitwiseOp, IntegerRead, MvlVector, NumeralError, parse_based, parse_based_vector,
+};
 use e1647::parser::parse;
 
 fn mvl(text: &str) -> String {
@@ -66,11 +68,11 @@ fn known_levels_read_as_an_unsigned_integer() {
         panic!("expected an MVL vector");
     };
     assert_eq!(vector.bits[0], Mvl::L);
-    assert_eq!(vector.known_value(), Ok(0b0110));
+    assert_eq!(vector.integer_value(), IntegerRead::Value(0b0110));
     let Ok(Based::Mvl(vector)) = parse_based("4'b1x01") else {
         panic!("expected an MVL vector");
     };
-    assert_eq!(vector.known_value(), Err(1));
+    assert_eq!(vector.integer_value(), IntegerRead::Unknown(1));
 }
 
 #[test]
@@ -118,10 +120,13 @@ fn malformed_literals_get_precise_errors() {
         parse_based("'d999999999999999999999999999999999999999999"),
         Err(NumeralError::DecimalOverflow)
     );
-    assert_eq!(
-        parse_based(&format!("'h8{}", "0".repeat(31))),
-        Err(NumeralError::DecimalOverflow)
-    );
+    // A binary, octal or hexadecimal literal over 127 bits is a wide vector
+    // of known bits; only decimal stays limited to 127 bits.
+    let Ok(Based::Mvl(wide)) = parse_based(&format!("'h8{}", "0".repeat(31))) else {
+        panic!("expected a 128-bit vector");
+    };
+    assert_eq!(wide.width(), 128);
+    assert_eq!(wide.integer_value(), IntegerRead::TooWide);
 }
 
 #[test]
@@ -265,4 +270,214 @@ fn numeral_fixtures() {
             "{path:?}"
         );
     }
+}
+
+fn vec_of(text: &str) -> MvlVector {
+    match parse_based(text) {
+        Ok(Based::Mvl(vector)) => vector,
+        other => panic!("{text}: expected an MVL vector, got {other:?}"),
+    }
+}
+
+fn bit_op(a: char, b: char, op: BitwiseOp) -> char {
+    let one = |bit: char| parse_based_vector(&format!("1'b{bit}")).unwrap();
+    let result = one(a).bitwise(&one(b), op);
+    result.unwrap().render().chars().last().unwrap()
+}
+
+#[test]
+fn nine_state_tables_follow_the_documented_rules() {
+    use BitwiseOp::{And, Or, Xor};
+    // Weak levels act like their strong value; every unknown acts like x.
+    for (weak, strong) in [('l', '0'), ('h', '1')] {
+        for other in "01uxzwlhn".chars() {
+            for op in [And, Or, Xor] {
+                assert_eq!(bit_op(weak, other, op), bit_op(strong, other, op));
+                assert_eq!(bit_op(other, weak, op), bit_op(other, strong, op));
+            }
+        }
+    }
+    for unknown in "zwn".chars() {
+        for other in "01uxzwlhn".chars() {
+            for op in [And, Or, Xor] {
+                assert_eq!(bit_op(unknown, other, op), bit_op('x', other, op));
+            }
+        }
+    }
+    // and: 0 dominates, then u, then x.
+    assert_eq!(bit_op('0', 'u', And), '0');
+    assert_eq!(bit_op('0', 'x', And), '0');
+    assert_eq!(bit_op('1', '1', And), '1');
+    assert_eq!(bit_op('1', 'u', And), 'u');
+    assert_eq!(bit_op('u', 'x', And), 'u');
+    assert_eq!(bit_op('1', 'x', And), 'x');
+    // or: 1 dominates, then u, then x.
+    assert_eq!(bit_op('1', 'u', Or), '1');
+    assert_eq!(bit_op('1', 'x', Or), '1');
+    assert_eq!(bit_op('0', '0', Or), '0');
+    assert_eq!(bit_op('0', 'u', Or), 'u');
+    assert_eq!(bit_op('u', 'x', Or), 'u');
+    assert_eq!(bit_op('0', 'x', Or), 'x');
+    // xor: u, then x, then the exclusive or.
+    assert_eq!(bit_op('1', '0', Xor), '1');
+    assert_eq!(bit_op('1', '1', Xor), '0');
+    assert_eq!(bit_op('u', 'x', Xor), 'u');
+    assert_eq!(bit_op('0', 'x', Xor), 'x');
+    assert_eq!(vec_of("9'b01uxzwlhn").complement().render(), "9'b10uxxx10x");
+}
+
+#[test]
+fn vector_slices_shifts_and_concatenation_use_lsb_zero_numbering() {
+    let v = vec_of("8'b10x1_0z01");
+    assert_eq!(v.slice(3, 0).unwrap().render(), "4'b0z01");
+    assert_eq!(v.slice(7, 4).unwrap().render(), "4'b10x1");
+    assert_eq!(v.bit(5).unwrap().render(), "1'bx");
+    assert!(v.slice(8, 0).is_none());
+    assert!(v.slice(2, 3).is_none());
+    assert_eq!(v.shift_left(3).render(), "8'b10z01000");
+    assert_eq!(v.shift_right(3).render(), "8'b00010x10");
+    assert_eq!(v.shift_left(9).render(), "8'b00000000");
+    let joined = MvlVector::concat(&[vec_of("2'bx1"), vec_of("3'bz00")]).unwrap();
+    assert_eq!(joined.render(), "5'bx1z00");
+    let too_wide = vec![vec_of("4096'bx"), vec_of("1'bx")];
+    assert!(MvlVector::concat(&too_wide).is_none());
+}
+
+#[test]
+fn vector_operators_run_on_wide_vectors() {
+    let wide = format!("{}'b{}", 300, "x".repeat(300));
+    let outcome = run_body(&format!(
+        "out(({wide} & 300'b0)[1:0], \" \", (~({wide}))[1:0], \" \", ({wide} >> 299)[1:0], \" \", \
+         {wide}[299:298], \"\\n\");"
+    ));
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.output, "2'b00 2'bxx 2'b0x 2'bxx\n");
+}
+
+#[test]
+fn vector_operator_errors_have_codes() {
+    let outcome = run_body("out(8'b10x1 & 4'b1010);");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0782:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("out(8'b10x1[8:0]);");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0780:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("out(8'b10x1[9]);");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0780:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("var n: int = -1; out(8'b10x1 << n);");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0780:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("var n: int = 5; out(%{8'b10x1, n});");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0783:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let big = "4000'bx";
+    let outcome = run_body(&format!("out(%{{{big}, {big}}});"));
+    assert!(
+        outcome.diagnostics[0].starts_with("E0784:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+}
+
+#[test]
+fn vector_with_integer_keeps_the_integer_rule() {
+    let outcome = run_body("out(4'bl1h0 & 5, \" \", 4'b1x00 & 5);");
+    assert_eq!(outcome.diagnostics.len(), 1, "{:?}", outcome.diagnostics);
+    assert!(outcome.diagnostics[0].starts_with("E0507:"));
+}
+
+fn static_codes(source: &str) -> Vec<String> {
+    let parsed = parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    e1647::typing::check_types(&elaborated)
+        .iter()
+        .map(|d| format!("{}:{}", d.code, d.message))
+        .collect()
+}
+
+#[test]
+fn static_typing_reports_vector_mismatches_before_run_time() {
+    let wrap = |body: &str| format!("struct s {{ f: bool; m() is {{ {body} }}; }};\n");
+    let codes = static_codes(&wrap("var b: bool = 8'b10x1;"));
+    assert_eq!(codes.len(), 1, "{codes:?}");
+    assert!(
+        codes[0].starts_with("E0220:") && codes[0].contains("MVL vector (8 bits)"),
+        "{codes:?}"
+    );
+    let codes = static_codes(&wrap("me.f = 4'bz;"));
+    assert!(codes[0].starts_with("E0220:"), "{codes:?}");
+    let codes = static_codes(&wrap("var v := 8'b10x1 & 4'b1010;"));
+    assert!(codes[0].starts_with("E0782:"), "{codes:?}");
+    let codes = static_codes(&wrap("var v := 8'b10x1[9:2];"));
+    assert!(codes[0].starts_with("E0780:"), "{codes:?}");
+    let codes = static_codes(&wrap("var n: int = 1; var v := %{8'b1x, n};"));
+    assert!(codes[0].starts_with("E0783:"), "{codes:?}");
+    // Accepted: widths line up, vectors read as numbers where integers go.
+    assert!(
+        static_codes(&wrap(
+            "var i: uint = 4'bh0l1; var v := %{8'b1x, 4'hF, true} & 13'b0;"
+        ))
+        .is_empty()
+    );
+    assert!(
+        static_codes(&wrap(
+            "var v := ~8'b10x1 | 8'b1; var w := v[3:0]; var x := w[0];"
+        ))
+        .is_empty()
+    );
+}
+
+#[test]
+fn width_on_store_checks_sized_slots() {
+    let outcome = run_body("var a: uint(bits: 4) = 8'bzzzzzzzz;");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0781:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("var a: uint(bits: 4) = 8'b0001x000;");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0781:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body("var a: uint(bits: 4) = 8'b0001l001; out(a);");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0781:"),
+        "{:?}",
+        outcome.diagnostics
+    );
+    let outcome = run_body(
+        "var a: uint(bits: 4) = 8'b00000h01; var b: byte = 16'b00000000h1111111; out(a, \" \", b);",
+    );
+    assert!(outcome.diagnostics.is_empty(), "{:?}", outcome.diagnostics);
+    assert_eq!(outcome.output, "5 255");
+    let outcome = run_body("var a: uint(bits: 4) = 4'b1x01;");
+    assert!(
+        outcome.diagnostics[0].starts_with("E0506:"),
+        "{:?}",
+        outcome.diagnostics
+    );
 }
