@@ -2583,6 +2583,9 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
                 ));
             }
         }
+        if interp.instance_rules[context].retired {
+            interp.release_sample_timeline(context as u64);
+        }
     }
 }
 
@@ -16271,6 +16274,8 @@ impl<'a> Interp<'a> {
                     (crate::ast::TemporalExpr::Cycle, true)
                 }
             };
+        let path =
+            crate::timeline::PathCursor::scoped(path_scope(&te, self.instance_rules.len() as u64));
         self.instance_rules.push(InstanceRule {
             monitor: crate::temporal::RuleMonitor::new(&te),
             declaration: declaration.clone(),
@@ -16281,7 +16286,7 @@ impl<'a> Interp<'a> {
             end: None,
             last_sampled: None,
             retired,
-            path: crate::timeline::PathCursor::default(),
+            path,
         });
     }
 
@@ -16548,6 +16553,16 @@ impl<'a> Interp<'a> {
             }
         };
         self.shadow_timelines.append(timeline, self.cycle, values());
+    }
+
+    /// A finished monitor releases the context sample timeline it owned
+    /// (TMP-01): the samples are dropped and later reads find nothing.
+    fn release_sample_timeline(&mut self, context: u64) {
+        if let Some(id) = self.sample_timelines.remove(&context)
+            && let Some(timeline) = self.shadow_timelines.get_mut(id)
+        {
+            timeline.release();
+        }
     }
 
     /// Record one expression sample on the context's sample timeline.
@@ -18172,6 +18187,7 @@ impl<'a> Interp<'a> {
                 }
             }
         };
+        let scope = path_scope(&bound, context);
         self.temporal_wait_sampling
             .entry(context)
             .and_modify(|sampling| {
@@ -18182,12 +18198,13 @@ impl<'a> Interp<'a> {
                 frame: frame.clone(),
                 me,
                 observed: 0,
-                path: crate::timeline::PathCursor::default(),
+                path: crate::timeline::PathCursor::scoped(scope),
             });
         let result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
         if !matches!(result, Ok(Flow::Suspend)) {
             self.temporal_wait_contexts.remove(&key);
             self.temporal_wait_sampling.remove(&context);
+            self.release_sample_timeline(context);
             self.temporal_edges
                 .retain(|history| history.context != context);
         }
@@ -18214,7 +18231,7 @@ impl<'a> Interp<'a> {
             events: &self.shadow_event_timelines,
             contexts: &self.sample_timelines,
         };
-        let mut local = crate::timeline::PathCursor::default();
+        let mut local = crate::timeline::PathCursor::scoped(path_scope(te, context));
         let cursor = match self.temporal_wait_sampling.get_mut(&context) {
             Some(sampling) => &mut sampling.path,
             None => &mut local,
@@ -18243,6 +18260,7 @@ impl<'a> Interp<'a> {
             .retain(|key, _| key.0 != Some(coroutine));
         for context in contexts {
             self.temporal_wait_sampling.remove(&context);
+            self.release_sample_timeline(context);
             self.temporal_edges
                 .retain(|history| history.context != context);
         }
@@ -25928,6 +25946,14 @@ fn event_port_event_name(port: &str) -> String {
 /// (11.1.4.2). A TCM sampled by one of these keeps the every-cycle
 /// implicit sync; any other declared sampling event gates the entry on
 /// the event's occurrence.
+/// The timelines one temporal expression's monitor reads: its operand and
+/// sampling-clock event timelines and its own context sample timeline.
+fn path_scope(te: &crate::ast::TemporalExpr, context: u64) -> crate::timeline::PathScope {
+    let mut events = BTreeSet::new();
+    crate::temporal::collect_event_keys(te, &mut events);
+    crate::timeline::PathScope { events, context }
+}
+
 fn is_every_cycle_event(path: &str) -> bool {
     matches!(
         path,
@@ -26884,6 +26910,54 @@ mod simulator_cleanup_tests {
             include_str!("../tests/fixtures/hdl-session/finish-error.run.expected")
         );
         assert!(dropped.get());
+    }
+
+    fn run_source(source: &str) -> RunResult {
+        let parsed = crate::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        run_inner(&elaborated, 1, &crate::solve::Solver::Auto, None)
+    }
+
+    #[test]
+    fn finished_monitors_release_their_sample_timelines() {
+        let result = run_source(
+            "extend sys {
+                !phase: uint = 0;
+                never: event;
+                expect true(phase == 1) => @never else out(\"rule failed\\n\");
+                driver() @sys.any is { phase = 1; sync; phase = 2; };
+                run() is also {
+                    start driver();
+                    wait {true(phase == 1); true(phase == 2)};
+                    out(\"waited\\n\");
+                };
+            };",
+        );
+        assert_eq!(result.output, "waited\nrule failed\n");
+        let contexts: Vec<_> = result
+            .shadow_timelines
+            .timelines()
+            .filter(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::ContextSamples(_)
+                )
+            })
+            .collect();
+        assert!(contexts.len() >= 2, "a rule and a wait recorded samples");
+        for timeline in contexts {
+            assert!(
+                timeline.samples().is_empty(),
+                "finished monitor kept {:?}",
+                timeline.kind
+            );
+        }
     }
 
     #[test]

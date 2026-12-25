@@ -990,6 +990,43 @@ impl RuleMonitor {
     }
 }
 
+/// Every event key a temporal expression reads: event atoms and
+/// sampling events anywhere in the tree (indexed receivers are bound to
+/// physical events before this is called). These are the event
+/// timelines a monitor of `te` must read.
+pub fn collect_event_keys(te: &TemporalExpr, keys: &mut std::collections::BTreeSet<String>) {
+    match te {
+        TemporalExpr::EventRef { path } => {
+            keys.insert(path.join("."));
+        }
+        TemporalExpr::Sequence { items } => {
+            for item in items {
+                collect_event_keys(item, keys);
+            }
+        }
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs)
+        | TemporalExpr::Sampled {
+            te: lhs,
+            event: rhs,
+        } => {
+            collect_event_keys(lhs, keys);
+            collect_event_keys(rhs, keys);
+        }
+        TemporalExpr::Not(inner)
+        | TemporalExpr::Fail(inner)
+        | TemporalExpr::Eventually(inner)
+        | TemporalExpr::Group(inner)
+        | TemporalExpr::Detach(inner)
+        | TemporalExpr::Repeat { te: inner, .. } => collect_event_keys(inner, keys),
+        TemporalExpr::IndexedEventRef { .. }
+        | TemporalExpr::Cycle
+        | TemporalExpr::True { .. }
+        | TemporalExpr::EdgeSample { .. } => {}
+    }
+}
+
 /// Whether `te` contains a `detach` operand anywhere.
 fn contains_detach(te: &TemporalExpr) -> bool {
     match te {

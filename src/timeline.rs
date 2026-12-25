@@ -8,7 +8,7 @@
 
 use crate::ast::{EdgeRoutine, Expr};
 use crate::temporal::State;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Stable identity of one event firing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -264,6 +264,16 @@ pub struct PathCursor {
     from: u64,
     states: Vec<State>,
     final_len: usize,
+    scope: Option<PathScope>,
+}
+
+/// The timelines one monitor reads: the event keys of its operands and
+/// sampling clocks, and its own expression-sample context. A cursor
+/// without a scope reads every timeline (unit tests only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathScope {
+    pub events: BTreeSet<String>,
+    pub context: u64,
 }
 
 /// The timelines a path is read from: event timelines keyed by event
@@ -278,8 +288,16 @@ impl PathCursor {
     pub fn new(from: u64) -> Self {
         Self {
             from,
-            states: Vec::new(),
-            final_len: 0,
+            ..Self::default()
+        }
+    }
+
+    /// A cursor restricted to one monitor's operand timelines and its own
+    /// context sample timeline.
+    pub fn scoped(scope: PathScope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
         }
     }
 
@@ -287,13 +305,24 @@ impl PathCursor {
     /// current cycle: states before it never change again.
     pub fn sync(&mut self, sources: &PathSources, from: u64, end: u64, open: u64) -> &[State] {
         if from != self.from {
-            *self = Self::new(from);
+            *self = Self {
+                from,
+                scope: self.scope.take(),
+                ..Self::default()
+            };
         }
         self.states.truncate(self.final_len);
         let begin = from + self.final_len as u64;
         if end > begin {
             let mut fresh: Vec<State> = (begin..end).map(|_| State::default()).collect();
             for (key, id) in sources.events {
+                if self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.events.contains(key))
+                {
+                    continue;
+                }
                 let Some(timeline) = sources.timelines.get(*id) else {
                     continue;
                 };
@@ -302,6 +331,13 @@ impl PathCursor {
                 }
             }
             for (context, id) in sources.contexts {
+                if self
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.context != *context)
+                {
+                    continue;
+                }
                 let Some(timeline) = sources.timelines.get(*id) else {
                     continue;
                 };
@@ -441,6 +477,37 @@ mod tests {
         expected.record("a");
         expected.record_boolean(7, &probe(None).expr, Some(true));
         assert!(path[1].equivalent(&expected), "re-sampling replaces");
+    }
+
+    #[test]
+    fn scoped_cursor_reads_only_its_operand_and_context_timelines() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let b = set.create(TimelineKind::EventClock(OccurrenceId(1)));
+        let mine = set.create(TimelineKind::ContextSamples(7));
+        let other = set.create(TimelineKind::ContextSamples(8));
+        set.append(a, 0, Vec::new());
+        set.append(b, 0, Vec::new());
+        set.upsert_probe(mine, 0, probe(Some(true)));
+        set.upsert_probe(other, 0, probe(Some(true)));
+        let events = BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let contexts = BTreeMap::from([(7, mine), (8, other)]);
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let mut cursor = PathCursor::scoped(PathScope {
+            events: BTreeSet::from(["a".to_owned()]),
+            context: 7,
+        });
+        let path = cursor.sync(&sources, 0, 1, 1);
+        assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 1);
+        assert_eq!(path[0].occurrence_count(&["b".to_owned()]), 0);
+        let mut expected = State::default();
+        expected.record("a");
+        expected.record_boolean(7, &probe(None).expr, Some(true));
+        assert!(path[0].equivalent(&expected));
     }
 
     #[test]
