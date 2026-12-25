@@ -46,6 +46,10 @@ pub enum TimelineKind {
 pub struct Probe {
     pub expr: Expr,
     pub kind: ProbeKind,
+    /// The explicit-clock sample this probe was taken at: the first
+    /// occurrence of the sampling event in the probe's cycle on the
+    /// clock's own timeline. `None` for the global cycle clock.
+    pub clock: Option<SampleId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +177,13 @@ impl Timeline {
 
     pub fn get(&self, id: SampleId) -> Option<&Sample> {
         self.samples.iter().find(|sample| sample.id == id)
+    }
+
+    /// The first sample appended in `cycle`, if any.
+    pub fn first_in_cycle(&self, cycle: u64) -> Option<SampleId> {
+        self.range(cycle, cycle.saturating_add(1))
+            .first()
+            .map(|sample| sample.id)
     }
 }
 
@@ -445,6 +456,7 @@ mod tests {
                 ),
             },
             kind: ProbeKind::Boolean(value),
+            clock: None,
         }
     }
 

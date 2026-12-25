@@ -793,6 +793,12 @@ struct InstanceRule {
     path: crate::timeline::PathCursor,
 }
 
+/// The sampling clock of an edge sample, see [`Interp::temporal_clock`].
+enum TemporalClock {
+    Global,
+    Stream(Option<crate::timeline::SampleId>),
+}
+
 #[derive(Clone, Copy)]
 enum TemporalEdgeValue {
     Integer(i128),
@@ -16327,10 +16333,20 @@ impl<'a> Interp<'a> {
     ) {
         let (booleans, numerics) = self.evaluate_temporal_exprs(te, frame, me);
         for (expr, value) in booleans {
-            self.record_probe(context, expr, crate::timeline::ProbeKind::Boolean(value));
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Boolean(value),
+                None,
+            );
         }
         for (expr, value) in numerics {
-            self.record_probe(context, expr, crate::timeline::ProbeKind::Numeric(value));
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Numeric(value),
+                None,
+            );
         }
         self.sample_temporal_edges(te, frame, me, context, false);
     }
@@ -16372,31 +16388,50 @@ impl<'a> Interp<'a> {
             if event_clocks_only && temporal_sampling_is_global(sampling) {
                 continue;
             }
-            let active = self.temporal_sampling_occurs(sampling);
-            let value = match active {
-                Some(false) => Some(false),
-                Some(true) => self.sample_temporal_edge(context, routine, expr, frame, me),
-                None => None,
+            let (value, clock) = match self.temporal_clock(sampling) {
+                // Unsupported clock expression: no sample.
+                None => (None, None),
+                // The clock stream has no sample in this cycle.
+                Some(TemporalClock::Stream(None)) => (Some(false), None),
+                Some(TemporalClock::Stream(Some(sample))) => (
+                    self.sample_temporal_edge(context, routine, expr, frame, me),
+                    Some(sample),
+                ),
+                Some(TemporalClock::Global) => (
+                    self.sample_temporal_edge(context, routine, expr, frame, me),
+                    None,
+                ),
             };
             self.record_probe(
                 context,
                 expr,
                 crate::timeline::ProbeKind::Edge(routine, value),
+                clock,
             );
         }
     }
 
-    fn temporal_sampling_occurs(
-        &self,
-        sampling: Option<&crate::ast::TemporalExpr>,
-    ) -> Option<bool> {
+    /// The sampling clock of an edge sample (12.2.6). The global cycle
+    /// clock (no clock, `cycle`, or an every-cycle event) samples once per
+    /// cycle. An explicit event clock is a sample stream of its own: the
+    /// edge is sampled at the first occurrence of the clock in the current
+    /// cycle on the clock's event timeline, and carries that sample's id.
+    fn temporal_clock(&self, sampling: Option<&crate::ast::TemporalExpr>) -> Option<TemporalClock> {
         match sampling {
-            None | Some(crate::ast::TemporalExpr::Cycle) => Some(true),
-            Some(crate::ast::TemporalExpr::Group(te)) => self.temporal_sampling_occurs(Some(te)),
-            Some(crate::ast::TemporalExpr::EventRef { path }) => Some(
-                is_every_cycle_event(&path.join("."))
-                    || self.timeline_occurrences(&path.join("."), self.cycle) != 0,
-            ),
+            None | Some(crate::ast::TemporalExpr::Cycle) => Some(TemporalClock::Global),
+            Some(crate::ast::TemporalExpr::Group(te)) => self.temporal_clock(Some(te)),
+            Some(crate::ast::TemporalExpr::EventRef { path }) => {
+                let key = path.join(".");
+                if is_every_cycle_event(&key) {
+                    return Some(TemporalClock::Global);
+                }
+                Some(TemporalClock::Stream(
+                    self.shadow_event_timelines
+                        .get(&key)
+                        .and_then(|id| self.shadow_timelines.get(*id))
+                        .and_then(|timeline| timeline.first_in_cycle(self.cycle)),
+                ))
+            }
             _ => None,
         }
     }
@@ -16571,6 +16606,7 @@ impl<'a> Interp<'a> {
         context: u64,
         expr: &crate::ast::Expr,
         kind: crate::timeline::ProbeKind,
+        clock: Option<crate::timeline::SampleId>,
     ) {
         let timeline = match self.sample_timelines.get(&context) {
             Some(id) => *id,
@@ -16585,6 +16621,7 @@ impl<'a> Interp<'a> {
         let probe = crate::timeline::Probe {
             expr: expr.clone(),
             kind,
+            clock,
         };
         self.shadow_timelines
             .upsert_probe(timeline, self.cycle, probe);
@@ -26957,6 +26994,59 @@ mod simulator_cleanup_tests {
                 "finished monitor kept {:?}",
                 timeline.kind
             );
+        }
+    }
+
+    #[test]
+    fn explicit_clock_edge_samples_carry_clock_stream_ids() {
+        let result = run_source(
+            "extend sys {
+                q: event;
+                !level: uint = 0;
+                expect eventually rise(level) @q else out(\"no rise\\n\");
+                run() is also {
+                    emit q;
+                    wait [1]*cycle;
+                    level = 2;
+                    emit q;
+                    emit q;
+                    wait [1]*cycle;
+                };
+            };",
+        );
+        assert_eq!(result.output, "");
+        let clock = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::InstanceEvent { .. }
+                )
+            })
+            .expect("clock timeline");
+        let samples = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::ContextSamples(_)
+                )
+            })
+            .expect("rule sample timeline");
+        assert!(!samples.samples().is_empty());
+        for sample in samples.samples() {
+            for probe in &sample.probes {
+                let crate::timeline::ProbeKind::Edge(_, value) = probe.kind else {
+                    continue;
+                };
+                let first = clock.first_in_cycle(sample.id.cycle);
+                assert_eq!(probe.clock, first, "cycle {}", sample.id.cycle);
+                if first.is_none() {
+                    assert_eq!(value, Some(false));
+                }
+            }
         }
     }
 
