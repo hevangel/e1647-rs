@@ -34,6 +34,8 @@ pub enum Namespace {
     Type,
     Value,
     Method,
+    /// Event members of a composed type (a separate namespace from fields).
+    Event,
 }
 
 /// The declaration category behind a binding.
@@ -149,6 +151,12 @@ pub struct ResolveModel {
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
     binding_modules: BTreeMap<BindingId, usize>,
+    /// Position of each composed type's binding in the elaborated type
+    /// list (runtime lookups return indices into that list).
+    composed_type_index: BTreeMap<BindingId, usize>,
+    /// Position of each composed member's binding in its type's field,
+    /// method or event list.
+    composed_member_index: BTreeMap<BindingId, usize>,
 }
 
 /// One loaded file in the module graph: its direct imports (module
@@ -204,6 +212,8 @@ impl ResolveModel {
             reference_modules: Vec::new(),
             binding_modules: BTreeMap::new(),
             type_scope_names: BTreeMap::new(),
+            composed_type_index: BTreeMap::new(),
+            composed_member_index: BTreeMap::new(),
         }
     }
 
@@ -841,6 +851,105 @@ impl ResolveModel {
             }
         }
         model
+    }
+
+    /// The runtime's view of the composed types: one type binding per
+    /// composed type of any kind (in elaborated order), its enumerands
+    /// (for `type` declarations), and one member binding per field
+    /// (value namespace), method (method namespace) and event (event
+    /// namespace). The interpreter's type, field, method and event
+    /// lookups query this model ([`Self::composed_type_index`],
+    /// [`Self::composed_member_index`]).
+    pub fn from_composed_types(types: &[crate::elab::ElaboratedType]) -> Self {
+        let mut model = Self::new();
+        let origin = crate::lexer::Position {
+            byte: 0,
+            line: 1,
+            column: 1,
+        };
+        for (type_index, ty) in types.iter().enumerate() {
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                BindingKind::Type,
+                &ty.name,
+                (origin, origin),
+                None,
+            );
+            model.binding_scopes.insert(binding, scope);
+            model.type_scope_names.insert(scope, ty.name.clone());
+            model.composed_type_index.insert(binding, type_index);
+            if ty.kind == DeclarationKind::Type {
+                let mut seen = std::collections::BTreeSet::new();
+                for (position, enumeral) in ty.enumerals.iter().enumerate() {
+                    if seen.insert(enumeral.name.as_str()) {
+                        let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                        model.enumerand_ordinals.insert(id, position);
+                    }
+                }
+            }
+            for (position, field) in ty.fields.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+                model.composed_member_index.insert(id, position);
+            }
+            for (position, method) in ty.methods.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Method,
+                    BindingKind::Method,
+                    &method.name,
+                    method.name_span,
+                    None,
+                );
+                model.composed_member_index.insert(id, position);
+            }
+            for (position, event) in ty.events.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Event,
+                    BindingKind::Event,
+                    &event.name,
+                    event.name_span,
+                    None,
+                );
+                model.composed_member_index.insert(id, position);
+            }
+        }
+        model
+    }
+
+    /// Index (in the elaborated type list) of the first composed type
+    /// named `name`.
+    pub fn composed_type_index(&self, name: &str) -> Option<usize> {
+        let first = self.type_candidates(name).into_iter().next()?;
+        self.composed_type_index.get(&first).copied()
+    }
+
+    /// Index of the first member named `name` in the given namespace of
+    /// the first composed type `type_name`: a position in that type's
+    /// `fields` (value), `methods` (method) or `events` (event) list.
+    /// Members are looked up in the named type only; inherited members
+    /// are already folded into the composed lists.
+    pub fn composed_member_index(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<usize> {
+        let first = self.type_candidates(type_name).into_iter().next()?;
+        let scope = self.binding_scopes.get(&first)?;
+        let ids = self.scopes[scope.0 as usize]
+            .bindings
+            .get(&(namespace, name.to_owned()))?;
+        self.composed_member_index.get(ids.first()?).copied()
     }
 
     /// The type that declares an enumerand binding.

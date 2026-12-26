@@ -1110,3 +1110,82 @@ fn duplicate_type_diagnostics_are_the_checker_e0201_set() {
     }
     assert!(flagged >= 1, "no fixture exercised E0201");
 }
+
+/// The runtime view of composed types (TS-01 slice 5): type, field,
+/// method and event lookups answer exactly what the former linear scans
+/// over the elaborated lists answered, on every fixture and example,
+/// including for names that are not declared.
+#[test]
+fn composed_type_and_member_lookups_match_the_former_scans() {
+    use e1647::resolve::Namespace;
+    let mut types_checked = 0;
+    let mut members_checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let types = &elaborated.types;
+        let m = ResolveModel::from_composed_types(types);
+        for ty in types {
+            assert_eq!(
+                m.composed_type_index(&ty.name),
+                types.iter().position(|t| t.name == ty.name),
+                "{}: {}",
+                path.display(),
+                ty.name
+            );
+            types_checked += 1;
+            let first = types.iter().find(|t| t.name == ty.name).unwrap();
+            let probes: Vec<&str> = first
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .chain(first.methods.iter().map(|f| f.name.as_str()))
+                .chain(first.events.iter().map(|f| f.name.as_str()))
+                .chain(["no_such_member"])
+                .collect();
+            for probe in probes {
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Value, probe),
+                    first.fields.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} field",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Method, probe),
+                    first.methods.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} method",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Event, probe),
+                    first.events.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} event",
+                    path.display(),
+                    ty.name
+                );
+                members_checked += 1;
+            }
+        }
+        assert_eq!(m.composed_type_index("no_such_type"), None);
+        assert_eq!(
+            m.composed_member_index("no_such_type", Namespace::Value, "x"),
+            None
+        );
+    });
+    assert!(
+        types_checked > 100 && members_checked > 200,
+        "{types_checked} types {members_checked} members"
+    );
+}
+
+#[test]
+fn composed_model_numbers_enumerands_like_the_enumeral_model() {
+    let parsed = parse("type color: [red, green, blue]; struct s { c: color; };");
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let m = ResolveModel::from_composed_types(&elaborated.types);
+    assert_eq!(m.enumerand_ordinal("color", "green"), Some(1));
+    assert_eq!(m.enumerand_ordinal("s", "green"), None);
+    assert_eq!(m.composed_type_index("s"), Some(1));
+}
