@@ -48,13 +48,22 @@
 //!   alternatives in written order with the rest of the pattern as the
 //!   continuation; an option prefers matching. The first complete match
 //!   wins; the search is bounded and exhaustion is E0522.
+//! - Category grammars: `exp`, `type`, `action`, `struct_member` and
+//!   `statement` captures must parse with the repo's parser in the
+//!   category's position (`grammar_accepts`); a candidate run that does
+//!   not parse is shortened like any other failed match. `block`,
+//!   `file`, `cmd` and unknown categories stay shape-checked. A run
+//!   containing the leading literal of a defined macro may hold a nested
+//!   invocation the parser cannot read before expansion, so it is
+//!   shape-checked only; the parser still judges the final expansion.
+//! - Group repetition `( ... )*` is a deliberate non-goal (no lawful
+//!   source defines it); an adjacent `)*`/`)+`/`)?` is E0820 and the
+//!   macro is inert. Repetition is `<kind,...>` or a plural kind.
 //! - Unreadable patterns are E0520 and the macro is inert.
 //!
-//! Remaining v1 limits: the computed-body interpreter reads only a
-//! restricted statement subset (see `evaluate_computed_body`), so
-//! method-style calls, `is a` checks, and list/number
-//! expressions are not evaluated and such bodies decline; category
-//! grammars beyond the token-shape checks above are not enforced.
+//! Remaining limits: the computed-body interpreter reads only a
+//! restricted statement subset (see `evaluate_computed_body`); bodies
+//! outside it decline.
 
 use std::collections::HashMap;
 
@@ -151,6 +160,14 @@ fn compile_pattern(
         )
     };
     let characters: Vec<char> = pattern.chars().collect();
+    if has_group_repetition(&characters) {
+        return Err((
+            "E0820",
+            format!(
+                "group repetition `( ... )*`, `( ... )+` or `( ... )?` in match expression \"{pattern}\" is not supported: no lawful source defines it; use `<kind,...>` or a plural kind, or separate the literal with whitespace"
+            ),
+        ));
+    }
     let mut cursor = 0usize;
     let mut terms = parse_terms(&characters, &mut cursor, true).ok_or_else(unreadable)?;
     if cursor != characters.len() {
@@ -174,6 +191,31 @@ fn compile_pattern(
         ));
     }
     Ok((terms, slots))
+}
+
+/// Whether an unescaped `)` is immediately followed by `*`, `+` or `?`
+/// and then whitespace, a closing bracket or the end (the shape of a
+/// regular-expression style group repetition). A `*` or `+` separated
+/// from the group by whitespace stays an ordinary literal terminal.
+fn has_group_repetition(characters: &[char]) -> bool {
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '\\' => index += 1,
+            ')' => {
+                if matches!(characters.get(index + 1), Some('*' | '+' | '?'))
+                    && characters
+                        .get(index + 2)
+                        .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']'))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Number the non-terminals in textual order (the `$n` order).
@@ -428,8 +470,46 @@ fn item_accepts(kind: &str, item: &[Token]) -> bool {
         }
         "num" => item.len() == 1 && matches!(item[0].kind, TokenKind::Number(_)),
         "string" => item.len() == 1 && matches!(item[0].kind, TokenKind::StringLiteral(_)),
+        "exp" | "type" | "action" | "struct_member" | "statement" => grammar_accepts(kind, item),
         _ => true,
     }
+}
+
+thread_local! {
+    /// Memo of category-grammar verdicts, keyed by category and the
+    /// rendered item text (the search re-asks the same question often).
+    static GRAMMAR_VERDICTS: std::cell::RefCell<HashMap<(String, String), bool>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Category grammar check (LANG-03): the item must be accepted by the
+/// repo's own parser in the syntactic position of the category. The
+/// item is rendered to text, embedded in the smallest source context
+/// where the category is legal and parsed without the cross-declaration
+/// checks; any syntax diagnostic rejects it. Capture slicing stays
+/// token-based; this only decides whether a candidate run is legal.
+/// Categories `name`, `num` and `string` are one-token shapes (see
+/// `item_accepts`); `block`, `file` and `cmd` have no standalone parser
+/// entry point and stay shape-checked.
+fn grammar_accepts(kind: &str, item: &[Token]) -> bool {
+    let text = render_tokens_text(item);
+    let key = (kind.to_owned(), text);
+    if let Some(verdict) = GRAMMAR_VERDICTS.with(|memo| memo.borrow().get(&key).copied()) {
+        return verdict;
+    }
+    let text = &key.1;
+    let source = match kind {
+        "exp" => format!("struct __m {{ m() is {{ var __v := {text}; }}; }};"),
+        "type" => format!("struct __m {{ __f : {text}; }};"),
+        "action" => format!("struct __m {{ m() is {{ {text}; }}; }};"),
+        "struct_member" => format!("struct __m {{ {text}; }};"),
+        _ => format!("{text};"),
+    };
+    let verdict = crate::parser::parse_unchecked(&source)
+        .diagnostics
+        .is_empty();
+    GRAMMAR_VERDICTS.with(|memo| memo.borrow_mut().insert(key, verdict));
+    verdict
 }
 
 /// Whether the whole token run is a legal capture for the repetition
@@ -487,6 +567,7 @@ fn match_terms(
     slots: &mut Vec<Option<Vec<Token>>>,
     budget: &mut u32,
     exhausted: &mut bool,
+    macros: &[ScannedMacro],
 ) -> bool {
     if *budget == 0 {
         *exhausted = true;
@@ -503,7 +584,7 @@ fn match_terms(
             };
             if token_text(token) == text {
                 *cursor += 1;
-                match_terms(rest, tokens, cursor, slots, budget, exhausted)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
             } else {
                 false
             }
@@ -544,11 +625,24 @@ fn match_terms(
                     return false;
                 }
                 *budget -= 1;
-                if capture_accepts(kind, *repeat, &tokens[start..end]) {
+                let run = &tokens[start..end];
+                // Nested invocations are unreadable before expansion.
+                let nested = run.iter().any(|token| {
+                    macros
+                        .iter()
+                        .any(|m| anchor(&m.terms) == Some(token_text(token)))
+                });
+                let grammar = matches!(
+                    kind.as_str(),
+                    "exp" | "type" | "action" | "struct_member" | "statement"
+                );
+                // `block` is shape-checked only.
+                let checked = if nested && grammar { "block" } else { kind };
+                if capture_accepts(checked, *repeat, run) {
                     let saved_slots = slots.clone();
                     slots[*slot] = Some(tokens[start..end].to_vec());
                     *cursor = end;
-                    if match_terms(rest, tokens, cursor, slots, budget, exhausted) {
+                    if match_terms(rest, tokens, cursor, slots, budget, exhausted, macros) {
                         return true;
                     }
                     *slots = saved_slots;
@@ -567,7 +661,7 @@ fn match_terms(
                 let saved_slots = slots.clone();
                 let mut sequence = branch.clone();
                 sequence.extend_from_slice(rest);
-                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted) {
+                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted, macros) {
                     return true;
                 }
                 *cursor = saved;
@@ -577,7 +671,7 @@ fn match_terms(
                 }
             }
             if *optional {
-                match_terms(rest, tokens, cursor, slots, budget, exhausted)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
             } else {
                 false
             }
@@ -630,6 +724,7 @@ fn expand_at(
             &mut slots,
             &mut budget,
             exhausted,
+            macros,
         ) {
             continue;
         }
@@ -1043,14 +1138,20 @@ fn resolve_reference(
 // assignments, `if cond { .. } [else { .. }]`, `return expr;`, and
 // expression statements (`reject_match();`), `else if` chains and
 // boolean `and`/`or`/`not` (also `&&`, `||`, `!`). Expressions are string
-// literals, the implicit boolean literals TRUE/FALSE, `<...>` parameter
-// references (their matched text as a string), variables (locals and
-// parameters by name), `+` concatenation, `==`/`!=` comparisons, parenthesized
+// literals, decimal/`0x` integer literals (checked 64-bit arithmetic
+// `+ - * / %`, unary `-`; overflow and division by zero fail), `{a; b}`
+// list literals with `[i]` indexing, the implicit boolean literals
+// TRUE/FALSE, `<...>` parameter references (their matched text as a
+// string), variables (locals and parameters by name), `+` string
+// concatenation, `==`/`!=` on same-kind values, `< <= > >=` on integers
+// or strings, the pure methods `.to_string()` (int, string, bool),
+// `.size()` (string, list) and `.is_empty()` (list), parenthesized
 // expressions, and calls — of which only `reject_match()` is known.
+// There is no implicit conversion: mixing kinds (`"a" + 1`) fails.
 //
-// Anything else — a call to another routine (`rf_manager`, `out`, method
-// calls like `s.to_string()`), an `is a` check, a
-// number/list expression — makes the evaluation fail. A failing body, a
+// Anything else — a call to another routine (`rf_manager`, `out`), any
+// other method, an `is a` check, sized/based/real number literals —
+// makes the evaluation fail. A failing body, a
 // body executing `reject_match()`, a non-string `return`, and an empty
 // or lexically illegal result ALL decline the definition: the matcher
 // continues with the next lower-priority definition (15.5.1's order), so
@@ -1090,8 +1191,20 @@ enum CompExpr {
     /// A variable: a local, or a syntactic parameter by name (15.3/15.6:
     /// parameters are string variables).
     Var(String),
-    /// `+` concatenation (both operands must be strings).
-    Concat(Box<CompExpr>, Box<CompExpr>),
+    /// A decimal or `0x` integer literal.
+    Int(i64),
+    /// `{ a; b; c }` list literal.
+    List(Vec<CompExpr>),
+    /// Binary arithmetic or ordering: `+` (also string concatenation),
+    /// `-`, `*`, `/`, `%`, `<`, `<=`, `>`, `>=`.
+    Binary(BinOp, Box<CompExpr>, Box<CompExpr>),
+    /// Unary minus on an integer.
+    Negate(Box<CompExpr>),
+    /// `target[index]` on a list.
+    Index(Box<CompExpr>, Box<CompExpr>),
+    /// `target.method()` for the pure methods `to_string`, `size` and
+    /// `is_empty`.
+    Method(Box<CompExpr>, String),
     /// `==` / `!=` on two same-kind values.
     Equal(Box<CompExpr>, Box<CompExpr>),
     NotEqual(Box<CompExpr>, Box<CompExpr>),
@@ -1106,12 +1219,29 @@ enum CompExpr {
     },
 }
 
-/// An evaluated value. Locals hold strings only; booleans exist for
-/// conditions and comparisons.
+/// Binary operators of the computed-body subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// An evaluated value: strings, 64-bit integers (checked arithmetic;
+/// overflow and division by zero fail the evaluation), booleans and
+/// lists of values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompValue {
     Str(String),
+    Int(i64),
     Bool(bool),
+    List(Vec<CompValue>),
 }
 
 /// Why a definition declined. `Reject` is the standard's mechanism (a
@@ -1167,14 +1297,17 @@ fn evaluate_computed_body(
     }
     let mut env = HashMap::new();
     for (index, (_, _, tokens)) in parameters.iter().enumerate() {
-        env.insert(format!("${}", index + 1), render_tokens_text(tokens));
+        env.insert(
+            format!("${}", index + 1),
+            CompValue::Str(render_tokens_text(tokens)),
+        );
     }
     // Parameters as string variables: by tag always; by non-terminal
     // kind only when unique (15.6(a): otherwise the reference is
     // undefined). Locals later shadow them by plain assignment.
     for (tag, _, tokens) in parameters {
         if let Some(tag) = tag {
-            env.insert(tag.clone(), render_tokens_text(tokens));
+            env.insert(tag.clone(), CompValue::Str(render_tokens_text(tokens)));
         }
     }
     for (_, kind, tokens) in parameters {
@@ -1187,14 +1320,17 @@ fn evaluate_computed_body(
             == 1
         {
             env.entry(kind.clone())
-                .or_insert_with(|| render_tokens_text(tokens));
+                .or_insert_with(|| CompValue::Str(render_tokens_text(tokens)));
         }
     }
     let result = match exec_statements(&stmts, &mut env) {
         Ok(CompFlow::Return(text)) => Some(text),
         // Falling off the end: the `result` variable is the return value
         // (15.3). A body that assigned neither declines.
-        Ok(CompFlow::Next) => env.get("result").cloned(),
+        Ok(CompFlow::Next) => match env.get("result") {
+            Some(CompValue::Str(text)) => Some(text.clone()),
+            _ => None,
+        },
         Err(_) => None,
     };
     // An empty string is not a legal construct of the category (15.3).
@@ -1203,16 +1339,14 @@ fn evaluate_computed_body(
 
 fn exec_statements(
     stmts: &[CompStmt],
-    env: &mut HashMap<String, String>,
+    env: &mut HashMap<String, CompValue>,
 ) -> Result<CompFlow, CompFail> {
     for stmt in stmts {
         match stmt {
-            CompStmt::Assign { name, expr } => match eval_expr(expr, env)? {
-                CompValue::Str(text) => {
-                    env.insert(name.clone(), text);
-                }
-                CompValue::Bool(_) => return Err(CompFail::Error),
-            },
+            CompStmt::Assign { name, expr } => {
+                let value = eval_expr(expr, env)?;
+                env.insert(name.clone(), value);
+            }
             CompStmt::If {
                 cond,
                 then_body,
@@ -1228,11 +1362,11 @@ fn exec_statements(
                         return Ok(CompFlow::Return(text));
                     }
                 }
-                CompValue::Str(_) => return Err(CompFail::Error),
+                _ => return Err(CompFail::Error),
             },
             CompStmt::Return(Some(expr)) => match eval_expr(expr, env)? {
                 CompValue::Str(text) => return Ok(CompFlow::Return(text)),
-                CompValue::Bool(_) => return Err(CompFail::Error),
+                _ => return Err(CompFail::Error),
             },
             CompStmt::Return(None) => return Err(CompFail::Error),
             CompStmt::Expr(expr) => {
@@ -1243,23 +1377,59 @@ fn exec_statements(
     Ok(CompFlow::Next)
 }
 
-fn eval_expr(expr: &CompExpr, env: &HashMap<String, String>) -> Result<CompValue, CompFail> {
+fn eval_expr(expr: &CompExpr, env: &HashMap<String, CompValue>) -> Result<CompValue, CompFail> {
     match expr {
         CompExpr::Str(text) => Ok(CompValue::Str(text.clone())),
         CompExpr::Bool(value) => Ok(CompValue::Bool(*value)),
-        CompExpr::Var(name) => env
-            .get(name)
-            .map(|text| CompValue::Str(text.clone()))
-            .ok_or(CompFail::Error),
-        CompExpr::Concat(left, right) => match (eval_expr(left, env)?, eval_expr(right, env)?) {
-            (CompValue::Str(a), CompValue::Str(b)) => Ok(CompValue::Str(a + &b)),
+        CompExpr::Var(name) => env.get(name).cloned().ok_or(CompFail::Error),
+        CompExpr::Int(value) => Ok(CompValue::Int(*value)),
+        CompExpr::List(items) => items
+            .iter()
+            .map(|item| eval_expr(item, env))
+            .collect::<Result<Vec<_>, _>>()
+            .map(CompValue::List),
+        CompExpr::Binary(op, left, right) => {
+            eval_binary(*op, eval_expr(left, env)?, eval_expr(right, env)?)
+        }
+        CompExpr::Negate(inner) => match eval_expr(inner, env)? {
+            CompValue::Int(value) => value
+                .checked_neg()
+                .map(CompValue::Int)
+                .ok_or(CompFail::Error),
             _ => Err(CompFail::Error),
         },
+        CompExpr::Index(target, index) => match (eval_expr(target, env)?, eval_expr(index, env)?) {
+            (CompValue::List(items), CompValue::Int(at)) => usize::try_from(at)
+                .ok()
+                .and_then(|at| items.get(at).cloned())
+                .ok_or(CompFail::Error),
+            _ => Err(CompFail::Error),
+        },
+        CompExpr::Method(target, method) => {
+            let value = eval_expr(target, env)?;
+            match (method.as_str(), value) {
+                ("to_string", CompValue::Int(n)) => Ok(CompValue::Str(n.to_string())),
+                ("to_string", CompValue::Str(text)) => Ok(CompValue::Str(text)),
+                ("to_string", CompValue::Bool(b)) => {
+                    Ok(CompValue::Str(if b { "TRUE" } else { "FALSE" }.to_owned()))
+                }
+                ("size", CompValue::Str(text)) => i64::try_from(text.chars().count())
+                    .map(CompValue::Int)
+                    .map_err(|_| CompFail::Error),
+                ("size", CompValue::List(items)) => i64::try_from(items.len())
+                    .map(CompValue::Int)
+                    .map_err(|_| CompFail::Error),
+                ("is_empty", CompValue::List(items)) => Ok(CompValue::Bool(items.is_empty())),
+                _ => Err(CompFail::Error),
+            }
+        }
         CompExpr::Equal(left, right) | CompExpr::NotEqual(left, right) => {
             let negate = matches!(expr, CompExpr::NotEqual(..));
             let equal = match (eval_expr(left, env)?, eval_expr(right, env)?) {
                 (CompValue::Str(a), CompValue::Str(b)) => a == b,
                 (CompValue::Bool(a), CompValue::Bool(b)) => a == b,
+                (CompValue::Int(a), CompValue::Int(b)) => a == b,
+                (CompValue::List(a), CompValue::List(b)) => a == b,
                 _ => return Err(CompFail::Error),
             };
             Ok(CompValue::Bool(equal != negate))
@@ -1276,12 +1446,12 @@ fn eval_expr(expr: &CompExpr, env: &HashMap<String, String>) -> Result<CompValue
             }
             match eval_expr(right, env)? {
                 CompValue::Bool(b) => Ok(CompValue::Bool(b)),
-                CompValue::Str(_) => Err(CompFail::Error),
+                _ => Err(CompFail::Error),
             }
         }
         CompExpr::Not(inner) => match eval_expr(inner, env)? {
             CompValue::Bool(value) => Ok(CompValue::Bool(!value)),
-            CompValue::Str(_) => Err(CompFail::Error),
+            _ => Err(CompFail::Error),
         },
         CompExpr::Call { name, args } => {
             // Arguments evaluate first, so a nested reject_match()
@@ -1299,6 +1469,54 @@ fn eval_expr(expr: &CompExpr, env: &HashMap<String, String>) -> Result<CompValue
             // and the definition declines.
             Err(CompFail::Error)
         }
+    }
+}
+
+/// Apply a binary operator: checked 64-bit integer arithmetic and
+/// ordering, string `+` concatenation and string ordering. Mixed kinds
+/// fail (no implicit conversion).
+fn eval_binary(op: BinOp, left: CompValue, right: CompValue) -> Result<CompValue, CompFail> {
+    match (left, right) {
+        (CompValue::Int(a), CompValue::Int(b)) => {
+            let arithmetic = match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Rem => a.checked_rem(b),
+                BinOp::Lt => return Ok(CompValue::Bool(a < b)),
+                BinOp::Le => return Ok(CompValue::Bool(a <= b)),
+                BinOp::Gt => return Ok(CompValue::Bool(a > b)),
+                BinOp::Ge => return Ok(CompValue::Bool(a >= b)),
+            };
+            arithmetic.map(CompValue::Int).ok_or(CompFail::Error)
+        }
+        (CompValue::Str(a), CompValue::Str(b)) => match op {
+            BinOp::Add => Ok(CompValue::Str(a + &b)),
+            BinOp::Lt => Ok(CompValue::Bool(a < b)),
+            BinOp::Le => Ok(CompValue::Bool(a <= b)),
+            BinOp::Gt => Ok(CompValue::Bool(a > b)),
+            BinOp::Ge => Ok(CompValue::Bool(a >= b)),
+            _ => Err(CompFail::Error),
+        },
+        _ => Err(CompFail::Error),
+    }
+}
+
+/// Parse an integer literal token: decimal with `_` separators or `0x`
+/// hexadecimal. Sized, based and real literals are outside the subset.
+fn parse_int_literal(text: &str) -> Option<i64> {
+    let digits: String = text.chars().filter(|c| *c != '_').collect();
+    match digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        Some(hex) => i64::from_str_radix(hex, 16).ok(),
+        None => digits
+            .chars()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse().ok())
+            .flatten(),
     }
 }
 
@@ -1496,26 +1714,100 @@ impl<'a> CompParser<'a> {
 
     /// `cmp := concat [('==' | '!=') concat]`.
     fn parse_cmp(&mut self) -> Result<CompExpr, ()> {
-        let left = self.parse_concat()?;
+        let left = self.parse_relational()?;
         if self.take_punct("==") {
-            let right = self.parse_concat()?;
+            let right = self.parse_relational()?;
             return Ok(CompExpr::Equal(Box::new(left), Box::new(right)));
         }
         if self.take_punct("!=") {
-            let right = self.parse_concat()?;
+            let right = self.parse_relational()?;
             return Ok(CompExpr::NotEqual(Box::new(left), Box::new(right)));
         }
         Ok(left)
     }
 
-    /// `cmp := primary ('+' primary)*` — `+` concatenates strings.
-    fn parse_concat(&mut self) -> Result<CompExpr, ()> {
-        let mut left = self.parse_primary()?;
-        while self.take_punct("+") {
-            let right = self.parse_primary()?;
-            left = CompExpr::Concat(Box::new(left), Box::new(right));
+    /// `relational := additive [('<' | '<=' | '>' | '>=') additive]`.
+    fn parse_relational(&mut self) -> Result<CompExpr, ()> {
+        let left = self.parse_concat()?;
+        for (symbol, op) in [
+            ("<=", BinOp::Le),
+            (">=", BinOp::Ge),
+            ("<", BinOp::Lt),
+            (">", BinOp::Gt),
+        ] {
+            if self.take_punct(symbol) {
+                let right = self.parse_concat()?;
+                return Ok(CompExpr::Binary(op, Box::new(left), Box::new(right)));
+            }
         }
         Ok(left)
+    }
+
+    /// `additive := term (('+' | '-') term)*` — `+` also concatenates
+    /// strings.
+    fn parse_concat(&mut self) -> Result<CompExpr, ()> {
+        let mut left = self.parse_term()?;
+        loop {
+            let op = if self.take_punct("+") {
+                BinOp::Add
+            } else if self.take_punct("-") {
+                BinOp::Sub
+            } else {
+                return Ok(left);
+            };
+            let right = self.parse_term()?;
+            left = CompExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    /// `term := unary (('*' | '/' | '%') unary)*`.
+    fn parse_term(&mut self) -> Result<CompExpr, ()> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = if self.take_punct("*") {
+                BinOp::Mul
+            } else if self.take_punct("/") {
+                BinOp::Div
+            } else if self.take_punct("%") {
+                BinOp::Rem
+            } else {
+                return Ok(left);
+            };
+            let right = self.parse_unary()?;
+            left = CompExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+    }
+
+    /// `unary := '-' unary | postfix`.
+    fn parse_unary(&mut self) -> Result<CompExpr, ()> {
+        if self.take_punct("-") {
+            let inner = self.parse_unary()?;
+            return Ok(CompExpr::Negate(Box::new(inner)));
+        }
+        self.parse_postfix()
+    }
+
+    /// `postfix := primary ('[' expr ']' | '.' name '(' ')')*`.
+    fn parse_postfix(&mut self) -> Result<CompExpr, ()> {
+        let mut expr = self.parse_primary()?;
+        loop {
+            if self.take_punct("[") {
+                let index = self.parse_expr()?;
+                self.expect_punct("]")?;
+                expr = CompExpr::Index(Box::new(expr), Box::new(index));
+            } else if self.take_punct(".") {
+                let name = match self.kind_at(self.cursor) {
+                    Some(TokenKind::Identifier(word) | TokenKind::Keyword(word)) => word.clone(),
+                    _ => return Err(()),
+                };
+                self.cursor += 1;
+                self.expect_punct("(")?;
+                self.expect_punct(")")?;
+                expr = CompExpr::Method(Box::new(expr), name);
+            } else {
+                return Ok(expr);
+            }
+        }
     }
 
     fn parse_primary(&mut self) -> Result<CompExpr, ()> {
@@ -1527,6 +1819,23 @@ impl<'a> CompParser<'a> {
                 let text = crate::interp::unescape(value);
                 self.cursor += 1;
                 Ok(CompExpr::Str(text))
+            }
+            Some(TokenKind::Number(text)) => {
+                let value = parse_int_literal(text).ok_or(())?;
+                self.cursor += 1;
+                Ok(CompExpr::Int(value))
+            }
+            // `{ a; b }` list literal (separators `;` or `,`).
+            Some(TokenKind::Punctuation(p)) if p == "{" => {
+                self.cursor += 1;
+                let mut items = Vec::new();
+                while !self.take_punct("}") {
+                    items.push(self.parse_expr()?);
+                    if !self.take_punct(";") && !self.take_punct(",") && !self.at_punct("}") {
+                        return Err(());
+                    }
+                }
+                Ok(CompExpr::List(items))
             }
             Some(TokenKind::Keyword(word)) if word == "TRUE" => {
                 self.cursor += 1;

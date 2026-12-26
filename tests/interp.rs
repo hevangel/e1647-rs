@@ -3348,12 +3348,12 @@ fn simple_macro_expansion_substitutes_its_argument() {
     // sites — the body's parameter references become the matched
     // text, and the result parses as ordinary code. The v1 interpreter
     // has no type objects, so the example passes the type's name as a
-    // string actual (the matcher is category-blind, per the
-    // documented limit).
+    // string actual (the macro uses `<exp>` because `<type>` is grammar-checked by the
+    // matcher).
     let output = clean_output(
         "type addr_t : int (bits : 8);\n\
-         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<type>\\)\" as {\n    \
-         min_of(<type>);\n};\n\
+         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<exp>\\)\" as {\n    \
+         min_of(<exp>);\n};\n\
          extend sys {\n    min_of(t: string): uint is {\n        \
          if t == \"addr_t\" {\n            return 0;\n        };\n        return 1;\n    };\n    \
          run() is also {\n            var lo: uint = MIN_VALUE(\"addr_t\");\n            \
@@ -3370,10 +3370,10 @@ fn macro_expansion_composes_inside_expressions() {
     // (with string actuals; see the category note above).
     let output = clean_output(
         "type addr_t : int (bits : 8);\n\
-         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<type>\\)\" as {\n    \
-         min_of(<type>);\n};\n\
-         define <e_util_max_value'exp> \"MAX_VALUE[ ]\\(<type>\\)\" as {\n    \
-         max_of(<type>);\n};\n\
+         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<exp>\\)\" as {\n    \
+         min_of(<exp>);\n};\n\
+         define <e_util_max_value'exp> \"MAX_VALUE[ ]\\(<exp>\\)\" as {\n    \
+         max_of(<exp>);\n};\n\
          extend sys {\n    min_of(t: string): int is {\n        return 0;\n    };\n    \
          max_of(t: string): int is {\n        return 200;\n    };\n    run() is also {\n            \
          var span: int = MAX_VALUE(\"addr_t\") - MIN_VALUE(\"addr_t\");\n            \
@@ -3390,8 +3390,8 @@ fn macro_argument_with_internal_parens_expands_whole() {
     // backtracking matcher.
     let output = clean_output(
         "type addr_t : int (bits : 8);\n\
-         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<type>\\)\" as {\n    \
-         min_of(<type>);\n};\n\
+         define <e_util_min_value'exp> \"MIN_VALUE[ ]\\(<exp>\\)\" as {\n    \
+         min_of(<exp>);\n};\n\
          extend sys {\n    min_of(t: string): int is {\n        return 7;\n    };\n    \
          width_of(): string is {\n            return \"addr_t\";\n    };\n    \
          run() is also {\n            var v: int = MIN_VALUE(width_of());\n            \
@@ -3436,10 +3436,10 @@ fn computed_macro_builds_its_expansion_from_the_parameter() {
     // its successful evaluation wins; the string it returns is built by
     // concatenating the parameter's text (available as a string, 15.6).
     let output = clean_output(
-        "define <csay_low'exp> \"CSAY[ ]\\(<type>\\)\" as {\n    \
+        "define <csay_low'exp> \"CSAY[ ]\\(<exp>\\)\" as {\n    \
          out(\"SIMPLE RAN\");\n};\n\
-         define <csay_dac'exp> \"CSAY[ ]\\(<type>\\)\" as computed {\n    \
-         return \"out(\" + <type> + \")\";\n};\n\
+         define <csay_dac'exp> \"CSAY[ ]\\(<exp>\\)\" as computed {\n    \
+         return \"out(\" + <exp> + \")\";\n};\n\
          extend sys {\n    run() is also {\n            CSAY(\"COMPUTED ONE\");\n        };\n};\n",
         1,
     );
