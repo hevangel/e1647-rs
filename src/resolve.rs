@@ -151,6 +151,9 @@ pub struct ResolveModel {
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
     binding_modules: BTreeMap<BindingId, usize>,
+    /// The nested scope of each `when` view, by owning scope and the
+    /// view's start byte, so uses inside the view resolve in it.
+    when_scopes: BTreeMap<(ScopeId, usize), ScopeId>,
     /// Name index over the composed types (one entry per type name, the
     /// first of that name), used by the interpreter's lookups without
     /// allocating a key.
@@ -234,6 +237,7 @@ impl ResolveModel {
             reference_modules: Vec::new(),
             binding_modules: BTreeMap::new(),
             type_scope_names: BTreeMap::new(),
+            when_scopes: BTreeMap::new(),
             composed: BTreeMap::new(),
             composed_statics: BTreeMap::new(),
         }
@@ -1387,52 +1391,103 @@ fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
             }
         }
         Member::Expect(rule) => {
-            use_temporal(model, scope, &rule.te);
+            use_temporal(model, scope, &rule.te, rule.span);
             let block = model.push_scope(scope, ScopeKind::Method);
             declare_block(model, block, &rule.else_body);
+        }
+        Member::Event(event) => {
+            for item in event.trigger.iter().flat_map(|trigger| &trigger.items) {
+                use_event_path(model, scope, &item.path, event.span);
+                if let Some(condition) = &item.condition {
+                    use_expr(model, scope, condition, None);
+                }
+            }
+        }
+        Member::On(on) if on.type_qualified.is_none() => {
+            use_event_path(model, scope, &on.path, on.span);
+        }
+        Member::When(when) => {
+            if let Some(&nested) = model.when_scopes.get(&(scope, when.span.0.byte)) {
+                for member in &when.members {
+                    use_member_exprs(model, nested, member);
+                }
+            }
         }
         _ => {}
     }
 }
 
-/// The value expressions inside a temporal expression. Event paths name
-/// events, not values, so they are not uses; unknown forms are skipped.
-fn use_temporal(model: &mut ResolveModel, scope: ScopeId, te: &crate::ast::TemporalExpr) {
+/// The value expressions inside a temporal expression. Event
+/// paths are uses of event names (see [`use_event_path`]); unknown forms
+/// are skipped. `span` is the enclosing declaration or statement.
+fn use_temporal(
+    model: &mut ResolveModel,
+    scope: ScopeId,
+    te: &crate::ast::TemporalExpr,
+    span: Span,
+) {
     use crate::ast::TemporalExpr as T;
     match te {
+        T::EventRef { path } => use_event_path(model, scope, path, span),
         T::True { expr } | T::EdgeSample { expr, .. } => use_expr(model, scope, expr, None),
         T::IndexedEventRef { target } => use_expr(model, scope, target, None),
         T::Sequence { items } => {
             for item in items {
-                use_temporal(model, scope, item);
+                use_temporal(model, scope, item, span);
             }
         }
         T::Yield { lhs, rhs } => {
-            use_temporal(model, scope, lhs);
-            use_temporal(model, scope, rhs);
+            use_temporal(model, scope, lhs, span);
+            use_temporal(model, scope, rhs, span);
         }
         T::And(a, b) | T::Or(a, b) => {
-            use_temporal(model, scope, a);
-            use_temporal(model, scope, b);
+            use_temporal(model, scope, a, span);
+            use_temporal(model, scope, b, span);
         }
         T::Not(inner)
         | T::Fail(inner)
         | T::Eventually(inner)
         | T::Group(inner)
         | T::Detach(inner) => {
-            use_temporal(model, scope, inner);
+            use_temporal(model, scope, inner, span);
         }
         T::Repeat { low, high, te, .. } => {
             for bound in [low, high].into_iter().flatten() {
                 use_expr(model, scope, bound, None);
             }
-            use_temporal(model, scope, te);
+            use_temporal(model, scope, te, span);
         }
         T::Sampled { te, event } => {
-            use_temporal(model, scope, te);
-            use_temporal(model, scope, event);
+            use_temporal(model, scope, te, span);
+            use_temporal(model, scope, event, span);
         }
         _ => {}
+    }
+}
+
+/// A temporal event path: a bare name is a use of an event (or other
+/// value) name in scope, `Type::event` is a qualified use, and a dotted
+/// path records its root; later segments belong to the receiver's type and
+/// are not resolved here. HDL (`$`) paths and the `sys`/`global` roots are
+/// not scope names.
+fn use_event_path(model: &mut ResolveModel, scope: ScopeId, path: &[String], span: Span) {
+    let Some(root) = path.first() else {
+        return;
+    };
+    if root.ends_with('$') || matches!(root.as_str(), "sys" | "global") {
+        return;
+    }
+    if let Some((type_name, member)) = root.split_once("::") {
+        model.pending_uses.push((
+            PendingUse::Static {
+                type_name: type_name.to_owned(),
+                member: member.to_owned(),
+                span,
+            },
+            model.current_module,
+        ));
+    } else {
+        use_ident(model, scope, Namespace::Value, root, span, None);
     }
 }
 
@@ -1697,6 +1752,9 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
             | Stmt::Start { call: expr, .. }
             | Stmt::Compute { call: expr, .. } => use_expr(model, scope, expr, None),
             Stmt::Wait { cycles, .. } => use_expr(model, scope, cycles, None),
+            Stmt::WaitTemporal { te, span } | Stmt::Sync { te: Some(te), span } => {
+                use_temporal(model, scope, te, *span);
+            }
             Stmt::Return {
                 value: Some(value), ..
             } => use_expr(model, scope, value, None),
@@ -1869,6 +1927,7 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
         }
         Member::When(when) => {
             let nested = model.push_scope(scope, ScopeKind::Type);
+            model.when_scopes.insert((scope, when.span.0.byte), nested);
             for member in &when.members {
                 declare_member(model, nested, member);
             }

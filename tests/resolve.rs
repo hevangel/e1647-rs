@@ -1282,3 +1282,32 @@ fn composed_type_names_are_unique_without_e0201() {
     });
     assert!(checked > 100, "{checked}");
 }
+
+/// Uses inside `when` views resolve in the view's scope, and temporal event
+/// paths are recorded as uses.
+#[test]
+fn when_view_and_event_path_uses_are_recorded() {
+    let m = model(
+        "struct s { kind: [a, b]; event tick; when a s { x: uint; keep x > 1; \
+         event seen is @tick; expect @seen => {@tick} @tick; }; \
+         run() is also { wait @tick; }; };",
+    );
+    let resolved_uses = |name: &str| {
+        uses(&m, name)
+            .iter()
+            .filter(|r| matches!(r.resolution, Resolution::Resolved(_)))
+            .count()
+    };
+    assert_eq!(resolved_uses("x"), 1, "constraint inside the view");
+    assert_eq!(resolved_uses("seen"), 1, "view event in a view expect");
+    assert!(resolved_uses("tick") >= 4, "{}", resolved_uses("tick"));
+    let m = model(
+        "struct s { static event done; expect {@s::done; @s::done} => cycle @s::done; \
+         event f is @missing; };",
+    );
+    assert!(matches!(
+        uses(&m, "s::done")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "missing")[0].resolution, Resolution::Unresolved);
+}
