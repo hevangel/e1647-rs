@@ -10,8 +10,9 @@
 //! The rules here are implementation decisions of this tool, not quotations
 //! of a standard:
 //!
-//! * A literal with no logic letter is an ordinary integer; the size only
-//!   bounds it. A literal with a logic letter is an [`MvlVector`].
+//! * A literal with no logic letter is an ordinary integer (up to 127
+//!   significant bits; a wider binary, octal or hexadecimal one is a vector
+//!   of known bits); the size only bounds it. A literal with a logic letter is an [`MvlVector`].
 //! * A size of zero, a size above [`MAX_WIDTH`], a literal without digits and
 //!   a digit that is not legal for the base are rejected (`E0500` to
 //!   `E0503`).
@@ -30,6 +31,49 @@
 //!   integer slot).
 //! * MVL vectors are not transported to the HDL side; the real bridge
 //!   carries integers only, so writing one to a port is rejected.
+//!
+//! Vector operators (LANG-29), also implementation decisions of this tool:
+//!
+//! * **Bit order.** Bit 0 is the least significant (rightmost) bit. A slice
+//!   `v[high:low]` and an index `v[i]` use that numbering; a slice has width
+//!   `high - low + 1`, an index yields a one-bit vector. An index or slice
+//!   outside `0 .. width` is `E0780`.
+//! * **Bitwise `&`, `|`, `^`, `~`** on vectors work bit by bit with the nine
+//!   state tables below and keep the width. The two operands of a binary
+//!   operator must have the same width (`E0782`, also reported statically
+//!   when both widths are known). A vector combined with a plain integer
+//!   keeps the LANG-01 rule: the vector is read as an unsigned integer
+//!   (`E0507` when a bit is unknown) and the result is an integer.
+//! * **Nine-state tables.** Each input is first reduced: `MVL_0` and
+//!   `MVL_L` are a weak or strong 0, `MVL_1` and `MVL_H` a 1, `MVL_U` stays
+//!   uninitialised, and `MVL_X`, `MVL_Z`, `MVL_W`, `MVL_N` are unknown (`X`).
+//!   `and`: a 0 on either side gives `0`; otherwise `U` on either side gives
+//!   `U`; otherwise two 1s give `1`; otherwise `X`. `or`: a 1 on either side
+//!   gives `1`; otherwise `U` gives `U`; two 0s give `0`; otherwise `X`.
+//!   `xor`: `U` on either side gives `U`; otherwise an unknown gives `X`;
+//!   otherwise the exclusive or. `not`: `0` gives `1`, `1` gives `0`, `U`
+//!   stays `U`, anything else is `X`. A result bit is therefore always one of
+//!   `MVL_0`, `MVL_1`, `MVL_U` or `MVL_X`; the `L`/`H` strengths are not
+//!   preserved. These follow the conventional nine-value logic tables and
+//!   are a documented choice, not a quotation of a standard.
+//! * **Shifts** `<<` and `>>` by an integer keep the width and fill with
+//!   `MVL_0`; a count of the width or more gives all zeros; a negative count
+//!   is `E0780`.
+//! * **Concatenation** `%{a, b, ...}` joins the operands with the first as
+//!   the most significant. An operand needs a known width (`E0783`): an MVL
+//!   vector, a sized based literal (read with its declared size), or a
+//!   `bool` (one bit). A result wider than [`MAX_WIDTH`] is `E0784`.
+//! * **Width on store.** A vector stored into `uint(bits: N)` (or another
+//!   explicitly sized scalar, or `bit`, `byte`, `nibble`) must have every bit
+//!   above `N` equal to a known zero (`E0781`); the remaining bits must all
+//!   be known levels (`E0506`).
+//! * **Wide vectors.** A vector is a `Vec<Mvl>` of any width up to
+//!   [`MAX_WIDTH`]; there is no 127-bit limit on the operations that act on
+//!   bits (equality, bitwise, shifts, slices, concatenation, printing). A
+//!   binary, octal or hexadecimal literal wider than 127 significant bits is
+//!   an MVL vector of known bits; a decimal literal stays limited to 127
+//!   bits (`E0505`). Arithmetic, ordering and storage into an integer slot
+//!   need the value to fit 127 bits (`E0507` or `E0506`).
 
 use crate::hdl::Mvl;
 
@@ -51,15 +95,111 @@ impl MvlVector {
     }
 
     /// The unsigned integer the bits spell when every bit is a known level
-    /// (`MVL_0`, `MVL_L`, `MVL_1`, `MVL_H`). Otherwise the index (from the
-    /// most significant end) of the first unknown bit.
-    pub fn known_value(&self) -> Result<u128, usize> {
-        let mut value: u128 = 0;
+    /// (`MVL_0`, `MVL_L`, `MVL_1`, `MVL_H`) and the value fits 127 bits.
+    pub fn integer_value(&self) -> IntegerRead {
+        let mut value: i128 = 0;
+        let mut too_wide = false;
         for (index, bit) in self.bits.iter().enumerate() {
-            let level = bit.level().ok_or(index)?;
-            value = value.checked_shl(1).unwrap_or(0) | u128::from(level);
+            let Some(level) = bit.level() else {
+                return IntegerRead::Unknown(index);
+            };
+            if value >> 126 != 0 && value != 0 {
+                too_wide = true;
+            }
+            value = (value << 1) | i128::from(level);
         }
-        Ok(value)
+        if too_wide {
+            IntegerRead::TooWide
+        } else {
+            IntegerRead::Value(value)
+        }
+    }
+
+    /// Bit `index` (0 is the least significant), or `None` when outside.
+    pub fn bit(&self, index: usize) -> Option<MvlVector> {
+        self.slice(index, index)
+    }
+
+    /// Bits `high` down to `low` (0 is the least significant), or `None`
+    /// when `high < low` or `high` is outside the vector.
+    pub fn slice(&self, high: usize, low: usize) -> Option<MvlVector> {
+        if high < low || high >= self.bits.len() {
+            return None;
+        }
+        let width = self.bits.len();
+        Some(MvlVector {
+            bits: self.bits[width - 1 - high..width - low].to_vec(),
+        })
+    }
+
+    /// Bitwise complement through the nine-state table.
+    pub fn complement(&self) -> MvlVector {
+        MvlVector {
+            bits: self.bits.iter().map(|bit| mvl_not(*bit)).collect(),
+        }
+    }
+
+    /// A bitwise operation through the nine-state tables, or `None` when
+    /// the widths differ.
+    pub fn bitwise(&self, other: &MvlVector, op: BitwiseOp) -> Option<MvlVector> {
+        if self.bits.len() != other.bits.len() {
+            return None;
+        }
+        let bits = self
+            .bits
+            .iter()
+            .zip(&other.bits)
+            .map(|(a, b)| match op {
+                BitwiseOp::And => mvl_and(*a, *b),
+                BitwiseOp::Or => mvl_or(*a, *b),
+                BitwiseOp::Xor => mvl_xor(*a, *b),
+            })
+            .collect();
+        Some(MvlVector { bits })
+    }
+
+    /// Shift towards the most significant end, filling with `MVL_0`.
+    pub fn shift_left(&self, count: usize) -> MvlVector {
+        let width = self.bits.len();
+        let count = count.min(width);
+        let mut bits = self.bits[count..].to_vec();
+        bits.extend(std::iter::repeat_n(Mvl::Zero, count));
+        MvlVector { bits }
+    }
+
+    /// Shift towards the least significant end, filling with `MVL_0`.
+    pub fn shift_right(&self, count: usize) -> MvlVector {
+        let width = self.bits.len();
+        let count = count.min(width);
+        let mut bits = vec![Mvl::Zero; count];
+        bits.extend_from_slice(&self.bits[..width - count]);
+        MvlVector { bits }
+    }
+
+    /// The parts joined with the first as the most significant, or `None`
+    /// when the result would exceed [`MAX_WIDTH`].
+    pub fn concat(parts: &[MvlVector]) -> Option<MvlVector> {
+        let total: usize = parts.iter().map(MvlVector::width).sum();
+        if total == 0 || total > MAX_WIDTH {
+            return None;
+        }
+        let mut bits = Vec::with_capacity(total);
+        for part in parts {
+            bits.extend_from_slice(&part.bits);
+        }
+        Some(MvlVector { bits })
+    }
+
+    /// The number of bits needed to hold the value when every bit above
+    /// that count is a known zero, i.e. the width of the vector without its
+    /// leading known zeros (at least 1).
+    pub fn significant_width(&self) -> usize {
+        let leading = self
+            .bits
+            .iter()
+            .take_while(|bit| matches!(bit, Mvl::Zero | Mvl::L))
+            .count();
+        (self.bits.len() - leading).max(1)
     }
 
     /// The `<width>'b<bits>` spelling, which parses back to the same value.
@@ -67,6 +207,88 @@ impl MvlVector {
         let digits: String = self.bits.iter().map(|bit| mvl_letter(*bit)).collect();
         format!("{}'b{digits}", self.bits.len())
     }
+}
+
+/// Result of reading a vector as an unsigned integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerRead {
+    /// Every bit is a known level and the value fits 127 bits.
+    Value(i128),
+    /// The bit at this index (from the most significant end) is unknown.
+    Unknown(usize),
+    /// Known bits, but more than 127 significant ones.
+    TooWide,
+}
+
+/// A two-operand bitwise operation on vectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitwiseOp {
+    And,
+    Or,
+    Xor,
+}
+
+/// Reduced input of the nine-state tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reduced {
+    Zero,
+    One,
+    Uninit,
+    Unknown,
+}
+
+fn reduce(state: Mvl) -> Reduced {
+    match state {
+        Mvl::Zero | Mvl::L => Reduced::Zero,
+        Mvl::One | Mvl::H => Reduced::One,
+        Mvl::U => Reduced::Uninit,
+        Mvl::X | Mvl::Z | Mvl::W | Mvl::N => Reduced::Unknown,
+    }
+}
+
+fn from_reduced(state: Reduced) -> Mvl {
+    match state {
+        Reduced::Zero => Mvl::Zero,
+        Reduced::One => Mvl::One,
+        Reduced::Uninit => Mvl::U,
+        Reduced::Unknown => Mvl::X,
+    }
+}
+
+fn mvl_not(a: Mvl) -> Mvl {
+    from_reduced(match reduce(a) {
+        Reduced::Zero => Reduced::One,
+        Reduced::One => Reduced::Zero,
+        Reduced::Uninit => Reduced::Uninit,
+        Reduced::Unknown => Reduced::Unknown,
+    })
+}
+
+fn mvl_and(a: Mvl, b: Mvl) -> Mvl {
+    from_reduced(match (reduce(a), reduce(b)) {
+        (Reduced::Zero, _) | (_, Reduced::Zero) => Reduced::Zero,
+        (Reduced::Uninit, _) | (_, Reduced::Uninit) => Reduced::Uninit,
+        (Reduced::One, Reduced::One) => Reduced::One,
+        _ => Reduced::Unknown,
+    })
+}
+
+fn mvl_or(a: Mvl, b: Mvl) -> Mvl {
+    from_reduced(match (reduce(a), reduce(b)) {
+        (Reduced::One, _) | (_, Reduced::One) => Reduced::One,
+        (Reduced::Uninit, _) | (_, Reduced::Uninit) => Reduced::Uninit,
+        (Reduced::Zero, Reduced::Zero) => Reduced::Zero,
+        _ => Reduced::Unknown,
+    })
+}
+
+fn mvl_xor(a: Mvl, b: Mvl) -> Mvl {
+    from_reduced(match (reduce(a), reduce(b)) {
+        (Reduced::Uninit, _) | (_, Reduced::Uninit) => Reduced::Uninit,
+        (Reduced::Unknown, _) | (_, Reduced::Unknown) => Reduced::Unknown,
+        (x, y) if x == y => Reduced::Zero,
+        _ => Reduced::One,
+    })
 }
 
 fn mvl_letter(state: Mvl) -> char {
@@ -169,6 +391,20 @@ impl NumeralError {
 /// rejected). Text without a `'` is [`NumeralError::NoDigits`]; callers
 /// route only based literals here.
 pub fn parse_based(text: &str) -> Result<Based, NumeralError> {
+    parse_based_inner(text, false)
+}
+
+/// Parse a based literal as a vector of its declared width even when it
+/// has no logic letter (`8'hFF` is `8'b11111111`); used where a width is
+/// needed, such as concatenation. Decimal literals are widened too.
+pub fn parse_based_vector(text: &str) -> Result<MvlVector, NumeralError> {
+    match parse_based_inner(text, true)? {
+        Based::Mvl(vector) => Ok(vector),
+        Based::Int(_) => unreachable!("a forced vector is always an MVL vector"),
+    }
+}
+
+fn parse_based_inner(text: &str, force_vector: bool) -> Result<Based, NumeralError> {
     let Some(quote) = text.find('\'') else {
         return Err(NumeralError::NoDigits);
     };
@@ -192,7 +428,7 @@ pub fn parse_based(text: &str) -> Result<Based, NumeralError> {
         'b' => 1,
         'o' => 3,
         'h' | 'x' | 'f' => 4,
-        'd' => return parse_decimal(&digits, size, text),
+        'd' => return parse_decimal(&digits, size, force_vector),
         other => return Err(NumeralError::BadBase(other)),
     };
     let mut bits: Vec<Mvl> = Vec::with_capacity(digits.len() * bits_per_digit);
@@ -218,10 +454,7 @@ pub fn parse_based(text: &str) -> Result<Based, NumeralError> {
     let leading = bits.iter().take_while(|bit| **bit == Mvl::Zero).count();
     let significant = (bits.len() - leading).max(1);
     let width = fit_width(significant, size)?;
-    if !has_logic {
-        if significant > 127 {
-            return Err(NumeralError::DecimalOverflow);
-        }
+    if !has_logic && !force_vector && significant <= 127 {
         let value = bits
             .iter()
             .fold(0u128, |acc, bit| (acc << 1) | u128::from(*bit == Mvl::One));
@@ -241,7 +474,11 @@ fn fit_width(significant: usize, size: Option<usize>) -> Result<usize, NumeralEr
     }
 }
 
-fn parse_decimal(digits: &[char], size: Option<usize>, _text: &str) -> Result<Based, NumeralError> {
+fn parse_decimal(
+    digits: &[char],
+    size: Option<usize>,
+    force_vector: bool,
+) -> Result<Based, NumeralError> {
     let mut value: u128 = 0;
     for digit in digits {
         let Some(d) = digit.to_digit(10) else {
@@ -256,9 +493,22 @@ fn parse_decimal(digits: &[char], size: Option<usize>, _text: &str) -> Result<Ba
             .ok_or(NumeralError::DecimalOverflow)?;
     }
     let significant = ((128 - value.leading_zeros()) as usize).max(1);
-    fit_width(significant, size)?;
+    let width = fit_width(significant, size)?;
     if significant > 127 {
         return Err(NumeralError::DecimalOverflow);
+    }
+    if force_vector {
+        let bits = (0..width)
+            .rev()
+            .map(|shift| {
+                if shift < 128 && (value >> shift) & 1 == 1 {
+                    Mvl::One
+                } else {
+                    Mvl::Zero
+                }
+            })
+            .collect();
+        return Ok(Based::Mvl(MvlVector { bits }));
     }
     Ok(Based::Int(value))
 }

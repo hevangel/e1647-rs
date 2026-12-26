@@ -3988,7 +3988,7 @@ pub(crate) fn for_each_sub_expr<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)
         }
         Expr::Evaluate { body, .. } => for_each_stmt_exprs(body, f),
         Expr::QualifiedField { base, .. } => for_each_sub_expr(base, f),
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             for item in items {
                 for_each_sub_expr(item, f);
             }
@@ -4173,7 +4173,7 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
             }
         }
         // A list concat's elements are ordinary sub-expressions.
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             for item in items {
                 collect_root_identifiers(item, roots);
             }

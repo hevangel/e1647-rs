@@ -1,0 +1,2 @@
+4:13: error[E0782]: the operands of a bitwise operator on MVL vectors must have the same width, found 8 and 4 bits
+-- output --

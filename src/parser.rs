@@ -5998,6 +5998,26 @@ impl Parser {
                 };
                 self.parse_postfix_chain(concat, start)
             }
+            // `%{ e1, e2, ... }` — the bit-concatenation operand (clause
+            // 4.6, Table 12); the first element is the most significant.
+            Some(TokenKind::Punctuation(p)) if p == "%" && self.peek_second_is_punct("{") => {
+                self.bump();
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    items.push(self.parse_expr()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct("}", "E0107", "expected '}' to close the bit concat")?;
+                let end = self.last_end();
+                let concat = Expr::BitConcat {
+                    items,
+                    span: (start, end),
+                };
+                self.parse_postfix_chain(concat, start)
+            }
             Some(TokenKind::Number(_)) => {
                 let token = self.bump();
                 let TokenKind::Number(text) = token.kind else {
@@ -6013,10 +6033,13 @@ impl Parser {
                             end,
                         ));
                     }
-                    Expr::BitLiteral {
+                    // A based literal may be sliced or indexed
+                    // (`8'b10x1[3:0]`, LANG-29).
+                    let literal = Expr::BitLiteral {
                         text,
                         span: (start, end),
-                    }
+                    };
+                    return self.parse_postfix_chain(literal, start);
                 } else if looks_like_real(&text) {
                     Expr::RealLiteral {
                         text,

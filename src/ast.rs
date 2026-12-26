@@ -1094,6 +1094,14 @@ pub fn render_expr_compact(expr: &Expr) -> String {
             render_expr_compact(then_expr),
             render_expr_compact(else_expr)
         ),
+        Expr::BitConcat { items, .. } => format!(
+            "%{{{}}}",
+            items
+                .iter()
+                .map(render_expr_compact)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Expr::ListConcat { items, .. } => format!(
             "{{{}}}",
             items
@@ -1335,6 +1343,13 @@ pub enum Expr {
     /// element type is not known at the literal (a variable's declared
     /// type names it at run time).
     ListConcat {
+        items: Vec<Expr>,
+        span: Span,
+    },
+    /// `%{ e1, e2, ... }` — the bit-concatenation operator (clause 4.6,
+    /// Table 12). The first operand is the most significant; see the
+    /// LANG-29 rules in [`crate::numeral`].
+    BitConcat {
         items: Vec<Expr>,
         span: Span,
     },
@@ -1608,6 +1623,7 @@ impl Expr {
             | Expr::BitSlice { span, .. }
             | Expr::InSet { span, .. }
             | Expr::ListConcat { span, .. }
+            | Expr::BitConcat { span, .. }
             | Expr::IsA { span, .. }
             | Expr::InTable { span, .. }
             | Expr::Evaluate { span, .. }

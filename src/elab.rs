@@ -3715,7 +3715,7 @@ fn substitute_expr(expr: &mut Expr, ctx: &mut Subst) {
             substitute_in_set_expr(set, ctx);
         }
         Expr::SetLiteral { items, .. } => substitute_in_set_expr(items, ctx),
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             for item in items {
                 substitute_expr(item, ctx);
             }
