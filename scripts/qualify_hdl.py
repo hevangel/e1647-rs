@@ -181,7 +181,13 @@ def qualify(native: Path, report_path: Path) -> dict:
     commands = ("SESSION qualificationrawbridge\n"
                 "RUN 1\nSET profile.word 2147483648\nGET profile.word\n"
                 "GET profile.wide\nGET profile.unknown_bits\nRUN -1\nRUN 12junk\n"
-                "SET profile.word 1 extra\nGET profile.word extra\n" + "x" * 1100 + "\nFINISH\n")
+                "SET profile.word 1 extra\nGET profile.word extra\n"
+                # HDL-03 vector transport: capability, X/Z read, wide write
+                # and read-back, and exact-width/digit rejections.
+                "CAPS\nGETV profile.unknown_bits\nSETV profile.wide 64 " + "1" * 31 + "xz" + "0" * 31 + "\n"
+                "GETV profile.wide\nSETV profile.wide 63 " + "1" * 63 + "\n"
+                "SETV profile.wide 4 01\nSETV profile.wide 4 01u0\nGETV profile.wide extra\n"
+                + "x" * 1100 + "\nFINISH\n")
     code, stdout, _ = run([str(simulator), "--simulate", "--vpi-lib", str(bridge),
                            "-s", "profile", str(design)], env, work, commands)
     frame_prefix = "E1647/1 qualificationrawbridge "
@@ -191,7 +197,13 @@ def qualify(native: Path, report_path: Path) -> dict:
             "ERR SET requires a signed 32-bit integer", "VAL 0",
             "ERR signal width must be from 1 to 32 bits", "ERR GET does not support X/Z signal values",
             "ERR RUN requires an unsigned 64-bit delay", "ERR RUN requires an unsigned 64-bit delay",
-            "ERR usage: SET <path> <value>", "ERR usage: GET <path>", "ERR command exceeds input buffer", "BYE"],
+            "ERR usage: SET <path> <value>", "ERR usage: GET <path>",
+            "CAPS vector=256", "VECT 4 xz01", "OK",
+            "VECT 64 " + "1" * 31 + "xz" + "0" * 31,
+            "ERR SETV width does not match the signal",
+            "ERR SETV digit count does not match the width",
+            "ERR SETV digits must be 0, 1, x or z", "ERR usage: GETV <path>",
+            "ERR command exceeds input buffer", "BYE"],
             "raw_bridge_commands")
     require(all(digest(path) == fingerprints[name] for name, path in binaries.items()), "binary_changed")
     require(all(digest(path) == inputs[name] for name, path in input_paths.items()), "input_changed")

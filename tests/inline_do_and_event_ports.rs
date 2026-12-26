@@ -194,9 +194,10 @@ fn sampled_event_port_edges_reach_bound_ports() {
 }
 
 #[test]
-fn simple_port_read_of_an_mvl_state_without_a_level_fails() {
-    // An integer read of an MVL X is not a value: E0408, naming the
-    // state. A two-state MVL level reads as its integer.
+fn simple_port_read_of_an_mvl_state_without_a_level_is_a_one_bit_vector() {
+    // HDL-03: a port read of an MVL X is a 1-bit vector, where the earlier
+    // integer-only transport failed with E0408. A two-state MVL level
+    // still reads as its integer. `hdl_get` stays integer-only.
     let mut signals = InjectedSignals::new();
     signals
         .at_mvl("top.d", 0, Mvl::H)
@@ -204,10 +205,11 @@ fn simple_port_read_of_an_mvl_state_without_a_level_fails() {
     let result = run_with_signals(
         "extend sys {\n    d: in simple_port of bit is instance;\n    \
          keep d.hdl_path() == \"top.d\";\n    run() is also {\n        \
-         out(d$, \"\\n\");\n        wait cycle;\n        out(d$, \"\\n\");\n    };\n};\n",
+         out(d$, \"\\n\");\n        wait cycle;\n        out(d$, \"\\n\");\n        \
+         out(hdl_get(\"top.d\"), \"\\n\");\n    };\n};\n",
         signals,
     );
-    assert_eq!(result.output, "1\n");
+    assert_eq!(result.output, "1\n1'bx\n");
     assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
     assert_eq!(result.diagnostics[0].code, "E0408");
     assert!(

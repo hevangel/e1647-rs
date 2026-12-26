@@ -1,0 +1,2 @@
+8:9: error[E0429]: cannot write an MVL vector to port 'p' of 'flag_u': its element type is bool
+-- output --

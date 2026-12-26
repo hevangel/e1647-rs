@@ -1,3 +1,4 @@
-13:9: error[E0429]: cannot write an MVL vector (the HDL bridge carries integers only) to port 'p' of 'mon_u': its element type is uint
+OK
 -- output --
 3
+4'b1x01

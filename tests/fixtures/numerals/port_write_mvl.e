@@ -1,5 +1,6 @@
--- An MVL vector cannot be written to a simple port: the HDL bridge carries
--- integers only (LANG-01, E0429).
+-- An MVL vector can be written to a simple port (HDL-03). Here the bound
+-- pair has no hdl_path, so the interpreter holds the value; with a path the
+-- vector goes to the simulator bridge (tests/fixtures/hdl-profile/vector.e).
 unit mon_u {
     p: out simple_port of uint is instance;
     q: in simple_port of uint is instance;
@@ -11,6 +12,6 @@ extend sys {
         m.p$ = 3;
         out(m.q$, "\n");
         m.p$ = 4'b1x01;
-        out("not reached\n");
+        out(m.q$, "\n");
     };
 };
