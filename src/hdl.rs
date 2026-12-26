@@ -53,7 +53,7 @@
 //! spawn — there is no shell and no string concatenation into a command
 //! line.
 
-use crate::numeral::MvlVector;
+use crate::numeral::{IntegerRead, MvlVector};
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::hash::{BuildHasher, Hasher};
@@ -901,18 +901,14 @@ impl SignalSource {
                     )
                 })? {
                     Stored::Scalar(sample) => Ok(sample),
-                    Stored::Vector(vector) => vector
-                        .known_value()
-                        .ok()
-                        .and_then(|value| i128::try_from(value).ok())
-                        .map(Sample::Int)
-                        .ok_or_else(|| {
-                            format!(
-                                "'{path}' holds the MVL vector {} at cycle {cycle}, which has \
-                                 no integer value",
-                                vector.render()
-                            )
-                        }),
+                    Stored::Vector(vector) => match vector.integer_value() {
+                        IntegerRead::Value(value) => Ok(Sample::Int(value)),
+                        IntegerRead::Unknown(_) | IntegerRead::TooWide => Err(format!(
+                            "'{path}' holds the MVL vector {} at cycle {cycle}, which has no \
+                             integer value",
+                            vector.render()
+                        )),
+                    },
                 }
             }
         }
@@ -1133,11 +1129,13 @@ fn narrow_integer(vector: &MvlVector) -> Option<i128> {
     if vector.width() > 32 {
         return None;
     }
-    let value = vector.known_value().ok()?;
+    let IntegerRead::Value(value) = vector.integer_value() else {
+        return None;
+    };
     Some(if vector.width() == 32 {
         i128::from(value as u32 as i32)
     } else {
-        value as i128
+        value
     })
 }
 
