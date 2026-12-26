@@ -29,6 +29,10 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
   five-cycle output. A printed MISMATCH cannot pass just because exit was zero.
 - Missing signals, X/Z reads, wide signals, out-of-range writes and whitespace/
   newline paths, with exact E0408 diagnostics and nonzero exit codes.
+- Vector transport (HDL-03, `vector` fixture and the raw `CAPS`/`GETV`/`SETV`
+  commands): X/Z and 64-bit port reads, a 64-bit MVL write with read-back, and
+  exact rejection of mismatched widths, counts and digits. Written, but not
+  yet observed against xezim; see "Vector transport" below.
 - Raw bridge rejection of invalid integers/delays, trailing arguments and
   overlong command lines, with the same session-negotiated reply framing
   used by Rust. Rejected writes leave the initial value unchanged.
@@ -184,10 +188,11 @@ IEEE 1647/1800 event ordering, and mixed temporal trigger wiring remains
 tracked separately as TMP-10.
 
 Signal paths contain 1..511 printable ASCII bytes without whitespace. The
-bridge transports vpiIntVal, explicitly rejecting signals outside 1..32 bits,
-X/Z reads and writes outside signed 32-bit range. A 32-bit high bit is read as
-a signed integer; this is not a general packed-vector/MVL transport. Rejected
-local paths/values send no command. The C bridge preserves the high/low halves
+integer commands `GET` and `SET` (and so `hdl_get`/`hdl_set`) transport
+vpiIntVal, explicitly rejecting signals outside 1..32 bits, X/Z reads and
+writes outside signed 32-bit range. A 32-bit high bit is read as a signed
+integer. Wider and X/Z signals travel through the vector commands below.
+Rejected local paths/values send no command. The C bridge preserves the high/low halves
 of unsigned 64-bit delays, while the current e CLI accepts nonnegative i64
 delays. Actual simulator behavior beyond the profile's 0/1 steps is not
 qualified here, including the simulator's own maximum-time limits.
@@ -198,6 +203,82 @@ simulator. The C bridge preserves unsigned 64-bit delay halves, and the
 session protocol test pins both `0` and `u64::MAX` framing. Values above
 the simulator's own maximum time are a simulator-specific failure outside
 this profile's claims; the profile does not pretend to qualify them.
+
+### Vector transport (HDL-03)
+
+Packed vectors and X/Z values travel through an additive extension of the
+line protocol. The integer commands and their replies are unchanged, byte for
+byte, so existing fixtures keep their behavior. Three commands are new:
+
+| Command | Reply |
+| --- | --- |
+| `CAPS` | `CAPS vector=<max width>` (more `key=value` fields may follow; the Rust side ignores unknown ones) |
+| `GETV <path>` | `VECT <width> <digits>` |
+| `SETV <path> <width> <digits>` | `OK` |
+
+`<digits>` is one character per bit, most significant bit first. `GETV`
+answers `0`, `1`, `x` or `z`, the states `vpiBinStrVal` reports. `SETV`
+accepts `0`, `1`, `x`, `z` in either case. The shipped bridge handles
+1..256 bits and advertises that with `CAPS`; the Rust side caps any
+advertised limit at 1024 bits (`hdl::MAX_VECTOR_WIDTH`), and e values reach
+4096 bits (`numeral::MAX_WIDTH`), so a wider vector is rejected at the port
+with an E0408 naming the limit. A `SETV` width must equal the signal's width
+exactly; the bridge never pads, truncates or partially applies a write.
+
+Negotiation is lazy and cheap. The Rust session sends `CAPS` the first time
+a port reads or writes a vector and caches the answer. A bridge that
+predates the extension answers `ERR unknown command`; that one reply means
+"integers only" and, unlike other errors, does not end the session. A port
+read on such a bridge uses `GET` alone, and a vector write reports that the
+bridge carries integers only (E0408).
+
+Port boundary (`simple_port`, `port$`):
+
+- A read asks for a vector (`GETV`) when the bridge advertises vectors. A
+  signal of at most 32 bits with every bit known is then read again with
+  `GET`, so it yields the same integer as before. Anything else yields a
+  `Value::Mvl`: a signal wider than 32 bits (even if all bits are known) or
+  one holding an `x` or `z` bit, including a single X/Z bit as a 1-bit
+  vector.
+- A write of a `Value::Mvl` sends `SETV`. The e states `MVL_L` and `MVL_H`
+  are written as their levels `0` and `1`. `MVL_U`, `MVL_W` and `MVL_N` have
+  no VPI spelling and are rejected before anything is sent.
+- When the port's element type has an explicit width (`uint(bits: N)`,
+  `bit`, `byte`, `nibble`), a vector of another width reports E0800, on
+  reads and writes. A plain `uint` or `int` accepts any width. `bool`,
+  `real` and `string` ports take no vector (E0429). An `in` port still
+  rejects e writes (E0428).
+- `hdl_get` and `hdl_set`, and `'path'` signal expressions, remain integer
+  only. `hdl_get` of an X/Z or wide signal still reports the bridge's
+  E0408 text, which `wide` and `mvl` fixtures pin.
+- A bound set of ports with no `hdl_path()` holds a written vector in the
+  interpreter as given; the explicit-width check above still applies to the
+  write.
+
+The injected history carries the same values (`InjectedSignals::at_vector`,
+`SignalSource::set_vector`, `SignalSource::read`). A known injected vector of
+at most 32 bits reads as an integer, signed at exactly 32 bits like `GET`,
+so an injected twin prints what the live run prints. An integer recorded by
+`at` or written by `hdl_set` reads as an integer at any port width, whereas
+a live read of a signal wider than 32 bits is a vector; twins therefore
+inject such signals with `at_vector`.
+
+Evidence and its limits. Portable and run in every build: the owned
+transport doubles (`CAPS` answered, absent, malformed and failing; `GETV`
+and `SETV` framing, limits and malformed replies), the injected-history
+tests (`tests/hdl_vector.rs`, the `hdl::tests` module), the `numerals`
+port fixtures, and the injected twin of the live `vector` profile fixture in
+`tests/hdl_profile.rs`. The C change was compiled with `-Wall -Wextra -Werror`
+and its command handling was run against a stub VPI table, which checks the
+parsing, bounds and replies but not xezim. The live half, meaning the real
+`CAPS`/`GETV`/`SETV` replies from xezim, the `vector` fixture and the new raw
+bridge commands in `scripts/qualify_hdl.py`, runs only in the CI job
+`check-hdl-profile`. Until that job passes on this change the live half is
+unqualified; the raw-command list and the `vector` fixture are written from
+the intended contract, not from an observed xezim run.
+
+New diagnostic: E0800, a vector width that differs from the port's declared
+bit width.
 
 `E1647_XEZIM_WAVE=1` enables xezim's waveform instrumentation; 0/unset leaves
 it off. The HDL design still selects its dump path. The profile uses owned

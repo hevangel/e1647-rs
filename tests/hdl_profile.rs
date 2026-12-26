@@ -11,7 +11,7 @@ fn hdl_profile_frontend_fixtures() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "e"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 8);
+    assert_eq!(files.len(), 9);
     for path in files {
         let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
@@ -66,5 +66,46 @@ fn sim_trigger_profile_matches_its_injected_history() {
     assert_eq!(
         result.output,
         fs::read_to_string(root.join("sim-triggers.out")).unwrap()
+    );
+}
+
+/// HDL-03: the injected-history twin of the live `vector` profile case.
+/// The simulated signals are injected as packed vectors: a 4-bit signal
+/// with X/Z bits and a 64-bit signal that the e code overwrites with an
+/// MVL vector. Both halves must print the same `.out`; the live half runs
+/// only in the CI qualification job (scripts/qualify_hdl.py).
+#[test]
+fn vector_profile_matches_its_injected_history() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hdl-profile");
+    let source: String = fs::read_to_string(root.join("vector.e"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("hdl_load("))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let parsed = e1647::parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    signals.at_vector(
+        "profile.unknown_bits",
+        0,
+        e1647::hdl::parse_vector_digits("xz01").unwrap(),
+    );
+    signals.at_vector(
+        "profile.wide",
+        0,
+        e1647::hdl::parse_vector_digits(&"0".repeat(64)).unwrap(),
+    );
+    let result = e1647::interp::run_with_signals(&elaborated, 1, signals);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.output,
+        fs::read_to_string(root.join("vector.out")).unwrap()
     );
 }

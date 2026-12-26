@@ -28,8 +28,9 @@
 //! * `E0506` rejects an MVL vector used where an integer is required when it
 //!   has an unknown bit in a context other than arithmetic (storage into an
 //!   integer slot).
-//! * MVL vectors are not transported to the HDL side; the real bridge
-//!   carries integers only, so writing one to a port is rejected.
+//! * MVL vectors cross the HDL port boundary (HDL-03): a port read of a
+//!   signal wider than 32 bits or holding an X/Z bit yields a vector, and a
+//!   port write of one goes to the bridge (see `docs/HDL_QUALIFICATION.md`).
 
 use crate::hdl::Mvl;
 

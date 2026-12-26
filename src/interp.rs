@@ -150,6 +150,9 @@
 //!   port joined to another port kind, a second target for an `out`
 //!   port, `keep bind(p, empty)`, or a call through an unconnected `out`
 //!   port
+//! - `E0800` a vector written to or read from a simple port whose element
+//!   type has an explicit bit width (`uint(bits: N)`, `bit`, `byte`,
+//!   `nibble`) that differs from the vector's width (HDL-03)
 //!
 //! Method ports (LANG-19, 9.13). `method_type NAME(params) [: type];`
 //! declares a signature; `p: in|out method_port of NAME is instance;`
@@ -428,8 +431,8 @@ pub enum Value {
     Int(i128),
     /// A nine-state logic vector from an MVL literal (LANG-01,
     /// `crate::numeral`). Only `==`/`!=` between vectors and operations
-    /// on fully known levels are defined; the HDL bridge carries integers
-    /// only, so a vector is not transported.
+    /// on fully known levels are defined. A simple port transports a
+    /// vector to and from the HDL side (HDL-03).
     Mvl(crate::numeral::MvlVector),
     Real(f64),
     Bool(bool),
@@ -22997,11 +23000,29 @@ impl<'a> Interp<'a> {
         }
         let cycle = self.cycle;
         let element = self.simple_port_element(index, port);
-        match self.hdl.as_mut().unwrap().get(&path, cycle) {
-            Ok(value) => Ok(match element {
+        match self.hdl.as_mut().unwrap().read(&path, cycle) {
+            Ok(crate::hdl::PortValue::Int(value)) => Ok(match element {
                 Some(element) => convert_port_element(element, Value::Int(value)),
                 None => Value::Int(value),
             }),
+            // HDL-03: a wide or X/Z signal is an MVL vector.
+            Ok(crate::hdl::PortValue::Vector(vector)) => {
+                if let Some(bits) = element.and_then(port_element_bits)
+                    && bits != vector.width()
+                {
+                    return Err(self.error(
+                        "E0800",
+                        format!(
+                            "port '{port}' of '{}' is {bits} bits wide but signal '{path}' \
+                             is {} bits wide",
+                            self.instances[index].type_name,
+                            vector.width()
+                        ),
+                        span,
+                    ));
+                }
+                Ok(Value::Mvl(vector))
+            }
             Err(msg) => Err(self.error("E0408", msg, span)),
         }
     }
@@ -23056,6 +23077,20 @@ impl<'a> Interp<'a> {
                         span,
                     ));
                 }
+                if let (Value::Mvl(vector), Some(bits)) = (&value, port_element_bits(element))
+                    && bits != vector.width()
+                {
+                    return Err(self.error(
+                        "E0800",
+                        format!(
+                            "cannot write {} bits to port '{port}' of '{}': its element \
+                             type is {bits} bits wide",
+                            vector.width(),
+                            self.instances[index].type_name
+                        ),
+                        span,
+                    ));
+                }
                 convert_port_element(element, value)
             }
             None => value,
@@ -23069,6 +23104,18 @@ impl<'a> Interp<'a> {
                 return Ok(());
             }
         };
+        if let Value::Mvl(vector) = &value {
+            if self.hdl.is_none() {
+                return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
+            }
+            let cycle = self.cycle;
+            return self
+                .hdl
+                .as_mut()
+                .unwrap()
+                .set_vector(&path, vector, cycle)
+                .map_err(|msg| self.error("E0408", msg, span));
+        }
         let Some(int_value) = as_i64(&value) else {
             return Err(self.error(
                 "E0402",
@@ -23641,7 +23688,31 @@ fn port_element_accepts(element: &TypeExpr, value: &Value) -> bool {
     match base {
         ScalarBase::String => matches!(value, Value::Str(_)),
         ScalarBase::Real => matches!(value, Value::Int(_) | Value::Bool(_) | Value::Real(_)),
-        _ => matches!(value, Value::Int(_) | Value::Bool(_)),
+        // An MVL vector (HDL-03) goes to an integer-like port; `bool` and
+        // `real` ports take no vector.
+        ScalarBase::Bool => matches!(value, Value::Int(_) | Value::Bool(_)),
+        _ => matches!(value, Value::Int(_) | Value::Bool(_) | Value::Mvl(_)),
+    }
+}
+
+/// The explicit bit width of an integer-like port element, when it has
+/// one (`bit`, `byte`, `nibble`, `uint(bits: N)`, `int(bits: N)`); a plain
+/// `uint` or `int` names no vector width, so a vector of any width fits.
+fn port_element_bits(element: &TypeExpr) -> Option<usize> {
+    let TypeExpr::Scalar { base, width, .. } = element else {
+        return None;
+    };
+    match base {
+        ScalarBase::Bit => Some(1),
+        ScalarBase::Byte => Some(8),
+        ScalarBase::Nibble => Some(4),
+        ScalarBase::Int | ScalarBase::Uint => match width.as_deref() {
+            Some(Expr::IntLiteral { text, .. }) => {
+                parse_int_literal(text).and_then(|bits| usize::try_from(bits).ok())
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -23692,7 +23763,7 @@ fn port_element_default(element: &TypeExpr) -> Value {
 fn port_value_kind(value: &Value) -> &'static str {
     match value {
         Value::Int(_) => "an integer",
-        Value::Mvl(_) => "an MVL vector (the HDL bridge carries integers only)",
+        Value::Mvl(_) => "an MVL vector",
         Value::Real(_) => "a real",
         Value::Bool(_) => "a boolean",
         Value::Str(_) => "a string",
