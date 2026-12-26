@@ -34,6 +34,8 @@ pub enum Namespace {
     Type,
     Value,
     Method,
+    /// Event members of a composed type (a separate namespace from fields).
+    Event,
 }
 
 /// The declaration category behind a binding.
@@ -149,7 +151,38 @@ pub struct ResolveModel {
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
     binding_modules: BTreeMap<BindingId, usize>,
+    /// The nested scope of each `when` view, by owning scope and the
+    /// view's start byte, so uses inside the view resolve in it.
+    when_scopes: BTreeMap<(ScopeId, usize), ScopeId>,
+    /// Name index over the composed types (one entry per type name, the
+    /// first of that name), used by the interpreter's lookups without
+    /// allocating a key.
+    composed: BTreeMap<String, ComposedType>,
+    /// Static registry entries by owner name.
+    composed_statics: BTreeMap<String, StaticMembers>,
 }
+
+/// One composed type's binding, its position in the elaborated type list
+/// and its members by namespace and name.
+#[derive(Debug, Clone)]
+struct ComposedType {
+    binding: BindingId,
+    index: usize,
+    fields: MemberIndex,
+    methods: MemberIndex,
+    events: MemberIndex,
+}
+
+/// One owner's static registry entries.
+#[derive(Debug, Clone, Default)]
+struct StaticMembers {
+    fields: MemberIndex,
+    methods: MemberIndex,
+}
+
+/// Member name to its binding and position in the declaring list (the
+/// first declaration of that name).
+type MemberIndex = BTreeMap<String, (BindingId, usize)>;
 
 /// One loaded file in the module graph: its direct imports (module
 /// indices) and the type bindings it declares.
@@ -204,6 +237,9 @@ impl ResolveModel {
             reference_modules: Vec::new(),
             binding_modules: BTreeMap::new(),
             type_scope_names: BTreeMap::new(),
+            when_scopes: BTreeMap::new(),
+            composed: BTreeMap::new(),
+            composed_statics: BTreeMap::new(),
         }
     }
 
@@ -843,6 +879,179 @@ impl ResolveModel {
         model
     }
 
+    /// The runtime's view of the composed types: one type binding per
+    /// composed type of any kind (in elaborated order), its enumerands
+    /// (for `type` declarations), and one member binding per field
+    /// (value namespace), method (method namespace) and event (event
+    /// namespace). The interpreter's type, field, method and event
+    /// lookups query this model ([`Self::composed_type_index`],
+    /// [`Self::composed_member_index`]).
+    pub fn from_composed_types(types: &[crate::elab::ElaboratedType]) -> Self {
+        let mut model = Self::new();
+        let origin = crate::lexer::Position {
+            byte: 0,
+            line: 1,
+            column: 1,
+        };
+        for (type_index, ty) in types.iter().enumerate() {
+            let scope = model.push_scope(model.root(), ScopeKind::Type);
+            let binding = model.declare(
+                model.root(),
+                Namespace::Type,
+                BindingKind::Type,
+                &ty.name,
+                (origin, origin),
+                None,
+            );
+            model.binding_scopes.insert(binding, scope);
+            model.type_scope_names.insert(scope, ty.name.clone());
+            let mut composed = ComposedType {
+                binding,
+                index: type_index,
+                fields: MemberIndex::new(),
+                methods: MemberIndex::new(),
+                events: MemberIndex::new(),
+            };
+            if ty.kind == DeclarationKind::Type {
+                let mut seen = std::collections::BTreeSet::new();
+                for (position, enumeral) in ty.enumerals.iter().enumerate() {
+                    if seen.insert(enumeral.name.as_str()) {
+                        let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
+                        model.enumerand_ordinals.insert(id, position);
+                    }
+                }
+            }
+            for (position, field) in ty.fields.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+                let entry = composed.fields.entry(field.name.clone());
+                entry.or_insert((id, position));
+            }
+            for (position, method) in ty.methods.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Method,
+                    BindingKind::Method,
+                    &method.name,
+                    method.name_span,
+                    None,
+                );
+                let entry = composed.methods.entry(method.name.clone());
+                entry.or_insert((id, position));
+            }
+            for (position, event) in ty.events.iter().enumerate() {
+                let id = model.declare(
+                    scope,
+                    Namespace::Event,
+                    BindingKind::Event,
+                    &event.name,
+                    event.name_span,
+                    None,
+                );
+                let entry = composed.events.entry(event.name.clone());
+                entry.or_insert((id, position));
+            }
+            model.composed.entry(ty.name.clone()).or_insert(composed);
+        }
+        model
+    }
+
+    /// Add the static registries to a [`Self::from_composed_types`]
+    /// model: each type's static fields and methods, in their own scope so
+    /// they never collide with instance members.
+    pub fn declare_composed_statics(
+        &mut self,
+        fields: &BTreeMap<String, Vec<crate::ast::Field>>,
+        methods: &BTreeMap<String, Vec<MethodDecl>>,
+    ) {
+        let owners: std::collections::BTreeSet<&String> =
+            fields.keys().chain(methods.keys()).collect();
+        for owner in owners {
+            let scope = self.push_scope(self.root(), ScopeKind::Static);
+            for (position, field) in fields.get(owner).into_iter().flatten().enumerate() {
+                let id = self.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Static,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.fields.entry(field.name.clone());
+                entry.or_insert((id, position));
+            }
+            for (position, method) in methods.get(owner).into_iter().flatten().enumerate() {
+                let id = self.declare(
+                    scope,
+                    Namespace::Method,
+                    BindingKind::Static,
+                    &method.name,
+                    method.name_span,
+                    None,
+                );
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.methods.entry(method.name.clone());
+                entry.or_insert((id, position));
+            }
+        }
+    }
+
+    /// Index (in the elaborated type list) of the first composed type
+    /// named `name`.
+    pub fn composed_type_index(&self, name: &str) -> Option<usize> {
+        Some(self.composed.get(name)?.index)
+    }
+
+    /// The type binding of the first composed type named `name`.
+    pub fn composed_type_binding(&self, name: &str) -> Option<BindingId> {
+        Some(self.composed.get(name)?.binding)
+    }
+
+    /// Index of the first member named `name` in the given namespace of
+    /// the first composed type `type_name`: a position in that type's
+    /// `fields` (value), `methods` (method) or `events` (event) list.
+    /// Members are looked up in the named type only; inherited members
+    /// are already folded into the composed lists.
+    pub fn composed_member_index(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<usize> {
+        let composed = self.composed.get(type_name)?;
+        let members = match namespace {
+            Namespace::Value => &composed.fields,
+            Namespace::Method => &composed.methods,
+            Namespace::Event => &composed.events,
+            Namespace::Type => return None,
+        };
+        Some(members.get(name)?.1)
+    }
+
+    /// Position of the static member `name` declared by `type_name` itself
+    /// in its static field (value) or static method (method) registry.
+    pub fn composed_static_index(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<usize> {
+        let statics = self.composed_statics.get(type_name)?;
+        let members = match namespace {
+            Namespace::Value => &statics.fields,
+            Namespace::Method => &statics.methods,
+            Namespace::Type | Namespace::Event => return None,
+        };
+        Some(members.get(name)?.1)
+    }
+
     /// The type that declares an enumerand binding.
     pub fn enumerand_owner(&self, id: BindingId) -> Option<&str> {
         let binding = self.binding(id)?;
@@ -1182,52 +1391,103 @@ fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
             }
         }
         Member::Expect(rule) => {
-            use_temporal(model, scope, &rule.te);
+            use_temporal(model, scope, &rule.te, rule.span);
             let block = model.push_scope(scope, ScopeKind::Method);
             declare_block(model, block, &rule.else_body);
+        }
+        Member::Event(event) => {
+            for item in event.trigger.iter().flat_map(|trigger| &trigger.items) {
+                use_event_path(model, scope, &item.path, event.span);
+                if let Some(condition) = &item.condition {
+                    use_expr(model, scope, condition, None);
+                }
+            }
+        }
+        Member::On(on) if on.type_qualified.is_none() => {
+            use_event_path(model, scope, &on.path, on.span);
+        }
+        Member::When(when) => {
+            if let Some(&nested) = model.when_scopes.get(&(scope, when.span.0.byte)) {
+                for member in &when.members {
+                    use_member_exprs(model, nested, member);
+                }
+            }
         }
         _ => {}
     }
 }
 
-/// The value expressions inside a temporal expression. Event paths name
-/// events, not values, so they are not uses; unknown forms are skipped.
-fn use_temporal(model: &mut ResolveModel, scope: ScopeId, te: &crate::ast::TemporalExpr) {
+/// The value expressions inside a temporal expression. Event
+/// paths are uses of event names (see [`use_event_path`]); unknown forms
+/// are skipped. `span` is the enclosing declaration or statement.
+fn use_temporal(
+    model: &mut ResolveModel,
+    scope: ScopeId,
+    te: &crate::ast::TemporalExpr,
+    span: Span,
+) {
     use crate::ast::TemporalExpr as T;
     match te {
+        T::EventRef { path } => use_event_path(model, scope, path, span),
         T::True { expr } | T::EdgeSample { expr, .. } => use_expr(model, scope, expr, None),
         T::IndexedEventRef { target } => use_expr(model, scope, target, None),
         T::Sequence { items } => {
             for item in items {
-                use_temporal(model, scope, item);
+                use_temporal(model, scope, item, span);
             }
         }
         T::Yield { lhs, rhs } => {
-            use_temporal(model, scope, lhs);
-            use_temporal(model, scope, rhs);
+            use_temporal(model, scope, lhs, span);
+            use_temporal(model, scope, rhs, span);
         }
         T::And(a, b) | T::Or(a, b) => {
-            use_temporal(model, scope, a);
-            use_temporal(model, scope, b);
+            use_temporal(model, scope, a, span);
+            use_temporal(model, scope, b, span);
         }
         T::Not(inner)
         | T::Fail(inner)
         | T::Eventually(inner)
         | T::Group(inner)
         | T::Detach(inner) => {
-            use_temporal(model, scope, inner);
+            use_temporal(model, scope, inner, span);
         }
         T::Repeat { low, high, te, .. } => {
             for bound in [low, high].into_iter().flatten() {
                 use_expr(model, scope, bound, None);
             }
-            use_temporal(model, scope, te);
+            use_temporal(model, scope, te, span);
         }
         T::Sampled { te, event } => {
-            use_temporal(model, scope, te);
-            use_temporal(model, scope, event);
+            use_temporal(model, scope, te, span);
+            use_temporal(model, scope, event, span);
         }
         _ => {}
+    }
+}
+
+/// A temporal event path: a bare name is a use of an event (or other
+/// value) name in scope, `Type::event` is a qualified use, and a dotted
+/// path records its root; later segments belong to the receiver's type and
+/// are not resolved here. HDL (`$`) paths and the `sys`/`global` roots are
+/// not scope names.
+fn use_event_path(model: &mut ResolveModel, scope: ScopeId, path: &[String], span: Span) {
+    let Some(root) = path.first() else {
+        return;
+    };
+    if root.ends_with('$') || matches!(root.as_str(), "sys" | "global") {
+        return;
+    }
+    if let Some((type_name, member)) = root.split_once("::") {
+        model.pending_uses.push((
+            PendingUse::Static {
+                type_name: type_name.to_owned(),
+                member: member.to_owned(),
+                span,
+            },
+            model.current_module,
+        ));
+    } else {
+        use_ident(model, scope, Namespace::Value, root, span, None);
     }
 }
 
@@ -1492,6 +1752,9 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
             | Stmt::Start { call: expr, .. }
             | Stmt::Compute { call: expr, .. } => use_expr(model, scope, expr, None),
             Stmt::Wait { cycles, .. } => use_expr(model, scope, cycles, None),
+            Stmt::WaitTemporal { te, span } | Stmt::Sync { te: Some(te), span } => {
+                use_temporal(model, scope, te, *span);
+            }
             Stmt::Return {
                 value: Some(value), ..
             } => use_expr(model, scope, value, None),
@@ -1664,6 +1927,7 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
         }
         Member::When(when) => {
             let nested = model.push_scope(scope, ScopeKind::Type);
+            model.when_scopes.insert((scope, when.span.0.byte), nested);
             for member in &when.members {
                 declare_member(model, nested, member);
             }

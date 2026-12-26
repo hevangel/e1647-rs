@@ -422,20 +422,19 @@ fn record_actual(
 pub(crate) fn actual_in_category(
     actual: &TypeExpr,
     category: &str,
-    declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
 ) -> bool {
-    use crate::resolve::ResolveModel;
-    // The named-type queries resolve through the shared binding model.
-    let names = || ResolveModel::from_declarations(declarations);
+    // The named-type queries resolve through the shared binding model,
+    // built once by the caller (not per query).
     match category {
         "type" => true,
-        "scalar" => actual_is_scalar(actual, &names()),
-        "numeric" => actual_is_base(actual, ScalarBaseKind::Numeric, &names()),
-        "enumerated" | "enum" => actual_is_enumerated(actual, &names()),
-        "bool" => actual_is_base(actual, ScalarBaseKind::Bool, &names()),
-        "string" => actual_is_base(actual, ScalarBaseKind::String, &names()),
-        "struct" => actual_is_kind(actual, true, &names()),
-        "unit" => actual_is_kind(actual, false, &names()),
+        "scalar" => actual_is_scalar(actual, names),
+        "numeric" => actual_is_base(actual, ScalarBaseKind::Numeric, names),
+        "enumerated" | "enum" => actual_is_enumerated(actual, names),
+        "bool" => actual_is_base(actual, ScalarBaseKind::Bool, names),
+        "string" => actual_is_base(actual, ScalarBaseKind::String, names),
+        "struct" => actual_is_kind(actual, true, names),
+        "unit" => actual_is_kind(actual, false, names),
         specific => actual.render() == specific,
     }
 }
@@ -842,6 +841,9 @@ struct Elaborator<'a> {
 
 /// Fold `like` chains and `extend` blocks into per-type member lists.
 pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
+    // One binding model for the whole elaboration (category checks of
+    // template-extension matching query it; it is not rebuilt per match).
+    let names = crate::resolve::ResolveModel::from_declarations(declarations);
     let mut base_by_name: BTreeMap<&str, usize> = BTreeMap::new();
     let mut extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut template_extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1449,6 +1451,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
                 &spec.entries,
                 &binding.actuals,
                 declarations,
+                &names,
                 &defines,
             ) else {
                 continue;
@@ -3762,6 +3765,7 @@ fn match_template_extend_entries(
     entries: &[crate::ast::TemplateExtendEntry],
     actuals: &[crate::ast::TypeExpr],
     declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
     defines: &BTreeMap<String, Expr>,
 ) -> Option<(
     BTreeMap<String, crate::ast::TypeExpr>,
@@ -3776,7 +3780,7 @@ fn match_template_extend_entries(
                     return None;
                 }
                 if let Some(category) = category
-                    && !actual_in_category(actual, category, declarations)
+                    && !actual_in_category(actual, category, names)
                 {
                     return None;
                 }

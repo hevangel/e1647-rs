@@ -1110,3 +1110,204 @@ fn duplicate_type_diagnostics_are_the_checker_e0201_set() {
     }
     assert!(flagged >= 1, "no fixture exercised E0201");
 }
+
+/// The runtime view of composed types (TS-01 slice 5): type, field,
+/// method and event lookups answer exactly what the former linear scans
+/// over the elaborated lists answered, on every fixture and example,
+/// including for names that are not declared.
+#[test]
+fn composed_type_and_member_lookups_match_the_former_scans() {
+    use e1647::resolve::Namespace;
+    let mut types_checked = 0;
+    let mut members_checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let types = &elaborated.types;
+        let m = ResolveModel::from_composed_types(types);
+        for ty in types {
+            assert_eq!(
+                m.composed_type_index(&ty.name),
+                types.iter().position(|t| t.name == ty.name),
+                "{}: {}",
+                path.display(),
+                ty.name
+            );
+            types_checked += 1;
+            let first = types.iter().find(|t| t.name == ty.name).unwrap();
+            let probes: Vec<&str> = first
+                .fields
+                .iter()
+                .map(|f| f.name.as_str())
+                .chain(first.methods.iter().map(|f| f.name.as_str()))
+                .chain(first.events.iter().map(|f| f.name.as_str()))
+                .chain(["no_such_member"])
+                .collect();
+            for probe in probes {
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Value, probe),
+                    first.fields.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} field",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Method, probe),
+                    first.methods.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} method",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Event, probe),
+                    first.events.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} event",
+                    path.display(),
+                    ty.name
+                );
+                members_checked += 1;
+            }
+        }
+        assert_eq!(m.composed_type_index("no_such_type"), None);
+        assert_eq!(
+            m.composed_member_index("no_such_type", Namespace::Value, "x"),
+            None
+        );
+    });
+    assert!(
+        types_checked > 100 && members_checked > 200,
+        "{types_checked} types {members_checked} members"
+    );
+}
+
+#[test]
+fn composed_model_numbers_enumerands_like_the_enumeral_model() {
+    let parsed = parse("type color: [red, green, blue]; struct s { c: color; };");
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let m = ResolveModel::from_composed_types(&elaborated.types);
+    assert_eq!(m.enumerand_ordinal("color", "green"), Some(1));
+    assert_eq!(m.enumerand_ordinal("s", "green"), None);
+    assert_eq!(m.composed_type_index("s"), Some(1));
+}
+
+/// The static registries in the composed model (TS-01 slice 5): positions
+/// match the former scans and statics stay apart from instance members.
+#[test]
+fn composed_static_lookups_match_the_former_scans() {
+    use e1647::resolve::Namespace;
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut m = ResolveModel::from_composed_types(&elaborated.types);
+        m.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+        // Every static owner is covered, composed type or not.
+        for owner in elaborated
+            .static_fields
+            .keys()
+            .chain(elaborated.static_methods.keys())
+        {
+            let fields = elaborated.static_fields.get(owner);
+            for (position, field) in fields.into_iter().flatten().enumerate() {
+                let first = fields
+                    .into_iter()
+                    .flatten()
+                    .position(|f| f.name == field.name);
+                assert_eq!(
+                    m.composed_static_index(owner, Namespace::Value, &field.name),
+                    first,
+                    "{}: {owner} static {position}",
+                    path.display()
+                );
+            }
+        }
+        for ty in &elaborated.types {
+            let fields = elaborated.static_fields.get(&ty.name);
+            let methods = elaborated.static_methods.get(&ty.name);
+            let probes: Vec<&str> = fields
+                .into_iter()
+                .flatten()
+                .map(|f| f.name.as_str())
+                .chain(methods.into_iter().flatten().map(|f| f.name.as_str()))
+                .chain(ty.fields.iter().map(|f| f.name.as_str()))
+                .chain(["no_such_member"])
+                .collect();
+            for probe in probes {
+                assert_eq!(
+                    m.composed_static_index(&ty.name, Namespace::Value, probe),
+                    fields.and_then(|list| list.iter().position(|f| f.name == probe)),
+                    "{}: {}.{probe} static field",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_static_index(&ty.name, Namespace::Method, probe),
+                    methods.and_then(|list| list.iter().position(|f| f.name == probe)),
+                    "{}: {}.{probe} static method",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Value, probe),
+                    ty.fields.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} instance field",
+                    path.display(),
+                    ty.name
+                );
+                checked += 1;
+            }
+        }
+    });
+    assert!(checked > 200, "{checked}");
+}
+
+/// The interpreter answers "the type named N of kind K" as "the type named
+/// N, if it is of kind K". That equals the former scan when composed type
+/// names are unique, which holds for every source without `E0201`.
+#[test]
+fn composed_type_names_are_unique_without_e0201() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let model = ResolveModel::from_declarations(&parsed.declarations);
+        if !model.duplicate_type_diagnostics().is_empty() {
+            return;
+        }
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut seen = std::collections::BTreeSet::new();
+        for ty in &elaborated.types {
+            assert!(seen.insert(&ty.name), "{}: {}", path.display(), ty.name);
+            checked += 1;
+        }
+    });
+    assert!(checked > 100, "{checked}");
+}
+
+/// Uses inside `when` views resolve in the view's scope, and temporal event
+/// paths are recorded as uses.
+#[test]
+fn when_view_and_event_path_uses_are_recorded() {
+    let m = model(
+        "struct s { kind: [a, b]; event tick; when a s { x: uint; keep x > 1; \
+         event seen is @tick; expect @seen => {@tick} @tick; }; \
+         run() is also { wait @tick; }; };",
+    );
+    let resolved_uses = |name: &str| {
+        uses(&m, name)
+            .iter()
+            .filter(|r| matches!(r.resolution, Resolution::Resolved(_)))
+            .count()
+    };
+    assert_eq!(resolved_uses("x"), 1, "constraint inside the view");
+    assert_eq!(resolved_uses("seen"), 1, "view event in a view expect");
+    assert!(resolved_uses("tick") >= 4, "{}", resolved_uses("tick"));
+    let m = model(
+        "struct s { static event done; expect {@s::done; @s::done} => cycle @s::done; \
+         event f is @missing; };",
+    );
+    assert!(matches!(
+        uses(&m, "s::done")[0].resolution,
+        Resolution::Resolved(_)
+    ));
+    assert_eq!(uses(&m, "missing")[0].resolution, Resolution::Unresolved);
+}

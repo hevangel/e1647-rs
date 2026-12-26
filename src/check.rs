@@ -202,6 +202,7 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // instances; it is not an instantiation target.
     let templates = TemplateCtx {
         declarations,
+        names: declared,
         templates: declarations
             .iter()
             .filter(|declaration| {
@@ -3436,6 +3437,7 @@ fn check_named_type(
 /// its entries match, they do not bind a new instance.
 struct TemplateCtx<'d> {
     declarations: &'d [Declaration],
+    names: &'d crate::resolve::ResolveModel,
     templates: BTreeMap<&'d str, &'d Declaration>,
     defines: BTreeMap<String, Expr>,
 }
@@ -3512,9 +3514,7 @@ fn check_template_instance(
                 // where a type is expected is its own mismatch.
                 let category = param.category.as_deref().unwrap_or("type");
                 let is_value = matches!(actual, TypeExpr::Value { .. });
-                if is_value
-                    || !crate::elab::actual_in_category(actual, category, templates.declarations)
-                {
+                if is_value || !crate::elab::actual_in_category(actual, category, templates.names) {
                     let rendered = actual.render();
                     diagnostics.push(Diagnostic::new(
                         "E0315",

@@ -157,7 +157,7 @@ recorded in the migration/task docs. Required cases:
 6. **Remove fallbacks.** Delete ad-hoc resolution only after the relevant
    category is covered by differential and fixture tests.
 
-### Slice status (through wave 37)
+### Slice status (through wave 39)
 
 - **Slice 1 (shadow model): done.** `ResolveModel` builds type, member,
   enumerand, method, parameter, local and loop scopes, `like` links and
@@ -186,24 +186,42 @@ recorded in the migration/task docs. Required cases:
   value-use references (E0203-adjacent unknown identifiers, E0204 roots
   inside methods, local/field lookups in `typing.rs`) are recorded but not
   consumed.
-- **Slice 4 (elaboration adoption): partly done (wave 38).** `elab.rs`
-  answers these name queries through the resolver, each proven equal to the
-  former scan over every fixture and example: template category checks
-  (`type`-declared underlying, enumerated, struct/unit kind), the
-  enumerand a bare `when` word names, and `typeof()` member lookups
-  (`ResolveModel::from_composed_fields`, `composed_field_type`). Still
-  string lookups in `elab.rs`: composed-type indices (`when` roots, spelled
-  view synthesis), template lookups, interface lookups and the registry
-  keyed by name; the resolver has no composed method/event scopes yet.
-- **Slice 5 (runtime adoption): started.** The interpreter's enumerand
-  numbering (`enumeral_index`) resolves through a `ResolveModel` built from
-  the composed types (`enumerand_ordinal`). Type, field, method, event and
-  static lookups in `interp.rs` (about 170 name comparisons) are unchanged.
+- **Slice 4 (elaboration adoption): partly done (waves 38 and 39).**
+  `elab.rs` answers these name queries through the resolver, each proven
+  equal to the former scan over every fixture and example: template
+  category checks (`type`-declared underlying, enumerated, struct/unit
+  kind, with one model built per elaboration or check instead of one per
+  query), the enumerand a bare `when` word names, and `typeof()` member
+  lookups (`ResolveModel::from_composed_fields`, `composed_field_type`).
+  Still string lookups in `elab.rs`: composed-type indices (`when` roots,
+  spelled view synthesis, which add types while they look them up),
+  template lookups, interface lookups and the registry keyed by name; the
+  elaborator does not consume composed method or event scopes.
+- **Slice 5 (runtime adoption): partly done (wave 39).** The interpreter
+  builds `ResolveModel::from_composed_types` plus
+  `declare_composed_statics` once per run. Through it go: enumerand
+  numbering, composed type by name (with or without a kind test), field
+  and method by name, static field by owner, and the type lookup of
+  method-block resolution. Differential tests cover type, field, method,
+  event and static-registry positions over every fixture and example, and
+  check that composed type names are unique without `E0201`. Still string
+  comparisons in `interp.rs`: event lookups (instance/static event
+  predicates), method-layer selection (`modifier`, `is_static`), lookups
+  that compare `name` together with `name_span`, `when`-view family scans,
+  enumerand-by-name searches, static method registries and runtime value
+  storage. The composed model is keyed by name and is a separate
+  `ResolveModel` instance from the checker's declaration model, so binding
+  ids are not shared between them.
 - **Reference sites (wave 38).** `keep` constraints (not `bind`), cover
   events, item types and sampled expressions, `expect`/`assume` operands and
   `else` bodies, `typeof()`/`typeof_item()` arguments and the `numeric_type`
-  and `type` base are recorded. Not recorded: members inside `when` views
-  for these forms, temporal event paths, and qualified `Type::event` names.
+  and `type` base are recorded.
+- **Reference sites (wave 39).** The same forms inside `when` views resolve
+  in the view's scope. Event paths of temporal expressions (`expect`,
+  `wait`, `sync`, event triggers) and `on` blocks are recorded: a bare name
+  is a use in scope, `Type::event` a qualified use, a dotted path records
+  only its root; HDL `$` paths and `sys`/`global` roots are skipped. Not
+  recorded: later segments of dotted paths and `on Type::event` headers.
 - **Diagnostics (wave 38).** `duplicate_type_diagnostics` (`E0201`) is the
   checker's source. `unknown_type_diagnostics` (`E0203`, "unknown type" and
   "unknown template") is proven equal in span and message to the checker's

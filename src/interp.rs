@@ -348,6 +348,7 @@ use crate::elab::Elaborated;
 use crate::lexer::Position;
 use crate::lexer::Token;
 use crate::lexer::TokenKind;
+use crate::resolve::Namespace;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -2038,7 +2039,11 @@ fn run_inner_ucd(
         .collect();
     let mut interp = Interp {
         types: elaborated.types.as_slice(),
-        names: crate::resolve::ResolveModel::from_enumeral_types(&elaborated.types),
+        names: {
+            let mut names = crate::resolve::ResolveModel::from_composed_types(&elaborated.types);
+            names.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+            names
+        },
         subtype_ranges: &elaborated.subtype_ranges,
         instances: Vec::new(),
         rng: Rng::new(seed),
@@ -2187,10 +2192,9 @@ fn run_inner_ucd(
             .or_default()
             .insert(field.name, value);
     }
-    let types: &[crate::elab::ElaboratedType] = interp.types;
-    let Some(_) = types
-        .iter()
-        .find(|t| t.name == "sys" && t.kind == DeclarationKind::Unit)
+    let Some(_) = interp
+        .type_named("sys")
+        .filter(|t| t.kind == DeclarationKind::Unit)
     else {
         // No `sys`: a declarations-only program runs to completion with no
         // output.
@@ -2260,7 +2264,9 @@ fn run_inner_ucd(
         let sequence_index = interp.instantiate(&sequence.name);
         interp.instances[sequence_index].set("driver", Value::Object(driver_index));
         let types: &[crate::elab::ElaboratedType] = interp.types;
-        if resolve_method_blocks(types, &sequence.name, "body", origin_span()).is_err() {
+        if resolve_method_blocks(types, &interp.names, &sequence.name, "body", origin_span())
+            .is_err()
+        {
             continue;
         }
         // GEN-17: the started MAIN sequence is generated, not just
@@ -2777,7 +2783,8 @@ impl<'a> Interp<'a> {
     /// instance, if the instance's type defines any.
     fn call_phase_method(&mut self, index: usize, name: &str, diagnostics: &mut Vec<ExecError>) {
         let type_name = self.instances[index].type_name.clone();
-        let defined = resolve_method_blocks(self.types, &type_name, name, origin_span()).is_ok();
+        let defined =
+            resolve_method_blocks(self.types, &self.names, &type_name, name, origin_span()).is_ok();
         if !defined {
             return;
         }
@@ -2876,11 +2883,15 @@ type TemporalValues<'te> = (
 /// elaborated member lists (base types first, then extends).
 fn resolve_method_blocks<'a>(
     types: &'a [crate::elab::ElaboratedType],
+    names: &crate::resolve::ResolveModel,
     type_name: &str,
     name: &str,
     span: crate::ast::Span,
 ) -> Result<Vec<&'a MethodDecl>, ExecError> {
-    let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+    let Some(ty) = names
+        .composed_type_index(type_name)
+        .and_then(|index| types.get(index))
+    else {
         return Err(ExecError::new(
             "E0401",
             format!("unknown type '{type_name}'"),
@@ -2946,7 +2957,7 @@ impl<'a> Interp<'a> {
         let mut ports = Vec::new();
         let mut when_of: Vec<(String, String)> = Vec::new();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        if let Some(ty) = types.iter().find(|t| t.name == type_name) {
+        if let Some(ty) = self.type_named(type_name) {
             for field in &ty.fields {
                 // A static field does not live in instances (clause
                 // 6.9.3): its one shared occurrence is in the per-type
@@ -2974,7 +2985,7 @@ impl<'a> Interp<'a> {
             }
             when_of = ty.when_of.clone();
         } else if let Some(base_name) = type_name.rsplit(' ').next()
-            && let Some(base) = types.iter().find(|t| t.name == base_name)
+            && let Some(base) = self.type_named(base_name)
         {
             // A when-qualified type spelling (`good packet`) whose exact
             // subtype view was not synthesized (no `when good packet`
@@ -3015,7 +3026,7 @@ impl<'a> Interp<'a> {
         // composed call's first error is collected and instance creation still
         // succeeds, like a field init failure.
         if self.depth <= 100
-            && resolve_method_blocks(types, type_name, "init", origin_span()).is_ok()
+            && resolve_method_blocks(types, &self.names, type_name, "init", origin_span()).is_ok()
         {
             let saved_hint = self.expected_type.take();
             if let Err(diagnostic) = self.call_method(index, "init", Vec::new(), origin_span()) {
@@ -3031,9 +3042,8 @@ impl<'a> Interp<'a> {
     /// field's type, a Boolean, or a numeric literal.
     fn determinant_value(&self, index: usize, id: &str, word: &str) -> Option<Value> {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let ty = types.iter().find(|t| t.name == type_name)?;
-        let field = ty.fields.iter().find(|field| field.name == id)?;
+        let ty = self.type_named(&type_name)?;
+        let field = self.field_of(ty, id)?;
         match &field.ty {
             TypeExpr::Scalar {
                 base: ScalarBase::Bool,
@@ -3041,9 +3051,9 @@ impl<'a> Interp<'a> {
             } => Some(Value::Bool(word.eq_ignore_ascii_case("true"))),
             TypeExpr::Scalar { .. } => word.parse::<i128>().ok().map(Value::Int),
             TypeExpr::Named { name, .. } => {
-                let declared = types
-                    .iter()
-                    .find(|t| &t.name == name && t.kind == DeclarationKind::Type)?;
+                let declared = self
+                    .type_named(name)
+                    .filter(|t| t.kind == DeclarationKind::Type)?;
                 // The word must be one of the type's enumerands.
                 if !declared
                     .enumerals
@@ -3118,8 +3128,7 @@ impl<'a> Interp<'a> {
                 {
                     return Value::Void;
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if let Some(t) = types.iter().find(|t| t.name == name.as_str()) {
+                if let Some(t) = self.type_named(name.as_str()) {
                     // Clause 5.2.9/5.4.4.4: an interface-typed value is a
                     // pointer to an instance that implements the
                     // interface, or NULL — the default.
@@ -3145,7 +3154,7 @@ impl<'a> Interp<'a> {
                 // Scalar/list/reference aliases default through their
                 // declared representation, rather than creating an object
                 // whose type happens to be the alias's name (clause 5).
-                if let Some(declared) = types.iter().find(|declared| declared.name == *name)
+                if let Some(declared) = self.type_named(name)
                     && declared.kind == DeclarationKind::Type
                     && let Some(underlying) = &declared.underlying
                 {
@@ -3177,7 +3186,7 @@ impl<'a> Interp<'a> {
                 // determinants on the base-carried instance: `good
                 // packet` means the instance's `good` determinant is
                 // TRUE from instantiation on (6.7).
-                if !self.types.iter().any(|t| t.name == view_name) {
+                if self.type_named(&view_name).is_none() {
                     let words = when_spelling_words(value, base);
                     if let Some(base_name) = when_view_base(base) {
                         for word in words {
@@ -3195,10 +3204,9 @@ impl<'a> Interp<'a> {
             // custom numeric value it is (T7.1), not as its struct.
             TypeExpr::TemplateRef { name, args, .. } => {
                 let instance = crate::ast::template_instance_name(name, args);
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if types
-                    .iter()
-                    .any(|t| t.name == instance && t.kind == DeclarationKind::NumericType)
+                if self
+                    .type_named(&instance)
+                    .is_some_and(|t| t.kind == DeclarationKind::NumericType)
                 {
                     return self.new_custom_numeric(&instance, origin_span());
                 }
@@ -3228,12 +3236,11 @@ impl<'a> Interp<'a> {
     /// `TRUE'good`); otherwise the word is an enumerand of some field's
     /// type (`red` of `color`).
     fn set_spelled_determinant(&mut self, index: usize, base_name: &str, word: &str) {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(base) = types.iter().find(|t| t.name == base_name) else {
+        let Some(base) = self.type_named(base_name) else {
             return;
         };
         // Boolean field named by the word (the bare `TRUE'good` form).
-        if let Some(field) = base.fields.iter().find(|field| field.name == word)
+        if let Some(field) = self.field_of(base, word)
             && matches!(
                 &field.ty,
                 TypeExpr::Scalar {
@@ -3248,10 +3255,8 @@ impl<'a> Interp<'a> {
         // An enumerand of a field's declared or inline enumeral type.
         for field in &base.fields {
             let holds = match &field.ty {
-                TypeExpr::Named { name, .. } => types.iter().any(|t| {
-                    &t.name == name
-                        && t.kind == DeclarationKind::Type
-                        && t.enumerals.iter().any(|e| e.name == word)
+                TypeExpr::Named { name, .. } => self.type_named(name).is_some_and(|t| {
+                    t.kind == DeclarationKind::Type && t.enumerals.iter().any(|e| e.name == word)
                 }),
                 TypeExpr::InlineEnum { names, .. } => names.iter().any(|n| n == word),
                 _ => false,
@@ -4251,7 +4256,7 @@ impl<'a> Interp<'a> {
                 let method_owner = self
                     .explicit_method_owner(instance, &name, *span)?
                     .to_owned();
-                resolve_method_blocks(self.types, &method_owner, &name, *span)?;
+                resolve_method_blocks(self.types, &self.names, &method_owner, &name, *span)?;
                 let program = crate::methods::Program::instance(
                     self.types,
                     self.method_layers,
@@ -4543,14 +4548,13 @@ impl<'a> Interp<'a> {
             ));
         };
         let obj_type_name = self.instances[me_index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
         let owner = frame.method_owner.as_deref().unwrap_or(&obj_type_name);
         // A method of the instance's own type or of one of its `when`
         // views sees the active views' constraints as well (GEN-10), except
         // those of views the generated field determines.
-        let mut constraints: Vec<&KeepConstraint> = types
-            .iter()
-            .find(|t| !slot_is_local && t.name == owner)
+        let mut constraints: Vec<&KeepConstraint> = self
+            .type_named(owner)
+            .filter(|_| !slot_is_local)
             .map(|t| t.constraints.iter().collect())
             .unwrap_or_default();
         if !slot_is_local && self.type_is_a(owner, &obj_type_name) {
@@ -4778,7 +4782,7 @@ impl<'a> Interp<'a> {
         let type_name = &self.instances[item].type_name;
         self.types.iter().any(|ty| {
             (self.type_is_a(&ty.name, type_name) || self.type_is_a(type_name, &ty.name))
-                && ty.fields.iter().any(|field| field.name == name)
+                && self.field_of(ty, name).is_some()
         })
     }
 
@@ -4946,7 +4950,7 @@ impl<'a> Interp<'a> {
         let mut remaining: Vec<String> = start_remaining.to_vec();
         loop {
             let type_name = self.instances[instance].type_name.clone();
-            let Some(ty) = self.types.iter().find(|t| t.name == type_name) else {
+            let Some(ty) = self.type_named(&type_name) else {
                 return Ok(None);
             };
             for constraint in &ty.constraints {
@@ -5141,14 +5145,14 @@ impl<'a> Interp<'a> {
         let last = slot_remaining.len() - 1;
         for (position, segment) in slot_remaining.iter().enumerate() {
             let type_name = self.instances[instance].type_name.clone();
-            let Some(ty) = self.types.iter().find(|t| t.name == type_name) else {
+            let Some(ty) = self.type_named(&type_name) else {
                 return Err(self.error(
                     "E0401",
                     format!("unknown type '{type_name}' in chosen_from target '{target_text}'"),
                     span,
                 ));
             };
-            let Some(field) = ty.fields.iter().find(|field| &field.name == segment) else {
+            let Some(field) = self.field_of(ty, segment) else {
                 return Err(self.error(
                     "E0401",
                     format!("unknown field '{segment}' in chosen_from target '{target_text}'"),
@@ -5211,12 +5215,8 @@ impl<'a> Interp<'a> {
             return Some(field.ty.clone());
         }
         let obj_type = self.instances[me].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let ty = types.iter().find(|t| t.name == obj_type)?;
-        ty.fields
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| field.ty.clone())
+        let ty = self.type_named(&obj_type)?;
+        self.field_of(ty, name).map(|field| field.ty.clone())
     }
 
     fn store(
@@ -5407,13 +5407,10 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<crate::ast::Field, ExecError> {
         let type_name = scope.unwrap_or(&self.instances[instance].type_name);
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(type_name) else {
             return Err(self.error("E0401", format!("unknown type '{type_name}'"), span));
         };
-        ty.fields
-            .iter()
-            .find(|f| f.name == field)
+        self.field_of(ty, field)
             .cloned()
             .ok_or_else(|| self.error("E0401", format!("unknown field '{field}'"), span))
     }
@@ -5495,9 +5492,8 @@ impl<'a> Interp<'a> {
     fn is_unit_typed(&self, ty: &TypeExpr) -> bool {
         match ty {
             TypeExpr::Named { name, .. } => self
-                .types
-                .iter()
-                .any(|t| &t.name == name && t.kind == DeclarationKind::Unit),
+                .type_named(name)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit),
             // A when-qualified unit type is unit-typed as well; its
             // view carries the base's kind.
             TypeExpr::WhenQualified { base, .. } => self.is_unit_typed(base),
@@ -5513,7 +5509,7 @@ impl<'a> Interp<'a> {
         let TypeExpr::Named { name, .. } = ty else {
             return false;
         };
-        crate::builtins::is_builtin_type(name) && !self.types.iter().any(|t| &t.name == name)
+        crate::builtins::is_builtin_type(name) && self.type_named(name).is_none()
     }
 
     /// Generate one object: its own fields under its type's constraints
@@ -5588,9 +5584,7 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let type_name = self.instances[index].type_name.clone();
         let span = self
-            .types
-            .iter()
-            .find(|ty| ty.name == type_name)
+            .type_named(&type_name)
             .map_or_else(origin_span, |ty| ty.span);
         for attempt in 0..UNIT_TREE_ATTEMPTS {
             self.deferred_unit_children.push((index, names.clone()));
@@ -5921,8 +5915,7 @@ impl<'a> Interp<'a> {
         )?;
         Some(self.types.iter().any(|ty| {
             (ty.name == child_type || self.type_is_a(&ty.name, &child_type))
-                && (ty.fields.iter().any(|field| field.name == name)
-                    || ty.methods.iter().any(|method| method.name == name))
+                && (self.field_of(ty, name).is_some() || self.method_of(ty, name).is_some())
         }))
     }
 
@@ -5936,7 +5929,7 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let type_name = self.instances[index].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(&type_name) else {
             return Err(self.error(
                 "E0401",
                 format!("unknown type '{type_name}'"),
@@ -6259,9 +6252,7 @@ impl<'a> Interp<'a> {
                 !view.when_of.is_empty() && view.base.as_deref() == Some(base_view.name.as_str())
             }) {
                 let determined_by_parent = view.when_of.iter().all(|(name, _)| {
-                    view.fields
-                        .iter()
-                        .position(|field| &field.name == name)
+                    self.field_position(view, name)
                         .is_some_and(|position| position < parent.fields.len())
                 });
                 if !determined_by_parent
@@ -6518,9 +6509,7 @@ impl<'a> Interp<'a> {
                             GenerationTarget::Integer(name) => (name, false),
                             GenerationTarget::ListLength(name) => (name, true),
                         };
-                        let Some(position) =
-                            view.fields.iter().position(|field| field.name == name)
-                        else {
+                        let Some(position) = self.field_position(view, name) else {
                             if length {
                                 return None;
                             }
@@ -6609,10 +6598,7 @@ impl<'a> Interp<'a> {
                                 let mut field_bounds = Vec::new();
                                 for term in index_expr.fields {
                                     let index_name = term.name;
-                                    let index_position = view
-                                        .fields
-                                        .iter()
-                                        .position(|field| field.name == index_name)?;
+                                    let index_position = self.field_position(view, index_name)?;
                                     let index_field = &view.fields[index_position];
                                     if index_field.is_static
                                         || index_field.range_gen
@@ -8696,11 +8682,9 @@ impl<'a> Interp<'a> {
         {
             (SelectFieldKind::Bool, (0, 1))
         } else if let Some(TypeExpr::Named { name, .. }) = &resolved
-            && let Some(declared) = self.types.iter().find(|entry| {
-                entry.name == *name
-                    && entry.kind == DeclarationKind::Type
-                    && !entry.enumerals.is_empty()
-            })
+            && let Some(declared) = self
+                .type_named(name)
+                .filter(|entry| entry.kind == DeclarationKind::Type && !entry.enumerals.is_empty())
         {
             let enumerals: Vec<String> = declared
                 .enumerals
@@ -9338,8 +9322,7 @@ impl<'a> Interp<'a> {
                 if let Some(list @ TypeExpr::List { .. }) = self.resolved_hint_type(ty, 0) {
                     return self.sample_type(&list);
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if let Some(t) = types.iter().find(|t| t.name == name.as_str()) {
+                if let Some(t) = self.type_named(name.as_str()) {
                     // Clause 5.2.9: no object is of an interface type — a
                     // generated interface-typed field stays NULL.
                     if t.kind == DeclarationKind::Interface {
@@ -9388,7 +9371,7 @@ impl<'a> Interp<'a> {
                 // its qualifier words as determinants (6.7) — but after
                 // the base fields' generation, which must not overwrite
                 // them back.
-                if !self.types.iter().any(|t| t.name == view_name) {
+                if self.type_named(&view_name).is_none() {
                     let words = when_spelling_words(value, base);
                     if let Some(base_name) = when_view_base(base) {
                         for word in words {
@@ -9448,7 +9431,7 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<&str, ExecError> {
         let nominal = self.instances[receiver].type_name.as_str();
-        let Some(base) = self.types.iter().find(|ty| ty.name == nominal) else {
+        let Some(base) = self.type_named(nominal) else {
             return Ok(nominal);
         };
         if !base.when_of.is_empty() || base.whens.is_empty() {
@@ -9558,9 +9541,7 @@ impl<'a> Interp<'a> {
                     _ => return None,
                 };
                 let method = self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == owner)?
+                    .type_named(&owner)?
                     .methods
                     .iter()
                     .find(|method| method.name == *name)?;
@@ -9605,12 +9586,10 @@ impl<'a> Interp<'a> {
             }
             _ => return Ok(None),
         };
-        if !self.types.iter().any(|ty| {
-            ty.name == type_name
-                && ty
-                    .methods
-                    .iter()
-                    .any(|method| method.name == *name && !method.is_static)
+        if !self.type_named(&type_name).is_some_and(|ty| {
+            ty.methods
+                .iter()
+                .any(|method| method.name == *name && !method.is_static)
         }) {
             return Ok(None);
         }
@@ -9693,21 +9672,18 @@ impl<'a> Interp<'a> {
             TypeExpr::Scalar { .. } | TypeExpr::List { .. } | TypeExpr::InlineEnum { .. } => true,
             TypeExpr::Named { name, .. } => {
                 name == "set"
-                    || self.types.iter().any(|entry| {
-                        entry.name == *name
-                            && matches!(
-                                entry.kind,
-                                crate::ast::DeclarationKind::Type
-                                    | crate::ast::DeclarationKind::NumericType
-                            )
+                    || self.type_named(name).is_some_and(|entry| {
+                        matches!(
+                            entry.kind,
+                            crate::ast::DeclarationKind::Type
+                                | crate::ast::DeclarationKind::NumericType
+                        )
                     })
             }
             TypeExpr::TemplateRef { name, args, .. } => {
                 let canonical = crate::ast::template_instance_name(name, args);
-                self.types.iter().any(|entry| {
-                    entry.name == canonical
-                        && entry.kind == crate::ast::DeclarationKind::NumericType
-                })
+                self.type_named(&canonical)
+                    .is_some_and(|entry| entry.kind == crate::ast::DeclarationKind::NumericType)
             }
             _ => false,
         };
@@ -9826,7 +9802,7 @@ impl<'a> Interp<'a> {
         caller: &Frame,
     ) -> Result<Flow, ExecError> {
         let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-        let declared = resolve_method_blocks(self.types, &method_owner, name, span)
+        let declared = resolve_method_blocks(self.types, &self.names, &method_owner, name, span)
             .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static));
         if !declared {
             self.call_method_on_type(receiver, &method_owner, name, args, span)?;
@@ -9866,7 +9842,13 @@ impl<'a> Interp<'a> {
         self.depth += 1;
         let result = (|| {
             let types = self.types;
-            resolve_method_blocks(types, &call.method_owner, &call.name, call.span)?;
+            resolve_method_blocks(
+                types,
+                &self.names,
+                &call.method_owner,
+                &call.name,
+                call.span,
+            )?;
             let program = crate::methods::Program::instance(
                 types,
                 self.method_layers,
@@ -9999,7 +9981,7 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let blocks = match resolve_method_blocks(types, type_name, name, span) {
+        let blocks = match resolve_method_blocks(types, &self.names, type_name, name, span) {
             Ok(blocks) => blocks,
             Err(diagnostic) => {
                 // No user method of the name: the predefined any_unit
@@ -10143,16 +10125,10 @@ impl<'a> Interp<'a> {
         // The chain is bounded (elaboration rejects cycles); the cap
         // keeps a pathological type list from looping here.
         for _ in 0..64 {
-            if let Some(fields) = self.static_fields.get(&current)
-                && fields.iter().any(|field| field.name == name)
-            {
+            if self.static_field_of(&current, name).is_some() {
                 return Some(current);
             }
-            let base = self
-                .types
-                .iter()
-                .find(|ty| ty.name == current)
-                .and_then(|ty| ty.base.clone())?;
+            let base = self.type_named(&current).and_then(|ty| ty.base.clone())?;
             current = base;
         }
         None
@@ -10226,8 +10202,14 @@ impl<'a> Interp<'a> {
             }
             if let Some(index) = me {
                 let type_name = self.instances[index].type_name.clone();
-                if resolve_method_blocks(self.types, &type_name, "user_message_handler", span)
-                    .is_ok()
+                if resolve_method_blocks(
+                    self.types,
+                    &self.names,
+                    &type_name,
+                    "user_message_handler",
+                    span,
+                )
+                .is_ok()
                 {
                     self.call_method(index, "user_message_handler", Vec::new(), span)?;
                 }
@@ -10484,12 +10466,10 @@ impl<'a> Interp<'a> {
             return false;
         };
         let type_name = self.instances[index].type_name.as_str();
-        self.types.iter().any(|ty| {
-            ty.name == type_name
-                && ty
-                    .methods
-                    .iter()
-                    .any(|method| method.name == name && !method.is_static)
+        self.type_named(type_name).is_some_and(|ty| {
+            ty.methods
+                .iter()
+                .any(|method| method.name == name && !method.is_static)
         })
     }
 
@@ -10534,8 +10514,7 @@ impl<'a> Interp<'a> {
     /// declarations; non-physical and `!` fields are excluded).
     fn pack_object(&mut self, index: usize, span: crate::ast::Span) -> Result<Value, ExecError> {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(&type_name) else {
             return Err(self.error("E0401", format!("unknown type '{type_name}'"), span));
         };
         let mut packed: i128 = 0;
@@ -10660,9 +10639,8 @@ impl<'a> Interp<'a> {
     /// TRUE, the unit's own ports (the `any_port` children).
     fn instance_children(&self, index: usize, with_ports: bool) -> Value {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
         let mut children: Vec<Value> = Vec::new();
-        if let Some(ty) = types.iter().find(|t| t.name == type_name) {
+        if let Some(ty) = self.type_named(&type_name) {
             for field in &ty.fields {
                 let Some(value) = self.instances[index].get(&field.name) else {
                     continue;
@@ -10746,11 +10724,10 @@ impl<'a> Interp<'a> {
     /// Whether the type expression names a unit type (directly or
     /// through a when-qualified spelling).
     fn field_type_is_unit(&self, ty: &TypeExpr) -> bool {
-        let types: &[crate::elab::ElaboratedType] = self.types;
         match ty {
-            TypeExpr::Named { name, .. } => types
-                .iter()
-                .any(|t| t.name == *name && t.kind == DeclarationKind::Unit),
+            TypeExpr::Named { name, .. } => self
+                .type_named(name)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit),
             TypeExpr::WhenQualified { base, .. } => self.field_type_is_unit(base),
             _ => false,
         }
@@ -11166,9 +11143,8 @@ impl<'a> Interp<'a> {
             let type_name = &self.instances[*index].type_name;
             let base = type_name.rsplit(' ').next().unwrap_or(type_name);
             let is_unit = self
-                .types
-                .iter()
-                .any(|t| t.name == base && t.kind == DeclarationKind::Unit);
+                .type_named(base)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit);
             if !is_unit {
                 return Err(self.error(
                     "E0402",
@@ -11958,7 +11934,7 @@ impl<'a> Interp<'a> {
         unit_type: &str,
         span: crate::ast::Span,
     ) -> Result<(), ExecError> {
-        if !self.types.iter().any(|ty| ty.name == type_name) {
+        if self.type_named(type_name).is_none() {
             return Err(self.error(
                 "E0401",
                 format!("covers.set_per_inst_for_struct: unknown type '{type_name}'"),
@@ -11966,9 +11942,8 @@ impl<'a> Interp<'a> {
             ));
         }
         if !self
-            .types
-            .iter()
-            .any(|ty| ty.name == unit_type && ty.kind == DeclarationKind::Unit)
+            .type_named(unit_type)
+            .is_some_and(|ty| ty.kind == DeclarationKind::Unit)
         {
             return Err(self.error(
                 "E0402",
@@ -12287,9 +12262,7 @@ impl<'a> Interp<'a> {
             .iter()
             .enumerate()
             .filter(|(owner, _)| {
-                self.types
-                    .iter()
-                    .find(|ty| ty.name == type_name)
+                self.type_named(type_name)
                     .is_some_and(|ty| self.instance_carries_type(*owner, ty))
             })
             .map(|(index, _)| index)
@@ -12492,9 +12465,8 @@ impl<'a> Interp<'a> {
 
     fn instance_is_unit(&self, index: usize) -> bool {
         let type_name = &self.instances[index].type_name;
-        self.types
-            .iter()
-            .any(|t| &t.name == type_name && t.kind == DeclarationKind::Unit)
+        self.type_named(type_name)
+            .is_some_and(|t| t.kind == DeclarationKind::Unit)
     }
 
     /// The effect of a check failure: the last matching rule's, or the
@@ -14236,7 +14208,8 @@ impl<'a> Interp<'a> {
                         .subtype_fields
                         .insert(slot, copied);
                 }
-                if resolve_method_blocks(self.types, &type_name, "copy", span).is_ok() {
+                if resolve_method_blocks(self.types, &self.names, &type_name, "copy", span).is_ok()
+                {
                     self.call_method(new_index, "copy", Vec::new(), span)?;
                 }
                 Ok(Value::Object(new_index))
@@ -14254,18 +14227,16 @@ impl<'a> Interp<'a> {
     /// name take their behavior from the implementing struct's
     /// `numeric_i` methods, not from a plain struct's.
     fn is_custom_numeric_type(&self, name: &str) -> bool {
-        self.types
-            .iter()
-            .any(|t| t.name == name && t.kind == DeclarationKind::NumericType)
+        self.type_named(name)
+            .is_some_and(|t| t.kind == DeclarationKind::NumericType)
     }
 
     /// The implementing struct of custom numeric type `name` — the
     /// `numeric_type` declaration's underlying reference (5.8.4).
     fn numeric_impl_struct(&self, name: &str) -> Option<String> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let declared = types
-            .iter()
-            .find(|t| t.name == name && t.kind == DeclarationKind::NumericType)?;
+        let declared = self
+            .type_named(name)
+            .filter(|t| t.kind == DeclarationKind::NumericType)?;
         declared
             .underlying
             .as_ref()
@@ -14299,7 +14270,7 @@ impl<'a> Interp<'a> {
     ) -> Result<Option<Value>, ExecError> {
         let type_name = self.instances[instance].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        if resolve_method_blocks(types, &type_name, method, span).is_err() {
+        if resolve_method_blocks(types, &self.names, &type_name, method, span).is_err() {
             return Ok(None);
         }
         let value = self.call_method(instance, method, args, span)?;
@@ -15968,10 +15939,8 @@ impl<'a> Interp<'a> {
 
     /// The enumerand names of a declared type, in declaration order.
     fn enumeral_values(&self, type_name: &str) -> Vec<String> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        types
-            .iter()
-            .find(|t| t.name == type_name && t.kind == DeclarationKind::Type)
+        self.type_named(type_name)
+            .filter(|t| t.kind == DeclarationKind::Type)
             .map(|ty| ty.enumerals.iter().map(|e| e.name.clone()).collect())
             .unwrap_or_default()
     }
@@ -16231,11 +16200,7 @@ impl<'a> Interp<'a> {
         while self.next_rule_instance < self.instances.len() {
             let owner = self.next_rule_instance;
             self.next_rule_instance += 1;
-            let Some(ty) = self
-                .types
-                .iter()
-                .find(|ty| ty.name == self.instances[owner].type_name)
-            else {
+            let Some(ty) = self.type_named(&self.instances[owner].type_name) else {
                 continue;
             };
             for declaration in &ty.expects {
@@ -16786,7 +16751,7 @@ impl<'a> Interp<'a> {
             // (11.1.2), and each samples the monitored expression in its
             // own context (a port read resolves through that instance's
             // binding).
-            let Some(view) = self.types.iter().find(|ty| ty.name == trigger.type_name) else {
+            let Some(view) = self.type_named(&trigger.type_name) else {
                 continue;
             };
             let owners: Vec<usize> = self
@@ -16979,7 +16944,7 @@ impl<'a> Interp<'a> {
     fn event_cover_groups(&self, owner: usize, key: &str) -> Vec<(usize, usize)> {
         let mut samples = Vec::new();
         for (entry, coverage) in self.coverage.iter().enumerate() {
-            let Some(ty) = self.types.iter().find(|ty| ty.name == coverage.type_name) else {
+            let Some(ty) = self.type_named(&coverage.type_name) else {
                 continue;
             };
             if !self.instance_carries_type(owner, ty) {
@@ -17047,14 +17012,12 @@ impl<'a> Interp<'a> {
             let unit = path[position].instance;
             let name = &self.instances[unit].type_name;
             if self
-                .types
-                .iter()
-                .any(|ty| ty.name == *name && ty.kind == DeclarationKind::Unit)
+                .type_named(name)
+                .is_some_and(|ty| ty.kind == DeclarationKind::Unit)
                 && (self.type_is_a(name, scope)
                     || self
-                        .types
-                        .iter()
-                        .any(|ty| ty.name == scope && self.active_when_view(unit, ty)))
+                        .type_named(scope)
+                        .is_some_and(|ty| self.active_when_view(unit, ty)))
             {
                 return Some((unit, render_iterator_path(&path[..=position], "sys")));
             }
@@ -17155,9 +17118,7 @@ impl<'a> Interp<'a> {
             } => None,
             TypeExpr::Scalar { .. } => Some(Value::Int(0)),
             TypeExpr::Named { name, .. } => self
-                .types
-                .iter()
-                .find(|ty| ty.name == *name)
+                .type_named(name)
                 .and_then(|ty| ty.underlying.as_ref())
                 .and_then(|ty| self.coverage_prototype(ty, depth + 1)),
             _ => None,
@@ -17197,9 +17158,7 @@ impl<'a> Interp<'a> {
         group: usize,
         name: &str,
     ) -> Option<&crate::ast::CoverItemDecl> {
-        self.types
-            .iter()
-            .find(|ty| ty.name == self.coverage[entry].type_name)?
+        self.type_named(&self.coverage[entry].type_name)?
             .covers
             .iter()
             .filter(|decl| decl.name == self.coverage[entry].groups[group].name)
@@ -17211,17 +17170,11 @@ impl<'a> Interp<'a> {
     }
 
     fn coverage_basic_prototype(&self, entry: usize, group: usize, name: &str) -> Option<Value> {
-        let ty = self
-            .types
-            .iter()
-            .find(|ty| ty.name == self.coverage[entry].type_name)?;
+        let ty = self.type_named(&self.coverage[entry].type_name)?;
         let item = self.coverage_basic_declaration(entry, group, name);
-        let ty = item.and_then(|item| item.ty.as_ref()).or_else(|| {
-            ty.fields
-                .iter()
-                .find(|field| field.name == name)
-                .map(|field| &field.ty)
-        })?;
+        let ty = item
+            .and_then(|item| item.ty.as_ref())
+            .or_else(|| self.field_of(ty, name).map(|field| &field.ty))?;
         self.coverage_prototype(ty, 0)
     }
 
@@ -17826,9 +17779,7 @@ impl<'a> Interp<'a> {
                         .expect("instance walk path is nonempty")
                         .instance;
                     if self
-                        .types
-                        .iter()
-                        .find(|ty| ty.name == entry.type_name)
+                        .type_named(&entry.type_name)
                         .is_some_and(|ty| self.instance_carries_type(owner, ty))
                         && let Some((unit, label)) = self.coverage_unit_on_path(path, scope)
                     {
@@ -18053,9 +18004,7 @@ impl<'a> Interp<'a> {
         let type_name = self.coverage[entry_index].type_name.clone();
         let group_name = self.coverage[entry_index].groups[group_index].name.clone();
         let sources: Vec<_> = self
-            .types
-            .iter()
-            .find(|ty| ty.name == type_name)
+            .type_named(&type_name)
             .into_iter()
             .flat_map(|ty| &ty.covers)
             .filter(|group| group.name == group_name)
@@ -18412,8 +18361,7 @@ impl<'a> Interp<'a> {
         match ty {
             TypeExpr::Scalar { base, width, .. } => scalar_range(*base, width),
             TypeExpr::Named { name, .. } => {
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                let declared = types.iter().find(|t| t.name == *name)?;
+                let declared = self.type_named(name)?;
                 if !declared.enumerals.is_empty() {
                     // An enumeral type's legal values are the
                     // enumerands' indices.
@@ -19747,7 +19695,7 @@ impl<'a> Interp<'a> {
             }
             None => {
                 let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-                if !resolve_method_blocks(self.types, &method_owner, name, span)
+                if !resolve_method_blocks(self.types, &self.names, &method_owner, name, span)
                     .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static))
                 {
                     return self.call_method_on_type(receiver, &method_owner, name, args, span);
@@ -20238,20 +20186,13 @@ impl<'a> Interp<'a> {
                                         _ => None,
                                     });
                                 if let Some(interface_name) = interface_name {
-                                    let declares = self
-                                        .types
-                                        .iter()
-                                        .find(|t| {
-                                            t.name == interface_name
-                                                && t.kind == DeclarationKind::Interface
-                                        })
-                                        .is_some_and(|t| t.methods.iter().any(|m| m.name == *name));
+                                    let declares = self.type_named(&interface_name).filter(|t| t.kind == DeclarationKind::Interface)
+                                        .is_some_and(|t| self.method_of(t, name).is_some());
                                     if declares {
                                         let type_name = self.instances[index].type_name.clone();
-                                        let types: &[crate::elab::ElaboratedType] = self.types;
                                         let provides =
-                                            types.iter().find(|t| t.name == type_name).is_some_and(
-                                                |t| t.methods.iter().any(|m| m.name == *name),
+                                            self.type_named(&type_name).is_some_and(
+                                                |t| self.method_of(t, name).is_some(),
                                             );
                                         if !provides {
                                             return Err(self.error(
@@ -20566,17 +20507,15 @@ impl<'a> Interp<'a> {
                 if matches!(value, Value::Custom { .. }) {
                     return self.custom_numeric_as_a(value, ty, *span);
                 }
-                if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty) {
-                    let types: &[crate::elab::ElaboratedType] = self.types;
-                    if let Ok(index) = usize::try_from(*index)
-                        && let Some(declared) = types.iter().find(|t| t.name == *name)
-                        && let Some(enumeral) = declared.enumerals.get(index)
-                    {
-                        return Ok(Value::Enum {
-                            type_name: name.clone(),
-                            name: enumeral.name.clone(),
-                        });
-                    }
+                if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty)
+                    && let Ok(index) = usize::try_from(*index)
+                    && let Some(declared) = self.type_named(name)
+                    && let Some(enumeral) = declared.enumerals.get(index)
+                {
+                    return Ok(Value::Enum {
+                        type_name: name.clone(),
+                        name: enumeral.name.clone(),
+                    });
                 }
                 if let (Value::Int(index), TypeExpr::InlineEnum { names, .. }) = (&value, ty)
                     && let Ok(index) = usize::try_from(*index)
@@ -21250,13 +21189,10 @@ impl<'a> Interp<'a> {
                     Value::Object(index) => {
                         let declared_view =
                             self.type_is_a(&self.instances[*index].type_name, &view_name);
-                        self.types.iter().find(|ty| ty.name == view_name).map_or(
-                            declared_view,
-                            |view| {
-                                self.instance_in_view_family(*index, view)
-                                    && self.instance_matches_view(*index, view, declared_view)
-                            },
-                        )
+                        self.type_named(&view_name).map_or(declared_view, |view| {
+                            self.instance_in_view_family(*index, view)
+                                && self.instance_matches_view(*index, view, declared_view)
+                        })
                     }
                     _ => false,
                 })
@@ -21298,7 +21234,7 @@ impl<'a> Interp<'a> {
             if current == target {
                 return true;
             }
-            let Some(declared) = self.types.iter().find(|t| t.name == current) else {
+            let Some(declared) = self.type_named(current) else {
                 return false;
             };
             match &declared.base {
@@ -21311,9 +21247,8 @@ impl<'a> Interp<'a> {
 
     /// Whether `name` declares an interface (clause 6.13).
     fn is_interface(&self, name: &str) -> bool {
-        self.types
-            .iter()
-            .any(|t| t.name == name && t.kind == DeclarationKind::Interface)
+        self.type_named(name)
+            .is_some_and(|t| t.kind == DeclarationKind::Interface)
     }
 
     /// Whether interface `name` is `target` or inherits from it (clause
@@ -21329,9 +21264,8 @@ impl<'a> Interp<'a> {
                 return true;
             }
             if let Some(declared) = self
-                .types
-                .iter()
-                .find(|t| t.name == current && t.kind == DeclarationKind::Interface)
+                .type_named(&current)
+                .filter(|t| t.kind == DeclarationKind::Interface)
             {
                 for base in &declared.interface_bases {
                     stack.push(base.clone());
@@ -21347,7 +21281,7 @@ impl<'a> Interp<'a> {
     /// carries the like-chain bases' and the extend blocks' interfaces,
     /// so subtypes implement their base's interfaces.
     fn implements_interface(&self, type_name: &str, iface: &str) -> bool {
-        let Some(declared) = self.types.iter().find(|t| t.name == type_name) else {
+        let Some(declared) = self.type_named(type_name) else {
             return false;
         };
         declared
@@ -21380,9 +21314,8 @@ impl<'a> Interp<'a> {
         }
         if let TypeExpr::Named { name, .. } = ty
             && let Some(declared) = self
-                .types
-                .iter()
-                .find(|entry| entry.name == *name && entry.kind == DeclarationKind::Type)
+                .type_named(name)
+                .filter(|entry| entry.kind == DeclarationKind::Type)
             && let Some(underlying) = &declared.underlying
         {
             return self.resolved_hint_type(underlying, depth + 1);
@@ -21424,7 +21357,7 @@ impl<'a> Interp<'a> {
                 name: self.instances.get(*index)?.type_name.clone(),
                 span,
             },
-            Value::Enum { type_name, .. } if self.types.iter().any(|ty| ty.name == *type_name) => {
+            Value::Enum { type_name, .. } if self.type_named(type_name).is_some() => {
                 TypeExpr::Named {
                     name: type_name.clone(),
                     span,
@@ -21494,11 +21427,9 @@ impl<'a> Interp<'a> {
                         return Some(resolve(owner, &field.ty));
                     }
                     let type_name = &self.instances[index].type_name;
-                    let types: &[crate::elab::ElaboratedType] = self.types;
-                    return types
-                        .iter()
-                        .find(|t| t.name == *type_name)
-                        .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                    return self
+                        .type_named(type_name)
+                        .and_then(|t| self.field_of(t, name))
                         .map(|f| resolve(type_name, &f.ty));
                 }
                 None
@@ -21517,22 +21448,15 @@ impl<'a> Interp<'a> {
                     TypeExpr::WhenQualified { value, base, .. } => when_view_name(&value, &base)?,
                     _ => return None,
                 };
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                types
-                    .iter()
-                    .find(|t| t.name == type_name)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                self.type_named(&type_name)
+                    .and_then(|t| self.field_of(t, name))
                     .map(|f| resolve(&type_name, &f.ty))
             }
             Expr::StaticAccess {
                 type_name, member, ..
             } => {
                 let owner = self.static_field_owner_from(type_name, member)?;
-                let field = self
-                    .static_fields
-                    .get(&owner)?
-                    .iter()
-                    .find(|field| field.name == *member)?;
+                let field = self.static_field_of(&owner, member)?;
                 Some(resolve(&owner, &field.ty))
             }
             _ => None,
@@ -21576,20 +21500,15 @@ impl<'a> Interp<'a> {
                     }
                     let owner = &self.instances[index].type_name;
                     if let Some(field) = self
-                        .types
-                        .iter()
-                        .find(|ty| ty.name == *owner)
-                        .and_then(|ty| ty.fields.iter().find(|field| field.name == *name))
+                        .type_named(owner)
+                        .and_then(|ty| self.field_of(ty, name))
                     {
                         return Some(field.ty.clone());
                     }
                 }
                 if let Some(owner) = self.bare_static_field_owner(me, name) {
                     return self
-                        .static_fields
-                        .get(&owner)?
-                        .iter()
-                        .find(|field| field.name == *name)
+                        .static_field_of(&owner, name)
                         .map(|field| field.ty.clone());
                 }
                 None
@@ -21602,21 +21521,13 @@ impl<'a> Interp<'a> {
             } => {
                 let base = self.context_type_of(object, frame, me, depth + 1)?;
                 let owner = self.creation_type_name(&base)?;
-                self.types
-                    .iter()
-                    .find(|ty| ty.name == owner)?
-                    .fields
-                    .iter()
-                    .find(|field| field.name == *name)
+                self.field_of(self.type_named(&owner)?, name)
                     .map(|field| field.ty.clone())
             }
             Expr::StaticAccess {
                 type_name, member, ..
             } => self
-                .static_fields
-                .get(type_name)?
-                .iter()
-                .find(|field| field.name == *member)
+                .static_field_of(type_name, member)
                 .map(|field| field.ty.clone()),
             Expr::Index { base, .. } => match self
                 .resolved_hint_type(&self.context_type_of(base, frame, me, depth + 1)?, 0)?
@@ -21744,7 +21655,7 @@ impl<'a> Interp<'a> {
         let methods = if is_static {
             self.static_methods.get(owner)?
         } else {
-            &self.types.iter().find(|ty| ty.name == owner)?.methods
+            &self.type_named(owner)?.methods
         };
         methods
             .iter()
@@ -21891,8 +21802,7 @@ impl<'a> Interp<'a> {
                 if type_set_key(ty).as_deref() != Some(type_name.as_str()) {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                let Some(declared) = types.iter().find(|t| t.name == *type_name) else {
+                let Some(declared) = self.type_named(type_name) else {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 };
                 match declared.enumerals.iter().position(|e| e.name == *name) {
@@ -22397,15 +22307,11 @@ impl<'a> Interp<'a> {
         if !self.is_dynamic_subtype_field(declaration) {
             return None;
         }
-        if types
-            .iter()
-            .find(|ty| ty.name == *nominal)
-            .is_some_and(|ty| {
-                ty.fields
-                    .iter()
-                    .any(|field| field.name == name && field.name_span == declaration.name_span)
-            })
-        {
+        if self.type_named(nominal).is_some_and(|ty| {
+            ty.fields
+                .iter()
+                .any(|field| field.name == name && field.name_span == declaration.name_span)
+        }) {
             return None;
         }
         // Inherited copies of one declaration share a slot. Sibling views
@@ -22451,7 +22357,7 @@ impl<'a> Interp<'a> {
             let parent = declaring_view
                 .base
                 .as_deref()
-                .and_then(|base| self.types.iter().find(|ty| ty.name == base));
+                .and_then(|base| self.type_named(base));
             let field_start = parent.map_or(0, |ty| ty.fields.len());
             let constraint_start = parent.map_or(0, |ty| ty.constraints.len());
             let checkpoint = (self.instances.len(), self.instances[index].clone());
@@ -22564,7 +22470,7 @@ impl<'a> Interp<'a> {
             if view.when_of.is_empty() {
                 continue;
             }
-            if !view.fields.iter().any(|f| f.name == field) {
+            if self.field_of(view, field).is_none() {
                 continue;
             }
             if !view_matches_qualifiers(view, qualifiers) {
@@ -22615,9 +22521,48 @@ impl<'a> Interp<'a> {
                 return Some(current.name.clone());
             }
             let base_name = current.base.as_deref()?;
-            current = self.types.iter().find(|t| t.name == base_name)?;
+            current = self.type_named(base_name)?;
         }
         None
+    }
+
+    /// The composed type named `name`, through the shared binding model
+    /// (TS-01 slice 5; the first type of that name).
+    fn type_named(&self, name: &str) -> Option<&'a crate::elab::ElaboratedType> {
+        self.types.get(self.names.composed_type_index(name)?)
+    }
+
+    /// Position of the field `name` in a composed type's field list,
+    /// through the shared binding model.
+    fn field_position(&self, ty: &crate::elab::ElaboratedType, name: &str) -> Option<usize> {
+        self.names
+            .composed_member_index(&ty.name, Namespace::Value, name)
+    }
+
+    /// The field `name` of a composed type, through the binding model.
+    fn field_of<'t>(&self, ty: &'t crate::elab::ElaboratedType, name: &str) -> Option<&'t Field> {
+        ty.fields.get(self.field_position(ty, name)?)
+    }
+
+    /// The static field `name` declared by `owner` itself, through the
+    /// binding model.
+    fn static_field_of(&self, owner: &str, name: &str) -> Option<&'a Field> {
+        let position = self
+            .names
+            .composed_static_index(owner, Namespace::Value, name)?;
+        self.static_fields.get(owner)?.get(position)
+    }
+
+    /// The method `name` of a composed type, through the binding model.
+    fn method_of<'t>(
+        &self,
+        ty: &'t crate::elab::ElaboratedType,
+        name: &str,
+    ) -> Option<&'t MethodDecl> {
+        let position = self
+            .names
+            .composed_member_index(&ty.name, Namespace::Method, name)?;
+        ty.methods.get(position)
     }
 
     fn when_parent(
@@ -22625,7 +22570,7 @@ impl<'a> Interp<'a> {
         view: &crate::elab::ElaboratedType,
     ) -> Option<&'a crate::elab::ElaboratedType> {
         let name = view.base.as_deref()?;
-        self.types.iter().find(|ty| ty.name == name)
+        self.type_named(name)
     }
 
     fn active_when_view(&self, owner: usize, view: &crate::elab::ElaboratedType) -> bool {
@@ -22657,7 +22602,7 @@ impl<'a> Interp<'a> {
     ) -> Vec<&'a KeepConstraint> {
         let types: &'a [crate::elab::ElaboratedType] = self.types;
         let nominal = &self.instances[owner].type_name;
-        let Some(ty) = types.iter().find(|ty| &ty.name == nominal) else {
+        let Some(ty) = self.type_named(nominal) else {
             return Vec::new();
         };
         let mut constraints: Vec<_> = ty.constraints.iter().collect();
@@ -22772,13 +22717,12 @@ impl<'a> Interp<'a> {
     fn registered_event_key(&self, owner: usize, name: &str, scope: Option<&str>) -> String {
         let nominal = &self.instances[owner].type_name;
         let declares = |event: &crate::ast::EventDecl| !event.is_static && event.name == name;
-        if self.types.iter().any(|ty| {
-            &ty.name == nominal
-                && (ty.events.iter().any(declares)
-                    || ty
-                        .ports
-                        .iter()
-                        .any(|port| port.is_event && port.name == name))
+        if self.type_named(nominal).is_some_and(|ty| {
+            ty.events.iter().any(declares)
+                || ty
+                    .ports
+                    .iter()
+                    .any(|port| port.is_event && port.name == name)
         }) {
             return instance_event_key(owner, name);
         }
@@ -22846,7 +22790,7 @@ impl<'a> Interp<'a> {
         field: &str,
         span: crate::ast::Span,
     ) -> Result<(), ExecError> {
-        let Some(declaration) = view.fields.iter().find(|f| f.name == field) else {
+        let Some(declaration) = self.field_of(view, field) else {
             return Err(self.error("E0401", format!("unknown field '{field}'"), span));
         };
         if declaration.no_gen || declaration.is_const {
@@ -23046,9 +22990,7 @@ impl<'a> Interp<'a> {
                 // the same declaring-owner walk as reads, including parents.
                 if let Some(owner) = self.bare_static_field_owner(me, name) {
                     let declared = self
-                        .static_fields
-                        .get(&owner)
-                        .and_then(|fields| fields.iter().find(|field| field.name == *name))
+                        .static_field_of(&owner, name)
                         .map(|field| field.ty.clone());
                     let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                     self.statics
@@ -23091,10 +23033,8 @@ impl<'a> Interp<'a> {
                 }
                 let owner_type = self.instances[index].type_name.clone();
                 let declared: Option<TypeExpr> = self
-                    .types
-                    .iter()
-                    .find(|t| t.name == owner_type)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                    .type_named(&owner_type)
+                    .and_then(|t| self.field_of(t, name))
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 if self.instances[index].set(name, value) {
@@ -23147,11 +23087,7 @@ impl<'a> Interp<'a> {
                     let field_span = *field_span;
                     self.materialize_qualified_field(index, view, field, field_span)?;
                 }
-                let declared: Option<TypeExpr> = view
-                    .fields
-                    .iter()
-                    .find(|f| f.name == *field)
-                    .map(|f| f.ty.clone());
+                let declared: Option<TypeExpr> = self.field_of(view, field).map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 self.instances[index].set(field, value);
                 self.refresh_view_units(index)
@@ -23164,10 +23100,8 @@ impl<'a> Interp<'a> {
                 // occurrence, visible to every instance. The member's
                 // declared type still binds the value (T7.1).
                 let declared: Option<TypeExpr> = self
-                    .types
-                    .iter()
-                    .find(|t| t.name == *type_name)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *member))
+                    .type_named(type_name)
+                    .and_then(|t| self.field_of(t, member))
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 if let Some(fields) = self.statics.get_mut(type_name) {
@@ -26967,7 +26901,7 @@ impl<'a> Interp<'a> {
                 false,
             ),
         };
-        if resolve_method_blocks(self.types, &type_name, &name, co.span).is_err() {
+        if resolve_method_blocks(self.types, &self.names, &type_name, &name, co.span).is_err() {
             return if main {
                 TurnOutcome::Complete
             } else {
