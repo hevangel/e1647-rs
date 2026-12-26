@@ -155,6 +155,8 @@ pub struct ResolveModel {
     /// first of that name), used by the interpreter's lookups without
     /// allocating a key.
     composed: BTreeMap<String, ComposedType>,
+    /// Static registry entries by owner name.
+    composed_statics: BTreeMap<String, StaticMembers>,
 }
 
 /// One composed type's binding, its position in the elaborated type list
@@ -166,8 +168,13 @@ struct ComposedType {
     fields: MemberIndex,
     methods: MemberIndex,
     events: MemberIndex,
-    static_fields: MemberIndex,
-    static_methods: MemberIndex,
+}
+
+/// One owner's static registry entries.
+#[derive(Debug, Clone, Default)]
+struct StaticMembers {
+    fields: MemberIndex,
+    methods: MemberIndex,
 }
 
 /// Member name to its binding and position in the declaring list (the
@@ -228,6 +235,7 @@ impl ResolveModel {
             binding_modules: BTreeMap::new(),
             type_scope_names: BTreeMap::new(),
             composed: BTreeMap::new(),
+            composed_statics: BTreeMap::new(),
         }
     }
 
@@ -899,8 +907,6 @@ impl ResolveModel {
                 fields: MemberIndex::new(),
                 methods: MemberIndex::new(),
                 events: MemberIndex::new(),
-                static_fields: MemberIndex::new(),
-                static_methods: MemberIndex::new(),
             };
             if ty.kind == DeclarationKind::Type {
                 let mut seen = std::collections::BTreeSet::new();
@@ -963,9 +969,6 @@ impl ResolveModel {
         let owners: std::collections::BTreeSet<&String> =
             fields.keys().chain(methods.keys()).collect();
         for owner in owners {
-            if !self.composed.contains_key(owner.as_str()) {
-                continue;
-            }
             let scope = self.push_scope(self.root(), ScopeKind::Static);
             for (position, field) in fields.get(owner).into_iter().flatten().enumerate() {
                 let id = self.declare(
@@ -976,10 +979,9 @@ impl ResolveModel {
                     field.name_span,
                     Some(field.ty.clone()),
                 );
-                if let Some(composed) = self.composed.get_mut(owner.as_str()) {
-                    let entry = composed.static_fields.entry(field.name.clone());
-                    entry.or_insert((id, position));
-                }
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.fields.entry(field.name.clone());
+                entry.or_insert((id, position));
             }
             for (position, method) in methods.get(owner).into_iter().flatten().enumerate() {
                 let id = self.declare(
@@ -990,10 +992,9 @@ impl ResolveModel {
                     method.name_span,
                     None,
                 );
-                if let Some(composed) = self.composed.get_mut(owner.as_str()) {
-                    let entry = composed.static_methods.entry(method.name.clone());
-                    entry.or_insert((id, position));
-                }
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.methods.entry(method.name.clone());
+                entry.or_insert((id, position));
             }
         }
     }
@@ -1038,10 +1039,10 @@ impl ResolveModel {
         namespace: Namespace,
         name: &str,
     ) -> Option<usize> {
-        let composed = self.composed.get(type_name)?;
+        let statics = self.composed_statics.get(type_name)?;
         let members = match namespace {
-            Namespace::Value => &composed.static_fields,
-            Namespace::Method => &composed.static_methods,
+            Namespace::Value => &statics.fields,
+            Namespace::Method => &statics.methods,
             Namespace::Type | Namespace::Event => return None,
         };
         Some(members.get(name)?.1)

@@ -1201,6 +1201,26 @@ fn composed_static_lookups_match_the_former_scans() {
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
         let mut m = ResolveModel::from_composed_types(&elaborated.types);
         m.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+        // Every static owner is covered, composed type or not.
+        for owner in elaborated
+            .static_fields
+            .keys()
+            .chain(elaborated.static_methods.keys())
+        {
+            let fields = elaborated.static_fields.get(owner);
+            for (position, field) in fields.into_iter().flatten().enumerate() {
+                let first = fields
+                    .into_iter()
+                    .flatten()
+                    .position(|f| f.name == field.name);
+                assert_eq!(
+                    m.composed_static_index(owner, Namespace::Value, &field.name),
+                    first,
+                    "{}: {owner} static {position}",
+                    path.display()
+                );
+            }
+        }
         for ty in &elaborated.types {
             let fields = elaborated.static_fields.get(&ty.name);
             let methods = elaborated.static_methods.get(&ty.name);
@@ -1239,4 +1259,26 @@ fn composed_static_lookups_match_the_former_scans() {
         }
     });
     assert!(checked > 200, "{checked}");
+}
+
+/// The interpreter answers "the type named N of kind K" as "the type named
+/// N, if it is of kind K". That equals the former scan when composed type
+/// names are unique, which holds for every source without `E0201`.
+#[test]
+fn composed_type_names_are_unique_without_e0201() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let model = ResolveModel::from_declarations(&parsed.declarations);
+        if !model.duplicate_type_diagnostics().is_empty() {
+            return;
+        }
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut seen = std::collections::BTreeSet::new();
+        for ty in &elaborated.types {
+            assert!(seen.insert(&ty.name), "{}: {}", path.display(), ty.name);
+            checked += 1;
+        }
+    });
+    assert!(checked > 100, "{checked}");
 }
