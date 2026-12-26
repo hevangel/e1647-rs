@@ -10,3 +10,6 @@ define <bad_ref'exp> "REF <exp>" as {
 define <leading'exp> "<exp> TAIL" as {
     1;
 };
+define <grouped'exp> "REP (a|b)* end" as {
+    1;
+};

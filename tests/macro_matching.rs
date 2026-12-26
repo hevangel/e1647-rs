@@ -111,7 +111,9 @@ fn longest_match_wins_and_options_prefer_matching() {
     // Documented rule: a non-terminal takes the longest run first, and
     // the rest of the pattern must still match.
     let defs = r#"define <a'exp> "TWO <exp> [x] <exp>" as { [$1 | $2] };"#;
-    assert_eq!(invoke(defs, "y = TWO a x b;").0, "y = [ a x | b ] ;");
+    assert_eq!(invoke(defs, "y = TWO a + c x b;").0, "y = [ a + c | b ] ;");
+    // `a x` is not an expression, so the grammar check shortens it.
+    assert_eq!(invoke(defs, "y = TWO a x b;").0, "y = [ a | b ] ;");
     // An option prefers matching to being skipped: `x` is taken by it.
     let defs = r#"define <a'exp> "TWO <name> [x] <name>" as { [$1 | $2] };"#;
     assert_eq!(invoke(defs, "y = TWO a x b;").0, "y = [ a | b ] ;");
@@ -170,7 +172,7 @@ fn pattern_must_begin_with_a_literal_e0524() {
 fn exhausted_search_budget_reports_e0522() {
     // Many adjacent unconstrained elements force a combinatorial search
     // that fails at the end; the bounded search reports it.
-    let elements = (0..12).map(|_| "<exp>").collect::<Vec<_>>().join(" ");
+    let elements = (0..12).map(|_| "<blob>").collect::<Vec<_>>().join(" ");
     let defs = format!(r#"define <a'exp> "BT {elements} END" as {{ 1 }};"#);
     let args = (0..40).map(|_| "z").collect::<Vec<_>>().join(" ");
     let (_, codes) = invoke(&defs, &format!("x = BT {args};"));
@@ -216,4 +218,44 @@ define <high'exp> "R <name>" as computed {
     if FALSE and unknown() { result = "no"; } else { result = "yes"; };
 };"#;
     assert_eq!(invoke(defs, "x = R v;").0, "x = yes ;");
+}
+
+#[test]
+fn category_grammars_use_the_parser() {
+    // exp: a valid expression run is taken; a non-expression is shortened
+    // away or fails the match.
+    let defs = r#"define <e'exp> "EXPR <exp> ;" as { ok };"#;
+    assert_eq!(invoke(defs, "x = EXPR a + b * 2 ;;").0, "x = ok ;");
+    assert_eq!(invoke(defs, "x = EXPR a + ;;").0, "x = EXPR a + ; ;");
+    assert_eq!(invoke(defs, "x = EXPR a b ;;").0, "x = EXPR a b ; ;");
+    // type
+    let defs = r#"define <t'exp> "TY <type> ;" as { ty };"#;
+    assert_eq!(invoke(defs, "x = TY list of uint ;;").0, "x = ty ;");
+    assert_eq!(invoke(defs, "x = TY 1 + ;;").0, "x = TY 1 + ; ;");
+    // action
+    let defs = r#"define <a'action> "DO <action> ;" as { act };"#;
+    assert_eq!(invoke(defs, "DO x = 1 ;;").0, "act ;");
+    assert_eq!(invoke(defs, "DO = = ;;").0, "DO = = ; ;");
+    // struct_member
+    let defs = r#"define <m'struct_member> "FIELD <struct_member> ;" as { f : int };"#;
+    assert_eq!(invoke(defs, "FIELD g : uint ;;").0, "f : int ;");
+    assert_eq!(invoke(defs, "FIELD g : ;;").0, "FIELD g : ; ;");
+}
+
+#[test]
+fn nested_invocations_are_not_rejected_by_the_category_grammar() {
+    let defs = r#"define <i'action> "BUMP <name>" as { <name> += 1 };
+define <o'action> "TWICE <action> ;" as { <action>; <action> };"#;
+    assert_eq!(invoke(defs, "TWICE BUMP x ;;").0, "x += 1 ; x += 1 ;");
+}
+
+#[test]
+fn group_repetition_is_a_documented_non_goal_e0820() {
+    for pattern in ["REP (a|b)* end", "REP (a|b)+", "REP [(a|b)?]"] {
+        let (_, codes) = expand(&format!(r#"define <r'exp> "{pattern}" as {{ 1 }};"#));
+        assert_eq!(codes, ["E0820"], "{pattern}");
+    }
+    // A literal `*` separated from the group stays legal.
+    let (_, codes) = expand(r#"define <r'exp> "MUL (a|b) * <exp>" as { 1 };"#);
+    assert!(codes.is_empty());
 }

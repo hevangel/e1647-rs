@@ -48,13 +48,22 @@
 //!   alternatives in written order with the rest of the pattern as the
 //!   continuation; an option prefers matching. The first complete match
 //!   wins; the search is bounded and exhaustion is E0522.
+//! - Category grammars: `exp`, `type`, `action`, `struct_member` and
+//!   `statement` captures must parse with the repo's parser in the
+//!   category's position (`grammar_accepts`); a candidate run that does
+//!   not parse is shortened like any other failed match. `block`,
+//!   `file`, `cmd` and unknown categories stay shape-checked. A run
+//!   containing the leading literal of a defined macro may hold a nested
+//!   invocation the parser cannot read before expansion, so it is
+//!   shape-checked only; the parser still judges the final expansion.
+//! - Group repetition `( ... )*` is a deliberate non-goal (no lawful
+//!   source defines it); an adjacent `)*`/`)+`/`)?` is E0820 and the
+//!   macro is inert. Repetition is `<kind,...>` or a plural kind.
 //! - Unreadable patterns are E0520 and the macro is inert.
 //!
-//! Remaining v1 limits: the computed-body interpreter reads only a
-//! restricted statement subset (see `evaluate_computed_body`), so
-//! method-style calls, `is a` checks, and list/number
-//! expressions are not evaluated and such bodies decline; category
-//! grammars beyond the token-shape checks above are not enforced.
+//! Remaining limits: the computed-body interpreter reads only a
+//! restricted statement subset (see `evaluate_computed_body`); bodies
+//! outside it decline.
 
 use std::collections::HashMap;
 
@@ -151,6 +160,14 @@ fn compile_pattern(
         )
     };
     let characters: Vec<char> = pattern.chars().collect();
+    if has_group_repetition(&characters) {
+        return Err((
+            "E0820",
+            format!(
+                "group repetition `( ... )*`, `( ... )+` or `( ... )?` in match expression \"{pattern}\" is not supported: no lawful source defines it; use `<kind,...>` or a plural kind, or separate the literal with whitespace"
+            ),
+        ));
+    }
     let mut cursor = 0usize;
     let mut terms = parse_terms(&characters, &mut cursor, true).ok_or_else(unreadable)?;
     if cursor != characters.len() {
@@ -174,6 +191,31 @@ fn compile_pattern(
         ));
     }
     Ok((terms, slots))
+}
+
+/// Whether an unescaped `)` is immediately followed by `*`, `+` or `?`
+/// and then whitespace, a closing bracket or the end (the shape of a
+/// regular-expression style group repetition). A `*` or `+` separated
+/// from the group by whitespace stays an ordinary literal terminal.
+fn has_group_repetition(characters: &[char]) -> bool {
+    let mut index = 0;
+    while index < characters.len() {
+        match characters[index] {
+            '\\' => index += 1,
+            ')' => {
+                if matches!(characters.get(index + 1), Some('*' | '+' | '?'))
+                    && characters
+                        .get(index + 2)
+                        .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']'))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Number the non-terminals in textual order (the `$n` order).
@@ -428,8 +470,46 @@ fn item_accepts(kind: &str, item: &[Token]) -> bool {
         }
         "num" => item.len() == 1 && matches!(item[0].kind, TokenKind::Number(_)),
         "string" => item.len() == 1 && matches!(item[0].kind, TokenKind::StringLiteral(_)),
+        "exp" | "type" | "action" | "struct_member" | "statement" => grammar_accepts(kind, item),
         _ => true,
     }
+}
+
+thread_local! {
+    /// Memo of category-grammar verdicts, keyed by category and the
+    /// rendered item text (the search re-asks the same question often).
+    static GRAMMAR_VERDICTS: std::cell::RefCell<HashMap<(String, String), bool>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Category grammar check (LANG-03): the item must be accepted by the
+/// repo's own parser in the syntactic position of the category. The
+/// item is rendered to text, embedded in the smallest source context
+/// where the category is legal and parsed without the cross-declaration
+/// checks; any syntax diagnostic rejects it. Capture slicing stays
+/// token-based; this only decides whether a candidate run is legal.
+/// Categories `name`, `num` and `string` are one-token shapes (see
+/// `item_accepts`); `block`, `file` and `cmd` have no standalone parser
+/// entry point and stay shape-checked.
+fn grammar_accepts(kind: &str, item: &[Token]) -> bool {
+    let text = render_tokens_text(item);
+    let key = (kind.to_owned(), text);
+    if let Some(verdict) = GRAMMAR_VERDICTS.with(|memo| memo.borrow().get(&key).copied()) {
+        return verdict;
+    }
+    let text = &key.1;
+    let source = match kind {
+        "exp" => format!("struct __m {{ m() is {{ var __v := {text}; }}; }};"),
+        "type" => format!("struct __m {{ __f : {text}; }};"),
+        "action" => format!("struct __m {{ m() is {{ {text}; }}; }};"),
+        "struct_member" => format!("struct __m {{ {text}; }};"),
+        _ => format!("{text};"),
+    };
+    let verdict = crate::parser::parse_unchecked(&source)
+        .diagnostics
+        .is_empty();
+    GRAMMAR_VERDICTS.with(|memo| memo.borrow_mut().insert(key, verdict));
+    verdict
 }
 
 /// Whether the whole token run is a legal capture for the repetition
@@ -487,6 +567,7 @@ fn match_terms(
     slots: &mut Vec<Option<Vec<Token>>>,
     budget: &mut u32,
     exhausted: &mut bool,
+    macros: &[ScannedMacro],
 ) -> bool {
     if *budget == 0 {
         *exhausted = true;
@@ -503,7 +584,7 @@ fn match_terms(
             };
             if token_text(token) == text {
                 *cursor += 1;
-                match_terms(rest, tokens, cursor, slots, budget, exhausted)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
             } else {
                 false
             }
@@ -544,11 +625,24 @@ fn match_terms(
                     return false;
                 }
                 *budget -= 1;
-                if capture_accepts(kind, *repeat, &tokens[start..end]) {
+                let run = &tokens[start..end];
+                // Nested invocations are unreadable before expansion.
+                let nested = run.iter().any(|token| {
+                    macros
+                        .iter()
+                        .any(|m| anchor(&m.terms) == Some(token_text(token)))
+                });
+                let grammar = matches!(
+                    kind.as_str(),
+                    "exp" | "type" | "action" | "struct_member" | "statement"
+                );
+                // `block` is shape-checked only.
+                let checked = if nested && grammar { "block" } else { kind };
+                if capture_accepts(checked, *repeat, run) {
                     let saved_slots = slots.clone();
                     slots[*slot] = Some(tokens[start..end].to_vec());
                     *cursor = end;
-                    if match_terms(rest, tokens, cursor, slots, budget, exhausted) {
+                    if match_terms(rest, tokens, cursor, slots, budget, exhausted, macros) {
                         return true;
                     }
                     *slots = saved_slots;
@@ -567,7 +661,7 @@ fn match_terms(
                 let saved_slots = slots.clone();
                 let mut sequence = branch.clone();
                 sequence.extend_from_slice(rest);
-                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted) {
+                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted, macros) {
                     return true;
                 }
                 *cursor = saved;
@@ -577,7 +671,7 @@ fn match_terms(
                 }
             }
             if *optional {
-                match_terms(rest, tokens, cursor, slots, budget, exhausted)
+                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
             } else {
                 false
             }
@@ -630,6 +724,7 @@ fn expand_at(
             &mut slots,
             &mut budget,
             exhausted,
+            macros,
         ) {
             continue;
         }
