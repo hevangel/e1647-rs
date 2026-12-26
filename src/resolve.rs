@@ -151,13 +151,28 @@ pub struct ResolveModel {
     type_scope_names: BTreeMap<ScopeId, String>,
     /// Module that declared each type binding.
     binding_modules: BTreeMap<BindingId, usize>,
-    /// Position of each composed type's binding in the elaborated type
-    /// list (runtime lookups return indices into that list).
-    composed_type_index: BTreeMap<BindingId, usize>,
-    /// Position of each composed member's binding in its type's field,
-    /// method or event list.
-    composed_member_index: BTreeMap<BindingId, usize>,
+    /// Name index over the composed types (one entry per type name, the
+    /// first of that name), used by the interpreter's lookups without
+    /// allocating a key.
+    composed: BTreeMap<String, ComposedType>,
 }
+
+/// One composed type's binding, its position in the elaborated type list
+/// and its members by namespace and name.
+#[derive(Debug, Clone)]
+struct ComposedType {
+    binding: BindingId,
+    index: usize,
+    fields: MemberIndex,
+    methods: MemberIndex,
+    events: MemberIndex,
+    static_fields: MemberIndex,
+    static_methods: MemberIndex,
+}
+
+/// Member name to its binding and position in the declaring list (the
+/// first declaration of that name).
+type MemberIndex = BTreeMap<String, (BindingId, usize)>;
 
 /// One loaded file in the module graph: its direct imports (module
 /// indices) and the type bindings it declares.
@@ -212,8 +227,7 @@ impl ResolveModel {
             reference_modules: Vec::new(),
             binding_modules: BTreeMap::new(),
             type_scope_names: BTreeMap::new(),
-            composed_type_index: BTreeMap::new(),
-            composed_member_index: BTreeMap::new(),
+            composed: BTreeMap::new(),
         }
     }
 
@@ -879,7 +893,15 @@ impl ResolveModel {
             );
             model.binding_scopes.insert(binding, scope);
             model.type_scope_names.insert(scope, ty.name.clone());
-            model.composed_type_index.insert(binding, type_index);
+            let mut composed = ComposedType {
+                binding,
+                index: type_index,
+                fields: MemberIndex::new(),
+                methods: MemberIndex::new(),
+                events: MemberIndex::new(),
+                static_fields: MemberIndex::new(),
+                static_methods: MemberIndex::new(),
+            };
             if ty.kind == DeclarationKind::Type {
                 let mut seen = std::collections::BTreeSet::new();
                 for (position, enumeral) in ty.enumerals.iter().enumerate() {
@@ -898,7 +920,8 @@ impl ResolveModel {
                     field.name_span,
                     Some(field.ty.clone()),
                 );
-                model.composed_member_index.insert(id, position);
+                let entry = composed.fields.entry(field.name.clone());
+                entry.or_insert((id, position));
             }
             for (position, method) in ty.methods.iter().enumerate() {
                 let id = model.declare(
@@ -909,7 +932,8 @@ impl ResolveModel {
                     method.name_span,
                     None,
                 );
-                model.composed_member_index.insert(id, position);
+                let entry = composed.methods.entry(method.name.clone());
+                entry.or_insert((id, position));
             }
             for (position, event) in ty.events.iter().enumerate() {
                 let id = model.declare(
@@ -920,17 +944,69 @@ impl ResolveModel {
                     event.name_span,
                     None,
                 );
-                model.composed_member_index.insert(id, position);
+                let entry = composed.events.entry(event.name.clone());
+                entry.or_insert((id, position));
             }
+            model.composed.entry(ty.name.clone()).or_insert(composed);
         }
         model
+    }
+
+    /// Add the static registries to a [`Self::from_composed_types`]
+    /// model: each type's static fields and methods, in their own scope so
+    /// they never collide with instance members.
+    pub fn declare_composed_statics(
+        &mut self,
+        fields: &BTreeMap<String, Vec<crate::ast::Field>>,
+        methods: &BTreeMap<String, Vec<MethodDecl>>,
+    ) {
+        let owners: std::collections::BTreeSet<&String> =
+            fields.keys().chain(methods.keys()).collect();
+        for owner in owners {
+            if !self.composed.contains_key(owner.as_str()) {
+                continue;
+            }
+            let scope = self.push_scope(self.root(), ScopeKind::Static);
+            for (position, field) in fields.get(owner).into_iter().flatten().enumerate() {
+                let id = self.declare(
+                    scope,
+                    Namespace::Value,
+                    BindingKind::Static,
+                    &field.name,
+                    field.name_span,
+                    Some(field.ty.clone()),
+                );
+                if let Some(composed) = self.composed.get_mut(owner.as_str()) {
+                    let entry = composed.static_fields.entry(field.name.clone());
+                    entry.or_insert((id, position));
+                }
+            }
+            for (position, method) in methods.get(owner).into_iter().flatten().enumerate() {
+                let id = self.declare(
+                    scope,
+                    Namespace::Method,
+                    BindingKind::Static,
+                    &method.name,
+                    method.name_span,
+                    None,
+                );
+                if let Some(composed) = self.composed.get_mut(owner.as_str()) {
+                    let entry = composed.static_methods.entry(method.name.clone());
+                    entry.or_insert((id, position));
+                }
+            }
+        }
     }
 
     /// Index (in the elaborated type list) of the first composed type
     /// named `name`.
     pub fn composed_type_index(&self, name: &str) -> Option<usize> {
-        let first = self.type_candidates(name).into_iter().next()?;
-        self.composed_type_index.get(&first).copied()
+        Some(self.composed.get(name)?.index)
+    }
+
+    /// The type binding of the first composed type named `name`.
+    pub fn composed_type_binding(&self, name: &str) -> Option<BindingId> {
+        Some(self.composed.get(name)?.binding)
     }
 
     /// Index of the first member named `name` in the given namespace of
@@ -944,12 +1020,31 @@ impl ResolveModel {
         namespace: Namespace,
         name: &str,
     ) -> Option<usize> {
-        let first = self.type_candidates(type_name).into_iter().next()?;
-        let scope = self.binding_scopes.get(&first)?;
-        let ids = self.scopes[scope.0 as usize]
-            .bindings
-            .get(&(namespace, name.to_owned()))?;
-        self.composed_member_index.get(ids.first()?).copied()
+        let composed = self.composed.get(type_name)?;
+        let members = match namespace {
+            Namespace::Value => &composed.fields,
+            Namespace::Method => &composed.methods,
+            Namespace::Event => &composed.events,
+            Namespace::Type => return None,
+        };
+        Some(members.get(name)?.1)
+    }
+
+    /// Position of the static member `name` declared by `type_name` itself
+    /// in its static field (value) or static method (method) registry.
+    pub fn composed_static_index(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<usize> {
+        let composed = self.composed.get(type_name)?;
+        let members = match namespace {
+            Namespace::Value => &composed.static_fields,
+            Namespace::Method => &composed.static_methods,
+            Namespace::Type | Namespace::Event => return None,
+        };
+        Some(members.get(name)?.1)
     }
 
     /// The type that declares an enumerand binding.

@@ -1189,3 +1189,54 @@ fn composed_model_numbers_enumerands_like_the_enumeral_model() {
     assert_eq!(m.enumerand_ordinal("s", "green"), None);
     assert_eq!(m.composed_type_index("s"), Some(1));
 }
+
+/// The static registries in the composed model (TS-01 slice 5): positions
+/// match the former scans and statics stay apart from instance members.
+#[test]
+fn composed_static_lookups_match_the_former_scans() {
+    use e1647::resolve::Namespace;
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let mut m = ResolveModel::from_composed_types(&elaborated.types);
+        m.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+        for ty in &elaborated.types {
+            let fields = elaborated.static_fields.get(&ty.name);
+            let methods = elaborated.static_methods.get(&ty.name);
+            let probes: Vec<&str> = fields
+                .into_iter()
+                .flatten()
+                .map(|f| f.name.as_str())
+                .chain(methods.into_iter().flatten().map(|f| f.name.as_str()))
+                .chain(ty.fields.iter().map(|f| f.name.as_str()))
+                .chain(["no_such_member"])
+                .collect();
+            for probe in probes {
+                assert_eq!(
+                    m.composed_static_index(&ty.name, Namespace::Value, probe),
+                    fields.and_then(|list| list.iter().position(|f| f.name == probe)),
+                    "{}: {}.{probe} static field",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_static_index(&ty.name, Namespace::Method, probe),
+                    methods.and_then(|list| list.iter().position(|f| f.name == probe)),
+                    "{}: {}.{probe} static method",
+                    path.display(),
+                    ty.name
+                );
+                assert_eq!(
+                    m.composed_member_index(&ty.name, Namespace::Value, probe),
+                    ty.fields.iter().position(|f| f.name == probe),
+                    "{}: {}.{probe} instance field",
+                    path.display(),
+                    ty.name
+                );
+                checked += 1;
+            }
+        }
+    });
+    assert!(checked > 200, "{checked}");
+}
