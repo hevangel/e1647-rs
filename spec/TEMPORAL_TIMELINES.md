@@ -6,9 +6,9 @@ compound timelines are implemented. TMP-02 (value history), TMP-03
 (same-cycle samples), TMP-04 (rebinding/indexed paths) and HDL-02 (scheduler
 coordination) build on it.
 
-## Current model
+## Original model
 
-The interpreter keeps one global cycle log. `emit` appends an event
+Before the migration slices below, the interpreter kept one global cycle log. `emit` appends an event
 occurrence to the current cycle state; temporal waits and rules retain
 expression-result samples and re-evaluate over that log. This works for the
 tested single-timeline subset, but it has three structural limits:
@@ -178,19 +178,47 @@ injected histories remain the deterministic test seam.
   removed. `RunResult::shadow_divergences` now counts timeline
   inconsistencies (global cycle timeline versus the sum of event
   timelines, per cycle); it is 0 on all fixtures.
-- Slice 3 (event clocks) and slice 4 (per-instance compound timelines):
-  partly. Event keys are physical instance keys, so each instance's event
-  has its own timeline and compound events do not share matches across
-  instances. A path cursor still reads every event timeline instead of
-  only the operands' timelines, and explicit event clocks still select
-  cycles (`temporal_sampling_occurs`) rather than being sample streams of
-  their own.
-- Slice 5 (same-cycle samples, TMP-03): not started. `PathCursor` folds
-  the occurrences of one cycle into one `State` with a count, so
-  occurrences in one cycle are still collapsed for temporal evaluation.
-  Splitting them needs the path to carry one state per `(cycle, sequence)`
-  and a decision on how cycle-based operators count them.
+- Slice 3 (event clocks): partly. An edge sample under an explicit event
+  clock is taken from the clock's own event timeline and carries that
+  sample's id. Other atoms still ignore their `@event` during evaluation
+  (the `Sampled` node evaluates its operand on the same states).
+- Slice 4 (per-instance compound timelines): landed. Event keys are
+  physical instance keys, a path cursor reads only its operands' event
+  timelines and its own sample context, and a finished monitor releases
+  that context's samples.
+- Slice 5 (same-cycle samples, TMP-03): landed for event occurrences; the
+  counting rules are below.
 - Slices 6 and 7 (rebinding/indexed paths, HDL edges): not started.
+
+## Counting same-cycle occurrences (TMP-03)
+
+A monitor's path has one state per sampling point. A cycle has as many
+points as its most-repeated operand event has occurrences, and one point
+when nothing repeats. The last point is the cycle close and holds every
+operand event of the cycle. An event that fired `n` times is also present in
+the `n - 1` points before it.
+
+- Event atoms, sequences, event repeats (`[n]*@e`) and `=>` see each
+  occurrence. `wait [2]*@e` completes on two emissions in one cycle, and
+  `@e => q` opens one obligation per occurrence.
+- `cycle`, `[n]*cycle` and delays consume whatever is left of the current
+  cycle plus one whole cycle, so extra occurrences do not change cycle
+  counts.
+- Propositions and edges are sampled once per cycle, at the cycle close.
+  The other points read "no edge", and neither a proposition nor its `not`
+  or `fail` holds there. Repeated occurrences therefore never repeat a
+  sample. A conjunction with an event of the cycle still matches, at the
+  close.
+
+Limits:
+
+- Order between *different* events of one cycle is not represented. When an
+  event repeats, its earlier occurrences precede every other event of the
+  cycle, so `{@x; @y}` matches `y, x, x` emitted in one cycle.
+- Expression values are not re-sampled per occurrence (TMP-02).
+- Existing gap, not changed here: a sequence matches when its items are
+  used up even if states remain, so a sequence on the left of `=>` can open
+  obligations at later states.
 
 ## Test matrix
 

@@ -15,6 +15,11 @@ fn temporal_detach_fixtures() {
     check_fixture_directory("temporal-detach");
 }
 
+#[test]
+fn temporal_same_cycle_fixtures() {
+    check_fixture_directory("temporal-samecycle");
+}
+
 fn check_fixture_directory(name: &str) {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")

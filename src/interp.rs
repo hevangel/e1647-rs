@@ -818,7 +818,8 @@ struct TemporalWaitSampling {
     te: crate::ast::TemporalExpr,
     frame: Frame,
     me: Option<usize>,
-    observed: usize,
+    /// The last cycle whose sampling points have all been checked.
+    observed: u64,
     path: crate::timeline::PathCursor,
 }
 
@@ -18274,14 +18275,17 @@ impl<'a> Interp<'a> {
             None => &mut local,
         };
         let states = cursor.sync(&sources, start as u64, self.cycle + 1, self.cycle);
-        let len = states.len();
-        for end in observed.saturating_sub(1)..len {
+        // Re-check every point of the last observed cycle: it may have
+        // been open then, and its samples or points may have changed.
+        let first = states.partition_point(|state| state.point().0 < observed);
+        let latest = states.last().map_or(0, |state| state.point().0);
+        for end in first..states.len() {
             if crate::temporal::succeeds(te, &states[..=end], &callbacks)? {
                 return Ok(true);
             }
         }
         if let Some(sampling) = self.temporal_wait_sampling.get_mut(&context) {
-            sampling.observed = len;
+            sampling.observed = latest;
         }
         Ok(false)
     }
