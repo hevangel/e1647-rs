@@ -41,15 +41,40 @@ pub struct State {
     booleans: Vec<(u64, crate::ast::Expr, Option<bool>)>,
     numerics: Vec<(u64, crate::ast::Expr, Option<i128>)>,
     edges: Vec<(u64, EdgeRoutine, crate::ast::Expr, Option<bool>)>,
+    /// The sampling point `(cycle, sequence)` this state stands for.
+    point: (u64, u32),
+    /// A later sampling point of the same cycle follows this one.
+    more_in_cycle: bool,
 }
 
 impl State {
+    /// An empty state at sampling point `(cycle, sequence)`.
+    pub fn at(cycle: u64, sequence: u32) -> Self {
+        Self {
+            point: (cycle, sequence),
+            ..Self::default()
+        }
+    }
+
+    pub fn point(&self) -> (u64, u32) {
+        self.point
+    }
+
+    pub fn set_more_in_cycle(&mut self, more: bool) {
+        self.more_in_cycle = more;
+    }
+
     pub fn new(occurred: &[&str]) -> Self {
         let mut state = Self::default();
         for event in occurred {
             state.record(event);
         }
         state
+    }
+
+    /// Whether the event key occurred at this point.
+    pub fn holds(&self, key: &str) -> bool {
+        self.occurred.contains_key(key)
     }
 
     pub fn occurs(&self, path: &[String]) -> bool {
@@ -399,9 +424,11 @@ fn holds_tight(
         }
         // Indexed receivers must be bound to physical events by the interpreter.
         crate::ast::TemporalExpr::IndexedEventRef { .. } => Ok(false),
-        // One cycle of the sampling event: any single sampling state
-        // (12.2.3).
-        crate::ast::TemporalExpr::Cycle => Ok(states.len() == 1),
+        // One cycle of the sampling event (12.2.3): one whole cycle, after
+        // whatever is left of the cycle the preceding match ended in
+        // (TMP-03, see `PathCursor`). With one point per cycle this is a
+        // single state.
+        crate::ast::TemporalExpr::Cycle => Ok(is_one_cycle(states)),
         // A proposition holds at the state where it is evaluated
         // (12.2.4).
         crate::ast::TemporalExpr::True { expr } => {
@@ -450,12 +477,12 @@ fn holds_tight(
         // `not te` holds when the sub-expression does not hold tightly
         // on the slice (12.2.17).
         crate::ast::TemporalExpr::Not(inner) => {
-            Ok(!holds_tight(inner, states, attempt, callbacks)?)
+            Ok(!unsampled(inner, states) && !holds_tight(inner, states, attempt, callbacks)?)
         }
         // `fail te` holds when every possibility to satisfy `te` is
         // exhausted on the slice (12.2.13).
         crate::ast::TemporalExpr::Fail(inner) => {
-            Ok(!succeeds_in(inner, states, attempt, callbacks)?)
+            Ok(!unsampled(inner, states) && !succeeds_in(inner, states, attempt, callbacks)?)
         }
         // `eventually te` holds when the sub-expression succeeds at any
         // point of the slice (12.2.15).
@@ -565,6 +592,33 @@ fn holds_tight(
             }
             succeeds(inner, &attempt.states[..=attempt.at], callbacks)
         }
+    }
+}
+
+/// Whether `states` is an optional tail of one cycle (no first point)
+/// followed by all the points of the next one.
+fn is_one_cycle(states: &[State]) -> bool {
+    let Some(first) = states.iter().rposition(|state| state.point.1 == 0) else {
+        return false;
+    };
+    let (tail, whole) = states.split_at(first);
+    tail.iter().all(|state| state.point.1 > 0)
+        && whole.split_last().is_some_and(|(last, rest)| {
+            !last.more_in_cycle && rest.iter().all(|state| state.more_in_cycle)
+        })
+}
+
+/// Whether `te` is a proposition or edge asked at a point that has no
+/// expression sample (not the cycle close), so its negation must not hold.
+fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
+    match te {
+        crate::ast::TemporalExpr::True { .. } | crate::ast::TemporalExpr::EdgeSample { .. } => {
+            states.len() == 1 && states[0].more_in_cycle
+        }
+        crate::ast::TemporalExpr::Sampled { te, .. } | crate::ast::TemporalExpr::Group(te) => {
+            unsampled(te, states)
+        }
+        _ => false,
     }
 }
 
@@ -987,6 +1041,43 @@ impl RuleMonitor {
             | RuleMonitor::Yield { consumed, .. }
             | RuleMonitor::SucceedRequired { consumed, .. } => *consumed = value,
         }
+    }
+}
+
+/// Every event key a temporal expression reads: event atoms and
+/// sampling events anywhere in the tree (indexed receivers are bound to
+/// physical events before this is called). These are the event
+/// timelines a monitor of `te` must read.
+pub fn collect_event_keys(te: &TemporalExpr, keys: &mut std::collections::BTreeSet<String>) {
+    match te {
+        TemporalExpr::EventRef { path } => {
+            keys.insert(path.join("."));
+        }
+        TemporalExpr::Sequence { items } => {
+            for item in items {
+                collect_event_keys(item, keys);
+            }
+        }
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs)
+        | TemporalExpr::Sampled {
+            te: lhs,
+            event: rhs,
+        } => {
+            collect_event_keys(lhs, keys);
+            collect_event_keys(rhs, keys);
+        }
+        TemporalExpr::Not(inner)
+        | TemporalExpr::Fail(inner)
+        | TemporalExpr::Eventually(inner)
+        | TemporalExpr::Group(inner)
+        | TemporalExpr::Detach(inner)
+        | TemporalExpr::Repeat { te: inner, .. } => collect_event_keys(inner, keys),
+        TemporalExpr::IndexedEventRef { .. }
+        | TemporalExpr::Cycle
+        | TemporalExpr::True { .. }
+        | TemporalExpr::EdgeSample { .. } => {}
     }
 }
 

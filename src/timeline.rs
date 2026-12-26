@@ -8,7 +8,7 @@
 
 use crate::ast::{EdgeRoutine, Expr};
 use crate::temporal::State;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Stable identity of one event firing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -46,6 +46,10 @@ pub enum TimelineKind {
 pub struct Probe {
     pub expr: Expr,
     pub kind: ProbeKind,
+    /// The explicit-clock sample this probe was taken at: the first
+    /// occurrence of the sampling event in the probe's cycle on the
+    /// clock's own timeline. `None` for the global cycle clock.
+    pub clock: Option<SampleId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +178,13 @@ impl Timeline {
     pub fn get(&self, id: SampleId) -> Option<&Sample> {
         self.samples.iter().find(|sample| sample.id == id)
     }
+
+    /// The first sample appended in `cycle`, if any.
+    pub fn first_in_cycle(&self, cycle: u64) -> Option<SampleId> {
+        self.range(cycle, cycle.saturating_add(1))
+            .first()
+            .map(|sample| sample.id)
+    }
 }
 
 /// A monitor's read cursor into one timeline.
@@ -254,16 +265,41 @@ impl TimelineSet {
     }
 }
 
-/// A monitor's materialized sampling path: the states of cycles
-/// `from..from + states.len()`, built by reading only the timeline samples
-/// appended since the previous [`PathCursor::sync`]. Cycles before the
-/// open cycle are final and are consumed once; the open cycle is re-read
-/// because more samples can still be appended to it.
+/// A monitor's materialized sampling path. Each cycle `from..` contributes
+/// one state per sampling point: as many points as the most-repeated
+/// operand event of the cycle has occurrences, and one when nothing
+/// repeats. The last point is the cycle close and holds every operand
+/// event of the cycle; an event that fired `n` times is also in the `n - 1`
+/// points before it, so its occurrences are never folded together. Order
+/// between *different* events of one cycle is not represented. Cycles
+/// before the open cycle are final and are consumed once; the open cycle is
+/// re-read because more samples can still be appended to it.
+///
+/// Counting decision (TMP-03): the path counts sampling points. Event atoms
+/// and event repeats (`[n]*@e`) see every occurrence. `cycle` (and so
+/// `[n]*cycle`, delays and `wait [n]*cycle`) consumes whatever is left of
+/// the current cycle plus one whole cycle, so cycle counts are unchanged
+/// by extra occurrences. Propositions and edges are sampled once per cycle
+/// and belong to the cycle close (the other points read "no edge"), so
+/// repeated occurrences never repeat a sample. Numeric repeat bounds are
+/// readable at every point.
 #[derive(Debug, Clone, Default)]
 pub struct PathCursor {
     from: u64,
     states: Vec<State>,
+    /// States belonging to final cycles, and the number of those cycles.
     final_len: usize,
+    final_cycles: u64,
+    scope: Option<PathScope>,
+}
+
+/// The timelines one monitor reads: the event keys of its operands and
+/// sampling clocks, and its own expression-sample context. A cursor
+/// without a scope reads every timeline (unit tests only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathScope {
+    pub events: BTreeSet<String>,
+    pub context: u64,
 }
 
 /// The timelines a path is read from: event timelines keyed by event
@@ -278,8 +314,16 @@ impl PathCursor {
     pub fn new(from: u64) -> Self {
         Self {
             from,
-            states: Vec::new(),
-            final_len: 0,
+            ..Self::default()
+        }
+    }
+
+    /// A cursor restricted to one monitor's operand timelines and its own
+    /// context sample timeline.
+    pub fn scoped(scope: PathScope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
         }
     }
 
@@ -287,40 +331,105 @@ impl PathCursor {
     /// current cycle: states before it never change again.
     pub fn sync(&mut self, sources: &PathSources, from: u64, end: u64, open: u64) -> &[State] {
         if from != self.from {
-            *self = Self::new(from);
+            *self = Self {
+                from,
+                scope: self.scope.take(),
+                ..Self::default()
+            };
         }
         self.states.truncate(self.final_len);
-        let begin = from + self.final_len as u64;
+        let begin = from + self.final_cycles;
         if end > begin {
-            let mut fresh: Vec<State> = (begin..end).map(|_| State::default()).collect();
-            for (key, id) in sources.events {
-                let Some(timeline) = sources.timelines.get(*id) else {
-                    continue;
-                };
-                for sample in timeline.range(begin, end) {
-                    fresh[(sample.id.cycle - begin) as usize].record(key);
-                }
-            }
-            for (context, id) in sources.contexts {
-                let Some(timeline) = sources.timelines.get(*id) else {
-                    continue;
-                };
-                for sample in timeline.range(begin, end) {
-                    let state = &mut fresh[(sample.id.cycle - begin) as usize];
-                    for probe in &sample.probes {
-                        state.record_probe(*context, probe);
-                    }
-                }
-            }
-            self.states.extend(fresh);
+            self.states
+                .extend(materialize(sources, self.scope.as_ref(), begin, end));
         }
-        self.final_len = self.states.len().min(open.saturating_sub(from) as usize);
+        let closed = end.min(open).saturating_sub(from).max(self.final_cycles);
+        self.final_cycles = closed;
+        self.final_len = self
+            .states
+            .iter()
+            .take_while(|state| state.point().0 < from + closed)
+            .count();
         &self.states
     }
 
     pub fn states(&self) -> &[State] {
         &self.states
     }
+}
+
+/// The sampling points of cycles `begin..end` (see [`PathCursor`]).
+fn materialize(
+    sources: &PathSources,
+    scope: Option<&PathScope>,
+    begin: u64,
+    end: u64,
+) -> Vec<State> {
+    let events: Vec<(&String, &Timeline)> = sources
+        .events
+        .iter()
+        .filter(|(key, _)| scope.is_none_or(|scope| scope.events.contains(*key)))
+        .filter_map(|(key, id)| Some((key, sources.timelines.get(*id)?)))
+        .collect();
+    let mut points_per_cycle = vec![1; (end - begin) as usize];
+    for (_, timeline) in &events {
+        for sample in timeline.range(begin, end) {
+            let points = &mut points_per_cycle[(sample.id.cycle - begin) as usize];
+            *points = (*points).max(timeline.count_in_cycle(sample.id.cycle));
+        }
+    }
+    let mut cycles: Vec<Vec<State>> = (begin..end)
+        .zip(points_per_cycle)
+        .map(|(cycle, count)| {
+            (0..count)
+                .map(|sequence| State::at(cycle, sequence as u32))
+                .collect()
+        })
+        .collect();
+    for (key, timeline) in &events {
+        for sample in timeline.range(begin, end) {
+            let points = &mut cycles[(sample.id.cycle - begin) as usize];
+            // The event's occurrences fill the cycle's last points.
+            let first = points.len() - timeline.count_in_cycle(sample.id.cycle);
+            points[first + sample.id.sequence as usize].record(key);
+        }
+    }
+    for (context, id) in sources.contexts {
+        if scope.is_some_and(|scope| scope.context != *context) {
+            continue;
+        }
+        let Some(timeline) = sources.timelines.get(*id) else {
+            continue;
+        };
+        for sample in timeline.range(begin, end) {
+            let points = &mut cycles[(sample.id.cycle - begin) as usize];
+            let Some((close, earlier)) = points.split_last_mut() else {
+                continue;
+            };
+            for probe in &sample.probes {
+                close.record_probe(*context, probe);
+                for point in earlier.iter_mut() {
+                    match probe.kind {
+                        ProbeKind::Boolean(_) => {}
+                        ProbeKind::Numeric(_) => point.record_probe(*context, probe),
+                        ProbeKind::Edge(routine, value) => {
+                            let none = value.map(|_| false);
+                            point.record_edge(*context, routine, &probe.expr, none);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut states = Vec::new();
+    for points in cycles {
+        let count = points.len();
+        for (index, mut point) in points.into_iter().enumerate() {
+            point.set_more_in_cycle(index + 1 < count);
+            states.push(point);
+        }
+    }
+    states
 }
 
 #[cfg(test)]
@@ -409,6 +518,7 @@ mod tests {
                 ),
             },
             kind: ProbeKind::Boolean(value),
+            clock: None,
         }
     }
 
@@ -432,15 +542,48 @@ mod tests {
         };
         let mut cursor = PathCursor::default();
         let path = cursor.sync(&sources, 0, 3, 2);
-        assert_eq!(path.len(), 3);
-        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 2);
-        assert_eq!(path[1].occurrence_count(&["b".to_owned()]), 0);
-        assert_eq!(path[2].occurrence_count(&["b".to_owned()]), 1);
+        // Cycle 1 has one point per occurrence of `a`.
+        let points: Vec<_> = path.iter().map(State::point).collect();
+        assert_eq!(points, [(0, 0), (1, 0), (1, 1), (2, 0)]);
+        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 1);
+        assert_eq!(path[2].occurrence_count(&["a".to_owned()]), 1);
+        assert_eq!(path[3].occurrence_count(&["b".to_owned()]), 1);
         let mut expected = State::default();
         expected.record("a");
+        assert!(path[1].equivalent(&expected), "no sample before the close");
+        expected.record_boolean(7, &probe(None).expr, Some(true));
+        assert!(path[2].equivalent(&expected), "re-sampling replaces");
+    }
+
+    #[test]
+    fn scoped_cursor_reads_only_its_operand_and_context_timelines() {
+        let mut set = TimelineSet::new();
+        let a = set.create(TimelineKind::EventClock(OccurrenceId(0)));
+        let b = set.create(TimelineKind::EventClock(OccurrenceId(1)));
+        let mine = set.create(TimelineKind::ContextSamples(7));
+        let other = set.create(TimelineKind::ContextSamples(8));
+        set.append(a, 0, Vec::new());
+        set.append(b, 0, Vec::new());
+        set.upsert_probe(mine, 0, probe(Some(true)));
+        set.upsert_probe(other, 0, probe(Some(true)));
+        let events = BTreeMap::from([("a".to_owned(), a), ("b".to_owned(), b)]);
+        let contexts = BTreeMap::from([(7, mine), (8, other)]);
+        let sources = PathSources {
+            timelines: &set,
+            events: &events,
+            contexts: &contexts,
+        };
+        let mut cursor = PathCursor::scoped(PathScope {
+            events: BTreeSet::from(["a".to_owned()]),
+            context: 7,
+        });
+        let path = cursor.sync(&sources, 0, 1, 1);
+        assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 1);
+        assert_eq!(path[0].occurrence_count(&["b".to_owned()]), 0);
+        let mut expected = State::default();
         expected.record("a");
         expected.record_boolean(7, &probe(None).expr, Some(true));
-        assert!(path[1].equivalent(&expected), "re-sampling replaces");
+        assert!(path[0].equivalent(&expected));
     }
 
     #[test]
@@ -467,7 +610,8 @@ mod tests {
             contexts: &contexts,
         };
         let path = cursor.sync(&sources, 0, 2, 1);
-        assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 2);
-        assert_eq!(path[1].occurrence_count(&["a".to_owned()]), 1);
+        let points: Vec<_> = path.iter().map(State::point).collect();
+        assert_eq!(points, [(0, 0), (0, 1), (1, 0)]);
+        assert!(path.iter().all(|state| state.holds("a")));
     }
 }
