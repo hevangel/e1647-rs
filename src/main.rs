@@ -11,7 +11,12 @@ const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage] [
 /// declarations precede the importing file's own, mirroring Specman's
 /// load order; each file loads once. Unresolvable (E0205), cyclic (E0226)
 /// and too deep (E0227) imports report diagnostics, no silent drops.
-fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
+/// Also returns the program's one binding model (TS-01), which the
+/// well-formedness pass read and elaboration takes over.
+fn parse_with_imports(
+    path: &str,
+    source: &str,
+) -> (e1647::parser::ParseResult, e1647::resolve::ResolveModel) {
     let loaded = e1647::imports::load(path, source, |importer, candidate| {
         let candidate = std::path::Path::new(importer)
             .parent()
@@ -20,6 +25,7 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
         let text = fs::read_to_string(&candidate).ok()?;
         Some((candidate.to_string_lossy().into_owned(), text))
     });
+    let names = e1647::resolve::ResolveModel::from_loaded(&loaded);
     // Spans carry no file name in the flat ParseResult, so imported files'
     // diagnostics render under the entry file's path (a known limitation).
     let mut diagnostics: Vec<_> = loaded
@@ -29,11 +35,15 @@ fn parse_with_imports(path: &str, source: &str) -> e1647::parser::ParseResult {
         .collect();
     // The well-formedness pass runs once over the MERGED declaration set
     // so cross-file references (imports) resolve.
-    diagnostics.extend(e1647::check::check_declarations(&loaded.declarations));
-    e1647::parser::ParseResult {
+    diagnostics.extend(e1647::check::check_declarations_with(
+        &loaded.declarations,
+        &names,
+    ));
+    let result = e1647::parser::ParseResult {
         declarations: loaded.declarations,
         diagnostics,
-    }
+    };
+    (result, names)
 }
 
 /// The coverage database files named by `--ucd-load` and `--ucd-save`.
@@ -74,7 +84,7 @@ fn run(
             }
         },
         "parse" => {
-            let result = parse_with_imports(path, &source);
+            let (result, _) = parse_with_imports(path, &source);
             for diagnostic in &result.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
@@ -88,11 +98,11 @@ fn run(
             }
         }
         "elab" => {
-            let result = parse_with_imports(path, &source);
+            let (result, names) = parse_with_imports(path, &source);
             for diagnostic in &result.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
-            let elaborated = e1647::elab::elaborate(&result.declarations);
+            let elaborated = e1647::elab::elaborate_with(&result.declarations, names);
             for diagnostic in &elaborated.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
@@ -115,14 +125,14 @@ fn run(
             }
         }
         "run" => {
-            let result = parse_with_imports(path, &source);
+            let (result, names) = parse_with_imports(path, &source);
             for diagnostic in &result.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }
             if !result.diagnostics.is_empty() {
                 return ExitCode::FAILURE;
             }
-            let elaborated = e1647::elab::elaborate(&result.declarations);
+            let elaborated = e1647::elab::elaborate_with(&result.declarations, names);
             for diagnostic in &elaborated.diagnostics {
                 eprintln!("{path}:{}", diagnostic.render());
             }

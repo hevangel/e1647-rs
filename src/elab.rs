@@ -660,6 +660,10 @@ pub struct SequenceInfo {
 /// Outcome of elaborating one file's declarations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Elaborated {
+    /// The program's one binding model (TS-01): the declaration layer the
+    /// checker reads plus the composed layer over `types`, shared with the
+    /// type checker and the interpreter.
+    pub names: std::sync::Arc<crate::resolve::ResolveModel>,
     /// Contiguous method ranges by inheritance layer, root first. Injected
     /// any_unit hooks form their own outer layer. Indices address types' final
     /// composed method vectors, so substitution/when views retain provenance.
@@ -841,9 +845,17 @@ struct Elaborator<'a> {
 
 /// Fold `like` chains and `extend` blocks into per-type member lists.
 pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
-    // One binding model for the whole elaboration (category checks of
-    // template-extension matching query it; it is not rebuilt per match).
     let names = crate::resolve::ResolveModel::from_declarations(declarations);
+    elaborate_with(declarations, names)
+}
+
+/// [`elaborate`] over the binding model already built from `declarations`
+/// (the one the checker read). The model gains the composed layer and is
+/// returned in [`Elaborated::names`].
+pub fn elaborate_with(
+    declarations: &[Declaration],
+    mut names: crate::resolve::ResolveModel,
+) -> Elaborated {
     let mut base_by_name: BTreeMap<&str, usize> = BTreeMap::new();
     let mut extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut template_extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -1600,8 +1612,8 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         concrete_instances.push(instance);
     }
     elaborator.compose_parameterized_bases(&mut types, &parameterized_bases);
-    elaborator.synthesize_when_views(&mut types, initial_views, &mut when_budget);
-    elaborator.synthesize_when_views(&mut types, concrete_instances, &mut when_budget);
+    elaborator.synthesize_when_views(&mut types, &names, initial_views, &mut when_budget);
+    elaborator.synthesize_when_views(&mut types, &names, concrete_instances, &mut when_budget);
     // 6.7 with 5.9: two final passes over the composed types.
     // (a) every when-qualified type spelling used in a type position
     //     names a subtype view; a spelling without a when-block view
@@ -1610,7 +1622,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     //     spelling's words resolved as the view's determinants.
     // (b) the `typeof()`/`typeof_item()` placeholders (5.9) resolve
     //     against the composed types and rewrite in place.
-    finalize_type_positions(&mut types);
+    finalize_type_positions(&mut types, &names);
     let defines = collect_defines(declarations);
     // Recover sequence declarations from the parser's synthesized
     // `<name>.item` / `<name>.created_driver` / `<name>.created_kind`
@@ -1660,6 +1672,7 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
     coverage_constant_diagnostics.extend(crate::coverage::resolve_constants(&mut types));
     let method_layers = composed_method_layers(&types, &any_unit.methods);
     let mut result = Elaborated {
+        names: Default::default(),
         method_layers,
         types,
         subtype_ranges,
@@ -1674,6 +1687,9 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
         static_events: static_registry(declarations),
         static_ons: static_registry(declarations),
     };
+    names.adopt_composed(&result.types);
+    names.declare_composed_statics(&result.static_fields, &result.static_methods);
+    result.names = std::sync::Arc::new(names);
     result.diagnostics.extend(coverage_constant_diagnostics);
     result
         .diagnostics
@@ -2773,6 +2789,7 @@ impl<'a> Elaborator<'a> {
     fn synthesize_when_views(
         &self,
         types: &mut Vec<ElaboratedType>,
+        names: &crate::resolve::ResolveModel,
         mut worklist: Vec<usize>,
         budget: &mut usize,
     ) {
@@ -2780,7 +2797,7 @@ impl<'a> Elaborator<'a> {
             let root_base = when_root_base_name(types, index);
             let mut branches: Vec<(WhenSubtype, Vec<Member>)> = Vec::new();
             for when in &types[index].whens {
-                let Some(subtype) = when_modifier_pairs(when, &types[index], &root_base, types)
+                let Some(subtype) = when_modifier_pairs(when, &types[index], &root_base, names)
                 else {
                     continue;
                 };
@@ -3180,7 +3197,7 @@ fn when_modifier_pairs(
     when: &WhenDecl,
     view: &ElaboratedType,
     root_base: &str,
-    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
 ) -> Option<WhenSubtype> {
     if when.modifiers.is_empty() {
         return None;
@@ -3216,7 +3233,7 @@ fn when_modifier_pairs(
     // All-bare modifiers: subtype value words.
     if modifiers.iter().all(|modifier| modifier.id.is_none()) {
         let words: Vec<&str> = modifiers.iter().map(|m| m.value.as_str()).collect();
-        if let Some(pairs) = resolve_bare_words(&words, view, types) {
+        if let Some(pairs) = resolve_bare_words(&words, view, names) {
             return Some(WhenSubtype {
                 pairs,
                 name_words: words.iter().map(|w| w.to_string()).collect(),
@@ -3249,7 +3266,7 @@ fn when_modifier_pairs(
         if let Some((id, _)) = &modifier.id {
             pairs.push((id.clone(), modifier.value.clone()));
         } else {
-            let word_pairs = resolve_bare_words(&[modifier.value.as_str()], view, types)?;
+            let word_pairs = resolve_bare_words(&[modifier.value.as_str()], view, names)?;
             pairs.extend(word_pairs);
         }
         name_words.push(modifier.value.clone());
@@ -3264,12 +3281,9 @@ fn when_modifier_pairs(
 fn resolve_bare_words(
     words: &[&str],
     view: &ElaboratedType,
-    types: &[ElaboratedType],
+    model: &crate::resolve::ResolveModel,
 ) -> Option<Vec<(String, String)>> {
     let mut pairs = Vec::new();
-    // The enumeral-type view is built on first use: enumerands resolve
-    // through the binding model, not a scan of the composed types.
-    let mut names: Option<crate::resolve::ResolveModel> = None;
     for word in words {
         let word = *word;
         // A Boolean field named by the word (the bare `TRUE'good` form).
@@ -3289,9 +3303,7 @@ fn resolve_bare_words(
         let mut determinant = None;
         for field in &view.fields {
             let holds = match &field.ty {
-                crate::ast::TypeExpr::Named { name, .. } => names
-                    .get_or_insert_with(|| crate::resolve::ResolveModel::from_enumeral_types(types))
-                    .type_has_enumerand(name, word),
+                crate::ast::TypeExpr::Named { name, .. } => model.type_has_enumerand(name, word),
                 crate::ast::TypeExpr::InlineEnum { names, .. } => names.iter().any(|n| n == word),
                 _ => false,
             };
@@ -3995,7 +4007,7 @@ fn substitute_entry(
 /// The two final passes over the composed types (see the call site in
 /// [`elaborate`]): when-qualified spelling views, then `typeof()`
 /// resolution.
-fn finalize_type_positions(types: &mut Vec<ElaboratedType>) {
+fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resolve::ResolveModel) {
     // (a) Spelled when-qualified views. Bounded passes: a synthesized
     // view's own field types may name further spellings.
     for _ in 0..3 {
@@ -4012,7 +4024,7 @@ fn finalize_type_positions(types: &mut Vec<ElaboratedType>) {
             if types.iter().any(|ty| ty.name == name) {
                 continue;
             }
-            if synthesize_spelled_view(&name, &words, types).is_some() {
+            if synthesize_spelled_view(&name, &words, types, model).is_some() {
                 added += 1;
             }
         }
@@ -4176,6 +4188,7 @@ fn synthesize_spelled_view(
     view_name: &str,
     words: &[String],
     types: &mut Vec<ElaboratedType>,
+    model: &crate::resolve::ResolveModel,
 ) -> Option<()> {
     let root_name = view_name.splitn(words.len() + 1, ' ').last()?.to_owned();
     let root_index = types
@@ -4183,7 +4196,7 @@ fn synthesize_spelled_view(
         .position(|ty| ty.name == root_name && ty.kind != DeclarationKind::Type)?;
     let root = &types[root_index];
     let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
-    let pairs = resolve_bare_words(&word_refs, root, types)?;
+    let pairs = resolve_bare_words(&word_refs, root, model)?;
     let mut view = root.clone();
     view.name = view_name.to_owned();
     view.base = Some(root_name);

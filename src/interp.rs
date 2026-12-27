@@ -1276,9 +1276,9 @@ impl GenerationDomains {
 
 struct Interp<'a> {
     types: &'a [crate::elab::ElaboratedType],
-    /// The binding model of the composed `type` declarations: enumerand
-    /// numbering resolves through it (TS-01 slice 5).
-    names: crate::resolve::ResolveModel,
+    /// The program's shared binding model (TS-01), the one elaboration
+    /// built and the type checker read.
+    names: &'a crate::resolve::ResolveModel,
     subtype_ranges: &'a BTreeMap<String, Option<(i128, i128)>>,
     instances: Vec<ObjectInstance>,
     rng: Rng,
@@ -2039,11 +2039,7 @@ fn run_inner_ucd(
         .collect();
     let mut interp = Interp {
         types: elaborated.types.as_slice(),
-        names: {
-            let mut names = crate::resolve::ResolveModel::from_composed_types(&elaborated.types);
-            names.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
-            names
-        },
+        names: &elaborated.names,
         subtype_ranges: &elaborated.subtype_ranges,
         instances: Vec::new(),
         rng: Rng::new(seed),
@@ -2264,7 +2260,7 @@ fn run_inner_ucd(
         let sequence_index = interp.instantiate(&sequence.name);
         interp.instances[sequence_index].set("driver", Value::Object(driver_index));
         let types: &[crate::elab::ElaboratedType] = interp.types;
-        if resolve_method_blocks(types, &interp.names, &sequence.name, "body", origin_span())
+        if resolve_method_blocks(types, interp.names, &sequence.name, "body", origin_span())
             .is_err()
         {
             continue;
@@ -2784,7 +2780,7 @@ impl<'a> Interp<'a> {
     fn call_phase_method(&mut self, index: usize, name: &str, diagnostics: &mut Vec<ExecError>) {
         let type_name = self.instances[index].type_name.clone();
         let defined =
-            resolve_method_blocks(self.types, &self.names, &type_name, name, origin_span()).is_ok();
+            resolve_method_blocks(self.types, self.names, &type_name, name, origin_span()).is_ok();
         if !defined {
             return;
         }
@@ -3026,7 +3022,7 @@ impl<'a> Interp<'a> {
         // composed call's first error is collected and instance creation still
         // succeeds, like a field init failure.
         if self.depth <= 100
-            && resolve_method_blocks(types, &self.names, type_name, "init", origin_span()).is_ok()
+            && resolve_method_blocks(types, self.names, type_name, "init", origin_span()).is_ok()
         {
             let saved_hint = self.expected_type.take();
             if let Err(diagnostic) = self.call_method(index, "init", Vec::new(), origin_span()) {
@@ -4256,7 +4252,7 @@ impl<'a> Interp<'a> {
                 let method_owner = self
                     .explicit_method_owner(instance, &name, *span)?
                     .to_owned();
-                resolve_method_blocks(self.types, &self.names, &method_owner, &name, *span)?;
+                resolve_method_blocks(self.types, self.names, &method_owner, &name, *span)?;
                 let program = crate::methods::Program::instance(
                     self.types,
                     self.method_layers,
@@ -9802,7 +9798,7 @@ impl<'a> Interp<'a> {
         caller: &Frame,
     ) -> Result<Flow, ExecError> {
         let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-        let declared = resolve_method_blocks(self.types, &self.names, &method_owner, name, span)
+        let declared = resolve_method_blocks(self.types, self.names, &method_owner, name, span)
             .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static));
         if !declared {
             self.call_method_on_type(receiver, &method_owner, name, args, span)?;
@@ -9842,13 +9838,7 @@ impl<'a> Interp<'a> {
         self.depth += 1;
         let result = (|| {
             let types = self.types;
-            resolve_method_blocks(
-                types,
-                &self.names,
-                &call.method_owner,
-                &call.name,
-                call.span,
-            )?;
+            resolve_method_blocks(types, self.names, &call.method_owner, &call.name, call.span)?;
             let program = crate::methods::Program::instance(
                 types,
                 self.method_layers,
@@ -9981,7 +9971,7 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let blocks = match resolve_method_blocks(types, &self.names, type_name, name, span) {
+        let blocks = match resolve_method_blocks(types, self.names, type_name, name, span) {
             Ok(blocks) => blocks,
             Err(diagnostic) => {
                 // No user method of the name: the predefined any_unit
@@ -10204,7 +10194,7 @@ impl<'a> Interp<'a> {
                 let type_name = self.instances[index].type_name.clone();
                 if resolve_method_blocks(
                     self.types,
-                    &self.names,
+                    self.names,
                     &type_name,
                     "user_message_handler",
                     span,
@@ -14208,8 +14198,7 @@ impl<'a> Interp<'a> {
                         .subtype_fields
                         .insert(slot, copied);
                 }
-                if resolve_method_blocks(self.types, &self.names, &type_name, "copy", span).is_ok()
-                {
+                if resolve_method_blocks(self.types, self.names, &type_name, "copy", span).is_ok() {
                     self.call_method(new_index, "copy", Vec::new(), span)?;
                 }
                 Ok(Value::Object(new_index))
@@ -14270,7 +14259,7 @@ impl<'a> Interp<'a> {
     ) -> Result<Option<Value>, ExecError> {
         let type_name = self.instances[instance].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        if resolve_method_blocks(types, &self.names, &type_name, method, span).is_err() {
+        if resolve_method_blocks(types, self.names, &type_name, method, span).is_err() {
             return Ok(None);
         }
         let value = self.call_method(instance, method, args, span)?;
@@ -19695,7 +19684,7 @@ impl<'a> Interp<'a> {
             }
             None => {
                 let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-                if !resolve_method_blocks(self.types, &self.names, &method_owner, name, span)
+                if !resolve_method_blocks(self.types, self.names, &method_owner, name, span)
                     .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static))
                 {
                     return self.call_method_on_type(receiver, &method_owner, name, args, span);
@@ -26901,7 +26890,7 @@ impl<'a> Interp<'a> {
                 false,
             ),
         };
-        if resolve_method_blocks(self.types, &self.names, &type_name, &name, co.span).is_err() {
+        if resolve_method_blocks(self.types, self.names, &type_name, &name, co.span).is_err() {
             return if main {
                 TurnOutcome::Complete
             } else {

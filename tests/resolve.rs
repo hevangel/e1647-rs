@@ -728,7 +728,7 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
                 }
             }
         }
-        let m = ResolveModel::from_enumeral_types(&elaborated.types);
+        let m = ResolveModel::from_composed_types(&elaborated.types);
         for (name, ty) in &table {
             assert_eq!(
                 m.enumerand_type_name(name),
@@ -744,7 +744,12 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
             );
             names_checked += 1;
         }
-        assert_eq!(m.enumerand_names().len(), table.len(), "{}", path.display());
+        assert_eq!(
+            m.composed_enumerand_names().count(),
+            table.len(),
+            "{}",
+            path.display()
+        );
         for t in &elaborated.types {
             assert_eq!(
                 m.is_enumeral_type(&t.name),
@@ -767,7 +772,7 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
 fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
     let parsed = parse("type a: [x, y]; type b: [y, z];");
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
-    let m = ResolveModel::from_enumeral_types(&elaborated.types);
+    let m = ResolveModel::from_composed_types(&elaborated.types);
     assert!(m.is_enumerand_ambiguous("y"));
     assert!(!m.is_enumerand_ambiguous("x"));
     assert_eq!(m.enumerand_type_name("y"), Some("b"));
@@ -893,7 +898,9 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
         let elaborated = e1647::elab::elaborate(&declarations);
         let types = &elaborated.types;
         let fields = ResolveModel::from_composed_fields(types);
-        let enums = ResolveModel::from_enumeral_types(types);
+        let enums = ResolveModel::from_composed_types(types);
+        // What elaboration reads before the composed layer is adopted.
+        let declared = ResolveModel::from_declarations(&declarations);
         let type_names: BTreeSet<&str> = types.iter().map(|t| t.name.as_str()).collect();
         let mut words: BTreeSet<&str> = types
             .iter()
@@ -927,11 +934,19 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
                         && t.enumerals.iter().any(|e| e.name == *word)
                 });
                 assert_eq!(
-                    enums.type_has_enumerand(name, word),
+                    elaborated.names.type_has_enumerand(name, word),
                     oracle,
                     "{}: {name}::{word}",
                     path.display()
                 );
+                if !declared.type_candidates(name).is_empty() {
+                    assert_eq!(
+                        declared.type_has_enumerand(name, word),
+                        oracle,
+                        "{}: declared {name}::{word}",
+                        path.display()
+                    );
+                }
                 // The runtime's enumerand numbering (slice 5).
                 let first_position = types
                     .iter()
@@ -1310,4 +1325,95 @@ fn when_view_and_event_path_uses_are_recorded() {
         Resolution::Resolved(_)
     ));
     assert_eq!(uses(&m, "missing")[0].resolution, Resolution::Unresolved);
+}
+
+/// One model per program (TS-01): elaboration returns the model it was
+/// handed, declaration ids unchanged, and every composed member (inherited,
+/// `when`-view and template-instance copies included) carries the id of the
+/// declaration it came from.
+#[test]
+fn composed_members_keep_their_declaration_binding_ids() {
+    use e1647::resolve::{BindingId, Namespace};
+    let mut adopted = 0;
+    let mut synthesized = Vec::new();
+    for (path, declarations) in fixture_programs() {
+        let model = ResolveModel::from_declarations(&declarations);
+        let declared: Vec<_> = model.bindings().cloned().collect();
+        let elaborated = e1647::elab::elaborate_with(&declarations, model);
+        let shared = &elaborated.names;
+        assert!(
+            declared.iter().zip(shared.bindings()).all(|(a, b)| a == b),
+            "{}: elaboration changed a declaration binding",
+            path.display()
+        );
+        for ty in &elaborated.types {
+            let members = ty
+                .fields
+                .iter()
+                .map(|f| (Namespace::Value, &f.name, f.name_span))
+                .chain(
+                    ty.methods
+                        .iter()
+                        .map(|m| (Namespace::Method, &m.name, m.name_span)),
+                )
+                .chain(
+                    ty.events
+                        .iter()
+                        .map(|e| (Namespace::Event, &e.name, e.name_span)),
+                );
+            for (namespace, name, span) in members {
+                let id: BindingId = shared
+                    .composed_member_binding(&ty.name, namespace, name)
+                    .unwrap_or_else(|| panic!("{}: {}.{name}", path.display(), ty.name));
+                let binding = shared.binding(id).unwrap();
+                assert_eq!(&binding.name, name);
+                // A member declared in source keeps that declaration's id.
+                if declared.iter().any(|b| b.name == *name && b.span == span) {
+                    if (id.0 as usize) < declared.len() {
+                        adopted += 1;
+                    } else {
+                        synthesized.push(format!("{}: {}.{name}", path.display(), ty.name));
+                    }
+                }
+            }
+        }
+    }
+    assert!(synthesized.is_empty(), "lost identity: {synthesized:#?}");
+    assert!(adopted > 500, "only {adopted} members compared");
+}
+
+#[test]
+fn inherited_when_and_template_members_share_one_binding() {
+    use e1647::resolve::Namespace;
+    let parsed = parse(
+        "struct base { kind: [a, b]; x: int; f() is { }; event e; };\n\
+         struct derived like base { };\n\
+         extend base { when a'kind base { y: int; }; };\n\
+         template struct box of (<t'type>) { item: <t'type>; };\n\
+         struct user { a: box of (int); b: box of (bool); };",
+    );
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let names = &elaborated.names;
+    for (namespace, member) in [
+        (Namespace::Value, "x"),
+        (Namespace::Method, "f"),
+        (Namespace::Event, "e"),
+    ] {
+        let base = names.composed_member_binding("base", namespace, member);
+        assert!(base.is_some(), "{member}");
+        assert_eq!(
+            names.composed_member_binding("derived", namespace, member),
+            base,
+            "{member}"
+        );
+    }
+    let items: Vec<_> = elaborated
+        .types
+        .iter()
+        .filter(|ty| ty.name != "user" && ty.fields.iter().any(|f| f.name == "item"))
+        .map(|ty| names.composed_member_binding(&ty.name, Namespace::Value, "item"))
+        .collect();
+    assert!(items.len() >= 2, "{items:?}");
+    assert!(items.windows(2).all(|pair| pair[0] == pair[1]), "{items:?}");
 }
