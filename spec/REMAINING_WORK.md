@@ -1133,12 +1133,16 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   path, nested sequences and repeat items are expanded in place (so a zero
   count takes no state), and
   `tests/fixtures/temporal-samecycle/match-end.*` pins the cases.
-- [ ] **TMP-12 (M): Record the order of different events within a cycle.**
+- [x] **TMP-12 (M): Record the order of different events within a cycle.**
   When an event repeats in a cycle, its earlier occurrences are placed
   before every other event of that cycle, so `{@x; @y}` matches `y`, `x`,
   `x` emitted in one cycle (found by TMP-03). **Depends:** TMP-03. **Done
   when:** same-cycle sampling points follow emission order across events,
   with fixtures for both orders, or the limit is reported by a diagnostic.
+  Wave 40: points are built from the occurrences in emission order (events
+  share a point until one already in it repeats), with both orders pinned in
+  `tests/fixtures/temporal-samecycle/order.*`. Events that share a point are
+  simultaneous.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots

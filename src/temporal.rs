@@ -45,6 +45,11 @@ pub struct State {
     point: (u64, u32),
     /// A later sampling point of the same cycle follows this one.
     more_in_cycle: bool,
+    /// Set on every point of a cycle that has several: the cycle as a
+    /// whole, with every event of the cycle and the close's samples.
+    view: Option<std::rc::Rc<State>>,
+    /// In such a cycle, the events whose last occurrence is this point.
+    last_of_cycle: std::collections::BTreeSet<String>,
 }
 
 impl State {
@@ -62,6 +67,27 @@ impl State {
 
     pub fn set_more_in_cycle(&mut self, more: bool) {
         self.more_in_cycle = more;
+    }
+
+    /// Attach the whole-cycle view and the events occurring here for
+    /// the last time in the cycle.
+    pub fn set_cycle_view(
+        &mut self,
+        view: std::rc::Rc<State>,
+        last_of_cycle: std::collections::BTreeSet<String>,
+    ) {
+        self.view = Some(view);
+        self.last_of_cycle = last_of_cycle;
+    }
+
+    /// The state whose expression samples an event clock reads here: the
+    /// cycle's samples at the clock's last occurrence of the cycle, so
+    /// each occurrence does not read them again.
+    fn sample_point(&self, clock: &[String]) -> &State {
+        match &self.view {
+            Some(view) if self.last_of_cycle.contains(&clock.join(".")) => view,
+            _ => self,
+        }
     }
 
     pub fn new(occurred: &[&str]) -> Self {
@@ -490,7 +516,7 @@ fn holds_clocked(
         TemporalExpr::EventRef { path } => Ok(states.iter().any(|state| state.occurs(path))),
         TemporalExpr::Cycle => Ok(true),
         TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => {
-            let sample = std::slice::from_ref(close);
+            let sample = std::slice::from_ref(close.sample_point(clock));
             holds_tight(atom, sample, attempt, callbacks)
         }
         _ => Ok(false),
@@ -568,9 +594,20 @@ fn holds_tight(
             }
             _ => seq_holds(items, states, attempt, callbacks),
         },
-        // Both TEs succeed in the same sampling periods (12.2.7).
-        crate::ast::TemporalExpr::And(a, b) => Ok(holds_tight(a, states, attempt, callbacks)?
-            && holds_tight(b, states, attempt, callbacks)?),
+        // Both TEs succeed in the same sampling periods (12.2.7). At the
+        // close of a cycle that a repeated event split into several
+        // points, both read the cycle as a whole, so events of one cycle
+        // stay simultaneous.
+        crate::ast::TemporalExpr::And(a, b) => {
+            let states = match states {
+                [close] if !close.more_in_cycle => {
+                    close.view.as_deref().map_or(states, std::slice::from_ref)
+                }
+                _ => states,
+            };
+            Ok(holds_tight(a, states, attempt, callbacks)?
+                && holds_tight(b, states, attempt, callbacks)?)
+        }
         // Either TE succeeds (12.2.8).
         crate::ast::TemporalExpr::Or(a, b) => Ok(holds_tight(a, states, attempt, callbacks)?
             || holds_tight(b, states, attempt, callbacks)?),
@@ -719,7 +756,7 @@ fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
         crate::ast::TemporalExpr::Sampled { te, event } => match clock_path(event) {
             // Nothing is decided between two occurrences of the clock.
             Some(clock) => states.last().is_some_and(|close| {
-                !close.occurs(clock) || (is_sample(te) && close.more_in_cycle)
+                !close.occurs(clock) || (is_sample(te) && close.sample_point(clock).more_in_cycle)
             }),
             None => unsampled(te, states),
         },

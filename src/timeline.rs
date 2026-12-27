@@ -266,14 +266,12 @@ impl TimelineSet {
 }
 
 /// A monitor's materialized sampling path. Each cycle `from..` contributes
-/// one state per sampling point: as many points as the most-repeated
-/// operand event of the cycle has occurrences, and one when nothing
-/// repeats. The last point is the cycle close and holds every operand
-/// event of the cycle; an event that fired `n` times is also in the `n - 1`
-/// points before it, so its occurrences are never folded together. Order
-/// between *different* events of one cycle is not represented. Cycles
-/// before the open cycle are final and are consumed once; the open cycle is
-/// re-read because more samples can still be appended to it.
+/// one state per sampling point, built from the operand events' occurrences
+/// in emission order: events share a point until one already in it occurs
+/// again, which starts the next point. A cycle where nothing repeats is one
+/// point. The last point is the cycle close. Cycles before the open cycle
+/// are final and are consumed once; the open cycle is re-read because more
+/// samples can still be appended to it.
 ///
 /// Counting decision (TMP-03): the path counts sampling points. Event atoms
 /// and event repeats (`[n]*@e`) see every occurrence. `cycle` (and so
@@ -371,29 +369,31 @@ fn materialize(
         .filter(|(key, _)| scope.is_none_or(|scope| scope.events.contains(*key)))
         .filter_map(|(key, id)| Some((key, sources.timelines.get(*id)?)))
         .collect();
-    let mut points_per_cycle = vec![1; (end - begin) as usize];
-    for (_, timeline) in &events {
-        for sample in timeline.range(begin, end) {
-            let points = &mut points_per_cycle[(sample.id.cycle - begin) as usize];
-            *points = (*points).max(timeline.count_in_cycle(sample.id.cycle));
-        }
-    }
-    let mut cycles: Vec<Vec<State>> = (begin..end)
-        .zip(points_per_cycle)
-        .map(|(cycle, count)| {
-            (0..count)
-                .map(|sequence| State::at(cycle, sequence as u32))
-                .collect()
-        })
-        .collect();
+    let mut occurrences: Vec<Vec<(i128, &String)>> = vec![Vec::new(); (end - begin) as usize];
     for (key, timeline) in &events {
         for sample in timeline.range(begin, end) {
-            let points = &mut cycles[(sample.id.cycle - begin) as usize];
-            // The event's occurrences fill the cycle's last points.
-            let first = points.len() - timeline.count_in_cycle(sample.id.cycle);
-            points[first + sample.id.sequence as usize].record(key);
+            occurrences[(sample.id.cycle - begin) as usize].push((emission_order(sample), *key));
         }
     }
+    // Points follow emission order: a new one starts where an event
+    // already in the current point occurs again.
+    let mut cycles: Vec<Vec<State>> = (begin..end)
+        .zip(occurrences)
+        .map(|(cycle, mut occurred)| {
+            occurred.sort();
+            let mut points = Vec::new();
+            let mut current = State::at(cycle, 0);
+            for (_, key) in occurred {
+                if current.holds(key) {
+                    let next = State::at(cycle, current.point().1 + 1);
+                    points.push(std::mem::replace(&mut current, next));
+                }
+                current.record(key);
+            }
+            points.push(current);
+            points
+        })
+        .collect();
     for (context, id) in sources.contexts {
         if scope.is_some_and(|scope| scope.context != *context) {
             continue;
@@ -422,7 +422,8 @@ fn materialize(
         }
     }
     let mut states = Vec::new();
-    for points in cycles {
+    for mut points in cycles {
+        share_cycle_view(&mut points);
         let count = points.len();
         for (index, mut point) in points.into_iter().enumerate() {
             point.set_more_in_cycle(index + 1 < count);
@@ -430,6 +431,45 @@ fn materialize(
         }
     }
     states
+}
+
+/// The position of an occurrence among all occurrences of the run (its
+/// within-timeline sequence for samples that carry none).
+fn emission_order(sample: &Sample) -> i128 {
+    sample
+        .values
+        .iter()
+        .find_map(|(name, value)| match value {
+            SampleValue::Int(order) if name == "occurrence" => Some(*order),
+            _ => None,
+        })
+        .unwrap_or(i128::from(sample.id.sequence))
+}
+
+/// Give each point of a split cycle the view of the whole cycle.
+fn share_cycle_view(points: &mut [State]) {
+    let Some(close) = points.last().filter(|_| points.len() > 1) else {
+        return;
+    };
+    let mut view = close.clone();
+    let mut last_of_cycle = vec![BTreeSet::new(); points.len()];
+    let mut seen = BTreeSet::new();
+    for (index, point) in points.iter().enumerate().rev() {
+        for (key, _) in point.occurrence_counts() {
+            if seen.insert(key.to_owned()) {
+                last_of_cycle[index].insert(key.to_owned());
+            }
+        }
+    }
+    for key in &seen {
+        if !view.holds(key) {
+            view.record(key);
+        }
+    }
+    let view = std::rc::Rc::new(view);
+    for (point, last) in points.iter_mut().zip(last_of_cycle) {
+        point.set_cycle_view(view.clone(), last);
+    }
 }
 
 #[cfg(test)]

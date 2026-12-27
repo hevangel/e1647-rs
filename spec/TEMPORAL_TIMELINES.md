@@ -192,11 +192,12 @@ injected histories remain the deterministic test seam.
 
 ## Counting same-cycle occurrences (TMP-03)
 
-A monitor's path has one state per sampling point. A cycle has as many
-points as its most-repeated operand event has occurrences, and one point
-when nothing repeats. The last point is the cycle close and holds every
-operand event of the cycle. An event that fired `n` times is also present in
-the `n - 1` points before it.
+A monitor's path has one state per sampling point, built from the operand
+events' occurrences in emission order (TMP-12). Events share a point until
+one already in it occurs again, which starts the next point. A cycle where
+nothing repeats is one point, so events that occur once each are
+simultaneous in either order. `y`, `x`, `x` gives `{y, x}` then `{x}`, which
+matches `{@y; @x}` and not `{@x; @y}`. The last point is the cycle close.
 
 - Event atoms, sequences, event repeats (`[n]*@e`) and `=>` see each
   occurrence. `wait [2]*@e` completes on two emissions in one cycle, and
@@ -207,14 +208,15 @@ the `n - 1` points before it.
 - Propositions and edges are sampled once per cycle, at the cycle close.
   The other points read "no edge", and neither a proposition nor its `not`
   or `fail` holds there. Repeated occurrences therefore never repeat a
-  sample. A conjunction with an event of the cycle still matches, at the
-  close.
+  sample.
+- `and` at the cycle close reads every event of the cycle and its samples,
+  so a conjunction of events and propositions does not depend on how
+  repeats split the cycle.
 
 Limits:
 
-- Order between *different* events of one cycle is not represented. When an
-  event repeats, its earlier occurrences precede every other event of the
-  cycle, so `{@x; @y}` matches `y, x, x` emitted in one cycle.
+- Order between two events that share a sampling point is not
+  represented.
 - Expression values are not re-sampled per occurrence (TMP-02).
 
 A sequence holds tightly only when its last item ends at the last state of
