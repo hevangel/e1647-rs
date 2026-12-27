@@ -275,13 +275,20 @@ fn block_captures_are_brace_enclosed_action_sequences() {
         "if not ( a ) { x = 1 ; y += 2 } ;"
     );
     assert_eq!(invoke(defs, "unless a {};").0, "if not ( a ) { } ;");
-    // Not brace-enclosed, not actions, or two groups: no match.
-    for call in [
-        "unless a x = 1;",
-        "unless a { = = };",
-        "unless a { x = 1 } { y = 2 };",
-    ] {
+    // Not brace-enclosed or not actions: no match.
+    for call in ["unless a x = 1;", "unless a { = = };"] {
         assert!(invoke(defs, call).0.starts_with("unless a"), "{call}");
+    }
+    // A block is exactly one group; the match is a prefix, so a second
+    // group stays after the expansion for the parser to judge.
+    assert_eq!(
+        invoke(defs, "unless a { x = 1 } { y = 2 };").0,
+        "if not ( a ) { x = 1 } { y = 2 } ;"
+    );
+    // The last action of a block may omit its `;` whatever its kind.
+    for action in ["var v: int = 1", "break", "continue", "print x", "x -= 1"] {
+        let call = format!("unless a {{ {action} }};");
+        assert!(invoke(defs, &call).0.starts_with("if not"), "{action}");
     }
 }
 
