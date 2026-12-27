@@ -99,6 +99,17 @@ instances stay separate. Emission receivers (including indexed/call receivers)
 evaluate once; hooks and coverage sample once. Static event paths also work in
 temporal expressions.
 
+## Macros
+
+Clause 15 simple and computed macros expand on tokens before parsing.
+Literals match one token each. `name`, `num` and `string` captures are one
+token; `exp`, `type`, `action`, `statement` and `struct_member` captures must
+parse in that position, and a `block` capture is one `{ ... }` action block. A
+capture holding a nested invocation is expanded before it is checked. `file`,
+`cmd` and unknown categories report E0821 and group repetition reports E0820.
+The category in the definition header does not restrict where an invocation
+is expanded. See the module documentation in `src/macros.rs`.
+
 ## Type checking and elaboration
 
 Type checking traverses nested value operands, `evaluate` and `new ... with`

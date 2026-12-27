@@ -12,23 +12,24 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 40, 82 of 138 tasks (59.4%) are checked. Wave 40
-completed TMP-11, TMP-12, HDL-03 and LANG-29 and advanced TMP-01 (explicit
-event clocks, slice 3). HDL-09 was added for the bridge limits that HDL-03
-left without an owner. Wave 39 completed LANG-04 and TMP-03, and advanced
-LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It added
-TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
-needs 118 of 138 checked (117.3 rounded up), so 36 more tasks remain; the
-gap is 25.6 percentage points. Earlier counts: before the LANG-29 tick 81 of
-138 (58.7%); before the HDL-03 tick 80 of 137 (58.4%); after wave 38 and the
-COV-14 tick 76 of 135 (56.3%); before that tick 75 of 135 (55.6%); before
-wave 38 74 of 135 (54.8%); after wave 36 73 of 133 (54.9%); after wave 35 71
-of 133 (53.4%); after wave 34 68 of 131 (51.9%); after wave 33 64 of 129
-(49.6%); after wave 32 59 of 125 (47%); after wave 31 54 of 122 (44%).
+**Progress.** After wave 40, 83 of 138 tasks (60.1%) are checked. Wave 40
+completed TMP-11, TMP-12, HDL-03, LANG-29 and LANG-03 and advanced TMP-01
+(explicit event clocks, slice 3). HDL-09 was added for the bridge limits that
+HDL-03 left without an owner. Wave 39 completed LANG-04 and TMP-03, and
+advanced LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It
+added TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
+needs 118 of 138 checked (117.3 rounded up), so 35 more tasks remain; the gap
+is 24.9 percentage points. Earlier counts: before the LANG-03 tick 82 of 138
+(59.4%); before the LANG-29 tick 81 of 138 (58.7%); before the HDL-03 tick 80
+of 137 (58.4%); after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
+that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
+73 of 133 (54.9%); after wave 35 71 of 133 (53.4%); after wave 34 68 of 131
+(51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
+after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 56 tasks are open.
-40 of them have at least one unchecked dependency, and 16 have all
-dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03, LANG-11, LANG-17,
+**What blocks 85%.** Counted from this file's task list: 55 tasks are open.
+40 of them have at least one unchecked dependency, and 15 have all
+dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-11, LANG-17,
 COV-01, HDL-01, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03, STD-06).
 Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
 Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
@@ -39,7 +40,7 @@ ceiling would be 127 of 138 (92.0%), so 85% is reachable only by finishing
 nearly all repo-internal work, including the large chains behind TS-01 (21
 open tasks depend on it, directly or transitively) and TMP-01 (8
 transitively, 7 directly); together they gate 28 of the 40
-dependency-blocked tasks. Of the 16 tasks ready now, 12 are repo-internal
+dependency-blocked tasks. Of the 15 tasks ready now, 11 are repo-internal
 and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked externally.
 
 ## How to use this plan
@@ -242,7 +243,7 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   text through parsing, injected signal history and fixtures. Escaped names
   remain verbatim; full Verilog escape-termination semantics stay outside the
   declared subset.
-- [ ] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
+- [x] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
   full match-expression grammar, `$1`–`$27` captures, repetition and category
   validation. **Done when:** whitespace, literals, non-terminals and
   categories follow one documented matcher rather than v1 approximations.
@@ -261,7 +262,17 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   repetition is a documented non-goal that reports E0820. Remaining:
   `block`, `file` and `cmd` captures (and unknown categories) are still
   checked by token shape only, as is a run that holds a nested macro
-  invocation.
+  invocation. Wave 40 completes the done-when: `block` is one `{ ... }`
+  group whose contents parse as an action sequence, plural forms split into
+  items the category accepts, and a capture holding a nested invocation is
+  expanded (bounded, E0522) before its category judges it. `file`, `cmd` and
+  unknown categories are a documented non-goal (E0821): no lawful source
+  available to this repository defines their grammar. Group repetition stays
+  a non-goal (E0820). The category in the definition header
+  (`<name'category>`) does not restrict where an invocation is expanded,
+  because the pass runs on tokens and the parser judges the result. The
+  parser now lets the last action of a block omit `;` for `var`, `break`,
+  `continue`, `print`, `do` and `+=`/`-=` too.
 - [x] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
   documented expression/statement forms or retain explicit decline
   behavior per definition. **Depends:** LANG-03. **Done when:** unsupported

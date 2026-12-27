@@ -98,7 +98,10 @@ disposable workers (see
   kinds expand before parsing: `src/macros.rs` compiles the pattern
   (15.4), matches invocation sites with backtracking (15.5.2; literals
   match one token each, non-terminals consume bounded by bracket depth
-  and separators), and either splices the matched subsequences at the
+  and separators, and each capture must satisfy its category: the
+  repository parser judges `exp`, `type`, `action`, `statement`,
+  `struct_member` and `block` items after expanding nested invocations;
+  `file`, `cmd` and unknown categories are E0821), and either splices the matched subsequences at the
   simple body's parameter references (15.6) or evaluates the computed
   body (15.3) with a restricted parse-time interpreter — `var`
   declarations and assignments, braced `if`/`else`, `return`, the

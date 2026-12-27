@@ -146,11 +146,12 @@ in the same pull request that lands the work.
       side-effect-free methods); `reject_match()` and any
       unevaluable construct decline the definition so the next
       lower-priority definition applies, and the returned string
-      tokenizes into the expansion. The v1 approximations: literals
-      match one token each (whitespace literals vanish), the
-      repetition form matches as one non-terminal; `exp`, `type`,
-      `action`, `struct_member` and `statement` captures must parse,
-      while other categories are checked by token shape (LANG-03).
+      tokenizes into the expansion. Matching is token-based (literals
+      match one token each). `name`, `num`, `string`, `exp`, `type`,
+      `action`, `statement`, `struct_member` and `block` captures are
+      validated, after expanding nested invocations; `file`, `cmd` and
+      unknown categories (E0821) and group repetition (E0820) are
+      documented non-goals.
       Computed bodies beyond the subset (`is a` checks, unknown
       methods, sized literals) decline.
       `expect`/`assume` members (clause 11.4) parse their

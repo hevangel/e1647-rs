@@ -370,7 +370,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | Range-generated `~` fields, `rgf=`, the rgf routines | 6.9.7, 10.3.13, 18.6, 29.13 | reduced-set generation, deterministic concrete value |
 | `keep target chosen_from read_only(list)` | 10.5.8 | seeded uniform pick among satisfying elements |
 | Custom numeric types + `numeric_i` dispatch | 5.2.15, clause 31 | values by value; missing `numeric_*` method is E0418 |
-| Simple macros | 15 | expand before parsing |
+| Simple macros | 15 | expand before parsing; captures are validated per category (E0821 for `file`, `cmd` and unknown ones; group repetition E0820) |
 | `repeat until`, the `do` sugar | 20 | |
 | Tables: `table … with { … }`, `csv_to_table`, the `table_manager` API | 26, 32.3 | token pre-pass between `#define` and macro expansion |
 | Annotations: `annotation @name`, attachments, the 35.4 query calls | 35 | recorded metadata, no semantic effect; `is_applicable` returns TRUE and the element/definition queries report precise `E0402` diagnostics |
@@ -533,8 +533,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 40,
-78 of its 137 tasks (56.9%) are checked; the 85% goal needs 117, a gap of
-39 tasks.
+83 of its 138 tasks (60.1%) are checked; the 85% goal needs 118, a gap of
+35 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
