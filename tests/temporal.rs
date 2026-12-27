@@ -158,12 +158,22 @@ fn yield_not_and_fail_are_distinguishable() {
     // holds; without fetch, it fails.
     let golden =
         parse_temporal_expression("@enter_exec_st => {@fetch1_assert} @clk").expect("parses");
+    // The rhs is sampled by `clk`, so the fetch must reach a `clk`
+    // occurrence.
     let good = [
+        State::new(&["enter_exec_st"]),
+        State::new(&["fetch1_assert", "clk"]),
+    ];
+    assert!(holds_tightly(&golden, &good, &callbacks).unwrap());
+    let unclocked = [
         State::new(&["enter_exec_st"]),
         State::new(&["fetch1_assert"]),
     ];
-    assert!(holds_tightly(&golden, &good, &callbacks).unwrap());
-    let missing = [State::new(&["enter_exec_st"]), State::new(&["other"])];
+    assert!(!holds_tightly(&golden, &unclocked, &callbacks).unwrap());
+    let missing = [
+        State::new(&["enter_exec_st"]),
+        State::new(&["other", "clk"]),
+    ];
     assert!(!holds_tightly(&golden, &missing, &callbacks).unwrap());
     // A yield whose lhs never succeeds holds vacuously (12.2.14: the
     // rhs is not evaluated when the lhs fails).

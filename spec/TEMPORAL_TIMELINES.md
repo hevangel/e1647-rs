@@ -178,10 +178,10 @@ injected histories remain the deterministic test seam.
   removed. `RunResult::shadow_divergences` now counts timeline
   inconsistencies (global cycle timeline versus the sum of event
   timelines, per cycle); it is 0 on all fixtures.
-- Slice 3 (event clocks): partly. An edge sample under an explicit event
-  clock is taken from the clock's own event timeline and carries that
-  sample's id. Other atoms still ignore their `@event` during evaluation
-  (the `Sampled` node evaluates its operand on the same states).
+- Slice 3 (event clocks): landed for explicit `@event` sampling in rules
+  and waits (the counting rules are below). Not covered: a TCM's sampling
+  event is not the default clock of the temporal expressions in its body,
+  which still sample every cycle.
 - Slice 4 (per-instance compound timelines): landed. Event keys are
   physical instance keys, a path cursor reads only its operands' event
   timelines and its own sample context, and a finished monitor releases
@@ -192,11 +192,12 @@ injected histories remain the deterministic test seam.
 
 ## Counting same-cycle occurrences (TMP-03)
 
-A monitor's path has one state per sampling point. A cycle has as many
-points as its most-repeated operand event has occurrences, and one point
-when nothing repeats. The last point is the cycle close and holds every
-operand event of the cycle. An event that fired `n` times is also present in
-the `n - 1` points before it.
+A monitor's path has one state per sampling point, built from the operand
+events' occurrences in emission order (TMP-12). Events share a point until
+one already in it occurs again, which starts the next point. A cycle where
+nothing repeats is one point, so events that occur once each are
+simultaneous in either order. `y`, `x`, `x` gives `{y, x}` then `{x}`, which
+matches `{@y; @x}` and not `{@x; @y}`. The last point is the cycle close.
 
 - Event atoms, sequences, event repeats (`[n]*@e`) and `=>` see each
   occurrence. `wait [2]*@e` completes on two emissions in one cycle, and
@@ -207,18 +208,36 @@ the `n - 1` points before it.
 - Propositions and edges are sampled once per cycle, at the cycle close.
   The other points read "no edge", and neither a proposition nor its `not`
   or `fail` holds there. Repeated occurrences therefore never repeat a
-  sample. A conjunction with an event of the cycle still matches, at the
-  close.
+  sample.
+- `and` at the cycle close reads every event of the cycle and its samples,
+  so a conjunction of events and propositions does not depend on how
+  repeats split the cycle.
 
 Limits:
 
-- Order between *different* events of one cycle is not represented. When an
-  event repeats, its earlier occurrences precede every other event of the
-  cycle, so `{@x; @y}` matches `y, x, x` emitted in one cycle.
+- Order between two events that share a sampling point is not
+  represented.
 - Expression values are not re-sampled per occurrence (TMP-02).
-- Existing gap, not changed here: a sequence matches when its items are
-  used up even if states remain, so a sequence on the left of `=>` can open
-  obligations at later states.
+
+A sequence holds tightly only when its last item ends at the last state of
+the path (TMP-11). A repeat item with a zero count takes no state.
+
+## Explicit event clocks
+
+An `@event` moves down to the atoms it samples, and an inner `@event`
+overrides it (12.1.4, 12.2.6). `cycle`, `sys.any`, `new_time` and `sim`
+are the per-cycle context clock. An atom under any other event holds over
+one period of that event: the sampling points after its previous occurrence
+up to and including the next one.
+
+- An event atom succeeds at the end of the period when the event occurred
+  anywhere in it, once per period. `cycle @q` is one period of `q`, so
+  `[2]*@a @q` needs `a` in two consecutive periods.
+- A proposition or edge is read where the period ends, with the values of
+  that cycle (TMP-02). Neither it nor its `not` or `fail` holds between
+  occurrences of the clock.
+- An occurrence counts only within the attempt: one that precedes the
+  start of a wait or the end of the preceding sequence item is not sampled.
 
 ## Test matrix
 

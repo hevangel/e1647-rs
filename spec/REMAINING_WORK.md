@@ -1053,7 +1053,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   monitors release their samples (slice 4), and same-cycle event occurrences
   are separate sampling points (slice 5, TMP-03). The done-when is not met:
   event atoms still ignore their `@event` clock during evaluation. Slices 6
-  and 7 have not started.
+  and 7 have not started. Wave 40: event atoms, `cycle`, propositions and
+  edges under an explicit `@event` are evaluated over that event's periods
+  (slice 3; fixtures in `tests/fixtures/temporal-clocks/`, rules in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md)). The done-when is still
+  not met: a TCM's sampling event is not the default clock of the waits in
+  its body, so `wait {@a; @b}` or `wait [2]*cycle` in an `@c` TCM counts
+  global cycles.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1116,19 +1122,27 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   **Done when:** each form has injected-history tests and a live-HDL
   fixture under `tests/fixtures/hdl-profile/`, or a precise documented
   rejection with a pinned diagnostic.
-- [ ] **TMP-11 (M): Require a sequence match to end at the path end.** A
+- [x] **TMP-11 (M): Require a sequence match to end at the path end.** A
   sequence counts as matched when its items are used up even if states
   remain, so a sequence on the left of `=>` opens obligations at later
   states: `expect {@x; @y} => @c` fails when `x`, `y` and `c` fire in three
   consecutive cycles (found in wave 39; the behavior predates it). **Done
   when:** that case passes, and sequences under `=>`, `eventually`, `not`
-  and `wait` have fixtures that pin where a match ends.
-- [ ] **TMP-12 (M): Record the order of different events within a cycle.**
+  and `wait` have fixtures that pin where a match ends. Wave 40: a
+  sequence holds only when its last item ends at the last state of the
+  path, nested sequences and repeat items are expanded in place (so a zero
+  count takes no state), and
+  `tests/fixtures/temporal-samecycle/match-end.*` pins the cases.
+- [x] **TMP-12 (M): Record the order of different events within a cycle.**
   When an event repeats in a cycle, its earlier occurrences are placed
   before every other event of that cycle, so `{@x; @y}` matches `y`, `x`,
   `x` emitted in one cycle (found by TMP-03). **Depends:** TMP-03. **Done
   when:** same-cycle sampling points follow emission order across events,
   with fixtures for both orders, or the limit is reported by a diagnostic.
+  Wave 40: points are built from the occurrences in emission order (events
+  share a point until one already in it repeats), with both orders pinned in
+  `tests/fixtures/temporal-samecycle/order.*`. Events that share a point are
+  simultaneous.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
