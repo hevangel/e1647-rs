@@ -481,3 +481,30 @@ fn width_on_store_checks_sized_slots() {
         outcome.diagnostics
     );
 }
+
+#[test]
+fn static_width_check_covers_constants_and_list_adds() {
+    let wrap = |body: &str| format!("define W 2;\nstruct s {{ m() is {{ {body} }}; }};\n");
+    for body in [
+        "var a: uint(bits: W * 2) = 8'b000h0001;",
+        "var l: list of uint(bits: 4); l.add(5'b1h000);",
+        "var l: list of uint(bits: 4); l[0] = 5'b1h000;",
+        "var a: uint(bits: 4); a = 5'b1h000;",
+    ] {
+        let codes = static_codes(&wrap(body));
+        assert_eq!(codes.len(), 1, "{body}: {codes:?}");
+        assert!(codes[0].starts_with("E0781:"), "{body}: {codes:?}");
+    }
+    assert!(static_codes(&wrap("var a: uint(bits: W * 2) = 8'b0000h001;")).is_empty());
+}
+
+#[test]
+fn typeof_of_an_mvl_literal_is_rejected() {
+    let codes = |literal: &str| -> Vec<&'static str> {
+        let source = format!("struct s {{ m() is {{ var a: typeof({literal}); }}; }};\n");
+        parse(&source).diagnostics.iter().map(|d| d.code).collect()
+    };
+    assert_eq!(codes("8'b10x1"), ["E0862"]);
+    assert_eq!(codes("(4'bz)"), ["E0862"]);
+    assert!(codes("8'hFF").is_empty());
+}

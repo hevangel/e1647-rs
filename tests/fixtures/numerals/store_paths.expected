@@ -1,0 +1,3 @@
+24:9: error[E0781]: MVL value 8'b000h0001 needs 5 bits but the slot holds 4; truncation is not performed
+-- output --
+9 [1, 9, 9, 9, 9, 9, 9] 9
