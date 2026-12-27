@@ -12,15 +12,15 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 40, 80 of 137 tasks (58.4%) are checked. Wave 40
-completed TMP-11 and TMP-12, advanced TMP-01 (explicit event clocks, slice
-3) and advanced HDL-03, which stays unchecked until CI job
-`check-hdl-profile` passes its new `port-write` case. Wave 39
-completed LANG-04 and TMP-03, and advanced LANG-29, HDL-03, LANG-03, TMP-01
-(slices 3, 4 and 5) and TS-01. It added TMP-11 and TMP-12 for two temporal
-gaps that had no owner. The 85% goal needs 117 of 137 checked (116.45
-rounded up), so 37 more tasks remain; the gap is 26.6 percentage points.
-Earlier counts: after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
+**Progress.** After wave 40, 81 of 138 tasks (58.7%) are checked. Wave 40
+completed TMP-11, TMP-12 and HDL-03 and advanced TMP-01 (explicit event
+clocks, slice 3). HDL-09 was added for the bridge limits that HDL-03 left
+without an owner. Wave 39 completed LANG-04 and TMP-03, and advanced
+LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It added
+TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
+needs 118 of 138 checked (117.3 rounded up), so 37 more tasks remain; the
+gap is 26.3 percentage points. Earlier counts: before the HDL-03 tick 80 of
+137 (58.4%); after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
 that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 73 of 133 (54.9%); after wave 35 71 of 133 (53.4%); after wave 34 68 of 131
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
@@ -28,20 +28,19 @@ after wave 31 54 of 122 (44%).
 
 **What blocks 85%.** Counted from this file's task list: 57 tasks are open.
 40 of them have at least one unchecked dependency, and 17 have all
-dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03,
-LANG-11, LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01,
-STD-02, STD-03, STD-06). Eleven open tasks wait on things outside the
-repository: QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02,
-QUAL-04, QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security
-review); WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source);
-and LANG-11 (a name audit that needs a lawful source). If every other open
-task were completed, the ceiling would be 126 of 137 (92.0%), so 85% is
-reachable only by finishing nearly all repo-internal work, including the
-large chains behind TS-01 (21 open tasks depend on it, directly or
-transitively) and TMP-01 (8 transitively, 7 directly); together they gate
-28 of the 40 dependency-blocked tasks. Of the 17 tasks ready now, 13 are
-repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
-externally.
+dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03, LANG-11, LANG-17,
+LANG-29, COV-01, HDL-01, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03,
+STD-06). Eleven open tasks wait on things outside the repository: QUAL-01 (a
+licensed Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05,
+QUAL-06, COV-10 and EX-07; WEB-03 (an independent security review); WEB-06
+(errno on wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name
+audit that needs a lawful source). If every other open task were completed,
+the ceiling would be 127 of 138 (92.0%), so 85% is reachable only by
+finishing nearly all repo-internal work, including the large chains behind
+TS-01 (21 open tasks depend on it, directly or transitively) and TMP-01 (8
+transitively, 7 directly); together they gate 28 of the 40
+dependency-blocked tasks. Of the 17 tasks ready now, 13 are repo-internal
+and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked externally.
 
 ## How to use this plan
 
@@ -1303,7 +1302,7 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   requiring explicit `hdl_run` boundaries. **Depends:** TMP-01, TMP-03,
   HDL-04. **Done when:** mixed e/SystemVerilog tests demonstrate the
   documented ordering without manual scheduling assumptions.
-- [ ] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
+- [x] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
   unknown values have transport and diagnostic fixtures. LANG-01 (wave
@@ -1319,14 +1318,18 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   or `'path'` expression reaches signals wider than 32 bits, and values up to
   `0xffff_ffff` reach a 32-bit signal, through `SETV`; `'path'` reads and
   event-port sampling read X/Z like a port; the injected history applies the
-  live rules (`tests/hdl_vector.rs`, unit tests in `src/hdl.rs`). Remaining:
-  the live `port-write` profile case (exact output on real xezim, with an
-  injected twin in `tests/hdl_profile.rs`) has not run; tick this task once
-  CI job `check-hdl-profile` passes with it. Documented bridge limits:
-  `hdl_get` and `hdl_set` are integer only and limited to 32 bits, `MVL_U`,
-  `MVL_W` and `MVL_N` cannot be written, and reading a signal wider than 256
-  bits ends the session. See
+  live rules (`tests/hdl_vector.rs`, unit tests in `src/hdl.rs`). The live
+  `port-write` case passed in CI job `check-hdl-profile` at d52901a (runs
+  52181589744 and 52181586779), with the `vector` fixture. The remaining
+  bridge limits are HDL-09. See
   [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
+- [ ] **HDL-09 (M): Lift the remaining bridge value limits.** `hdl_get` and
+  `hdl_set` are integer only and limited to 32 bits, `MVL_U`, `MVL_W` and
+  `MVL_N` cannot be written, and reading a signal wider than 256 bits ends
+  the session. **Depends:** HDL-03. **Done when:** `hdl_get` and `hdl_set`
+  carry wider values, the three states have a defined write mapping or a
+  documented permanent rejection, and a signal wider than 256 bits is read,
+  or rejected without ending the session, each with transport fixtures.
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

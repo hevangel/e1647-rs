@@ -749,7 +749,7 @@ disposable workers (see
   path the CI profile runs against live xezim. An integer write reads the
   signal's width with `GETV` and uses `SET` or `SETV` accordingly
   (`HdlSession::set_integer`); the injected history applies the same rules
-  (`SignalSource::write_integer`). The live fixture for integer writes awaits
+  (`SignalSource::write_integer`). The live fixture for integer writes passes in
   CI (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general

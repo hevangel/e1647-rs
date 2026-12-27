@@ -299,11 +299,13 @@ parsing, bounds and replies but not xezim. The live half, meaning the real
 bridge commands in `scripts/qualify_hdl.py`, runs only in the CI job
 `check-hdl-profile`. That job passed with exact output at 8ec6412 (runs
 52058996588 and 52058991252). The `port-write` case (integer writes to 32-,
-40- and 64-bit signals, with its injected twin in `tests/hdl_profile.rs`) is
-newer than those runs and is qualified only once the job passes with it.
+40- and 64-bit signals, with its injected twin in `tests/hdl_profile.rs`)
+passed in the same job with the `vector` fixture at d52901a (runs 52181589744
+and 52181586779).
 
 Reading a signal wider than 256 bits is a bridge error that ends the session.
-`MVL_U`, `MVL_W` and `MVL_N` cannot be written.
+`MVL_U`, `MVL_W` and `MVL_N` cannot be written. HDL-09 owns these limits and
+the 32-bit integer limit of `hdl_get` and `hdl_set`.
 
 New diagnostic: E0800, a vector width that differs from the port's declared
 bit width.

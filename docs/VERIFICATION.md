@@ -6897,3 +6897,9 @@ the e runtime's 32-bit methods.
   changed.
 - The period and same-point rules are this implementation's reading of
   12.2; they have not been compared with a reference simulator.
+
+### HDL-03 closing evidence
+
+- CI runs 52181589744 and 52181586779 at d52901a concluded `success` in every
+  job, including `check-hdl-profile` with the live `port-write` and `vector`
+  fixtures. HDL-03 is checked; its remaining bridge limits are HDL-09.

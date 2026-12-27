@@ -830,8 +830,8 @@ in the same pull request that lands the work.
       strict reply grammar and checked error/exit propagation. The bridge
       transports signed 32-bit VPI values, and simple ports also carry
       packed four-state vectors (run against live xezim in CI). Integer
-      writes to wider signals use the vector write; their live fixture
-      awaits CI (HDL-03). The pinned Linux profile verifies explicit and default
+      writes to wider signals use the vector write (also run against live
+      xezim in CI). The pinned Linux profile verifies explicit and default
       backend selection, signal I/O, explicit stepping, shutdown, and
       optional waveform instrumentation. See [HDL qualification](HDL_QUALIFICATION.md).
 - [x] SystemVerilog integration tests and event ordering at the explicit
