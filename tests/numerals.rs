@@ -508,3 +508,52 @@ fn typeof_of_an_mvl_literal_is_rejected() {
     assert_eq!(codes("(4'bz)"), ["E0862"]);
     assert!(codes("8'hFF").is_empty());
 }
+
+#[test]
+fn casts_apply_the_store_width_rule() {
+    let outcome = run_body("var v := 8'b0000h001; out(v.as_a(uint(bits: 4)) + 1);");
+    assert_eq!(outcome.output, "10", "{:?}", outcome.diagnostics);
+    for (body, code) in [
+        (
+            "var v := 8'b000h0001; out(v.as_a(uint(bits: 4)));",
+            "E0781:",
+        ),
+        ("var v := 4'bx; out(v.as_a(uint));", "E0506:"),
+        ("var v := 4'bh; out(v.as_a(string));", "E0506:"),
+        ("var v := 4'bh; out(v.as_a(bool));", "E0506:"),
+        (
+            "var l := {8'b000h0001}; out(l.as_a(list of uint(bits: 4)));",
+            "E0781:",
+        ),
+    ] {
+        let outcome = run_body(body);
+        assert!(
+            outcome.diagnostics[0].starts_with(code),
+            "{body}: {:?}",
+            outcome.diagnostics
+        );
+    }
+}
+
+#[test]
+fn a_sign_reads_a_vector_as_an_integer() {
+    let outcome = run_body("var v := 4'bh; out(-v); out(+v);");
+    assert_eq!(outcome.output, "-11", "{:?}", outcome.diagnostics);
+    let outcome = run_body("var v := 4'bx; out(-v);");
+    assert!(outcome.diagnostics[0].starts_with("E0507:"));
+}
+
+#[test]
+fn assigning_a_bit_or_slice_of_a_vector_is_rejected() {
+    for body in [
+        "var a := 4'bh; a[0] = 1'bh;",
+        "var a := 4'bh; a[1:0] = 2'bh;",
+    ] {
+        let outcome = run_body(body);
+        assert!(
+            outcome.diagnostics[0].starts_with("E0863:"),
+            "{body}: {:?}",
+            outcome.diagnostics
+        );
+    }
+}

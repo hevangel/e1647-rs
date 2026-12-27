@@ -3854,6 +3854,9 @@ impl<'a> Interp<'a> {
                             ));
                         };
                         let list = self.read_slot(base, frame, me)?;
+                        if matches!(list, Value::Mvl(_)) {
+                            return Err(self.vector_part_assignment(*span));
+                        }
                         let Value::List(list) = list else {
                             return Err(self.error("E0402", "indexed value is not a list", *span));
                         };
@@ -3877,6 +3880,11 @@ impl<'a> Interp<'a> {
                         };
                         list.items.borrow_mut()[i as usize] = value;
                         Ok(Flow::Normal)
+                    }
+                    Expr::BitSlice { base, span, .. }
+                        if matches!(self.read_slot(base, frame, me), Ok(Value::Mvl(_))) =>
+                    {
+                        Err(self.vector_part_assignment(*span))
                     }
                     _ => {
                         self.write_slot(target, value, frame, me, statement.span())?;
@@ -14502,6 +14510,15 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// LANG-29: a bit or slice of a vector can be read but not assigned.
+    fn vector_part_assignment(&self, span: crate::ast::Span) -> ExecError {
+        self.error(
+            "E0863",
+            "assignment into a bit or slice of an MVL vector is not supported",
+            span,
+        )
+    }
+
     /// Width on store (LANG-29) for one vector bound into a slot of the
     /// alias-free type `ty`; the rules are in the `numeral` module header.
     fn store_vector(
@@ -20586,7 +20603,12 @@ impl<'a> Interp<'a> {
                 expr: inner,
                 span,
             } => {
-                let value = self.eval(inner, frame, me)?;
+                let mut value = self.eval(inner, frame, me)?;
+                // A sign makes a vector an integer (LANG-29), like any
+                // other arithmetic.
+                if matches!(op, UnaryOp::Negate | UnaryOp::Plus) && matches!(value, Value::Mvl(_)) {
+                    value = self.mvl_operand_to_int(value, *span)?;
+                }
                 match (op, value) {
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     (UnaryOp::Negate, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(|| self.error("E0402", "integer negation overflow", *span)),
@@ -20632,6 +20654,26 @@ impl<'a> Interp<'a> {
                 // below.
                 if matches!(value, Value::Custom { .. }) {
                     return self.custom_numeric_as_a(value, ty, *span);
+                }
+                // An MVL vector (LANG-29) is never truncated by a cast:
+                // the target applies the width-on-store rule. A list is
+                // cast into a new list, so the source keeps its vectors.
+                if matches!(value, Value::Mvl(_)) {
+                    return self.bind_slot_value(value, Some(ty), *span);
+                }
+                if let Value::List(list) = &value
+                    && list
+                        .items
+                        .borrow()
+                        .iter()
+                        .any(|item| matches!(item, Value::Mvl(_) | Value::List(_)))
+                {
+                    let items = list.items.borrow().clone();
+                    let copy = ListValue {
+                        items: Rc::new(RefCell::new(items)),
+                        element: list.element.clone(),
+                    };
+                    return self.bind_slot_value(Value::List(copy), Some(ty), *span);
                 }
                 if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty)
                     && let Ok(index) = usize::try_from(*index)

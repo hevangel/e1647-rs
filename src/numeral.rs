@@ -79,6 +79,13 @@
 //!   bit is unknown). A literal that cannot fit is also reported before the
 //!   run where the slot's declared type is known statically; every other
 //!   value is checked at run time.
+//! * **Unary `+` and `-`** read a vector as an unsigned integer, like any
+//!   arithmetic, and yield an integer (`E0507` when a bit is unknown).
+//! * **Casts.** `as_a` of a vector (or of a list holding vectors) applies the
+//!   width-on-store rule to the target type and never truncates: a target that
+//!   is not an integer, a numeric type or a list of those is `E0506`.
+//! * **Assigning a part.** A bit `v[i]` or slice `v[high:low]` of a vector can
+//!   be read but not assigned (`E0863`).
 //! * **Vector and integer comparison.** `==`, `!=`, `<`, `<=`, `>`, `>=`
 //!   between a vector and an integer compare unsigned integer values: the
 //!   vector's width plays no part, and an unknown bit is `E0507`.
