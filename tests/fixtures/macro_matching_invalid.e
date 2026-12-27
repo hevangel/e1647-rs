@@ -13,3 +13,6 @@ define <leading'exp> "<exp> TAIL" as {
 define <grouped'exp> "REP (a|b)* end" as {
     1;
 };
+define <filed'exp> "LOAD <file>" as {
+    1;
+};

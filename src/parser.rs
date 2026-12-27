@@ -4763,7 +4763,10 @@ impl Parser {
                         rhs: Box::new(operand),
                         span: (start, self.last_end()),
                     };
-                    self.expect_punct(";", "E0105", "expected ';' after assignment")?;
+                    // The last statement of a block may omit the `;`.
+                    if !self.eat_punct(";") && !self.at_punct("}") {
+                        self.expect_punct(";", "E0105", "expected ';' after assignment")?;
+                    }
                     let end = self.last_end();
                     Some(Stmt::Assign {
                         target: expr,
