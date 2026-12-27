@@ -297,10 +297,10 @@ struct TypeChecker<'a> {
     /// bodies establish their own contexts instead of inheriting this hint.
     expected_kind: Option<Ty>,
     types: &'a [ElaboratedType],
-    /// The composed `type` declarations' enumerands, resolved through the
-    /// shared name-resolution model (TS-01). A bare enumerand declared by
-    /// more than one enumerated type is ambiguous and names no single type.
-    names: crate::resolve::ResolveModel,
+    /// The program's shared binding model (TS-01): composed `type`
+    /// enumerands resolve through it. A bare enumerand declared by more
+    /// than one enumerated type is ambiguous and names no single type.
+    names: &'a crate::resolve::ResolveModel,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
     /// Declared types of typed locals, keyed by scope depth, for the
@@ -322,7 +322,7 @@ impl<'a> TypeChecker<'a> {
     fn new(elaborated: &'a Elaborated) -> Self {
         let types = &elaborated.types;
         let defines = &elaborated.defines;
-        let names = crate::resolve::ResolveModel::from_enumeral_types(types);
+        let names = &*elaborated.names;
         Self {
             elaborated,
             static_context: None,

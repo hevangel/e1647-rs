@@ -159,6 +159,16 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
+    let model = crate::resolve::ResolveModel::from_declarations(declarations);
+    check_declarations_with(declarations, &model)
+}
+
+/// [`check_declarations`] over the binding model already built from
+/// `declarations`, which the caller then hands to elaboration.
+pub fn check_declarations_with(
+    declarations: &[Declaration],
+    model: &crate::resolve::ResolveModel,
+) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let waiting_methods = waiting_method_names(declarations);
     // Single-file scope: base `struct`/`unit`/`type` declarations are the
@@ -166,10 +176,9 @@ pub fn check_declarations(declarations: &[Declaration]) -> Vec<Diagnostic> {
     // legal, so duplicates are checked only among base declarations.
     // The universe and the duplicate rule come from the shared resolver
     // (TS-01): base declarations bind in the module scope's type namespace.
-    let model = crate::resolve::ResolveModel::from_declarations(declarations);
     // Annotation declarations bind in the same namespace, so they need no
     // separate insertion.
-    let declared = &model;
+    let declared = model;
     diagnostics.extend(model.duplicate_type_diagnostics());
     // The annotation types (clause 35.2): a struct-like kind in the type
     // namespace. Their names resolve in every type position (the

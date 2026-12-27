@@ -106,7 +106,7 @@ pub enum Resolution {
     Unresolved,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Scope {
     parent: Option<ScopeId>,
     kind: ScopeKind,
@@ -114,7 +114,7 @@ struct Scope {
 }
 
 /// The shadow scope graph and binding tables.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveModel {
     scopes: Vec<Scope>,
     bindings: Vec<Binding>,
@@ -141,10 +141,6 @@ pub struct ResolveModel {
     current_module: usize,
     /// Module of each reference, parallel to `references`.
     reference_modules: Vec<usize>,
-    /// Declaration-order position of each enumerand of a composed `type`
-    /// (the first spelling of a name), for the numbering the runtime's
-    /// set model uses.
-    enumerand_ordinals: BTreeMap<BindingId, usize>,
     /// Non-default write sites of type references (absent: `Position`).
     type_ref_sites: BTreeMap<ReferenceId, TypeRefSite>,
     /// Name of the type declaration behind each type scope.
@@ -160,21 +156,27 @@ pub struct ResolveModel {
     composed: BTreeMap<String, ComposedType>,
     /// Static registry entries by owner name.
     composed_statics: BTreeMap<String, StaticMembers>,
+    /// Enumerands of the composed `type` declarations by name, one entry
+    /// per declaring type in elaborated order, with the owning type.
+    composed_enumerands: BTreeMap<String, Vec<(BindingId, String)>>,
 }
 
 /// One composed type's binding, its position in the elaborated type list
 /// and its members by namespace and name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ComposedType {
     binding: BindingId,
     index: usize,
     fields: MemberIndex,
     methods: MemberIndex,
     events: MemberIndex,
+    /// Enumerand name to binding and declaration-order position (empty
+    /// unless this is a `type` declaration).
+    enumerands: MemberIndex,
 }
 
 /// One owner's static registry entries.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StaticMembers {
     fields: MemberIndex,
     methods: MemberIndex,
@@ -186,7 +188,7 @@ type MemberIndex = BTreeMap<String, (BindingId, usize)>;
 
 /// One loaded file in the module graph: its direct imports (module
 /// indices) and the type bindings it declares.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ModuleInfo {
     file: String,
     imports: Vec<usize>,
@@ -194,7 +196,7 @@ struct ModuleInfo {
 
 /// An identifier or `Type::member` use recorded while scopes were still
 /// being built.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingUse {
     Scoped {
         scope: ScopeId,
@@ -229,7 +231,6 @@ impl ResolveModel {
             method_scopes: BTreeMap::new(),
             pending_local_types: Vec::new(),
             type_ref_sites: BTreeMap::new(),
-            enumerand_ordinals: BTreeMap::new(),
             pending_uses: Vec::new(),
             scope_decl_kinds: BTreeMap::new(),
             modules: Vec::new(),
@@ -240,6 +241,7 @@ impl ResolveModel {
             when_scopes: BTreeMap::new(),
             composed: BTreeMap::new(),
             composed_statics: BTreeMap::new(),
+            composed_enumerands: BTreeMap::new(),
         }
     }
 
@@ -844,98 +846,100 @@ impl ResolveModel {
         Resolution::Unresolved
     }
 
-    /// Build the enumerand view of elaborated (composed) `type`
-    /// declarations: one type binding per `type`, one enumerand binding per
-    /// distinct enumeral name. The type checker resolves bare enumerals
-    /// through this model.
-    pub fn from_enumeral_types(types: &[crate::elab::ElaboratedType]) -> Self {
+    /// A model holding only the composed layer (see
+    /// [`Self::adopt_composed`]), for callers without the declarations.
+    pub fn from_composed_types(types: &[crate::elab::ElaboratedType]) -> Self {
         let mut model = Self::new();
-        for ty in types.iter().filter(|t| t.kind == DeclarationKind::Type) {
-            let scope = model.push_scope(model.root(), ScopeKind::Type);
-            // Composed types carry no declaration span of their own.
-            let origin = crate::lexer::Position {
-                byte: 0,
-                line: 1,
-                column: 1,
-            };
-            let binding = model.declare(
-                model.root(),
-                Namespace::Type,
-                BindingKind::Type,
-                &ty.name,
-                (origin, origin),
-                None,
-            );
-            model.binding_scopes.insert(binding, scope);
-            model.type_scope_names.insert(scope, ty.name.clone());
-            let mut seen = std::collections::BTreeSet::new();
-            for (position, enumeral) in ty.enumerals.iter().enumerate() {
-                if seen.insert(enumeral.name.as_str()) {
-                    let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
-                    model.enumerand_ordinals.insert(id, position);
-                }
-            }
-        }
+        model.adopt_composed(types);
         model
     }
 
-    /// The runtime's view of the composed types: one type binding per
-    /// composed type of any kind (in elaborated order), its enumerands
-    /// (for `type` declarations), and one member binding per field
-    /// (value namespace), method (method namespace) and event (event
-    /// namespace). The interpreter's type, field, method and event
-    /// lookups query this model ([`Self::composed_type_index`],
-    /// [`Self::composed_member_index`]).
-    pub fn from_composed_types(types: &[crate::elab::ElaboratedType]) -> Self {
-        let mut model = Self::new();
+    /// Add the composed types to this model: the name index the type
+    /// checker and the interpreter query ([`Self::composed_type_index`],
+    /// [`Self::composed_member_index`], [`Self::enumerand_ordinal`]).
+    ///
+    /// A composed type or member keeps the [`BindingId`] of the
+    /// declaration it came from, so inherited members, `when` views and
+    /// template instances share their declaration's identity. Only names
+    /// with no declaration binding (elaboration-synthesized types and
+    /// members) get new bindings, in scopes that name lookup never visits.
+    /// Declaration-layer queries are therefore unchanged by this call.
+    pub fn adopt_composed(&mut self, types: &[crate::elab::ElaboratedType]) {
+        let declared = DeclaredSpans::collect(self);
         let origin = crate::lexer::Position {
             byte: 0,
             line: 1,
             column: 1,
         };
         for (type_index, ty) in types.iter().enumerate() {
-            let scope = model.push_scope(model.root(), ScopeKind::Type);
-            let binding = model.declare(
-                model.root(),
-                Namespace::Type,
-                BindingKind::Type,
-                &ty.name,
-                (origin, origin),
-                None,
-            );
-            model.binding_scopes.insert(binding, scope);
-            model.type_scope_names.insert(scope, ty.name.clone());
+            let scope = self.push_scope(self.root(), ScopeKind::Type);
+            let binding = match self.type_candidates(&ty.name).first() {
+                Some(&found) => found,
+                None => self.declare(
+                    scope,
+                    Namespace::Type,
+                    BindingKind::Type,
+                    &ty.name,
+                    (origin, origin),
+                    None,
+                ),
+            };
+            let own = self.binding_scopes.get(&binding).copied();
             let mut composed = ComposedType {
                 binding,
                 index: type_index,
                 fields: MemberIndex::new(),
                 methods: MemberIndex::new(),
                 events: MemberIndex::new(),
+                enumerands: MemberIndex::new(),
+            };
+            let adopt = |model: &mut Self,
+                         namespace: Namespace,
+                         kind: BindingKind,
+                         name: &str,
+                         span: Span,
+                         type_expr: Option<&TypeExpr>| {
+                declared.find(own, kind, name, span).unwrap_or_else(|| {
+                    model.declare(scope, namespace, kind, name, span, type_expr.cloned())
+                })
             };
             if ty.kind == DeclarationKind::Type {
-                let mut seen = std::collections::BTreeSet::new();
                 for (position, enumeral) in ty.enumerals.iter().enumerate() {
-                    if seen.insert(enumeral.name.as_str()) {
-                        let id = model.declare_enumerand(scope, &enumeral.name, enumeral.name_span);
-                        model.enumerand_ordinals.insert(id, position);
+                    if composed.enumerands.contains_key(&enumeral.name) {
+                        continue;
                     }
+                    let id = adopt(
+                        self,
+                        Namespace::Value,
+                        BindingKind::Enumerand,
+                        &enumeral.name,
+                        enumeral.name_span,
+                        None,
+                    );
+                    composed
+                        .enumerands
+                        .insert(enumeral.name.clone(), (id, position));
+                    self.composed_enumerands
+                        .entry(enumeral.name.clone())
+                        .or_default()
+                        .push((id, ty.name.clone()));
                 }
             }
             for (position, field) in ty.fields.iter().enumerate() {
-                let id = model.declare(
-                    scope,
+                let id = adopt(
+                    self,
                     Namespace::Value,
                     BindingKind::Value,
                     &field.name,
                     field.name_span,
-                    Some(field.ty.clone()),
+                    Some(&field.ty),
                 );
                 let entry = composed.fields.entry(field.name.clone());
                 entry.or_insert((id, position));
             }
             for (position, method) in ty.methods.iter().enumerate() {
-                let id = model.declare(
-                    scope,
+                let id = adopt(
+                    self,
                     Namespace::Method,
                     BindingKind::Method,
                     &method.name,
@@ -946,8 +950,8 @@ impl ResolveModel {
                 entry.or_insert((id, position));
             }
             for (position, event) in ty.events.iter().enumerate() {
-                let id = model.declare(
-                    scope,
+                let id = adopt(
+                    self,
                     Namespace::Event,
                     BindingKind::Event,
                     &event.name,
@@ -957,50 +961,85 @@ impl ResolveModel {
                 let entry = composed.events.entry(event.name.clone());
                 entry.or_insert((id, position));
             }
-            model.composed.entry(ty.name.clone()).or_insert(composed);
+            self.composed.entry(ty.name.clone()).or_insert(composed);
         }
-        model
     }
 
-    /// Add the static registries to a [`Self::from_composed_types`]
-    /// model: each type's static fields and methods, in their own scope so
-    /// they never collide with instance members.
+    /// Add the static registries to the composed layer: each type's static
+    /// fields and methods, indexed apart from instance members and keeping
+    /// their declaration bindings.
     pub fn declare_composed_statics(
         &mut self,
         fields: &BTreeMap<String, Vec<crate::ast::Field>>,
         methods: &BTreeMap<String, Vec<MethodDecl>>,
     ) {
+        let declared = DeclaredSpans::collect(self);
         let owners: std::collections::BTreeSet<&String> =
             fields.keys().chain(methods.keys()).collect();
         for owner in owners {
             let scope = self.push_scope(self.root(), ScopeKind::Static);
+            let own = self.type_scope(owner);
             for (position, field) in fields.get(owner).into_iter().flatten().enumerate() {
-                let id = self.declare(
-                    scope,
-                    Namespace::Value,
-                    BindingKind::Static,
-                    &field.name,
-                    field.name_span,
-                    Some(field.ty.clone()),
-                );
+                let found = declared.find(own, BindingKind::Static, &field.name, field.name_span);
+                let id = found.unwrap_or_else(|| {
+                    self.declare(
+                        scope,
+                        Namespace::Value,
+                        BindingKind::Static,
+                        &field.name,
+                        field.name_span,
+                        Some(field.ty.clone()),
+                    )
+                });
                 let statics = self.composed_statics.entry(owner.clone()).or_default();
                 let entry = statics.fields.entry(field.name.clone());
                 entry.or_insert((id, position));
             }
             for (position, method) in methods.get(owner).into_iter().flatten().enumerate() {
-                let id = self.declare(
-                    scope,
-                    Namespace::Method,
-                    BindingKind::Static,
-                    &method.name,
-                    method.name_span,
-                    None,
-                );
+                // Static methods are declared as methods in their type.
+                let found = declared.find(own, BindingKind::Method, &method.name, method.name_span);
+                let id = found.unwrap_or_else(|| {
+                    self.declare(
+                        scope,
+                        Namespace::Method,
+                        BindingKind::Static,
+                        &method.name,
+                        method.name_span,
+                        None,
+                    )
+                });
                 let statics = self.composed_statics.entry(owner.clone()).or_default();
                 let entry = statics.methods.entry(method.name.clone());
                 entry.or_insert((id, position));
             }
         }
+    }
+
+    /// The binding of a composed member (the first of that name), the
+    /// identity shared with the declaration it came from.
+    pub fn composed_member_binding(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<BindingId> {
+        Some(self.composed_member(type_name, namespace, name)?.0)
+    }
+
+    fn composed_member(
+        &self,
+        type_name: &str,
+        namespace: Namespace,
+        name: &str,
+    ) -> Option<(BindingId, usize)> {
+        let composed = self.composed.get(type_name)?;
+        let members = match namespace {
+            Namespace::Value => &composed.fields,
+            Namespace::Method => &composed.methods,
+            Namespace::Event => &composed.events,
+            Namespace::Type => return None,
+        };
+        members.get(name).copied()
     }
 
     /// Index (in the elaborated type list) of the first composed type
@@ -1025,14 +1064,7 @@ impl ResolveModel {
         namespace: Namespace,
         name: &str,
     ) -> Option<usize> {
-        let composed = self.composed.get(type_name)?;
-        let members = match namespace {
-            Namespace::Value => &composed.fields,
-            Namespace::Method => &composed.methods,
-            Namespace::Event => &composed.events,
-            Namespace::Type => return None,
-        };
-        Some(members.get(name)?.1)
+        Some(self.composed_member(type_name, namespace, name)?.1)
     }
 
     /// Position of the static member `name` declared by `type_name` itself
@@ -1063,35 +1095,46 @@ impl ResolveModel {
             .map(String::as_str)
     }
 
-    /// The enumeral type a bare enumerand names. A name several types
-    /// declare is [`Resolution::Ambiguous`]; the composed-type checker
-    /// keeps its established behavior of taking the last declaration, so
-    /// that choice is made here and `is_enumerand_ambiguous` tells it apart.
+    /// The composed `type` a bare enumerand names. A name several types
+    /// declare is ambiguous; the composed-type checker keeps its
+    /// established behavior of taking the last declaration, so that choice
+    /// is made here and `is_enumerand_ambiguous` tells it apart.
     pub fn enumerand_type_name(&self, name: &str) -> Option<&str> {
-        match self.resolve_enumerand(name) {
-            Resolution::Resolved(id) => self.enumerand_owner(id),
-            Resolution::Ambiguous(ids) => ids.last().and_then(|id| self.enumerand_owner(*id)),
-            Resolution::Unresolved => None,
-        }
+        let (_, owner) = self.composed_enumerands.get(name)?.last()?;
+        Some(owner)
     }
 
-    /// Whether several types declare this enumerand.
+    /// Whether several composed `type`s declare this enumerand.
     pub fn is_enumerand_ambiguous(&self, name: &str) -> bool {
-        matches!(self.resolve_enumerand(name), Resolution::Ambiguous(_))
+        self.composed_enumerands
+            .get(name)
+            .is_some_and(|owners| owners.len() > 1)
     }
 
-    /// Whether the named type declares at least one enumerand.
+    /// Whether the named composed `type` declares at least one enumerand.
     pub fn is_enumeral_type(&self, name: &str) -> bool {
-        self.type_scope(name).is_some_and(|scope| {
-            self.bindings
-                .iter()
-                .any(|b| b.kind == BindingKind::Enumerand && b.declaring_scope == scope)
-        })
+        self.composed
+            .get(name)
+            .is_some_and(|composed| !composed.enumerands.is_empty())
     }
 
     /// Every enumerand name declared anywhere in the module.
     pub fn enumerand_names(&self) -> std::collections::BTreeSet<&str> {
         self.enumerands.keys().map(String::as_str).collect()
+    }
+
+    /// Every enumerand name the composed `type`s declare.
+    pub fn composed_enumerand_names(&self) -> impl Iterator<Item = &str> {
+        self.composed_enumerands.keys().map(String::as_str)
+    }
+
+    /// The composed `type`s declaring this enumerand, in elaborated order.
+    pub fn composed_enumerand_owners<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.composed_enumerands
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(_, owner)| owner.as_str())
     }
 
     /// Resolve a bare enumerand with no type context: unique across the
@@ -1160,6 +1203,9 @@ impl ResolveModel {
     /// Whether some type named `name` declares the enumerand `word` itself
     /// (not through a `like` parent).
     pub fn type_has_enumerand(&self, name: &str, word: &str) -> bool {
+        if let Some(composed) = self.composed.get(name) {
+            return composed.enumerands.contains_key(word);
+        }
         self.type_candidates(name).into_iter().any(|id| {
             self.binding_scopes.get(&id).is_some_and(|scope| {
                 self.scopes[scope.0 as usize]
@@ -1176,16 +1222,10 @@ impl ResolveModel {
     }
 
     /// The declaration-order position of an enumerand within the first
-    /// composed `type` named `type_name` (only models built by
-    /// [`Self::from_enumeral_types`] carry ordinals).
+    /// composed `type` named `type_name`, the numbering the runtime's set
+    /// model uses (composed layer only).
     pub fn enumerand_ordinal(&self, type_name: &str, name: &str) -> Option<usize> {
-        let first = self.type_candidates(type_name).into_iter().next()?;
-        let scope = self.binding_scopes.get(&first)?;
-        let ids = self.scopes[scope.0 as usize]
-            .bindings
-            .get(&(Namespace::Value, name.to_owned()))?;
-        ids.iter()
-            .find_map(|id| self.enumerand_ordinals.get(id).copied())
+        Some(self.composed.get(type_name)?.enumerands.get(name)?.1)
     }
 
     /// Build the member view of elaborated (composed) types: one type
@@ -1933,6 +1973,90 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
             }
         }
         _ => {}
+    }
+}
+
+/// `(name, span start, span end, kind)` of a declaration.
+type SpanKey = (String, usize, usize, u8);
+
+/// Member bindings of the declaration layer, found by name and
+/// declaration span.
+struct DeclaredSpans {
+    /// Each key's bindings, with its declaring scope. Spans of different imported files
+    /// can coincide, hence the list.
+    at: BTreeMap<SpanKey, Vec<(BindingId, ScopeId)>>,
+    /// Each type scope's lineage: itself, then its `like` bases.
+    likes: BTreeMap<ScopeId, ScopeId>,
+    /// Enclosing scope of each scope (for `when` view members).
+    parents: Vec<Option<ScopeId>>,
+}
+
+impl DeclaredSpans {
+    /// Fields, statics and ports are one class; the composed lists do not
+    /// say which of them a member was declared as.
+    fn class(kind: BindingKind) -> u8 {
+        match kind {
+            BindingKind::Value | BindingKind::Static => 0,
+            BindingKind::Method => 1,
+            BindingKind::Event => 2,
+            BindingKind::Enumerand => 3,
+            BindingKind::Type | BindingKind::Template => 4,
+        }
+    }
+
+    fn collect(model: &ResolveModel) -> Self {
+        let mut at: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for binding in &model.bindings {
+            let key = (
+                binding.name.clone(),
+                binding.span.0.byte,
+                binding.span.1.byte,
+                Self::class(binding.kind),
+            );
+            at.entry(key)
+                .or_default()
+                .push((binding.id, binding.declaring_scope));
+        }
+        Self {
+            at,
+            likes: model.like_links.clone(),
+            parents: model.scopes.iter().map(|scope| scope.parent).collect(),
+        }
+    }
+
+    /// The declaration behind a member of the type whose scope is `own`:
+    /// the one declared nearest in that type's lineage, else the only (or
+    /// first) one with this name and span.
+    fn find(
+        &self,
+        own: Option<ScopeId>,
+        kind: BindingKind,
+        name: &str,
+        span: Span,
+    ) -> Option<BindingId> {
+        let key = (name.to_owned(), span.0.byte, span.1.byte, Self::class(kind));
+        let found = self.at.get(&key)?;
+        if found.len() > 1 {
+            let mut at = own;
+            let mut seen = std::collections::BTreeSet::new();
+            while let Some(scope) = at.filter(|scope| seen.insert(*scope)) {
+                let inside = |declared: ScopeId| {
+                    let mut up = Some(declared);
+                    while let Some(current) = up {
+                        if current == scope {
+                            return true;
+                        }
+                        up = self.parents.get(current.0 as usize).copied().flatten();
+                    }
+                    false
+                };
+                if let Some(&(id, _)) = found.iter().find(|(_, declared)| inside(*declared)) {
+                    return Some(id);
+                }
+                at = self.likes.get(&scope).copied();
+            }
+        }
+        found.first().map(|&(id, _)| id)
     }
 }
 

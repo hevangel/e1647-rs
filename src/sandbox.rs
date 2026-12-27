@@ -477,13 +477,15 @@ pub fn evaluate_encoded_bundle(bytes: &[u8], operation: Operation, seed: u64) ->
 /// composition and typing, then (for run) interpretation.
 fn finish(mut response: Response, declarations: &[crate::ast::Declaration]) -> Response {
     let operation = response.operation;
+    // One binding model for checking, elaboration and the run (TS-01).
+    let names = crate::resolve::ResolveModel::from_declarations(declarations);
     response
         .diagnostics
-        .extend(crate::check::check_declarations(declarations));
+        .extend(crate::check::check_declarations_with(declarations, &names));
     if !response.diagnostics.is_empty() || operation == Operation::Parse {
         return response;
     }
-    let elaborated = crate::elab::elaborate(declarations);
+    let elaborated = crate::elab::elaborate_with(declarations, names);
     response
         .diagnostics
         .extend(elaborated.diagnostics.iter().cloned());
