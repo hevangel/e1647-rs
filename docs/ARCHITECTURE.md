@@ -746,7 +746,8 @@ disposable workers (see
   finish path is removed. `hdl_get`, `hdl_set` and signal
   expressions transfer signed 32-bit integers. Simple ports also carry packed
   four-state vectors through `CAPS`/`GETV`/`SETV` (E0800 for a width
-  mismatch), a path not yet run against live xezim (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
+  mismatch), a path the CI profile runs against live xezim; plain integer
+  writes remain signed 32-bit (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
   e/HDL event ordering.

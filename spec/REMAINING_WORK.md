@@ -1295,8 +1295,16 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   path; the real xezim bridge still transports integers only. Wave 39
   (partial): packed four-state vectors cross simple ports through the
   `CAPS`/`GETV`/`SETV` bridge extension, with width diagnostic E0800 and
-  injected-history tests (`tests/hdl_vector.rs`). Remaining: the live xezim
-  half has never run (CI job `check-hdl-profile`); see
+  injected-history tests (`tests/hdl_vector.rs`). The live xezim half passed
+  in CI job `check-hdl-profile` at 8ec6412 (runs 52058996588 and
+  52058991252). Remaining: a plain integer written to a port still uses the
+  32-bit `SET`, so on a live simulator a signal wider than 32 bits takes
+  only MVL values (a known literal such as `64'h1` is an integer and fails
+  with E0408), and a `uint(bits:32)` port rejects values above
+  `0x7fff_ffff`; an injected history accepts both. Also integer only:
+  `hdl_get`, `hdl_set`, `'path'` expressions and event-port sampling.
+  Bridge limits: `MVL_U`, `MVL_W` and `MVL_N` cannot be written, and
+  reading a signal wider than 256 bits ends the session. See
   [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at

@@ -31,8 +31,8 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
   newline paths, with exact E0408 diagnostics and nonzero exit codes.
 - Vector transport (HDL-03, `vector` fixture and the raw `CAPS`/`GETV`/`SETV`
   commands): X/Z and 64-bit port reads, a 64-bit MVL write with read-back, and
-  exact rejection of mismatched widths, counts and digits. Written, but not
-  yet observed against xezim; see "Vector transport" below.
+  exact rejection of mismatched widths, counts and digits. Passed against
+  xezim in CI; see "Vector transport" below.
 - Raw bridge rejection of invalid integers/delays, trailing arguments and
   overlong command lines, with the same session-negotiated reply framing
   used by Rust. Rejected writes leave the initial value unchanged.
@@ -271,11 +271,17 @@ port fixtures, and the injected twin of the live `vector` profile fixture in
 `tests/hdl_profile.rs`. The C change was compiled with `-Wall -Wextra -Werror`
 and its command handling was run against a stub VPI table, which checks the
 parsing, bounds and replies but not xezim. The live half, meaning the real
-`CAPS`/`GETV`/`SETV` replies from xezim, the `vector` fixture and the new raw
+`CAPS`/`GETV`/`SETV` replies from xezim, the `vector` fixture and the raw
 bridge commands in `scripts/qualify_hdl.py`, runs only in the CI job
-`check-hdl-profile`. Until that job passes on this change the live half is
-unqualified; the raw-command list and the `vector` fixture are written from
-the intended contract, not from an observed xezim run.
+`check-hdl-profile`. That job passed with exact output at 8ec6412 (runs
+52058996588 and 52058991252).
+
+The live run does not cover plain integer writes to wide ports. An integer
+value, including a known based literal such as `64'h1`, is written with
+`SET`: xezim sessions reject it with E0408 on a signal wider than 32 bits,
+and reject values above `0x7fff_ffff` on a 32-bit signal. An injected history
+accepts both, so twins can differ here. Reading a signal wider than 256 bits
+is a bridge error that ends the session. These gaps belong to HDL-03.
 
 New diagnostic: E0800, a vector width that differs from the port's declared
 bit width.

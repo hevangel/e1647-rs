@@ -440,8 +440,9 @@ Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
 public finish path is gone. Simple ports also carry packed
 four-state vectors, with E0800 for a width mismatch; `hdl_get`, `hdl_set`
-and signal expressions remain integer only. The vector path has run only
-against transport doubles and injected histories, not live xezim (HDL-03);
+and signal expressions remain integer only. The CI profile runs the vector
+path against live xezim; plain integer writes to ports remain signed 32-bit
+(HDL-03).
 E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
