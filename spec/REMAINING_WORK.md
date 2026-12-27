@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 39, 78 of 137 tasks (56.9%) are checked. Wave 39
+**Progress.** After wave 40, 78 of 137 tasks (56.9%) are checked. Wave 40 so
+far advanced HDL-03, which stays unchecked until CI job `check-hdl-profile`
+passes its new `port-write` case. Wave 39
 completed LANG-04 and TMP-03, and advanced LANG-29, HDL-03, LANG-03, TMP-01
 (slices 3, 4 and 5) and TS-01. It added TMP-11 and TMP-12 for two temporal
 gaps that had no owner. The 85% goal needs 117 of 137 checked (116.45
@@ -345,7 +347,8 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `tests/fixtures/inline-do-keeping/` and
   `tests/fixtures/event-port-binding/`. Remaining: simple-port value
   sharing and double occurrences (LANG-20), MVL reads through the real
-  xezim bridge (HDL-03), and fields of the started MAIN sequence (GEN-17).
+  xezim bridge (HDL-03; wave 40 samples X/Z through the bridge's vector read),
+  and fields of the started MAIN sequence (GEN-17).
 - [x] **LANG-14 (M) — Implement unit/port binding routines.** Cover
   `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
   and error behavior. **Done when:** no listed name remains an unexplained
@@ -1297,14 +1300,17 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   `CAPS`/`GETV`/`SETV` bridge extension, with width diagnostic E0800 and
   injected-history tests (`tests/hdl_vector.rs`). The live xezim half passed
   in CI job `check-hdl-profile` at 8ec6412 (runs 52058996588 and
-  52058991252). Remaining: a plain integer written to a port still uses the
-  32-bit `SET`, so on a live simulator a signal wider than 32 bits takes
-  only MVL values (a known literal such as `64'h1` is an integer and fails
-  with E0408), and a `uint(bits:32)` port rejects values above
-  `0x7fff_ffff`; an injected history accepts both. Also integer only:
-  `hdl_get`, `hdl_set`, `'path'` expressions and event-port sampling.
-  Bridge limits: `MVL_U`, `MVL_W` and `MVL_N` cannot be written, and
-  reading a signal wider than 256 bits ends the session. See
+  52058991252). Wave 40 (partial): a plain integer written to a simple port
+  or `'path'` expression reaches signals wider than 32 bits, and values up to
+  `0xffff_ffff` reach a 32-bit signal, through `SETV`; `'path'` reads and
+  event-port sampling read X/Z like a port; the injected history applies the
+  live rules (`tests/hdl_vector.rs`, unit tests in `src/hdl.rs`). Remaining:
+  the live `port-write` profile case (exact output on real xezim, with an
+  injected twin in `tests/hdl_profile.rs`) has not run; tick this task once
+  CI job `check-hdl-profile` passes with it. Documented bridge limits:
+  `hdl_get` and `hdl_set` are integer only and limited to 32 bits, `MVL_U`,
+  `MVL_W` and `MVL_N` cannot be written, and reading a signal wider than 256
+  bits ends the session. See
   [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
