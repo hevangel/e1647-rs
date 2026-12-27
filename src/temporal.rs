@@ -337,6 +337,7 @@ pub fn succeeds(
     path: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
+    let te = &push_clocks(te);
     // Success at the last point: some suffix holds tightly.
     for start in 0..path.len() {
         let suffix = &path[start..];
@@ -401,7 +402,99 @@ pub fn holds_tightly(
     path: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
-    holds_tight(te, path, Attempt::fresh(path), callbacks)
+    holds_tight(&push_clocks(te), path, Attempt::fresh(path), callbacks)
+}
+
+/// The event path of an explicit sampling event. `cycle` (and so every
+/// every-cycle event the interpreter binds to it) is the context clock.
+fn clock_path(event: &TemporalExpr) -> Option<&[String]> {
+    match event {
+        TemporalExpr::Group(inner) => clock_path(inner),
+        TemporalExpr::EventRef { path } => Some(path),
+        _ => None,
+    }
+}
+
+/// Move every explicit sampling event down to the atoms it samples
+/// (12.1.4, 12.2.6): an inner `@event` overrides the enclosing one. In
+/// the result a `Sampled` node wraps only an atom.
+pub fn push_clocks(te: &TemporalExpr) -> TemporalExpr {
+    push_clock(te, None)
+}
+
+fn push_clock(te: &TemporalExpr, clock: Option<&TemporalExpr>) -> TemporalExpr {
+    let push = |child: &TemporalExpr| Box::new(push_clock(child, clock));
+    match te {
+        TemporalExpr::EventRef { .. }
+        | TemporalExpr::IndexedEventRef { .. }
+        | TemporalExpr::Cycle
+        | TemporalExpr::True { .. }
+        | TemporalExpr::EdgeSample { .. } => match clock {
+            Some(clock) => TemporalExpr::Sampled {
+                te: Box::new(te.clone()),
+                event: Box::new(clock.clone()),
+            },
+            None => te.clone(),
+        },
+        TemporalExpr::Sampled { te, event } => {
+            push_clock(te, clock_path(event).is_some().then_some(&**event))
+        }
+        TemporalExpr::Sequence { items } => TemporalExpr::Sequence {
+            items: items.iter().map(|item| push_clock(item, clock)).collect(),
+        },
+        TemporalExpr::Yield { lhs, rhs } => TemporalExpr::Yield {
+            lhs: push(lhs),
+            rhs: push(rhs),
+        },
+        TemporalExpr::And(a, b) => TemporalExpr::And(push(a), push(b)),
+        TemporalExpr::Or(a, b) => TemporalExpr::Or(push(a), push(b)),
+        TemporalExpr::Not(inner) => TemporalExpr::Not(push(inner)),
+        TemporalExpr::Fail(inner) => TemporalExpr::Fail(push(inner)),
+        TemporalExpr::Eventually(inner) => TemporalExpr::Eventually(push(inner)),
+        TemporalExpr::Group(inner) => TemporalExpr::Group(push(inner)),
+        TemporalExpr::Detach(inner) => TemporalExpr::Detach(push(inner)),
+        TemporalExpr::Repeat {
+            kind,
+            low,
+            high,
+            te: inner,
+        } => TemporalExpr::Repeat {
+            kind: *kind,
+            low: low.clone(),
+            high: high.clone(),
+            te: push(inner),
+        },
+    }
+}
+
+/// An atom under an explicit event clock holds over one sampling period
+/// of that clock: the slice ends at an occurrence of the clock and holds
+/// no earlier one. An event atom succeeds there when the event occurred
+/// anywhere in the period (12.2.5); `cycle` is the period itself; a
+/// proposition or edge is read where the period ends.
+fn holds_clocked(
+    atom: &TemporalExpr,
+    clock: &[String],
+    states: &[State],
+    attempt: Attempt,
+    callbacks: &EvalCallbacks,
+) -> Result<bool, EvalError> {
+    let Some((close, earlier)) = states.split_last() else {
+        return Ok(false);
+    };
+    if !close.occurs(clock) || earlier.iter().any(|state| state.occurs(clock)) {
+        return Ok(false);
+    }
+    match atom {
+        TemporalExpr::Group(inner) => holds_clocked(inner, clock, states, attempt, callbacks),
+        TemporalExpr::EventRef { path } => Ok(states.iter().any(|state| state.occurs(path))),
+        TemporalExpr::Cycle => Ok(true),
+        TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => {
+            let sample = std::slice::from_ref(close);
+            holds_tight(atom, sample, attempt, callbacks)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Tight satisfaction (12.1.1.2) of `te` over the whole state slice,
@@ -580,12 +673,13 @@ fn holds_tight(
                 succeeded_somewhere_in(&expanded, states, attempt, callbacks)
             }
         },
-        // In sampled normal form every atom carries the same sampling
-        // event, so a Sampled node evaluates its inner over the same
-        // states; the node is recorded for the engine's bookkeeping.
-        crate::ast::TemporalExpr::Sampled { te: inner, .. } => {
-            holds_tight(inner, states, attempt, callbacks)
-        }
+        crate::ast::TemporalExpr::Sampled { te: inner, event } => match clock_path(event) {
+            Some(clock) if is_atom(inner) => {
+                holds_clocked(inner, clock, states, attempt, callbacks)
+            }
+            Some(_) => holds_tight(&push_clocks(te), states, attempt, callbacks),
+            None => holds_tight(inner, states, attempt, callbacks),
+        },
         crate::ast::TemporalExpr::Group(inner) => holds_tight(inner, states, attempt, callbacks),
         // `detach(te)` behaves like an event atom whose occurrences are
         // the operand's successes: it holds on a single state where the
@@ -622,9 +716,31 @@ fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
         crate::ast::TemporalExpr::True { .. } | crate::ast::TemporalExpr::EdgeSample { .. } => {
             states.len() == 1 && states[0].more_in_cycle
         }
-        crate::ast::TemporalExpr::Sampled { te, .. } | crate::ast::TemporalExpr::Group(te) => {
-            unsampled(te, states)
-        }
+        crate::ast::TemporalExpr::Sampled { te, event } => match clock_path(event) {
+            // Nothing is decided between two occurrences of the clock.
+            Some(clock) => states.last().is_some_and(|close| {
+                !close.occurs(clock) || (is_sample(te) && close.more_in_cycle)
+            }),
+            None => unsampled(te, states),
+        },
+        crate::ast::TemporalExpr::Group(te) => unsampled(te, states),
+        _ => false,
+    }
+}
+
+fn is_atom(te: &TemporalExpr) -> bool {
+    match te {
+        TemporalExpr::Group(inner) => is_atom(inner),
+        TemporalExpr::EventRef { .. } | TemporalExpr::IndexedEventRef { .. } => true,
+        TemporalExpr::Cycle => true,
+        _ => is_sample(te),
+    }
+}
+
+fn is_sample(te: &TemporalExpr) -> bool {
+    match te {
+        TemporalExpr::Group(inner) => is_sample(inner),
+        TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => true,
         _ => false,
     }
 }
@@ -713,11 +829,14 @@ fn seq_holds(
     Ok(false)
 }
 
-/// `te` without the grouping and sampling wrappers around a sequence or
-/// repeat.
+/// `te` without the grouping (and context-clock) wrappers around a
+/// sequence or repeat.
 fn ungrouped(te: &TemporalExpr) -> &TemporalExpr {
     match te {
-        TemporalExpr::Group(inner) | TemporalExpr::Sampled { te: inner, .. } => ungrouped(inner),
+        TemporalExpr::Group(inner) => ungrouped(inner),
+        TemporalExpr::Sampled { te: inner, event } if clock_path(event).is_none() => {
+            ungrouped(inner)
+        }
         _ => te,
     }
 }
@@ -782,6 +901,7 @@ pub fn succeeded_somewhere(
     states: &[State],
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
+    let te = &push_clocks(te);
     for end in 1..=states.len() {
         for start in 0..end {
             let window = &states[start..end];
@@ -840,7 +960,7 @@ pub fn rule_failed(
     if log.is_empty() {
         return Ok(false);
     }
-    match te {
+    match &push_clocks(te) {
         // An obligation pair: violated when some lhs success left no
         // rhs success after it. Enumerate the lhs's tight satisfactions
         // over legal starts and check each one's rhs window.
@@ -877,7 +997,7 @@ pub fn rule_failed(
         }
         // Success-required shapes: the rule must have succeeded at
         // least once before quit.
-        _ => Ok(!succeeded_somewhere(te, log, callbacks)?),
+        other => Ok(!succeeded_somewhere(other, log, callbacks)?),
     }
 }
 
@@ -927,7 +1047,7 @@ impl RuleMonitor {
     /// The monitor for one rule's temporal expression, dispatching on
     /// the shape exactly like [`rule_failed`]'s per-shape arms.
     pub fn new(te: &TemporalExpr) -> Self {
-        match te {
+        match &push_clocks(te) {
             crate::ast::TemporalExpr::Not(inner) | crate::ast::TemporalExpr::Fail(inner) => {
                 RuleMonitor::Invariant {
                     te: (**inner).clone(),
@@ -946,8 +1066,8 @@ impl RuleMonitor {
                 succeeded: false,
                 consumed: 0,
             },
-            _ => RuleMonitor::SucceedRequired {
-                te: te.clone(),
+            other => RuleMonitor::SucceedRequired {
+                te: other.clone(),
                 succeeded: false,
                 consumed: 0,
             },

@@ -16168,7 +16168,7 @@ impl<'a> Interp<'a> {
             Ok(())
         }
         self.atomic_value(|this| bind(this, &mut bound, frame, me))?;
-        Ok(bound)
+        Ok(crate::temporal::push_clocks(&bound))
     }
 
     /// Render a target spelling before binding it to a physical event key.

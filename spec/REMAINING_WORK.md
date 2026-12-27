@@ -1053,7 +1053,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   monitors release their samples (slice 4), and same-cycle event occurrences
   are separate sampling points (slice 5, TMP-03). The done-when is not met:
   event atoms still ignore their `@event` clock during evaluation. Slices 6
-  and 7 have not started.
+  and 7 have not started. Wave 40: event atoms, `cycle`, propositions and
+  edges under an explicit `@event` are evaluated over that event's periods
+  (slice 3; fixtures in `tests/fixtures/temporal-clocks/`, rules in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md)). The done-when is still
+  not met: a TCM's sampling event is not the default clock of the waits in
+  its body, so `wait {@a; @b}` or `wait [2]*cycle` in an `@c` TCM counts
+  global cycles.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by

@@ -178,10 +178,10 @@ injected histories remain the deterministic test seam.
   removed. `RunResult::shadow_divergences` now counts timeline
   inconsistencies (global cycle timeline versus the sum of event
   timelines, per cycle); it is 0 on all fixtures.
-- Slice 3 (event clocks): partly. An edge sample under an explicit event
-  clock is taken from the clock's own event timeline and carries that
-  sample's id. Other atoms still ignore their `@event` during evaluation
-  (the `Sampled` node evaluates its operand on the same states).
+- Slice 3 (event clocks): landed for explicit `@event` sampling in rules
+  and waits (the counting rules are below). Not covered: a TCM's sampling
+  event is not the default clock of the temporal expressions in its body,
+  which still sample every cycle.
 - Slice 4 (per-instance compound timelines): landed. Event keys are
   physical instance keys, a path cursor reads only its operands' event
   timelines and its own sample context, and a finished monitor releases
@@ -219,6 +219,23 @@ Limits:
 
 A sequence holds tightly only when its last item ends at the last state of
 the path (TMP-11). A repeat item with a zero count takes no state.
+
+## Explicit event clocks
+
+An `@event` moves down to the atoms it samples, and an inner `@event`
+overrides it (12.1.4, 12.2.6). `cycle`, `sys.any`, `new_time` and `sim`
+are the per-cycle context clock. An atom under any other event holds over
+one period of that event: the sampling points after its previous occurrence
+up to and including the next one.
+
+- An event atom succeeds at the end of the period when the event occurred
+  anywhere in it, once per period. `cycle @q` is one period of `q`, so
+  `[2]*@a @q` needs `a` in two consecutive periods.
+- A proposition or edge is read where the period ends, with the values of
+  that cycle (TMP-02). Neither it nor its `not` or `fail` holds between
+  occurrences of the clock.
+- An occurrence counts only within the attempt: one that precedes the
+  start of a wait or the end of the preceding sequence item is not sampled.
 
 ## Test matrix
 
