@@ -1128,6 +1128,15 @@ impl ResolveModel {
         self.composed_enumerands.keys().map(String::as_str)
     }
 
+    /// The composed `type`s declaring this enumerand, in elaborated order.
+    pub fn composed_enumerand_owners<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        self.composed_enumerands
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(_, owner)| owner.as_str())
+    }
+
     /// Resolve a bare enumerand with no type context: unique across the
     /// module, ambiguous when several types declare it, else unresolved.
     pub fn resolve_enumerand(&self, name: &str) -> Resolution {

@@ -3052,11 +3052,7 @@ impl<'a> Interp<'a> {
                     .type_named(name)
                     .filter(|t| t.kind == DeclarationKind::Type)?;
                 // The word must be one of the type's enumerands.
-                if !declared
-                    .enumerals
-                    .iter()
-                    .any(|enumeral| enumeral.name == word)
-                {
+                if !self.names.type_has_enumerand(&declared.name, word) {
                     return None;
                 }
                 Some(Value::Enum {
@@ -3252,9 +3248,9 @@ impl<'a> Interp<'a> {
         // An enumerand of a field's declared or inline enumeral type.
         for field in &base.fields {
             let holds = match &field.ty {
-                TypeExpr::Named { name, .. } => self.type_named(name).is_some_and(|t| {
-                    t.kind == DeclarationKind::Type && t.enumerals.iter().any(|e| e.name == word)
-                }),
+                TypeExpr::Named { name, .. } => {
+                    self.type_named(name).is_some() && self.names.type_has_enumerand(name, word)
+                }
                 TypeExpr::InlineEnum { names, .. } => names.iter().any(|n| n == word),
                 _ => false,
             };
@@ -5793,13 +5789,8 @@ impl<'a> Interp<'a> {
             // it, and the child type declares no member of that name.
             if let Value::Enum { type_name, name } = &value {
                 let declaring = self
-                    .types
-                    .iter()
-                    .filter(|ty| {
-                        ty.kind == DeclarationKind::Type
-                            && ty.enumerals.iter().any(|enumeral| &enumeral.name == name)
-                    })
-                    .map(|ty| ty.name.as_str())
+                    .names
+                    .composed_enumerand_owners(name)
                     .collect::<Vec<_>>();
                 if declaring != [type_name.as_str()]
                     || self.child_unit_shadows(parent, child, name)?
@@ -9567,11 +9558,7 @@ impl<'a> Interp<'a> {
                     }
                     _ => return None,
                 };
-                let method = self
-                    .type_named(&owner)?
-                    .methods
-                    .iter()
-                    .find(|method| method.name == *name)?;
+                let method = self.methods_from(&owner, name).first()?;
                 Self::statement_type_name(method.return_type.as_ref()?)
             }
             _ => None,
@@ -9613,11 +9600,7 @@ impl<'a> Interp<'a> {
             }
             _ => return Ok(None),
         };
-        if !self.type_named(&type_name).is_some_and(|ty| {
-            ty.methods
-                .iter()
-                .any(|method| method.name == *name && !method.is_static)
-        }) {
+        if !self.has_instance_method(&type_name, name) {
             return Ok(None);
         }
         let hints = if args.iter().any(expr_needs_context) {
@@ -10487,11 +10470,7 @@ impl<'a> Interp<'a> {
             return false;
         };
         let type_name = self.instances[index].type_name.as_str();
-        self.type_named(type_name).is_some_and(|ty| {
-            ty.methods
-                .iter()
-                .any(|method| method.name == name && !method.is_static)
-        })
+        self.has_instance_method(type_name, name)
     }
 
     /// The E0419 stub dispatch ([`UNIMPLEMENTED_2019`]): a recognised
@@ -20007,13 +19986,11 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let types: &[crate::elab::ElaboratedType] = self.types;
-                for t in types.iter().filter(|t| t.kind == DeclarationKind::Type) {
-                    if t.enumerals.iter().any(|e| e.name == *name) {
-                        return Ok(Value::Enum {
-                            type_name: t.name.clone(),
-                            name: name.clone(),
-                        });
-                    }
+                if let Some(owner) = self.names.composed_enumerand_owners(name).next() {
+                    return Ok(Value::Enum {
+                        type_name: owner.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // Inline enumeral lists on fields: `[imm, reg]` etc.
                 for t in types {
@@ -21818,10 +21795,10 @@ impl<'a> Interp<'a> {
         name: &str,
         is_static: bool,
     ) -> Option<&'a MethodDecl> {
-        let methods = if is_static {
+        let methods: &'a [MethodDecl] = if is_static {
             self.static_methods.get(owner)?
         } else {
-            &self.type_named(owner)?.methods
+            self.methods_from(owner, name)
         };
         methods
             .iter()
@@ -21968,10 +21945,10 @@ impl<'a> Interp<'a> {
                 if type_set_key(ty).as_deref() != Some(type_name.as_str()) {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 }
-                let Some(declared) = self.type_named(type_name) else {
+                if self.type_named(type_name).is_none() {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
-                };
-                match declared.enumerals.iter().position(|e| e.name == *name) {
+                }
+                match self.names.enumerand_ordinal(type_name, name) {
                     Some(index) => index as i128,
                     None => return Ok(false),
                 }
@@ -22698,6 +22675,37 @@ impl<'a> Interp<'a> {
         self.types.get(self.names.composed_type_index(name)?)
     }
 
+    /// The composed methods of `type_name` from the first one named
+    /// `name`, located through the shared binding model; empty when the
+    /// type declares none. Later layers of the same name follow it.
+    fn methods_from(&self, type_name: &str, name: &str) -> &'a [MethodDecl] {
+        let Some(ty) = self.type_named(type_name) else {
+            return &[];
+        };
+        self.names
+            .composed_member_index(type_name, Namespace::Method, name)
+            .map_or(&[], |first| &ty.methods[first..])
+    }
+
+    /// Whether the composed type `type_name` has a non-static method
+    /// `name`.
+    fn has_instance_method(&self, type_name: &str, name: &str) -> bool {
+        self.methods_from(type_name, name)
+            .iter()
+            .any(|method| method.name == name && !method.is_static)
+    }
+
+    /// The composed events of `ty` from the first one named `name`.
+    fn events_from(
+        &self,
+        ty: &'a crate::elab::ElaboratedType,
+        name: &str,
+    ) -> &'a [crate::ast::EventDecl] {
+        self.names
+            .composed_member_index(&ty.name, Namespace::Event, name)
+            .map_or(&[], |first| &ty.events[first..])
+    }
+
     /// Position of the field `name` in a composed type's field list,
     /// through the shared binding model.
     fn field_position(&self, ty: &crate::elab::ElaboratedType, name: &str) -> Option<usize> {
@@ -22884,7 +22892,7 @@ impl<'a> Interp<'a> {
         let nominal = &self.instances[owner].type_name;
         let declares = |event: &crate::ast::EventDecl| !event.is_static && event.name == name;
         if self.type_named(nominal).is_some_and(|ty| {
-            ty.events.iter().any(declares)
+            self.events_from(ty, name).iter().any(declares)
                 || ty
                     .ports
                     .iter()

@@ -912,6 +912,21 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
             .flat_map(|t| t.fields.iter().map(|f| f.name.as_str()))
             .collect();
         field_names.insert("no_such_field");
+        for word in &words {
+            let oracle: Vec<&str> = types
+                .iter()
+                .filter(|t| {
+                    t.kind == DeclarationKind::Type && t.enumerals.iter().any(|e| e.name == *word)
+                })
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(
+                enums.composed_enumerand_owners(word).collect::<Vec<_>>(),
+                oracle,
+                "{}: owners of {word}",
+                path.display()
+            );
+        }
         for name in type_names {
             for field in &field_names {
                 let oracle = types
