@@ -50,7 +50,8 @@ disposable workers (see
   error; later stages collect many. Based and MVL literals are evaluated
   by `src/numeral.rs` into `Value::Mvl` under a documented profile
   (E0500-E0507, LANG-01); vector operators, static vector typing and
-  store width checks (E0780-E0784) are partial (LANG-29). Block comments (`/* */`) are standard (clause 4.2.4):
+  store width checks (E0780-E0784, E0860-E0863) follow the rules in that
+  module's header (LANG-29). Block comments (`/* */`) are standard (clause 4.2.4):
   they span lines and code segments and do not nest.
 - `src/ast.rs` — typed AST for declarations (including `type` enumerals,
   `when` subtypes, `simple_port`, `event`, `import` and `define`), fields,
@@ -912,8 +913,8 @@ Two diagnostics explain most of the current boundary behavior:
   `set_config_max` raises its numeric options. Other configuration
   categories and options remain gaps.
 - Numeric widths beyond the implemented static precision contexts, wider
-  integer storage than the i128 model, and the open MVL operator, typing and
-  store cases (LANG-29). Real-valued set
+  integer storage than the i128 model, and MVL reduction operators and part
+  assignment (E0860, E0863). Real-valued set
   membership and full set-domain validation also remain unsupported.
 - `delay`/`exec` temporal expressions (they report specific `E0120`
   diagnostics; `detach` evaluates on the single global timeline only);

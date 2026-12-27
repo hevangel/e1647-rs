@@ -6903,3 +6903,12 @@ the e runtime's 32-bit methods.
 - CI runs 52181589744 and 52181586779 at d52901a concluded `success` in every
   job, including `check-hdl-profile` with the live `port-write` and `vector`
   fixtures. HDL-03 is checked; its remaining bridge limits are HDL-09.
+
+## Wave 40: MVL vector operators, typing and store widths (LANG-29)
+
+- Store paths, constant widths, named numeric types, casts, signs and part
+  assignment are pinned in `tests/fixtures/numerals/` and `tests/numerals.rs`.
+- Reduction operators are E0860, a non-goal: no lawful source available to
+  this project defines them for `e`.
+- The nine-state tables, cast and comparison rules are implementation
+  decisions; they have not been compared with a reference simulator.

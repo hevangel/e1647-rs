@@ -31,8 +31,8 @@ in the same pull request that lands the work.
       code. Decimal `K`/`M` multipliers, `0c"..."` character literals,
       and MVL digits in non-decimal based literals are tokenized.
       Based and MVL literals now evaluate under the `src/numeral.rs`
-      profile (LANG-01); MVL vector operators, typing and width
-      checks are partial (LANG-29)
+      profile (LANG-01), with MVL vector operators, typing and width
+      checks (LANG-29)
 - [x] Build AST and parser for a declared subset: `struct`/`unit`/`extend`/
       `type` with `like` (when-modifier prefixes recorded on the
       declaration; user `extend global` is rejected per clause 4.4.2.2),

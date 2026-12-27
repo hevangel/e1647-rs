@@ -58,8 +58,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   and runtime lookup; full Verilog escape-termination semantics remain
   outside the declared subset. Based and MVL numerals evaluate under the profile in `src/numeral.rs` (`Value::Mvl`, E0500-E0507); MVL vectors also have
   bitwise, shift, slice, index and concatenation operators, a static vector
-  type and width checks on sized scalar stores (E0780-E0784); reduction
-  operators and several typing and store cases are open (LANG-29).
+  type and width checks on every integer store (E0780-E0784, LANG-29).
+  Reduction operators are not supported (E0860), a `bits:` size must be
+  constant (E0861), `typeof` of a vector literal is E0862 and assigning a
+  bit or slice of a vector is E0863.
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
