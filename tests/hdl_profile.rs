@@ -11,7 +11,7 @@ fn hdl_profile_frontend_fixtures() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "e"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 9);
+    assert_eq!(files.len(), 10);
     for path in files {
         let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
@@ -107,5 +107,41 @@ fn vector_profile_matches_its_injected_history() {
     assert_eq!(
         result.output,
         fs::read_to_string(root.join("vector.out")).unwrap()
+    );
+}
+
+/// HDL-03: the injected-history twin of the live `port-write` profile case.
+/// The signals wider than the port's plain integer path are declared with
+/// zero vectors; the writes and reads then follow the live rules.
+#[test]
+fn port_write_profile_matches_its_injected_history() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hdl-profile");
+    let source: String = fs::read_to_string(root.join("port-write.e"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("hdl_load("))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let parsed = e1647::parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    assert!(
+        elaborated.diagnostics.is_empty(),
+        "{:?}",
+        elaborated.diagnostics
+    );
+    let mut signals = e1647::hdl::InjectedSignals::new();
+    for (path, width) in [("word", 32), ("wide", 64), ("offset", 40)] {
+        signals.at_vector(
+            &format!("port_write.{path}"),
+            0,
+            e1647::hdl::parse_vector_digits(&"0".repeat(width)).unwrap(),
+        );
+    }
+    let result = e1647::interp::run_with_signals(&elaborated, 1, signals);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert_eq!(
+        result.output,
+        fs::read_to_string(root.join("port-write.out")).unwrap()
     );
 }
