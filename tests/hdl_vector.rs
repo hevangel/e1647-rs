@@ -152,7 +152,7 @@ fn injected_writes_reject_what_the_bridge_rejects() {
         ("hdl_set(\"top.bus\", 2147483648);", "signed 32-bit value"),
         ("hdl_set(\"top.wide\", 1);", "from 1 to 32 bits"),
         ("out(hdl_get(\"top.wide\"));", "from 1 to 32 bits"),
-        ("'top.wide' = 4'b0000;", "width does not match"),
+        ("'top.wide' = 4'bx000;", "width does not match"),
         ("'top.bus' = 64'h1_0000_0000;", "knows no width"),
         ("'top.wide' = 128'h1_0000_0000_0000_0000;", "does not fit"),
         ("out('top.huge');", "from 1 to 256 bits"),

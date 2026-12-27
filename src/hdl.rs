@@ -1956,7 +1956,7 @@ mod tests {
         assert_eq!(source.read("t.bit", 2).unwrap(), PortValue::Int(1));
         // Integer reads of vectors: fine when known and in range.
         assert_eq!(source.get("t.known", 2).unwrap(), 6);
-        assert_eq!(source.get("t.wide", 1).unwrap(), (1_i128 << 40) - 1);
+        assert_eq!(source.get("t.wide", 1).unwrap_err(), GET_WIDTH_ERROR);
         let unknown = source.get("t.unk", 1).unwrap_err();
         assert!(unknown.contains("4'bxz01") && unknown.contains("no integer value"));
         assert!(source.sample("t.known", 3).is_err());
@@ -1966,20 +1966,20 @@ mod tests {
     fn injected_vector_writes_are_recorded_from_their_cycle() {
         let mut source = SignalSource::Injected(InjectedSignals::new());
         source.set_vector("t.v", &parse_vector("x1"), 2).unwrap();
-        // The vector is recorded exactly as written (even `u`/`w`/`n`, which
-        // a live bridge refuses), and a later integer write replaces it.
-        source.set_vector("t.v", &parse_vector("uwn"), 3).unwrap();
+        // As on a live bridge, `l`/`h` are driven as levels, `u`/`w`/`n` and
+        // another width are refused, and a later integer write replaces it.
+        source.set_vector("t.v", &parse_vector("lh"), 3).unwrap();
+        for refused in ["uw", "101"] {
+            assert!(source.set_vector("t.v", &parse_vector(refused), 3).is_err());
+        }
         assert!(source.read("t.v", 1).is_err());
         assert_eq!(
             source.read("t.v", 2).unwrap(),
             PortValue::Vector(parse_vector("x1"))
         );
-        assert_eq!(
-            source.read("t.v", 3).unwrap(),
-            PortValue::Vector(parse_vector("uwn"))
-        );
-        source.set("t.v", 5, 4).unwrap();
-        assert_eq!(source.read("t.v", 4).unwrap(), PortValue::Int(5));
+        assert_eq!(source.read("t.v", 3).unwrap(), PortValue::Int(1));
+        source.set("t.v", 2, 4).unwrap();
+        assert_eq!(source.read("t.v", 4).unwrap(), PortValue::Int(2));
     }
 
     #[test]
