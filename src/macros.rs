@@ -202,14 +202,12 @@ fn has_group_repetition(characters: &[char]) -> bool {
     while index < characters.len() {
         match characters[index] {
             '\\' => index += 1,
-            ')' => {
-                if matches!(characters.get(index + 1), Some('*' | '+' | '?'))
-                    && characters
-                        .get(index + 2)
-                        .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']'))
-                {
-                    return true;
-                }
+            ')' if matches!(characters.get(index + 1), Some('*' | '+' | '?'))
+                && characters
+                    .get(index + 2)
+                    .is_none_or(|c| c.is_whitespace() || matches!(c, ')' | ']')) =>
+            {
+                return true;
             }
             _ => {}
         }

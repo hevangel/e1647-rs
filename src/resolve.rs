@@ -1406,11 +1406,11 @@ fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
         Member::On(on) if on.type_qualified.is_none() => {
             use_event_path(model, scope, &on.path, on.span);
         }
-        Member::When(when) => {
-            if let Some(&nested) = model.when_scopes.get(&(scope, when.span.0.byte)) {
-                for member in &when.members {
-                    use_member_exprs(model, nested, member);
-                }
+        Member::When(when)
+            if let Some(&nested) = model.when_scopes.get(&(scope, when.span.0.byte)) =>
+        {
+            for member in &when.members {
+                use_member_exprs(model, nested, member);
             }
         }
         _ => {}
