@@ -216,9 +216,9 @@ Limits:
   event repeats, its earlier occurrences precede every other event of the
   cycle, so `{@x; @y}` matches `y, x, x` emitted in one cycle.
 - Expression values are not re-sampled per occurrence (TMP-02).
-- Existing gap, not changed here: a sequence matches when its items are
-  used up even if states remain, so a sequence on the left of `=>` can open
-  obligations at later states.
+
+A sequence holds tightly only when its last item ends at the last state of
+the path (TMP-11). A repeat item with a zero count takes no state.
 
 ## Test matrix
 

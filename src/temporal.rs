@@ -468,9 +468,11 @@ fn holds_tight(
         crate::ast::TemporalExpr::Sequence { items } => match items.as_slice() {
             // An empty sequence (a zero count, 12.2.10) succeeds at once.
             [] => Ok(true),
-            // Braces around a lone first-match repeat are grouping: it
-            // behaves as the repeat outside a sequence does.
-            [item] if is_first_match(item) => holds_tight(item, states, attempt, callbacks),
+            // Braces around a lone repeat are grouping: it behaves as
+            // the repeat outside a sequence does.
+            [item] if matches!(ungrouped(item), TemporalExpr::Repeat { .. }) => {
+                holds_tight(item, states, attempt, callbacks)
+            }
             _ => seq_holds(items, states, attempt, callbacks),
         },
         // Both TEs succeed in the same sampling periods (12.2.7).
@@ -675,7 +677,7 @@ fn seq_holds(
                     None => 0,
                 };
                 let high = match high {
-                    Some(expr) => bound(Some(expr))?.min(states.len()),
+                    Some(expr) => bound(Some(expr))?,
                     None => states.len(),
                 };
                 // With no item after it, the first match of a
@@ -686,9 +688,10 @@ fn seq_holds(
                     (low, high)
                 }
             };
-            // More copies than states cannot each take one (except of an
-            // empty operand, which adds nothing).
-            for k in low..=high {
+            // One copy more than there are states is enough: a longer
+            // run needs copies that take no state, and those add nothing.
+            let most = states.len() + 1;
+            for k in low.min(most)..=high.min(most) {
                 let spliced = splice(std::slice::from_ref(&**inner), k);
                 if seq_holds(&spliced, states, attempt, callbacks)? {
                     return Ok(true);
@@ -708,16 +711,6 @@ fn seq_holds(
         }
     }
     Ok(false)
-}
-
-fn is_first_match(te: &TemporalExpr) -> bool {
-    matches!(
-        ungrouped(te),
-        TemporalExpr::Repeat {
-            kind: RepeatKind::FirstMatch,
-            ..
-        }
-    )
 }
 
 /// `te` without the grouping and sampling wrappers around a sequence or

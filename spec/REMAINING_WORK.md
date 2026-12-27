@@ -1116,13 +1116,17 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   **Done when:** each form has injected-history tests and a live-HDL
   fixture under `tests/fixtures/hdl-profile/`, or a precise documented
   rejection with a pinned diagnostic.
-- [ ] **TMP-11 (M): Require a sequence match to end at the path end.** A
+- [x] **TMP-11 (M): Require a sequence match to end at the path end.** A
   sequence counts as matched when its items are used up even if states
   remain, so a sequence on the left of `=>` opens obligations at later
   states: `expect {@x; @y} => @c` fails when `x`, `y` and `c` fire in three
   consecutive cycles (found in wave 39; the behavior predates it). **Done
   when:** that case passes, and sequences under `=>`, `eventually`, `not`
-  and `wait` have fixtures that pin where a match ends.
+  and `wait` have fixtures that pin where a match ends. Wave 40: a
+  sequence holds only when its last item ends at the last state of the
+  path, nested sequences and repeat items are expanded in place (so a zero
+  count takes no state), and
+  `tests/fixtures/temporal-samecycle/match-end.*` pins the cases.
 - [ ] **TMP-12 (M): Record the order of different events within a cycle.**
   When an event repeats in a cycle, its earlier occurrences are placed
   before every other event of that cycle, so `{@x; @y}` matches `y`, `x`,
