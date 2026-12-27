@@ -64,10 +64,37 @@
 //!   the most significant. An operand needs a known width (`E0783`): an MVL
 //!   vector, a sized based literal (read with its declared size), or a
 //!   `bool` (one bit). A result wider than [`MAX_WIDTH`] is `E0784`.
-//! * **Width on store.** A vector stored into `uint(bits: N)` (or another
-//!   explicitly sized scalar, or `bit`, `byte`, `nibble`) must have every bit
-//!   above `N` equal to a known zero (`E0781`); the remaining bits must all
-//!   be known levels (`E0506`).
+//! * **Width on store.** A vector stored into an integer slot must have every
+//!   bit above the slot's size equal to a known zero (`E0781`); the remaining
+//!   bits must all be known levels (`E0506`). The size is the `bits: N`
+//!   constant expression (integer literals, `define` names, `+ - * / % << >>`),
+//!   otherwise 1 for `bit`, 4 for `nibble`, 8 for `byte`, 32 for `int` and
+//!   `uint`, and 64 for `longint`, `longuint` and `time`; `bits: *` has no
+//!   limit. A signed slot uses the same size and the vector stays unsigned.
+//!   A width that is not a constant is `E0861`. The rule applies to variables,
+//!   fields, parameters, return values, list elements (`add`, `add0`, `push`,
+//!   `push0`, `insert`, element assignment, `resize` filler and whole-list
+//!   stores) and through `type` aliases. A `numeric_type` slot takes the
+//!   integer of a known vector through `numeric_from_int` (`E0507` when a
+//!   bit is unknown). A literal that cannot fit is also reported before the
+//!   run where the slot's declared type is known statically; every other
+//!   value is checked at run time.
+//! * **Unary `+` and `-`** read a vector as an unsigned integer, like any
+//!   arithmetic, and yield an integer (`E0507` when a bit is unknown).
+//! * **Casts.** `as_a` of a vector (or of a list holding vectors) applies the
+//!   width-on-store rule to the target type and never truncates: a target that
+//!   is not an integer, a numeric type or a list of those is `E0506`.
+//! * **Assigning a part.** A bit `v[i]` or slice `v[high:low]` of a vector can
+//!   be read but not assigned (`E0863`).
+//! * **Vector and integer comparison.** `==`, `!=`, `<`, `<=`, `>`, `>=`
+//!   between a vector and an integer compare unsigned integer values: the
+//!   vector's width plays no part, and an unknown bit is `E0507`.
+//! * **Reduction operators** (a prefix `&`, `|`, `^`, `~&`, `~|`, `~^` or
+//!   `^~`) are a non-goal and report `E0860`: no lawful source available to
+//!   this project defines them for `e`.
+//! * **`typeof()`** of a literal with logic letters is `E0862`, since a
+//!   vector has no declarable type name. A based literal without logic
+//!   letters is an integer, so its `typeof()` is `int`.
 //! * **Wide vectors.** A vector is a `Vec<Mvl>` of any width up to
 //!   [`MAX_WIDTH`]; there is no 127-bit limit on the operations that act on
 //!   bits (equality, bitwise, shifts, slices, concatenation, printing). A
@@ -76,7 +103,85 @@
 //!   bits (`E0505`). Arithmetic, ordering and storage into an integer slot
 //!   need the value to fit 127 bits (`E0507` or `E0506`).
 
+use std::collections::BTreeMap;
+
+use crate::ast::{BinaryOp, Expr, ScalarBase, UnaryOp};
 use crate::hdl::Mvl;
+
+/// The size of an integer slot for the width check on store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotBits {
+    /// `bits: *`.
+    Unbounded,
+    Bits(usize),
+    /// A `bits:` expression that is not a constant.
+    NotConstant,
+}
+
+/// The value of a constant integer expression, or `None`.
+pub(crate) fn constant_int(
+    expr: &Expr,
+    defines: &BTreeMap<String, Expr>,
+    depth: usize,
+) -> Option<i128> {
+    if depth > 64 {
+        return None;
+    }
+    let value = |expr: &Expr| constant_int(expr, defines, depth + 1);
+    match expr {
+        Expr::IntLiteral { text, .. } => crate::interp::parse_int_literal(text),
+        Expr::BitLiteral { text, .. } => match parse_based(text) {
+            Ok(Based::Int(known)) => i128::try_from(known).ok(),
+            _ => None,
+        },
+        Expr::Ident { name, .. } => value(defines.get(name)?),
+        Expr::Paren { expr, .. } => value(expr),
+        Expr::Unary { op, expr, .. } => match op {
+            UnaryOp::Negate => value(expr)?.checked_neg(),
+            UnaryOp::Plus => value(expr),
+            _ => None,
+        },
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let (l, r) = (value(lhs)?, value(rhs)?);
+            match op {
+                BinaryOp::Add => l.checked_add(r),
+                BinaryOp::Sub => l.checked_sub(r),
+                BinaryOp::Mul => l.checked_mul(r),
+                BinaryOp::Div => l.checked_div(r),
+                BinaryOp::Mod => l.checked_rem(r),
+                BinaryOp::ShiftLeft => l.checked_shl(u32::try_from(r).ok()?),
+                BinaryOp::ShiftRight => l.checked_shr(u32::try_from(r).ok()?),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The size of the integer slot `base(bits: width)`; `None` for a base that
+/// is not an integer.
+pub(crate) fn slot_bits(
+    base: ScalarBase,
+    width: Option<&Expr>,
+    defines: &BTreeMap<String, Expr>,
+) -> Option<SlotBits> {
+    let default = match base {
+        ScalarBase::Bit => 1,
+        ScalarBase::Nibble => 4,
+        ScalarBase::Byte => 8,
+        ScalarBase::Int | ScalarBase::Uint => 32,
+        ScalarBase::Longint | ScalarBase::Longuint | ScalarBase::Time => 64,
+        _ => return None,
+    };
+    Some(match width {
+        None => SlotBits::Bits(default),
+        Some(Expr::Ident { name, .. }) if name == "*" => SlotBits::Unbounded,
+        Some(width) => constant_int(width, defines, 0)
+            .and_then(|bits| usize::try_from(bits).ok())
+            .filter(|bits| *bits > 0)
+            .map_or(SlotBits::NotConstant, SlotBits::Bits),
+    })
+}
 
 /// Width of an unsized based literal when its digits fit.
 pub const DEFAULT_WIDTH: usize = 32;

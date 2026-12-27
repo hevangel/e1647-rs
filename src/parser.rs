@@ -6187,6 +6187,15 @@ impl Parser {
                 // the same postfix chain as identifiers.
                 self.parse_postfix_chain(paren, start)
             }
+            Some(TokenKind::Punctuation(p)) if matches!(p.as_str(), "&" | "|" | "^") => {
+                // LANG-29: a prefix `&`, `|` or `^` (also after `~`) is a
+                // reduction operator, a documented non-goal.
+                self.error_here(
+                    "E0860",
+                    "reduction operators (unary '&', '|', '^' and their negations) are not supported",
+                );
+                None
+            }
             _ => {
                 self.error_here("E0108", "expected an expression");
                 None

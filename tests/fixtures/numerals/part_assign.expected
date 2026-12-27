@@ -1,0 +1,3 @@
+6:9: error[E0863]: assignment into a bit or slice of an MVL vector is not supported
+-- output --
+1'bh

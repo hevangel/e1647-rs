@@ -1,0 +1,3 @@
+7:13: error[E0507]: MVL value 4'bhx0h has unknown bits; only ==, !=, the bitwise operators, shifts, slices and concatenation accept an MVL value with unknown bits
+-- output --
+TRUE TRUE FALSE TRUE
