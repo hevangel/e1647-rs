@@ -111,3 +111,62 @@ fn integer_reads_of_unknown_signals_stay_errors() {
     assert!(diagnostics[0].contains("E0408"), "{diagnostics:?}");
     assert!(diagnostics[0].contains("4'b1xz0"), "{diagnostics:?}");
 }
+
+#[test]
+fn integer_port_writes_follow_the_signal_width() {
+    let mut signals = InjectedSignals::new();
+    signals
+        .at_vector("top.word", 0, vector(&"0".repeat(64)))
+        .at_vector("top.narrow", 0, vector("0000"));
+    let (output, diagnostics) = run(
+        &program(
+            "d.word$ = 1; out(d.word$, \"\\n\"); d.narrow$ = 18; out(d.narrow$, \"\\n\"); \
+             'top.path' = 32'h8000_0000; out(hdl_get(\"top.path\"), \"\\n\");",
+        ),
+        signals,
+    );
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert_eq!(output, format!("64'b{}1\n2\n-2147483648\n", "0".repeat(63)));
+}
+
+#[test]
+fn path_expressions_carry_vectors() {
+    let (output, diagnostics) = run(
+        &program("'top.bus' = 4'b1xz0; out('top.bus', \"\\n\"); out(d.narrow$, \"\\n\");"),
+        {
+            let mut signals = InjectedSignals::new();
+            signals.at_vector("top.narrow", 0, vector("zzzz"));
+            signals
+        },
+    );
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert_eq!(output, "4'b1xz0\n4'bzzzz\n");
+}
+
+#[test]
+fn injected_writes_reject_what_the_bridge_rejects() {
+    let cases = [
+        ("d.word$ = 4'bu000;", "MVL_U cannot be written"),
+        ("'top.bus' = 4'b10w0;", "MVL_W cannot be written"),
+        ("'top.bus' = 4'bn000;", "MVL_N cannot be written"),
+        ("hdl_set(\"top.bus\", 2147483648);", "signed 32-bit value"),
+        ("hdl_set(\"top.wide\", 1);", "from 1 to 32 bits"),
+        ("out(hdl_get(\"top.wide\"));", "from 1 to 32 bits"),
+        ("'top.wide' = 4'bx000;", "width does not match"),
+        ("'top.bus' = 64'h1_0000_0000;", "knows no width"),
+        ("'top.wide' = 128'h1_0000_0000_0000_0000;", "does not fit"),
+        ("out('top.huge');", "from 1 to 256 bits"),
+        ("'top.huge' = 1;", "limited to 256 bits"),
+    ];
+    for (body, expected) in cases {
+        let mut signals = InjectedSignals::new();
+        signals
+            .at_vector("top.wide", 0, vector(&"0".repeat(64)))
+            .at_vector("top.huge", 0, vector(&"0".repeat(300)));
+        let (output, diagnostics) = run(&program(body), signals);
+        assert_eq!(output, "", "{body}");
+        assert_eq!(diagnostics.len(), 1, "{body}: {diagnostics:?}");
+        assert!(diagnostics[0].contains("E0408"), "{body}: {diagnostics:?}");
+        assert!(diagnostics[0].contains(expected), "{body}: {diagnostics:?}");
+    }
+}

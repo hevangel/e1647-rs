@@ -3821,15 +3821,23 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         }
-                        let Some(int_value) = as_i64(&value) else {
-                            return Err(self.error(
-                                "E0402",
-                                "signal assignment expects an integer (or boolean) value",
-                                *span,
-                            ));
-                        };
                         let cycle = self.cycle;
-                        match self.hdl.as_mut().unwrap().set(path, int_value, cycle) {
+                        let signals = self.hdl.as_mut().unwrap();
+                        let written = match &value {
+                            Value::Mvl(vector) => signals.set_vector(path, vector, cycle),
+                            _ => {
+                                let Some(int_value) = as_i128(&value) else {
+                                    return Err(self.error(
+                                        "E0402",
+                                        "signal assignment expects an integer (or boolean) \
+                                         value",
+                                        *span,
+                                    ));
+                                };
+                                signals.write_integer(path, int_value, None, cycle)
+                            }
+                        };
+                        match written {
                             Ok(()) => Ok(Flow::Normal),
                             Err(msg) => Err(self.error("E0408", msg, *span)),
                         }
@@ -20978,8 +20986,9 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().get(path, cycle) {
-                    Ok(value) => Ok(Value::Int(value)),
+                match self.hdl.as_mut().unwrap().read(path, cycle) {
+                    Ok(crate::hdl::PortValue::Int(value)) => Ok(Value::Int(value)),
+                    Ok(crate::hdl::PortValue::Vector(vector)) => Ok(Value::Mvl(vector)),
                     Err(msg) => Err(self.error("E0408", msg, *span)),
                 }
             }
@@ -23197,6 +23206,7 @@ impl<'a> Interp<'a> {
             .instance_port_declarations(index)
             .find(|(_, info)| info.name == port && !info.is_event)
             .map(|(_, info)| (info.direction, &info.element));
+        let declared_bits = declared.and_then(|(_, element)| port_signal_bits(element));
         let value = match declared {
             Some((direction, element)) => {
                 // 9.4: an `in` port is read by e code and driven by the
@@ -23263,7 +23273,7 @@ impl<'a> Interp<'a> {
                 .set_vector(&path, vector, cycle)
                 .map_err(|msg| self.error("E0408", msg, span));
         }
-        let Some(int_value) = as_i64(&value) else {
+        let Some(int_value) = as_i128(&value) else {
             return Err(self.error(
                 "E0402",
                 "port assignment expects an integer (or boolean) value",
@@ -23274,7 +23284,8 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
         }
         let cycle = self.cycle;
-        match self.hdl.as_mut().unwrap().set(&path, int_value, cycle) {
+        let signals = self.hdl.as_mut().unwrap();
+        match signals.write_integer(&path, int_value, declared_bits, cycle) {
             Ok(()) => Ok(()),
             Err(msg) => Err(self.error("E0408", msg, span)),
         }
@@ -23896,6 +23907,20 @@ fn port_element_bits(element: &TypeExpr) -> Option<usize> {
     }
 }
 
+/// The signal width a port's element type states, for integer writes into
+/// an injected history: the explicit width, or 64 for `longint` and
+/// `longuint`. A plain `int` or `uint` states none.
+fn port_signal_bits(element: &TypeExpr) -> Option<usize> {
+    match element {
+        TypeExpr::Scalar {
+            base: ScalarBase::Longint | ScalarBase::Longuint,
+            width: None,
+            ..
+        } => Some(64),
+        _ => port_element_bits(element),
+    }
+}
+
 /// Convert a value to a simple port's element type on access: integer
 /// types wrap to their width and signedness (5.6.3), `bool` is
 /// non-zero, `real` widens an integer. Other types pass unchanged.
@@ -23958,6 +23983,14 @@ fn render_port_element(element: &TypeExpr) -> String {
         TypeExpr::Scalar { base, .. } => base.name().to_owned(),
         TypeExpr::Named { name, .. } => name.clone(),
         _ => "a compound type".to_owned(),
+    }
+}
+
+fn as_i128(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(i) => Some(*i),
+        Value::Bool(b) => Some(i128::from(*b)),
+        _ => None,
     }
 }
 
