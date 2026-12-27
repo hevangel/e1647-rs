@@ -49,7 +49,8 @@ disposable workers (see
   indexed path parsing is not added. Reports the first lexical
   error; later stages collect many. Based and MVL literals are evaluated
   by `src/numeral.rs` into `Value::Mvl` under a documented profile
-  (E0500-E0507, LANG-01); vector operators beyond equality are LANG-29. Block comments (`/* */`) are standard (clause 4.2.4):
+  (E0500-E0507, LANG-01); vector operators, static vector typing and
+  store width checks (E0780-E0784) are partial (LANG-29). Block comments (`/* */`) are standard (clause 4.2.4):
   they span lines and code segments and do not nest.
 - `src/ast.rs` — typed AST for declarations (including `type` enumerals,
   `when` subtypes, `simple_port`, `event`, `import` and `define`), fields,
@@ -101,10 +102,11 @@ disposable workers (see
   body (15.3) with a restricted parse-time interpreter — `var`
   declarations and assignments, braced `if`/`else`, `return`, the
   implicit `result` variable, string parameters (their matched text),
-  string literals, `+` concatenation, `==`/`!=` comparisons and calls —
-  where `reject_match()` and any unevaluable construct (method calls,
-  `is a` checks, `else if` chains, list/number expressions, unknown
-  routines, non-string results) decline the definition so the next
+  string and integer literals, arithmetic, list literals and indexing,
+  boolean operators, `else if`, comparisons and a fixed set of
+  side-effect-free methods,
+  where `reject_match()` and any unevaluable construct (`is a` checks,
+  unknown methods or routines, sized literals, non-string results) decline the definition so the next
   lower-priority definition applies (15.5.1), the returned string
   tokenizing into the expansion; later definitions take priority, and
   the body's trailing `;` belongs to the body segment, not the
@@ -617,9 +619,11 @@ disposable workers (see
   in-progress state and newly appended states can gain matches. Finished
   or expired wait contexts retire their sampling state. Finite real samples
   are retained; non-finite reals, MVL and custom-numeric edges are not
-  sampled, and static edge-width legality remains a gap (TMP-05). Multiple
-  occurrences in one virtual cycle still collapse to that cycle's sample
-  (TMP-03). Event-specific and per-instance compound timelines (TMP-01),
+  sampled, and static edge-width legality remains a gap (TMP-05). Each
+  occurrence of an event in one virtual cycle is its own sampling point;
+  propositions and edges are sampled once per cycle, the order between
+  different events of a cycle is not recorded (TMP-12), and a sequence can
+  match with states left over (TMP-11). Event-specific and per-instance compound timelines (TMP-01),
   arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
   rebinding (TMP-04) are the other remaining temporal boundaries.
   A temporal wait
@@ -739,8 +743,10 @@ disposable workers (see
   bridge errors, drop and checked finish; non-Unix retains the
   direct-child-only fallback. Checked finish observes BYE and process status;
   the CLI reports failure as E0408, and the legacy error-ignoring public
-  finish path is removed. Signal transfers are explicitly signed 32-bit with
-  wider/MVL values rejected. E1647_XEZIM_WAVE controls optional --wave.
+  finish path is removed. `hdl_get`, `hdl_set` and signal
+  expressions transfer signed 32-bit integers. Simple ports also carry packed
+  four-state vectors through `CAPS`/`GETV`/`SETV` (E0800 for a width
+  mismatch), a path not yet run against live xezim (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
   e/HDL event ordering.
@@ -862,7 +868,8 @@ Two diagnostics explain most of the current boundary behavior:
   global timeline. Finite real edge samples are retained; non-finite real
   samples are not. Per-instance/event-specific compound timelines (TMP-01),
   arbitrary variable snapshots rather than expression-result history
-  (TMP-02), distinct same-cycle samples (TMP-03), indexed temporal paths and
+  (TMP-02), same-cycle event order (TMP-12), sequence match ends (TMP-11),
+  indexed temporal paths and
   active rebinding (TMP-04), and MVL/custom-numeric edges plus static
   edge-width legality (TMP-05) remain gaps. Dotted physical event identity
   is resolved. Precise e/HDL event ordering remains unfinished.
@@ -901,7 +908,8 @@ Two diagnostics explain most of the current boundary behavior:
   `set_config_max` raises its numeric options. Other configuration
   categories and options remain gaps.
 - Numeric widths beyond the implemented static precision contexts, wider
-  storage than the i128 model and evaluation of MVL literals. Real-valued set
+  integer storage than the i128 model, and the open MVL operator, typing and
+  store cases (LANG-29). Real-valued set
   membership and full set-domain validation also remain unsupported.
 - `delay`/`exec` temporal expressions (they report specific `E0120`
   diagnostics; `detach` evaluates on the single global timeline only);

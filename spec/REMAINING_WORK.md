@@ -12,31 +12,31 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 38 and the COV-14 tick, 76 of 135 tasks (56.3%) are checked.
-Wave 38 completed STD-07 (`messagef` and level checks) and COV-14, and
-advanced TS-01 (slices 4a and 5a) and TMP-01 (sample timelines, cursors,
-`temporal_log` retired). No task IDs were added. The 85% goal needs 115 of
-135 checked (114.75 rounded up), so 39 more tasks remain; the gap is 28.7
-percentage points. Before the COV-14 tick the count was 75 of 135 (55.6%);
-before wave 38 the count was 74 of 135 (54.8%); after wave 36 it was 73 of 133 (54.9%); after
-wave 35 it was 71 of 133 (53.4%); after wave 34 it was 68 of 131 (51.9%);
-after wave 33 it was 64 of 129 (49.6%); after wave 32 it was 59 of 125
-(47%); after wave 31 it was 54 of 122 (44%).
+**Progress.** After wave 39, 78 of 137 tasks (56.9%) are checked. Wave 39
+completed LANG-04 and TMP-03, and advanced LANG-29, HDL-03, LANG-03, TMP-01
+(slices 3, 4 and 5) and TS-01. It added TMP-11 and TMP-12 for two temporal
+gaps that had no owner. The 85% goal needs 117 of 137 checked (116.45
+rounded up), so 39 more tasks remain; the gap is 28.1 percentage points.
+Earlier counts: after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
+that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
+73 of 133 (54.9%); after wave 35 71 of 133 (53.4%); after wave 34 68 of 131
+(51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
+after wave 31 54 of 122 (44%).
 
 **What blocks 85%.** Counted from this file's task list: 59 tasks are open.
-42 of them have at least one unchecked dependency, and 17 have all
-dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03, LANG-11,
-LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01, STD-02,
-STD-03, STD-06). Eleven open tasks wait on things outside the repository:
-QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
-QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security
+40 of them have at least one unchecked dependency, and 19 have all
+dependencies met (TS-01, TMP-01, TMP-11, TMP-12, GEN-01, EX-03, LANG-03,
+LANG-11, LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01,
+STD-02, STD-03, STD-06). Eleven open tasks wait on things outside the
+repository: QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02,
+QUAL-04, QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security
 review); WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source);
 and LANG-11 (a name audit that needs a lawful source). If every other open
-task were completed, the ceiling would be 124 of 135 (91.9%), so 85% is
+task were completed, the ceiling would be 126 of 137 (92.0%), so 85% is
 reachable only by finishing nearly all repo-internal work, including the
 large chains behind TS-01 (21 open tasks depend on it, directly or
-transitively) and TMP-01 (9 transitively, 8 directly); together they gate
-29 of the 42 dependency-blocked tasks. Of the 17 tasks ready now, 13 are
+transitively) and TMP-01 (8 transitively, 7 directly); together they gate
+28 of the 40 dependency-blocked tasks. Of the 19 tasks ready now, 15 are
 repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
 externally.
 
@@ -148,7 +148,17 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   references, no fallback removed yet, references are not recorded inside
   `when` views or temporal event paths, `actual_in_category` rebuilds a
   `ResolveModel` on every call, and extend-only enumerands now count as
-  enumerated for template categories.
+  enumerated for template categories. Wave 39: template category checks
+  build one model per elaboration or check, about 100 lookups in
+  `src/interp.rs` (enumerand numbering, composed type, field, method,
+  static field) go through `ResolveModel`, and references are recorded in
+  `when` views, temporal event paths and `on` blocks. Remaining: the
+  interpreter and the checker build separate `ResolveModel` instances, so
+  they share no `BindingId` identity; event, method-layer, `when`-view
+  family and static method registry lookups and the elaborator's
+  composed-type, template and interface lookups still compare strings;
+  slice 6 (fallback removal) has not started (see
+  [NAME_RESOLUTION.md](NAME_RESOLUTION.md)).
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -243,14 +253,26 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `macro_matching_invalid`. Left open: category checking is token-shape
   only (no full expression or type grammars) and group repetition
   `( ... )*` is not implemented because no lawful source defines it. Both
-  gaps stay owned by this task.
-- [ ] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
+  gaps stay owned by this task. Wave 39 (partial): `exp`, `type`, `action`,
+  `struct_member` and `statement` captures must parse with the repository
+  parser in that position, so a string no longer matches `<type>`; group
+  repetition is a documented non-goal that reports E0820. Remaining:
+  `block`, `file` and `cmd` captures (and unknown categories) are still
+  checked by token shape only, as is a run that holds a nested macro
+  invocation.
+- [x] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
   documented expression/statement forms or retain explicit decline
   behavior per definition. **Depends:** LANG-03. **Done when:** unsupported
   bodies decline deterministically and supported bodies have golden
   expansion fixtures. Wave 36 (partial): else-if chains and boolean
   `and`/`or`/`not` are accepted; method calls, `is a`, list expressions and
-  arithmetic are still declined.
+  arithmetic are still declined. Wave 39 completes the done-when: bodies
+  accept integer arithmetic, list literals and indexing, and a fixed set of
+  side-effect-free methods (such as `size`, `is_empty` and `to_string`);
+  unknown methods, `is a`, sized literals, mixed kinds, out-of-range indexes
+  and non-string results decline. Golden expansions are in
+  `tests/fixtures/computed_macros/`. Category checking of the captures
+  stays with LANG-03.
 - [x] **LANG-05 (M) — Complete preprocessing composition.** Add rescanned /
   repeated substitution, backtick preprocessor names and cross-import
   include-order visibility while preserving deterministic per-file
@@ -533,7 +555,16 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   supported vector operators and static typing are implemented or each
   reports a specific diagnostic, widths are checked on store, and wide
   vectors have a documented representation, each with a fixture. Transport
-  to the HDL bridge stays with HDL-03.
+  to the HDL bridge stays with HDL-03. Wave 39 (partial): bitwise, shift,
+  slice, index and concatenation operators, the static type `Ty::Mvl`, wide
+  vectors and store width checks (E0780-E0784; the rules are in the
+  `src/numeral.rs` header, with fixtures in `tests/fixtures/numerals/`).
+  Remaining: reduction operators are neither implemented nor reported by a
+  specific diagnostic (`|v` is the generic parse error E0108); `add()` on a
+  `list of uint(bits: 4)` stores a 5-bit vector without a check; only a
+  literal `bits: N` is checked, and only at run time; a named numeric type
+  rejects vectors with E0506; comparing a vector with an `int` reads the
+  vector as an integer; and `typeof` of a based literal reports `int`.
 ## 3. Constraints and generation
 
 Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
@@ -1013,16 +1044,28 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   timeline), slice 5 (same-cycle samples, TMP-03), slices 6 and 7
   (rebinding/indexed paths, HDL edges), releasing timelines when monitors
   finish (`Timeline::release` is unused) and sharing materialized states
-  between cursors (each copies them today).
+  between cursors (each copies them today). Wave 39: an edge sample under an
+  explicit event clock is read from that clock's event timeline (slice 3,
+  partial), a path cursor reads only its operands' timelines and finished
+  monitors release their samples (slice 4), and same-cycle event occurrences
+  are separate sampling points (slice 5, TMP-03). The done-when is not met:
+  event atoms still ignore their `@event` clock during evaluation. Slices 6
+  and 7 have not started.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
   default. **Depends:** TMP-01. **Done when:** mutable variables, lists and
   aliases have defined historical read behavior and resource bounds.
-- [ ] **TMP-03 (M) — Preserve distinct same-cycle samples.** Represent
+- [x] **TMP-03 (M) — Preserve distinct same-cycle samples.** Represent
   multiple occurrences/samples within one virtual cycle independently when
   temporal semantics require it. **Depends:** TMP-01. **Done when:**
   occurrence counts and matched states are not collapsed to one sample.
+  Wave 39: each same-cycle occurrence of an event is its own sampling point
+  for event atoms, sequences, event repeats and `=>`, with fixtures in
+  `tests/fixtures/temporal-samecycle/`; the counting rules are in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Propositions and edges are
+  still sampled once per cycle (value history is TMP-02), and the order
+  between different events of one cycle is TMP-12. TMP-01 remains open.
 - [ ] **TMP-04 (M) — Support active event-reference rebinding and indexed
   temporal paths.** Rebind safely during active attempts and parse/execute
   the remaining indexed path forms. **Depends:** TMP-01. **Done when:**
@@ -1070,6 +1113,19 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   **Done when:** each form has injected-history tests and a live-HDL
   fixture under `tests/fixtures/hdl-profile/`, or a precise documented
   rejection with a pinned diagnostic.
+- [ ] **TMP-11 (M): Require a sequence match to end at the path end.** A
+  sequence counts as matched when its items are used up even if states
+  remain, so a sequence on the left of `=>` opens obligations at later
+  states: `expect {@x; @y} => @c` fails when `x`, `y` and `c` fire in three
+  consecutive cycles (found in wave 39; the behavior predates it). **Done
+  when:** that case passes, and sequences under `=>`, `eventually`, `not`
+  and `wait` have fixtures that pin where a match ends.
+- [ ] **TMP-12 (M): Record the order of different events within a cycle.**
+  When an event repeats in a cycle, its earlier occurrences are placed
+  before every other event of that cycle, so `{@x; @y}` matches `y`, `x`,
+  `x` emitted in one cycle (found by TMP-03). **Depends:** TMP-03. **Done
+  when:** same-cycle sampling points follow emission order across events,
+  with fixtures for both orders, or the limit is reported by a diagnostic.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
@@ -1236,7 +1292,12 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   35) now supplies `numeral::MvlVector` and `Value::Mvl`, so vector values
   to transport exist; the bridge still rejects them with E0429. Wave 29 (LANG-13)
   samples event-port edges as 9-state MVL values on the injected-history
-  path; the real xezim bridge still transports integers only.
+  path; the real xezim bridge still transports integers only. Wave 39
+  (partial): packed four-state vectors cross simple ports through the
+  `CAPS`/`GETV`/`SETV` bridge extension, with width diagnostic E0800 and
+  injected-history tests (`tests/hdl_vector.rs`). Remaining: the live xezim
+  half has never run (CI job `check-hdl-profile`); see
+  [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

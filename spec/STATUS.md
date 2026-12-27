@@ -50,20 +50,20 @@ enums and dynamic constant evaluation remain gaps.
 Temporal rules and waits retain sampled proposition and repeat-bound values,
 so later state matching uses the recorded values. Temporal `change`/`rise`/`fall`
 also sample Boolean, integer, enumeral and finite real expressions;
-non-finite real samples are not retained. The event log retains occurrence
-counts within a cycle, and matching evaluates one state per cycle (TMP-03
-tracks distinct same-cycle samples). This is expression-result history,
-not arbitrary variable snapshots (TMP-02) or event-specific timelines
-(TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
+non-finite real samples are not retained. Each same-cycle occurrence of an
+event is its own sampling point, while propositions and edges are sampled
+once per cycle. The order between different events of one cycle is not
+recorded (TMP-12), and a sequence can match with states left over
+(TMP-11). This is expression-result history, not arbitrary variable
+snapshots (TMP-02) or full event-specific timelines (TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
 edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
 and declarations without instances create no monitors. Event paths bind when
 waits/rules begin; rebinding during an active attempt and indexed temporal
-paths (TMP-04), full event-specific and per-instance compound timelines
-(TMP-01), and multiple distinct samples within one cycle (TMP-03) remain gaps.
-`detach(te)` evaluates on that single global timeline; `delay` and `exec`
+paths (TMP-04), and full event-specific compound timelines
+(TMP-01) remain gaps. `detach(te)` evaluates on the single global timeline; `delay` and `exec`
 parse and report specific E0120 diagnostics until TMP-01 lands (TMP-06).
 Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
 edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
@@ -372,8 +372,9 @@ a run (COV-14; CI's check-wasm job compiles the wasm32 branch). `messagef` and
 The native HDL bridge has an
 [explicit xezim qualification profile](../docs/HDL_QUALIFICATION.md) covering
 signed 32-bit transfers, counter edges, errors, VCD and HDL code coverage.
-Startup and command waits are bounded; wider/MVL transfers are rejected. A
-separate CI job builds the image and runs the real profile. Explicit
+Startup and command waits are bounded; simple ports also carry packed four-state vectors
+(E0800 for a width mismatch), a path not yet run against live xezim
+(HDL-03). A separate CI job builds the image and runs the real profile. Explicit
 `hdl_run` returns after due SystemVerilog nonblocking updates at the target
 tick. The e scheduler advances independently.
 

@@ -56,7 +56,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   names, and simple numeric-looking quoted HDL paths keep their quotes.
   Escaped and indexed HDL paths retain their exact path text through parsing
   and runtime lookup; full Verilog escape-termination semantics remain
-  outside the declared subset. Based and MVL numerals evaluate under the profile in `src/numeral.rs` (`Value::Mvl`, E0500-E0507); vector operators beyond equality are LANG-29.
+  outside the declared subset. Based and MVL numerals evaluate under the profile in `src/numeral.rs` (`Value::Mvl`, E0500-E0507); MVL vectors also have
+  bitwise, shift, slice, index and concatenation operators, a static vector
+  type and width checks on sized scalar stores (E0780-E0784); reduction
+  operators and several typing and store cases are open (LANG-29).
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
@@ -435,7 +438,10 @@ has bounded startup/command/finish handshakes, per-session tagged reply
 framing and, on Unix, owned process-group cleanup for descendant processes.
 Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
-public finish path is gone. Wider/MVL transfers are rejected;
+public finish path is gone. Simple ports also carry packed
+four-state vectors, with E0800 for a width mismatch; `hdl_get`, `hdl_set`
+and signal expressions remain integer only. The vector path has run only
+against transport doubles and injected histories, not live xezim (HDL-03);
 E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
@@ -468,8 +474,9 @@ reading, nothing else.
   constraints, `on` bodies, coverage items and the synthesized `when`
   views; local declarations propagate known initializer kinds, but
   ambiguous kinds stay unknown and there is no interprocedural type
-  inference or full name-resolution pass. A shadow scope/binding model
-  exists in `src/resolve.rs` but is not wired into checking or execution.
+  inference or full name-resolution pass. The scope/binding model
+  in `src/resolve.rs` answers some checker, elaboration and interpreter
+  lookups (TS-01 is partial).
   Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
@@ -486,18 +493,20 @@ reading, nothing else.
   list references. This is expression-result history, not an arbitrary
   snapshot of every variable or a general event-specific timeline. Physical
   event and rule ownership is per instance, with one global cycle log.
-  The log retains occurrence counts and matching evaluates one state per
-  cycle. Finite real samples are retained; non-finite real samples are
+  Each same-cycle occurrence of an event is its own
+  sampling point, while propositions and edges are sampled once per cycle.
+  The order between different events of one cycle is not recorded (TMP-12),
+  and a sequence can match with states left over (TMP-11). Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
-  multiple distinct same-cycle samples (TMP-03), event-specific and
+  event-specific and
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
   unsupported. `detach(te)` evaluates on the single global timeline;
   `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
-  expect rules and temporal waits read through timeline cursors; event
-  clocks as sample streams and per-instance compound timelines remain
-  (TMP-01).
+  expect rules and temporal waits read through timeline cursors; a
+  cursor reads only its operands' timelines, but only edge samples follow an
+  explicit event clock; event atoms still ignore `@event` (TMP-01).
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
@@ -518,9 +527,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 38
-and the COV-14 tick, 76 of its 135 tasks (56.3%) are checked; the 85% goal
-needs 115, a gap of 39 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 39,
+78 of its 137 tasks (56.9%) are checked; the 85% goal needs 117, a gap of
+39 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

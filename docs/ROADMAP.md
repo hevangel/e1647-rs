@@ -31,8 +31,8 @@ in the same pull request that lands the work.
       code. Decimal `K`/`M` multipliers, `0c"..."` character literals,
       and MVL digits in non-decimal based literals are tokenized.
       Based and MVL literals now evaluate under the `src/numeral.rs`
-      profile (LANG-01); vector operators and static typing remain
-      (LANG-29)
+      profile (LANG-01); MVL vector operators, typing and width
+      checks are partial (LANG-29)
 - [x] Build AST and parser for a declared subset: `struct`/`unit`/`extend`/
       `type` with `like` (when-modifier prefixes recorded on the
       declaration; user `extend global` is rejected per clause 4.4.2.2),
@@ -141,15 +141,18 @@ in the same pull request that lands the work.
       match time over a restricted statement subset (`var`/
       assignments, braced `if`/`else`, `return`, the implicit
       `result`; string parameters (their matched text), string
-      literals, `+`, `==`/`!=`, calls) — `reject_match()` and any
+      and integer literals and arithmetic, list literals and indexing,
+      boolean operators, `else if`, comparisons and a fixed set of
+      side-effect-free methods); `reject_match()` and any
       unevaluable construct decline the definition so the next
       lower-priority definition applies, and the returned string
       tokenizes into the expansion. The v1 approximations: literals
       match one token each (whitespace literals vanish), the
-      repetition form matches as one non-terminal, categories are
-      not validated, and computed bodies beyond the subset (method
-      calls, `is a` checks, `else if` chains, list/number
-      expressions) decline.
+      repetition form matches as one non-terminal; `exp`, `type`,
+      `action`, `struct_member` and `statement` captures must parse,
+      while other categories are checked by token shape (LANG-03).
+      Computed bodies beyond the subset (`is a` checks, unknown
+      methods, sized literals) decline.
       `expect`/`assume` members (clause 11.4) parse their
       temporal expressions into the clause 12 grammar
       (`TemporalExpr`: `@event` atoms, `cycle`, `true(exp)`,
@@ -168,7 +171,7 @@ in the same pull request that lands the work.
       (12.3) through caller-supplied expression callbacks — the
       interpreter drives it over the run's event log under the clause
       13.2.2 scheduler (see M3); the remaining timeline boundaries are
-      TMP-01–TMP-09.
+      TMP-01–TMP-12.
       `select { weight : choice; .. }`
       distribution
       expressions (clause 10) parse — weights structurally, choices
@@ -268,7 +271,7 @@ in the same pull request that lands the work.
       sampled-source and selected-unit contexts. Constant scalar defines,
       numeric list aggregate results and CRC-8 window arguments carry
       known kinds. Composite predicate operands, other option types and
-      full name resolution remain unfinished. The pass traverses statement
+      full name resolution remain unfinished (TS-01). The pass traverses statement
       values and nested operands, including membership, casts, bit slices,
       tables, typed/untyped `evaluate` bodies, `new ... with` initializers
       and temporal rule/wait values. New initializers use a fresh frame;
@@ -595,8 +598,9 @@ in the same pull request that lands the work.
       a baseline.
       Template value arguments substitute into temporal waits, syncs and
       rules, including failure actions and rules on matching template
-      extensions. The log retains event occurrence counts per virtual
-      cycle. Matching still evaluates one state per cycle. This is
+      extensions. Each same-cycle occurrence of an event is its own
+      sampling point; the order between different events of a cycle is
+      not recorded (TMP-12). This is
       expression-result history, not arbitrary variable snapshots
       (TMP-02). MVL/custom-numeric edges, static edge-width checks and
       general event-specific and per-instance histories remain gaps.
@@ -825,8 +829,9 @@ in the same pull request that lands the work.
       An optional third argument selects a registered backend by name.
       Session startup/commands/finish now have bounded handshakes,
       strict reply grammar and checked error/exit propagation. The bridge
-      explicitly transports signed 32-bit VPI values and rejects wide/MVL
-      transfers. The pinned Linux profile verifies explicit and default
+      transports signed 32-bit VPI values, and simple ports also carry
+      packed four-state vectors (not yet run against live xezim,
+      HDL-03). The pinned Linux profile verifies explicit and default
       backend selection, signal I/O, explicit stepping, shutdown, and
       optional waveform instrumentation. See [HDL qualification](HDL_QUALIFICATION.md).
 - [x] SystemVerilog integration tests and event ordering at the explicit
