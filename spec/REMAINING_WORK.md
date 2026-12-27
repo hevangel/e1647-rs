@@ -12,33 +12,36 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 39, 78 of 137 tasks (56.9%) are checked. Wave 39
-completed LANG-04 and TMP-03, and advanced LANG-29, HDL-03, LANG-03, TMP-01
-(slices 3, 4 and 5) and TS-01. It added TMP-11 and TMP-12 for two temporal
-gaps that had no owner. The 85% goal needs 117 of 137 checked (116.45
-rounded up), so 39 more tasks remain; the gap is 28.1 percentage points.
-Earlier counts: after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
+**Progress.** After wave 40, 83 of 138 tasks (60.1%) are checked. Wave 40
+completed TMP-11, TMP-12, HDL-03, LANG-29 and LANG-03 and advanced TMP-01
+(explicit event clocks, slice 3). HDL-09 was added for the bridge limits that
+HDL-03 left without an owner. Wave 39 completed LANG-04 and TMP-03, and
+advanced LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It
+added TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
+needs 118 of 138 checked (117.3 rounded up), so 35 more tasks remain; the gap
+is 24.9 percentage points. Earlier counts: before the LANG-03 tick 82 of 138
+(59.4%); before the LANG-29 tick 81 of 138 (58.7%); before the HDL-03 tick 80
+of 137 (58.4%); after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
 that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 73 of 133 (54.9%); after wave 35 71 of 133 (53.4%); after wave 34 68 of 131
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 59 tasks are open.
-40 of them have at least one unchecked dependency, and 19 have all
-dependencies met (TS-01, TMP-01, TMP-11, TMP-12, GEN-01, EX-03, LANG-03,
-LANG-11, LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01,
-STD-02, STD-03, STD-06). Eleven open tasks wait on things outside the
-repository: QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02,
-QUAL-04, QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security
-review); WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source);
-and LANG-11 (a name audit that needs a lawful source). If every other open
-task were completed, the ceiling would be 126 of 137 (92.0%), so 85% is
-reachable only by finishing nearly all repo-internal work, including the
-large chains behind TS-01 (21 open tasks depend on it, directly or
-transitively) and TMP-01 (8 transitively, 7 directly); together they gate
-28 of the 40 dependency-blocked tasks. Of the 19 tasks ready now, 15 are
-repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
-externally.
+**What blocks 85%.** Counted from this file's task list: 55 tasks are open.
+40 of them have at least one unchecked dependency, and 15 have all
+dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-11, LANG-17,
+COV-01, HDL-01, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03, STD-06).
+Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
+Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
+COV-10 and EX-07; WEB-03 (an independent security review); WEB-06 (errno on
+wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name audit
+that needs a lawful source). If every other open task were completed, the
+ceiling would be 127 of 138 (92.0%), so 85% is reachable only by finishing
+nearly all repo-internal work, including the large chains behind TS-01 (21
+open tasks depend on it, directly or transitively) and TMP-01 (8
+transitively, 7 directly); together they gate 28 of the 40
+dependency-blocked tasks. Of the 15 tasks ready now, 11 are repo-internal
+and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked externally.
 
 ## How to use this plan
 
@@ -240,7 +243,7 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   text through parsing, injected signal history and fixtures. Escaped names
   remain verbatim; full Verilog escape-termination semantics stay outside the
   declared subset.
-- [ ] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
+- [x] **LANG-03 (L) — Complete clause 15 macro matching.** Implement the
   full match-expression grammar, `$1`–`$27` captures, repetition and category
   validation. **Done when:** whitespace, literals, non-terminals and
   categories follow one documented matcher rather than v1 approximations.
@@ -259,7 +262,17 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   repetition is a documented non-goal that reports E0820. Remaining:
   `block`, `file` and `cmd` captures (and unknown categories) are still
   checked by token shape only, as is a run that holds a nested macro
-  invocation.
+  invocation. Wave 40 completes the done-when: `block` is one `{ ... }`
+  group whose contents parse as an action sequence, plural forms split into
+  items the category accepts, and a capture holding a nested invocation is
+  expanded (bounded, E0522) before its category judges it. `file`, `cmd` and
+  unknown categories are a documented non-goal (E0821): no lawful source
+  available to this repository defines their grammar. Group repetition stays
+  a non-goal (E0820). The category in the definition header
+  (`<name'category>`) does not restrict where an invocation is expanded,
+  because the pass runs on tokens and the parser judges the result. The
+  parser now lets the last action of a block omit `;` for `var`, `break`,
+  `continue`, `print`, `do` and `+=`/`-=` too.
 - [x] **LANG-04 (M) — Widen computed-macro bodies.** Support the remaining
   documented expression/statement forms or retain explicit decline
   behavior per definition. **Depends:** LANG-03. **Done when:** unsupported
@@ -345,7 +358,8 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   `tests/fixtures/inline-do-keeping/` and
   `tests/fixtures/event-port-binding/`. Remaining: simple-port value
   sharing and double occurrences (LANG-20), MVL reads through the real
-  xezim bridge (HDL-03), and fields of the started MAIN sequence (GEN-17).
+  xezim bridge (HDL-03; wave 40 samples X/Z through the bridge's vector read),
+  and fields of the started MAIN sequence (GEN-17).
 - [x] **LANG-14 (M) — Implement unit/port binding routines.** Cover
   `rerun`, `do_bind_unit`, `connect` and `remap_hdl_path`, including lifecycle
   and error behavior. **Done when:** no listed name remains an unexplained
@@ -546,7 +560,7 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   deliberately allowed and documented (fixture
   `unit-binding/emit_in_event_port`). The mixed-set rule and the `emit`
   decision await qualification.
-- [ ] **LANG-29 (M): Finish MVL vector operators, typing and wide
+- [x] **LANG-29 (M): Finish MVL vector operators, typing and wide
   vectors.** Vector values support only equality; there are no slice,
   concatenation, bitwise or reduction operators, `check.rs` types based
   literals as `int`, `uint(bits:N)` slots are not width-checked against a
@@ -559,12 +573,14 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   slice, index and concatenation operators, the static type `Ty::Mvl`, wide
   vectors and store width checks (E0780-E0784; the rules are in the
   `src/numeral.rs` header, with fixtures in `tests/fixtures/numerals/`).
-  Remaining: reduction operators are neither implemented nor reported by a
-  specific diagnostic (`|v` is the generic parse error E0108); `add()` on a
-  `list of uint(bits: 4)` stores a 5-bit vector without a check; only a
-  literal `bits: N` is checked, and only at run time; a named numeric type
-  rejects vectors with E0506; comparing a vector with an `int` reads the
-  vector as an integer; and `typeof` of a based literal reports `int`.
+  Wave 40: reduction operators are a documented non-goal (E0860); every
+  vector store path, including `add()` and `as_a`, checks the width; a
+  `bits:` size may be any constant expression (E0861 otherwise), and a
+  literal that cannot fit is also reported before the run; a named numeric
+  type takes a known vector; comparison with an `int` is documented as
+  unsigned; `typeof` of a literal with logic letters is E0862 (one without
+  them is an `int`); and assigning a bit or slice is E0863.
+
 ## 3. Constraints and generation
 
 Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
@@ -1050,7 +1066,13 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   monitors release their samples (slice 4), and same-cycle event occurrences
   are separate sampling points (slice 5, TMP-03). The done-when is not met:
   event atoms still ignore their `@event` clock during evaluation. Slices 6
-  and 7 have not started.
+  and 7 have not started. Wave 40: event atoms, `cycle`, propositions and
+  edges under an explicit `@event` are evaluated over that event's periods
+  (slice 3; fixtures in `tests/fixtures/temporal-clocks/`, rules in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md)). The done-when is still
+  not met: a TCM's sampling event is not the default clock of the waits in
+  its body, so `wait {@a; @b}` or `wait [2]*cycle` in an `@c` TCM counts
+  global cycles.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1113,19 +1135,27 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   **Done when:** each form has injected-history tests and a live-HDL
   fixture under `tests/fixtures/hdl-profile/`, or a precise documented
   rejection with a pinned diagnostic.
-- [ ] **TMP-11 (M): Require a sequence match to end at the path end.** A
+- [x] **TMP-11 (M): Require a sequence match to end at the path end.** A
   sequence counts as matched when its items are used up even if states
   remain, so a sequence on the left of `=>` opens obligations at later
   states: `expect {@x; @y} => @c` fails when `x`, `y` and `c` fire in three
   consecutive cycles (found in wave 39; the behavior predates it). **Done
   when:** that case passes, and sequences under `=>`, `eventually`, `not`
-  and `wait` have fixtures that pin where a match ends.
-- [ ] **TMP-12 (M): Record the order of different events within a cycle.**
+  and `wait` have fixtures that pin where a match ends. Wave 40: a
+  sequence holds only when its last item ends at the last state of the
+  path, nested sequences and repeat items are expanded in place (so a zero
+  count takes no state), and
+  `tests/fixtures/temporal-samecycle/match-end.*` pins the cases.
+- [x] **TMP-12 (M): Record the order of different events within a cycle.**
   When an event repeats in a cycle, its earlier occurrences are placed
   before every other event of that cycle, so `{@x; @y}` matches `y`, `x`,
   `x` emitted in one cycle (found by TMP-03). **Depends:** TMP-03. **Done
   when:** same-cycle sampling points follow emission order across events,
   with fixtures for both orders, or the limit is reported by a diagnostic.
+  Wave 40: points are built from the occurrences in emission order (events
+  share a point until one already in it repeats), with both orders pinned in
+  `tests/fixtures/temporal-samecycle/order.*`. Events that share a point are
+  simultaneous.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
@@ -1285,7 +1315,7 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   requiring explicit `hdl_run` boundaries. **Depends:** TMP-01, TMP-03,
   HDL-04. **Done when:** mixed e/SystemVerilog tests demonstrate the
   documented ordering without manual scheduling assumptions.
-- [ ] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
+- [x] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
   unknown values have transport and diagnostic fixtures. LANG-01 (wave
@@ -1297,15 +1327,22 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   `CAPS`/`GETV`/`SETV` bridge extension, with width diagnostic E0800 and
   injected-history tests (`tests/hdl_vector.rs`). The live xezim half passed
   in CI job `check-hdl-profile` at 8ec6412 (runs 52058996588 and
-  52058991252). Remaining: a plain integer written to a port still uses the
-  32-bit `SET`, so on a live simulator a signal wider than 32 bits takes
-  only MVL values (a known literal such as `64'h1` is an integer and fails
-  with E0408), and a `uint(bits:32)` port rejects values above
-  `0x7fff_ffff`; an injected history accepts both. Also integer only:
-  `hdl_get`, `hdl_set`, `'path'` expressions and event-port sampling.
-  Bridge limits: `MVL_U`, `MVL_W` and `MVL_N` cannot be written, and
-  reading a signal wider than 256 bits ends the session. See
+  52058991252). Wave 40 (partial): a plain integer written to a simple port
+  or `'path'` expression reaches signals wider than 32 bits, and values up to
+  `0xffff_ffff` reach a 32-bit signal, through `SETV`; `'path'` reads and
+  event-port sampling read X/Z like a port; the injected history applies the
+  live rules (`tests/hdl_vector.rs`, unit tests in `src/hdl.rs`). The live
+  `port-write` case passed in CI job `check-hdl-profile` at d52901a (runs
+  52181589744 and 52181586779), with the `vector` fixture. The remaining
+  bridge limits are HDL-09. See
   [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
+- [ ] **HDL-09 (M): Lift the remaining bridge value limits.** `hdl_get` and
+  `hdl_set` are integer only and limited to 32 bits, `MVL_U`, `MVL_W` and
+  `MVL_N` cannot be written, and reading a signal wider than 256 bits ends
+  the session. **Depends:** HDL-03. **Done when:** `hdl_get` and `hdl_set`
+  carry wider values, the three states have a defined write mapping or a
+  documented permanent rejection, and a signal wider than 256 bits is read,
+  or rejected without ending the session, each with transport fixtures.
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

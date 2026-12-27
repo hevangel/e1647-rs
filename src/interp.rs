@@ -348,6 +348,7 @@ use crate::elab::Elaborated;
 use crate::lexer::Position;
 use crate::lexer::Token;
 use crate::lexer::TokenKind;
+use crate::numeral::SlotBits;
 use crate::resolve::Namespace;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -3817,15 +3818,23 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         }
-                        let Some(int_value) = as_i64(&value) else {
-                            return Err(self.error(
-                                "E0402",
-                                "signal assignment expects an integer (or boolean) value",
-                                *span,
-                            ));
-                        };
                         let cycle = self.cycle;
-                        match self.hdl.as_mut().unwrap().set(path, int_value, cycle) {
+                        let signals = self.hdl.as_mut().unwrap();
+                        let written = match &value {
+                            Value::Mvl(vector) => signals.set_vector(path, vector, cycle),
+                            _ => {
+                                let Some(int_value) = as_i128(&value) else {
+                                    return Err(self.error(
+                                        "E0402",
+                                        "signal assignment expects an integer (or boolean) \
+                                         value",
+                                        *span,
+                                    ));
+                                };
+                                signals.write_integer(path, int_value, None, cycle)
+                            }
+                        };
+                        match written {
                             Ok(()) => Ok(Flow::Normal),
                             Err(msg) => Err(self.error("E0408", msg, *span)),
                         }
@@ -3849,6 +3858,9 @@ impl<'a> Interp<'a> {
                             ));
                         };
                         let list = self.read_slot(base, frame, me)?;
+                        if matches!(list, Value::Mvl(_)) {
+                            return Err(self.vector_part_assignment(*span));
+                        }
                         let Value::List(list) = list else {
                             return Err(self.error("E0402", "indexed value is not a list", *span));
                         };
@@ -3862,8 +3874,21 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         }
+                        let value = match self.contextual_type_of(base, frame, me) {
+                            Some(TypeExpr::List { element, .. })
+                                if matches!(value, Value::Mvl(_) | Value::List(_)) =>
+                            {
+                                self.bind_slot_value(value, Some(&element), *span)?
+                            }
+                            _ => self.bind_list_item(list.element.as_deref(), value, *span)?,
+                        };
                         list.items.borrow_mut()[i as usize] = value;
                         Ok(Flow::Normal)
+                    }
+                    Expr::BitSlice { base, span, .. }
+                        if matches!(self.read_slot(base, frame, me), Ok(Value::Mvl(_))) =>
+                    {
+                        Err(self.vector_part_assignment(*span))
                     }
                     _ => {
                         self.write_slot(target, value, frame, me, statement.span())?;
@@ -3901,6 +3926,12 @@ impl<'a> Interp<'a> {
                         frame.locals.get("result").cloned().unwrap_or(Value::Void)
                     }
                     None => Value::Void,
+                };
+                let value = if matches!(value, Value::Mvl(_) | Value::List(_)) {
+                    let return_type = frame.return_type.clone();
+                    self.bind_slot_value(value, return_type.as_ref(), statement.span())?
+                } else {
+                    value
                 };
                 Ok(Flow::Return(value))
             }
@@ -14452,33 +14483,76 @@ impl<'a> Interp<'a> {
         // An MVL vector (LANG-01) bound into a typed slot: an integer
         // slot takes the unsigned integer of a vector whose bits are all
         // known levels; an unknown bit or any other slot type is E0506.
-        // An untyped (inferred) slot keeps the vector.
-        if let (Value::Mvl(vector), Some(ty)) = (&value, ty) {
-            let integer = matches!(
-                ty,
-                TypeExpr::Scalar {
-                    base: ScalarBase::Uint
-                        | ScalarBase::Int
-                        | ScalarBase::Longint
-                        | ScalarBase::Longuint
-                        | ScalarBase::Bit
-                        | ScalarBase::Byte
-                        | ScalarBase::Nibble
-                        | ScalarBase::Time,
-                    ..
+        // An untyped (inferred) slot keeps the vector. A list bound into
+        // a typed list slot applies the same rule to its items.
+        let Some(ty) = ty else {
+            return Ok(value);
+        };
+        if !matches!(value, Value::Mvl(_) | Value::List(_)) {
+            return Ok(value);
+        }
+        let Some(resolved) = self.resolved_hint_type(ty, 0) else {
+            return Ok(value);
+        };
+        match (value, &resolved) {
+            (Value::Mvl(vector), _) => self.store_vector(vector, &resolved, span),
+            (Value::List(mut list), TypeExpr::List { element, .. }) => {
+                self.bind_list_items(&list, element, span)?;
+                if list.element.is_none() {
+                    list.element = Some(element.render());
                 }
-            );
-            // Width on store (LANG-29): an explicitly sized slot
-            // (`uint(bits: N)`, `bit`, `byte`, `nibble`) needs every bit
-            // above its size to be a known zero.
-            if integer
-                && let Some(slot_bits) = mvl_slot_bits(ty)
-                && vector.significant_width() > slot_bits
-            {
+                Ok(Value::List(list))
+            }
+            (value, _) => Ok(value),
+        }
+    }
+
+    /// LANG-29: a bit or slice of a vector can be read but not assigned.
+    fn vector_part_assignment(&self, span: crate::ast::Span) -> ExecError {
+        self.error(
+            "E0863",
+            "assignment into a bit or slice of an MVL vector is not supported",
+            span,
+        )
+    }
+
+    /// Width on store (LANG-29) for one vector bound into a slot of the
+    /// alias-free type `ty`; the rules are in the `numeral` module header.
+    fn store_vector(
+        &mut self,
+        vector: crate::numeral::MvlVector,
+        ty: &TypeExpr,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if let TypeExpr::Named { name, .. } = ty
+            && self.is_custom_numeric_type(name)
+        {
+            let known = self.mvl_operand_to_int(Value::Mvl(vector), span)?;
+            return self.convert_scalar_to_custom(&known, name, span);
+        }
+        let slot = match ty {
+            TypeExpr::Scalar { base, width, .. } => {
+                crate::numeral::slot_bits(*base, width.as_deref(), self.define_expressions)
+            }
+            _ => None,
+        };
+        match slot {
+            Some(SlotBits::NotConstant) => {
+                return Err(self.error(
+                    "E0861",
+                    format!(
+                        "MVL value {} cannot be width-checked: the slot's 'bits:' size is not \
+                         a constant expression",
+                        vector.render()
+                    ),
+                    span,
+                ));
+            }
+            Some(SlotBits::Bits(bits)) if vector.significant_width() > bits => {
                 return Err(self.error(
                     "E0781",
                     format!(
-                        "MVL value {} needs {} bits but the slot holds {slot_bits}; \
+                        "MVL value {} needs {} bits but the slot holds {bits}; \
                          truncation is not performed",
                         vector.render(),
                         vector.significant_width()
@@ -14486,28 +14560,63 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             }
-            let known = if integer {
-                match vector.integer_value() {
-                    crate::numeral::IntegerRead::Value(known) => Some(known),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            return match known {
-                Some(known) => Ok(Value::Int(known)),
-                None => Err(self.error(
-                    "E0506",
-                    format!(
-                        "MVL value {} cannot be stored in this slot: only an integer slot \
-                         accepts a vector whose bits are all known levels",
-                        vector.render()
-                    ),
-                    span,
-                )),
-            };
+            _ => {}
         }
-        Ok(value)
+        if slot.is_some()
+            && let crate::numeral::IntegerRead::Value(known) = vector.integer_value()
+        {
+            return Ok(Value::Int(known));
+        }
+        Err(self.error(
+            "E0506",
+            format!(
+                "MVL value {} cannot be stored in this slot: only an integer slot \
+                 accepts a vector whose bits are all known levels",
+                vector.render()
+            ),
+            span,
+        ))
+    }
+
+    /// Apply the element type's store rule to every vector (or nested list)
+    /// already in `list`. Nothing is written when an item is rejected.
+    fn bind_list_items(
+        &mut self,
+        list: &ListValue,
+        element: &TypeExpr,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if !list
+            .items
+            .borrow()
+            .iter()
+            .any(|item| matches!(item, Value::Mvl(_) | Value::List(_)))
+        {
+            return Ok(());
+        }
+        let mut items = list.items.borrow().clone();
+        for item in &mut items {
+            if matches!(item, Value::Mvl(_) | Value::List(_)) {
+                *item = self.bind_slot_value(item.clone(), Some(element), span)?;
+            }
+        }
+        *list.items.borrow_mut() = items;
+        Ok(())
+    }
+
+    /// The value to store as an item of a list whose recorded element type
+    /// is `element`.
+    fn bind_list_item(
+        &mut self,
+        element: Option<&str>,
+        item: Value,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !matches!(item, Value::Mvl(_) | Value::List(_)) {
+            return Ok(item);
+        }
+        let element = element.and_then(crate::parser::parse_type_text);
+        self.bind_slot_value(item, element.as_ref(), span)
     }
 
     /// The source symbol of a binary operator, for the `E0418` message.
@@ -15007,6 +15116,11 @@ impl<'a> Interp<'a> {
                     expr.span(),
                 ));
             }
+            let value = if matches!(value, Value::Mvl(_)) {
+                self.bind_slot_value(value, element.as_ref(), expr.span())?
+            } else {
+                value
+            };
             mapped.push(value);
         }
         Ok(Value::List(ListValue {
@@ -15294,6 +15408,11 @@ impl<'a> Interp<'a> {
                         .as_ref()
                         .expect("default filler has an element type"),
                 ),
+            };
+            let value = if matches!(value, Value::Mvl(_) | Value::List(_)) {
+                self.bind_slot_value(value, element_type.as_ref(), span)?
+            } else {
+                value
             };
             resized.push(value);
         }
@@ -16149,7 +16268,7 @@ impl<'a> Interp<'a> {
             Ok(())
         }
         self.atomic_value(|this| bind(this, &mut bound, frame, me))?;
-        Ok(bound)
+        Ok(crate::temporal::push_clocks(&bound))
     }
 
     /// Render a target spelling before binding it to a physical event key.
@@ -18806,26 +18925,38 @@ impl<'a> Interp<'a> {
                 // simultaneous mutable borrow of the same cell would
                 // panic.
                 let added_items = added.items.borrow().clone();
+                let added_items = match self.bind_new_items(list, added_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 list.items.borrow_mut().extend(added_items);
                 Ok(Value::Void)
             }
-            ("push" | "add", [item]) => {
-                list.items.borrow_mut().push(item.clone());
-                Ok(Value::Void)
-            }
+            ("push" | "add", [item]) => self
+                .bind_list_item(list.element.as_deref(), item.clone(), span)
+                .map(|item| {
+                    list.items.borrow_mut().push(item);
+                    Value::Void
+                }),
             // 27.3.3 add0(item) / 27.3.13 push0(item): the item becomes
             // the first position (index 0); later items reindex by +1.
             // 27.3.4 add0(list) / 27.3.15 push0(list): the argument list
             // is placed at the head (same list-form reading as above).
             ("push0" | "add0", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 let added_items = added.items.borrow().clone();
-                let mut grown = added_items;
+                let mut grown = match self.bind_new_items(list, added_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 grown.extend(items.iter().cloned());
                 return Some(self.store_list(list, grown, Value::Void));
             }
             ("push0" | "add0", [item]) => {
                 let mut grown = Vec::with_capacity(items.len() + 1);
-                grown.push(item.clone());
+                match self.bind_list_item(list.element.as_deref(), item.clone(), span) {
+                    Ok(item) => grown.push(item),
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                }
                 grown.extend(items.iter().cloned());
                 return Some(self.store_list(list, grown, Value::Void));
             }
@@ -18848,6 +18979,10 @@ impl<'a> Interp<'a> {
                     Err(diagnostic) => return Some(Err(diagnostic)),
                 };
                 let inserted_items = inserted.items.borrow().clone();
+                let inserted_items = match self.bind_new_items(list, inserted_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 let mut grown = Vec::with_capacity(items.len() + inserted_items.len());
                 grown.extend_from_slice(&items[..at]);
                 grown.extend(inserted_items);
@@ -18859,8 +18994,12 @@ impl<'a> Interp<'a> {
                     Ok(at) => at,
                     Err(diagnostic) => return Some(Err(diagnostic)),
                 };
+                let item = match self.bind_list_item(list.element.as_deref(), item.clone(), span) {
+                    Ok(item) => item,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 let mut grown = items.to_vec();
-                grown.insert(at, item.clone());
+                grown.insert(at, item);
                 return Some(self.store_list(list, grown, Value::Void));
             }
             ("insert", _) => {
@@ -19017,6 +19156,18 @@ impl<'a> Interp<'a> {
     /// modifying pseudo-methods' in-place write: the object keeps its
     /// identity, so aliases see the change) and return the pseudo-method's
     /// own result.
+    fn bind_new_items(
+        &mut self,
+        list: &ListValue,
+        items: Vec<Value>,
+        span: crate::ast::Span,
+    ) -> Result<Vec<Value>, ExecError> {
+        items
+            .into_iter()
+            .map(|item| self.bind_list_item(list.element.as_deref(), item, span))
+            .collect()
+    }
+
     fn store_list(
         &mut self,
         list: &ListValue,
@@ -20449,7 +20600,12 @@ impl<'a> Interp<'a> {
                 expr: inner,
                 span,
             } => {
-                let value = self.eval(inner, frame, me)?;
+                let mut value = self.eval(inner, frame, me)?;
+                // A sign makes a vector an integer (LANG-29), like any
+                // other arithmetic.
+                if matches!(op, UnaryOp::Negate | UnaryOp::Plus) && matches!(value, Value::Mvl(_)) {
+                    value = self.mvl_operand_to_int(value, *span)?;
+                }
                 match (op, value) {
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     (UnaryOp::Negate, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(|| self.error("E0402", "integer negation overflow", *span)),
@@ -20495,6 +20651,26 @@ impl<'a> Interp<'a> {
                 // below.
                 if matches!(value, Value::Custom { .. }) {
                     return self.custom_numeric_as_a(value, ty, *span);
+                }
+                // An MVL vector (LANG-29) is never truncated by a cast:
+                // the target applies the width-on-store rule. A list is
+                // cast into a new list, so the source keeps its vectors.
+                if matches!(value, Value::Mvl(_)) {
+                    return self.bind_slot_value(value, Some(ty), *span);
+                }
+                if let Value::List(list) = &value
+                    && list
+                        .items
+                        .borrow()
+                        .iter()
+                        .any(|item| matches!(item, Value::Mvl(_) | Value::List(_)))
+                {
+                    let items = list.items.borrow().clone();
+                    let copy = ListValue {
+                        items: Rc::new(RefCell::new(items)),
+                        element: list.element.clone(),
+                    };
+                    return self.bind_slot_value(Value::List(copy), Some(ty), *span);
                 }
                 if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty)
                     && let Ok(index) = usize::try_from(*index)
@@ -20967,8 +21143,9 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().get(path, cycle) {
-                    Ok(value) => Ok(Value::Int(value)),
+                match self.hdl.as_mut().unwrap().read(path, cycle) {
+                    Ok(crate::hdl::PortValue::Int(value)) => Ok(Value::Int(value)),
+                    Ok(crate::hdl::PortValue::Vector(vector)) => Ok(Value::Mvl(vector)),
                     Err(msg) => Err(self.error("E0408", msg, *span)),
                 }
             }
@@ -23186,6 +23363,7 @@ impl<'a> Interp<'a> {
             .instance_port_declarations(index)
             .find(|(_, info)| info.name == port && !info.is_event)
             .map(|(_, info)| (info.direction, &info.element));
+        let declared_bits = declared.and_then(|(_, element)| port_signal_bits(element));
         let value = match declared {
             Some((direction, element)) => {
                 // 9.4: an `in` port is read by e code and driven by the
@@ -23252,7 +23430,7 @@ impl<'a> Interp<'a> {
                 .set_vector(&path, vector, cycle)
                 .map_err(|msg| self.error("E0408", msg, span));
         }
-        let Some(int_value) = as_i64(&value) else {
+        let Some(int_value) = as_i128(&value) else {
             return Err(self.error(
                 "E0402",
                 "port assignment expects an integer (or boolean) value",
@@ -23263,7 +23441,8 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
         }
         let cycle = self.cycle;
-        match self.hdl.as_mut().unwrap().set(&path, int_value, cycle) {
+        let signals = self.hdl.as_mut().unwrap();
+        match signals.write_integer(&path, int_value, declared_bits, cycle) {
             Ok(()) => Ok(()),
             Err(msg) => Err(self.error("E0408", msg, span)),
         }
@@ -23729,27 +23908,6 @@ fn sized_literal_vector(expr: &Expr) -> Option<crate::numeral::MvlVector> {
     }
 }
 
-/// The explicit bit size of a scalar slot type for the MVL width check on
-/// store (LANG-29): `uint(bits: N)` with a literal `N`, or the fixed
-/// `bit`, `byte` and `nibble`. Other slots are not width-checked.
-fn mvl_slot_bits(ty: &TypeExpr) -> Option<usize> {
-    let TypeExpr::Scalar { base, width, .. } = ty else {
-        return None;
-    };
-    match width.as_deref() {
-        Some(Expr::IntLiteral { text, .. }) => parse_int_literal(text)
-            .and_then(|bits| usize::try_from(bits).ok())
-            .filter(|bits| *bits > 0),
-        Some(_) => None,
-        None => match base {
-            ScalarBase::Bit => Some(1),
-            ScalarBase::Nibble => Some(4),
-            ScalarBase::Byte => Some(8),
-            _ => None,
-        },
-    }
-}
-
 fn width_bits(width: &Option<Box<Expr>>, default_bits: u32) -> u32 {
     match width.as_deref() {
         Some(Expr::IntLiteral { text, .. }) => parse_int_literal(text)
@@ -23885,6 +24043,20 @@ fn port_element_bits(element: &TypeExpr) -> Option<usize> {
     }
 }
 
+/// The signal width a port's element type states, for integer writes into
+/// an injected history: the explicit width, or 64 for `longint` and
+/// `longuint`. A plain `int` or `uint` states none.
+fn port_signal_bits(element: &TypeExpr) -> Option<usize> {
+    match element {
+        TypeExpr::Scalar {
+            base: ScalarBase::Longint | ScalarBase::Longuint,
+            width: None,
+            ..
+        } => Some(64),
+        _ => port_element_bits(element),
+    }
+}
+
 /// Convert a value to a simple port's element type on access: integer
 /// types wrap to their width and signedness (5.6.3), `bool` is
 /// non-zero, `real` widens an integer. Other types pass unchanged.
@@ -23947,6 +24119,14 @@ fn render_port_element(element: &TypeExpr) -> String {
         TypeExpr::Scalar { base, .. } => base.name().to_owned(),
         TypeExpr::Named { name, .. } => name.clone(),
         _ => "a compound type".to_owned(),
+    }
+}
+
+fn as_i128(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(i) => Some(*i),
+        Value::Bool(b) => Some(i128::from(*b)),
+        _ => None,
     }
 }
 

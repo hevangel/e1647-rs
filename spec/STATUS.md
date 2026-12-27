@@ -52,9 +52,11 @@ so later state matching uses the recorded values. Temporal `change`/`rise`/`fall
 also sample Boolean, integer, enumeral and finite real expressions;
 non-finite real samples are not retained. Each same-cycle occurrence of an
 event is its own sampling point, while propositions and edges are sampled
-once per cycle. The order between different events of one cycle is not
-recorded (TMP-12), and a sequence can match with states left over
-(TMP-11). This is expression-result history, not arbitrary variable
+once per cycle. Sampling points follow emission
+order, a sequence match ends at the end of its path, and temporal atoms
+under an explicit `@event` are sampled over that event's periods. A TCM's
+sampling event is not yet the default clock of the waits in its body
+(TMP-01). This is expression-result history, not arbitrary variable
 snapshots (TMP-02) or full event-specific timelines (TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
 edge-width checks (TMP-05).
 
@@ -96,6 +98,17 @@ references resolve to the same event, while same-named events on different
 instances stay separate. Emission receivers (including indexed/call receivers)
 evaluate once; hooks and coverage sample once. Static event paths also work in
 temporal expressions.
+
+## Macros
+
+Clause 15 simple and computed macros expand on tokens before parsing.
+Literals match one token each. `name`, `num` and `string` captures are one
+token; `exp`, `type`, `action`, `statement` and `struct_member` captures must
+parse in that position, and a `block` capture is one `{ ... }` action block. A
+capture holding a nested invocation is expanded before it is checked. `file`,
+`cmd` and unknown categories report E0821 and group repetition reports E0820.
+The category in the definition header does not restrict where an invocation
+is expanded. See the module documentation in `src/macros.rs`.
 
 ## Type checking and elaboration
 
@@ -374,7 +387,8 @@ The native HDL bridge has an
 signed 32-bit transfers, counter edges, errors, VCD and HDL code coverage.
 Startup and command waits are bounded; simple ports also carry packed four-state vectors
 (E0800 for a width mismatch), a path the CI profile runs against live
-xezim; plain integer writes remain signed 32-bit (HDL-03). A separate CI job builds the image and runs the real profile. Explicit
+xezim. Integer writes to wider signals use the vector write, which the
+profile also runs against live xezim. A separate CI job builds the image and runs the real profile. Explicit
 `hdl_run` returns after due SystemVerilog nonblocking updates at the target
 tick. The e scheduler advances independently.
 

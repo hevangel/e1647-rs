@@ -35,11 +35,12 @@
 //!   pattern must begin with a literal (E0524).
 //! - Match elements: `<[tag']kind>` captures a non-empty,
 //!   bracket-balanced token run bounded by a depth-0 `;` or closing
-//!   bracket (and `,` except in a comma repetition). Categories
-//!   `name`, `num`, `string` are one identifier / numeric / string
-//!   token; other categories are not grammar-checked.
+//!   bracket (and `,` except in a comma repetition). The supported
+//!   categories are `name`, `num`, `string`, `exp`, `type`, `action`,
+//!   `block`, `statement` and `struct_member`.
 //! - Repetition: `<kind,...>` is one or more comma-separated items,
-//!   `<kinds>` (plural of a known category) one or more items.
+//!   `<kinds>` (plural of a category) one or more adjacent items: the
+//!   run must split into items the category accepts.
 //! - Captures: elements are numbered `$1`..`$27` in textual order,
 //!   including those inside options and alternatives (an unmatched one
 //!   is empty); more than 27 is E0521, an out-of-range `$n` in a
@@ -48,14 +49,25 @@
 //!   alternatives in written order with the rest of the pattern as the
 //!   continuation; an option prefers matching. The first complete match
 //!   wins; the search is bounded and exhaustion is E0522.
-//! - Category grammars: `exp`, `type`, `action`, `struct_member` and
-//!   `statement` captures must parse with the repo's parser in the
-//!   category's position (`grammar_accepts`); a candidate run that does
-//!   not parse is shortened like any other failed match. `block`,
-//!   `file`, `cmd` and unknown categories stay shape-checked. A run
-//!   containing the leading literal of a defined macro may hold a nested
-//!   invocation the parser cannot read before expansion, so it is
-//!   shape-checked only; the parser still judges the final expansion.
+//! - Category grammars: `name`, `num` and `string` are one identifier
+//!   (or keyword) / numeric / string token. `exp`, `type`, `action`,
+//!   `statement` and `struct_member` items must parse with the repo's
+//!   parser in the category's position (`grammar_accepts`). A `block`
+//!   item is one `{ ... }` group whose contents parse as an action
+//!   sequence (possibly empty). A candidate run that does not parse is
+//!   shortened like any other failed match.
+//! - Nested invocations: an item holding the leading literal of a
+//!   defined macro is expanded first (with the same macros and search
+//!   budget) and the expansion is what the grammar judges. The capture
+//!   itself keeps the unexpanded tokens. Nesting depth and expansion
+//!   size are bounded; exceeding either is E0522.
+//! - Unsupported categories: `file`, `cmd` and any other category name
+//!   are a deliberate non-goal (no lawful source available to this
+//!   repository defines their grammar); using one is E0821 and the
+//!   macro is inert.
+//! - The category in the definition header (`<name'category>`) does not
+//!   restrict where an invocation is expanded: the pass runs on tokens
+//!   before parsing, and the parser judges the expanded program.
 //! - Group repetition `( ... )*` is a deliberate non-goal (no lawful
 //!   source defines it); an adjacent `)*`/`)+`/`)?` is E0820 and the
 //!   macro is inert. Repetition is `<kind,...>` or a plural kind.
@@ -111,8 +123,9 @@ enum MatchTerm {
 /// The most match elements a pattern may carry: `$1` .. `$27`.
 const MAX_CAPTURES: usize = 27;
 
-/// The argument categories this matcher validates. Any other kind is
-/// accepted as a free-form, non-empty, bracket-balanced token run.
+/// The category names a plural form (`<kinds>`) is recognized for.
+/// `file` and `cmd` are listed so that they, and their plurals, are
+/// reported by name in E0821.
 const KNOWN_CATEGORIES: &[&str] = &[
     "name",
     "num",
@@ -126,6 +139,39 @@ const KNOWN_CATEGORIES: &[&str] = &[
     "cmd",
     "string",
 ];
+
+/// Categories with no lawful grammar (E0821).
+const UNDEFINED_CATEGORIES: &[&str] = &["file", "cmd"];
+
+/// Match steps allowed for one invocation attempt.
+const MATCH_BUDGET: u32 = 10_000;
+
+/// How deeply nested invocations are expanded to validate a capture.
+const MAX_NESTING: u32 = 16;
+
+/// The most tokens a capture may expand to while being validated.
+const MAX_CAPTURE_EXPANSION: usize = 4096;
+
+/// The state of one bounded match search.
+#[derive(Default)]
+struct Search {
+    budget: u32,
+    exhausted: bool,
+    /// Nested-capture expansion depth; 0 at an invocation site.
+    depth: u32,
+}
+
+impl Search {
+    /// Spend one step; `false` (and `exhausted`) when none is left.
+    fn step(&mut self) -> bool {
+        if self.budget == 0 {
+            self.exhausted = true;
+            return false;
+        }
+        self.budget -= 1;
+        true
+    }
+}
 
 /// One scanned definition: the compiled pattern and the body tokens.
 struct ScannedMacro {
@@ -181,6 +227,16 @@ fn compile_pattern(
             format!(
                 "match expression has {} match elements; at most {MAX_CAPTURES} (`$1`..`$27`) are addressable",
                 slots.len()
+            ),
+        ));
+    }
+    if let Some((_, kind)) = slots.iter().find(|(_, kind)| {
+        !KNOWN_CATEGORIES.contains(&kind.as_str()) || UNDEFINED_CATEGORIES.contains(&kind.as_str())
+    }) {
+        return Err((
+            "E0821",
+            format!(
+                "syntactic category `{kind}` in match expression \"{pattern}\" is not supported: no lawful source available here defines its grammar; use name, num, string, exp, type, action, block, statement or struct_member"
             ),
         ));
     }
@@ -450,11 +506,10 @@ fn balanced(tokens: &[Token]) -> bool {
 }
 
 /// Whether one item (a non-empty token run) is legal for `kind`.
-/// Category validation (documented decision, not a parse of the full
-/// category grammar): `name` is one identifier, `num` one numeric
-/// literal, `string` one string literal; every other category, known
-/// or not, is a non-empty bracket-balanced token run.
-fn item_accepts(kind: &str, item: &[Token]) -> bool {
+/// `name`, `num` and `string` are one-token shapes; the other supported
+/// categories are judged by the parser, after expanding any nested
+/// invocation the item holds.
+fn item_accepts(kind: &str, item: &[Token], macros: &[ScannedMacro], search: &mut Search) -> bool {
     if item.is_empty() || !balanced(item) {
         return false;
     }
@@ -468,9 +523,62 @@ fn item_accepts(kind: &str, item: &[Token]) -> bool {
         }
         "num" => item.len() == 1 && matches!(item[0].kind, TokenKind::Number(_)),
         "string" => item.len() == 1 && matches!(item[0].kind, TokenKind::StringLiteral(_)),
-        "exp" | "type" | "action" | "struct_member" | "statement" => grammar_accepts(kind, item),
-        _ => true,
+        _ => {
+            let nested = item.iter().any(|token| {
+                macros
+                    .iter()
+                    .any(|m| anchor(&m.terms) == Some(token_text(token)))
+            });
+            if nested {
+                expand_capture(item, macros, search)
+                    .is_some_and(|expanded| grammar_accepts(kind, &expanded))
+            } else {
+                grammar_accepts(kind, item)
+            }
+        }
     }
+}
+
+/// Expand the invocations inside a capture so that its category can be
+/// judged. `None` when a nesting or size bound is hit.
+fn expand_capture(
+    item: &[Token],
+    macros: &[ScannedMacro],
+    search: &mut Search,
+) -> Option<Vec<Token>> {
+    if search.depth >= MAX_NESTING {
+        search.exhausted = true;
+        return None;
+    }
+    search.depth += 1;
+    let mut current = item.to_vec();
+    // The same round cap as the whole-file pass.
+    for _ in 0..10 {
+        let mut output = Vec::with_capacity(current.len());
+        let mut position = 0usize;
+        let mut changed = false;
+        while position < current.len() && output.len() <= MAX_CAPTURE_EXPANSION {
+            if let Some((expansion, end)) = expand_at(macros, &current, position, search) {
+                output.extend(expansion.tokens);
+                position = end;
+                changed = true;
+            } else {
+                output.push(current[position].clone());
+                position += 1;
+            }
+        }
+        if output.len() > MAX_CAPTURE_EXPANSION {
+            search.exhausted = true;
+            search.depth -= 1;
+            return None;
+        }
+        current = output;
+        if !changed {
+            break;
+        }
+    }
+    search.depth -= 1;
+    Some(current)
 }
 
 thread_local! {
@@ -486,10 +594,10 @@ thread_local! {
 /// where the category is legal and parsed without the cross-declaration
 /// checks; any syntax diagnostic rejects it. Capture slicing stays
 /// token-based; this only decides whether a candidate run is legal.
-/// Categories `name`, `num` and `string` are one-token shapes (see
-/// `item_accepts`); `block`, `file` and `cmd` have no standalone parser
-/// entry point and stay shape-checked.
 fn grammar_accepts(kind: &str, item: &[Token]) -> bool {
+    if item.is_empty() || !balanced(item) || (kind == "block" && !is_brace_group(item)) {
+        return false;
+    }
     let text = render_tokens_text(item);
     let key = (kind.to_owned(), text);
     if let Some(verdict) = GRAMMAR_VERDICTS.with(|memo| memo.borrow().get(&key).copied()) {
@@ -500,6 +608,7 @@ fn grammar_accepts(kind: &str, item: &[Token]) -> bool {
         "exp" => format!("struct __m {{ m() is {{ var __v := {text}; }}; }};"),
         "type" => format!("struct __m {{ __f : {text}; }};"),
         "action" => format!("struct __m {{ m() is {{ {text}; }}; }};"),
+        "block" => format!("struct __m {{ m() is {text}; }};"),
         "struct_member" => format!("struct __m {{ {text}; }};"),
         _ => format!("{text};"),
     };
@@ -510,11 +619,33 @@ fn grammar_accepts(kind: &str, item: &[Token]) -> bool {
     verdict
 }
 
+/// Whether the run is exactly one `{ ... }` group (not `{a} {b}`).
+fn is_brace_group(item: &[Token]) -> bool {
+    let mut depth = 0i32;
+    for (index, token) in item.iter().enumerate() {
+        match token_text(token) {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return index > 0 && index + 1 == item.len();
+        }
+    }
+    false
+}
+
 /// Whether the whole token run is a legal capture for the repetition
 /// form and category.
-fn capture_accepts(kind: &str, repeat: Repeat, run: &[Token]) -> bool {
+fn capture_accepts(
+    kind: &str,
+    repeat: Repeat,
+    run: &[Token],
+    macros: &[ScannedMacro],
+    search: &mut Search,
+) -> bool {
     match repeat {
-        Repeat::One => item_accepts(kind, run),
+        Repeat::One => item_accepts(kind, run, macros, search),
         Repeat::Commas => {
             let mut depth = 0i32;
             let mut item_start = 0usize;
@@ -523,7 +654,7 @@ fn capture_accepts(kind: &str, repeat: Repeat, run: &[Token]) -> bool {
                     "(" | "[" | "{" => depth += 1,
                     ")" | "]" | "}" => depth -= 1,
                     "," if depth == 0 => {
-                        if !item_accepts(kind, &run[item_start..index]) {
+                        if !item_accepts(kind, &run[item_start..index], macros, search) {
                             return false;
                         }
                         item_start = index + 1;
@@ -531,19 +662,37 @@ fn capture_accepts(kind: &str, repeat: Repeat, run: &[Token]) -> bool {
                     _ => {}
                 }
             }
-            item_accepts(kind, &run[item_start..])
+            item_accepts(kind, &run[item_start..], macros, search)
         }
-        Repeat::Plural => match kind {
-            // Single-token categories: every token is an item.
-            "name" | "num" | "string" => {
-                !run.is_empty()
-                    && run
-                        .iter()
-                        .all(|t| item_accepts(kind, std::slice::from_ref(t)))
-            }
-            _ => item_accepts(kind, run),
-        },
+        Repeat::Plural => splits_into_items(kind, run, macros, search),
     }
+}
+
+/// Whether the run is a concatenation of one or more items of `kind`.
+fn splits_into_items(
+    kind: &str,
+    run: &[Token],
+    macros: &[ScannedMacro],
+    search: &mut Search,
+) -> bool {
+    // `reachable[n]`: the first `n` tokens split into items.
+    let mut reachable = vec![false; run.len() + 1];
+    reachable[0] = true;
+    for end in 1..=run.len() {
+        for start in (0..end).rev() {
+            if !reachable[start] {
+                continue;
+            }
+            if !search.step() {
+                return false;
+            }
+            if item_accepts(kind, &run[start..end], macros, search) {
+                reachable[end] = true;
+                break;
+            }
+        }
+    }
+    !run.is_empty() && reachable[run.len()]
 }
 
 /// Match `terms` against the tokens from `cursor`; on success advance
@@ -556,22 +705,19 @@ fn capture_accepts(kind: &str, repeat: Repeat, run: &[Token]) -> bool {
 /// and gives back one token at a time; alternatives are tried in
 /// written order, each with the rest of the pattern as its
 /// continuation; an option prefers matching to being skipped. The first
-/// complete match in that order wins. `budget` bounds the search; when
-/// it runs out the attempt fails and `exhausted` is set.
+/// complete match in that order wins. `search` bounds the work; when
+/// it runs out the attempt fails and `search.exhausted` is set.
 fn match_terms(
     terms: &[MatchTerm],
     tokens: &[Token],
     cursor: &mut usize,
     slots: &mut Vec<Option<Vec<Token>>>,
-    budget: &mut u32,
-    exhausted: &mut bool,
+    search: &mut Search,
     macros: &[ScannedMacro],
 ) -> bool {
-    if *budget == 0 {
-        *exhausted = true;
+    if !search.step() {
         return false;
     }
-    *budget -= 1;
     let Some((first, rest)) = terms.split_first() else {
         return true; // the empty production
     };
@@ -582,7 +728,7 @@ fn match_terms(
             };
             if token_text(token) == text {
                 *cursor += 1;
-                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
+                match_terms(rest, tokens, cursor, slots, search, macros)
             } else {
                 false
             }
@@ -618,33 +764,19 @@ fn match_terms(
             }
             let mut end = bounded;
             while end > start {
-                if *budget == 0 {
-                    *exhausted = true;
+                if !search.step() {
                     return false;
                 }
-                *budget -= 1;
                 let run = &tokens[start..end];
-                // Nested invocations are unreadable before expansion.
-                let nested = run.iter().any(|token| {
-                    macros
-                        .iter()
-                        .any(|m| anchor(&m.terms) == Some(token_text(token)))
-                });
-                let grammar = matches!(
-                    kind.as_str(),
-                    "exp" | "type" | "action" | "struct_member" | "statement"
-                );
-                // `block` is shape-checked only.
-                let checked = if nested && grammar { "block" } else { kind };
-                if capture_accepts(checked, *repeat, run) {
+                if capture_accepts(kind, *repeat, run, macros, search) {
                     let saved_slots = slots.clone();
                     slots[*slot] = Some(tokens[start..end].to_vec());
                     *cursor = end;
-                    if match_terms(rest, tokens, cursor, slots, budget, exhausted, macros) {
+                    if match_terms(rest, tokens, cursor, slots, search, macros) {
                         return true;
                     }
                     *slots = saved_slots;
-                    if *exhausted {
+                    if search.exhausted {
                         return false;
                     }
                 }
@@ -659,17 +791,17 @@ fn match_terms(
                 let saved_slots = slots.clone();
                 let mut sequence = branch.clone();
                 sequence.extend_from_slice(rest);
-                if match_terms(&sequence, tokens, cursor, slots, budget, exhausted, macros) {
+                if match_terms(&sequence, tokens, cursor, slots, search, macros) {
                     return true;
                 }
                 *cursor = saved;
                 *slots = saved_slots;
-                if *exhausted {
+                if search.exhausted {
                     return false;
                 }
             }
             if *optional {
-                match_terms(rest, tokens, cursor, slots, budget, exhausted, macros)
+                match_terms(rest, tokens, cursor, slots, search, macros)
             } else {
                 false
             }
@@ -696,13 +828,13 @@ fn anchor(terms: &[MatchTerm]) -> Option<&str> {
 /// Returns the expansion and the position after the matched span. A
 /// computed definition that declines (see `evaluate_computed_body`)
 /// falls through to the next lower-priority definition, per 15.5.2's
-/// "backtracking proceeds further". `exhausted` is set when a match
-/// attempt hit its search budget.
+/// "backtracking proceeds further". `search.exhausted` is set when a
+/// match attempt hit its search budget.
 fn expand_at(
     macros: &[ScannedMacro],
     tokens: &[Token],
     position: usize,
-    exhausted: &mut bool,
+    search: &mut Search,
 ) -> Option<(Expansion, usize)> {
     for scanned in macros.iter().rev() {
         let Some(anchor) = anchor(&scanned.terms) else {
@@ -714,14 +846,16 @@ fn expand_at(
         }
         let mut cursor = position;
         let mut slots: Vec<Option<Vec<Token>>> = vec![None; scanned.slots.len()];
-        let mut budget = 10_000u32;
+        // A nested attempt spends the enclosing invocation's budget.
+        if search.depth == 0 {
+            search.budget = MATCH_BUDGET;
+        }
         if !match_terms(
             &scanned.terms,
             tokens,
             &mut cursor,
             &mut slots,
-            &mut budget,
-            exhausted,
+            search,
             macros,
         ) {
             continue;
@@ -805,9 +939,9 @@ pub fn expand_macros_with_diagnostics(tokens: Vec<Token>) -> (Vec<Token>, Vec<Ma
                 position = *end;
                 continue;
             }
-            let mut exhausted = false;
-            let attempt = expand_at(&macros, &current, position, &mut exhausted);
-            if exhausted {
+            let mut search = Search::default();
+            let attempt = expand_at(&macros, &current, position, &mut search);
+            if search.exhausted {
                 let token = &current[position];
                 exhausted_at.push((token.start, token.end));
             }

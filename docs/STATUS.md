@@ -58,8 +58,10 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   and runtime lookup; full Verilog escape-termination semantics remain
   outside the declared subset. Based and MVL numerals evaluate under the profile in `src/numeral.rs` (`Value::Mvl`, E0500-E0507); MVL vectors also have
   bitwise, shift, slice, index and concatenation operators, a static vector
-  type and width checks on sized scalar stores (E0780-E0784); reduction
-  operators and several typing and store cases are open (LANG-29).
+  type and width checks on every integer store (E0780-E0784, LANG-29).
+  Reduction operators are not supported (E0860), a `bits:` size must be
+  constant (E0861), `typeof` of a vector literal is E0862 and assigning a
+  bit or slice of a vector is E0863.
 - **Elaboration.** The composed types feed the interpreter: `when`
   subtypes synthesize subtype views whose members apply. Whole-object
   generation fixes the sampled determinants and solves coupled constraints
@@ -368,7 +370,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | Range-generated `~` fields, `rgf=`, the rgf routines | 6.9.7, 10.3.13, 18.6, 29.13 | reduced-set generation, deterministic concrete value |
 | `keep target chosen_from read_only(list)` | 10.5.8 | seeded uniform pick among satisfying elements |
 | Custom numeric types + `numeric_i` dispatch | 5.2.15, clause 31 | values by value; missing `numeric_*` method is E0418 |
-| Simple macros | 15 | expand before parsing |
+| Simple macros | 15 | expand before parsing; captures are validated per category (E0821 for `file`, `cmd` and unknown ones; group repetition E0820) |
 | `repeat until`, the `do` sugar | 20 | |
 | Tables: `table … with { … }`, `csv_to_table`, the `table_manager` API | 26, 32.3 | token pre-pass between `#define` and macro expansion |
 | Annotations: `annotation @name`, attachments, the 35.4 query calls | 35 | recorded metadata, no semantic effect; `is_applicable` returns TRUE and the element/definition queries report precise `E0402` diagnostics |
@@ -439,10 +441,11 @@ framing and, on Unix, owned process-group cleanup for descendant processes.
 Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
 public finish path is gone. Simple ports also carry packed
-four-state vectors, with E0800 for a width mismatch; `hdl_get`, `hdl_set`
-and signal expressions remain integer only. The CI profile runs the vector
-path against live xezim; plain integer writes to ports remain signed 32-bit
-(HDL-03).
+four-state vectors, with E0800 for a width mismatch, and so do `'path'`
+expressions; `hdl_get` and `hdl_set` remain 32-bit integers. The CI profile
+runs the vector path against live xezim. Integer writes to ports and `'path'`
+expressions above 32 bits go through `SETV`; their live `port-write` case
+passes in CI. Remaining bridge limits are HDL-09.
 E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
@@ -496,8 +499,8 @@ reading, nothing else.
   event and rule ownership is per instance, with one global cycle log.
   Each same-cycle occurrence of an event is its own
   sampling point, while propositions and edges are sampled once per cycle.
-  The order between different events of one cycle is not recorded (TMP-12),
-  and a sequence can match with states left over (TMP-11). Finite real samples are retained; non-finite real samples are
+  Sampling points follow emission order, events that share a point are
+  simultaneous, and a sequence match ends at the end of its path. Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
   event-specific and
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
@@ -506,8 +509,9 @@ reading, nothing else.
   `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
   expect rules and temporal waits read through timeline cursors; a
-  cursor reads only its operands' timelines, but only edge samples follow an
-  explicit event clock; event atoms still ignore `@event` (TMP-01).
+  cursor reads only its operands' timelines. Temporal atoms under an explicit
+  `@event` are sampled over that event's periods; a TCM's sampling event is
+  not the default clock of the waits in its body (TMP-01).
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
@@ -528,9 +532,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 39,
-78 of its 137 tasks (56.9%) are checked; the 85% goal needs 117, a gap of
-39 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 40,
+83 of its 138 tasks (60.1%) are checked; the 85% goal needs 118, a gap of
+35 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

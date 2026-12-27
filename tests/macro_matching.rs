@@ -23,7 +23,14 @@ fn expand(source: &str) -> (String, Vec<String>) {
 /// The expansion of the invocation text that follows the definitions.
 fn invoke(defs: &str, call: &str) -> (String, Vec<String>) {
     let (text, codes) = expand(&format!("{defs}\n{call}\n"));
-    let tail = text.rsplit("} ;").next().unwrap_or(&text).trim().to_owned();
+    // The definitions stay in the output; strip exactly their tokens, so
+    // that braces in the invocation do not confuse the split.
+    let (prefix, _) = expand(defs);
+    let tail = text
+        .strip_prefix(&prefix)
+        .expect("definitions lead the output")
+        .trim()
+        .to_owned();
     (tail, codes)
 }
 
@@ -172,7 +179,7 @@ fn pattern_must_begin_with_a_literal_e0524() {
 fn exhausted_search_budget_reports_e0522() {
     // Many adjacent unconstrained elements force a combinatorial search
     // that fails at the end; the bounded search reports it.
-    let elements = (0..12).map(|_| "<blob>").collect::<Vec<_>>().join(" ");
+    let elements = (0..12).map(|_| "<names>").collect::<Vec<_>>().join(" ");
     let defs = format!(r#"define <a'exp> "BT {elements} END" as {{ 1 }};"#);
     let args = (0..40).map(|_| "z").collect::<Vec<_>>().join(" ");
     let (_, codes) = invoke(&defs, &format!("x = BT {args};"));
@@ -258,6 +265,101 @@ fn group_repetition_is_a_documented_non_goal_e0820() {
     // A literal `*` separated from the group stays legal.
     let (_, codes) = expand(r#"define <r'exp> "MUL (a|b) * <exp>" as { 1 };"#);
     assert!(codes.is_empty());
+}
+
+#[test]
+fn block_captures_are_brace_enclosed_action_sequences() {
+    let defs = r#"define <u'action> "unless <exp> <block>" as { if not (<exp>) <block> };"#;
+    assert_eq!(
+        invoke(defs, "unless a { x = 1; y += 2 };").0,
+        "if not ( a ) { x = 1 ; y += 2 } ;"
+    );
+    assert_eq!(invoke(defs, "unless a {};").0, "if not ( a ) { } ;");
+    // Not brace-enclosed or not actions: no match.
+    for call in ["unless a x = 1;", "unless a { = = };"] {
+        assert!(invoke(defs, call).0.starts_with("unless a"), "{call}");
+    }
+    // A block is exactly one group; the match is a prefix, so a second
+    // group stays after the expansion for the parser to judge.
+    assert_eq!(
+        invoke(defs, "unless a { x = 1 } { y = 2 };").0,
+        "if not ( a ) { x = 1 } { y = 2 } ;"
+    );
+    // The last action of a block may omit its `;` whatever its kind.
+    for action in ["var v: int = 1", "break", "continue", "print x", "x -= 1"] {
+        let call = format!("unless a {{ {action} }};");
+        assert!(invoke(defs, &call).0.starts_with("if not"), "{action}");
+    }
+}
+
+#[test]
+fn block_repetitions_validate_each_block() {
+    let defs = r#"define <p'action> "PAR <blocks> END" as { par $1 };
+define <c'action> "SEQ <block,...> END" as { seq $1 };"#;
+    assert_eq!(
+        invoke(defs, "PAR { a = 1 } {} END;").0,
+        "par { a = 1 } { } ;"
+    );
+    assert_eq!(
+        invoke(defs, "PAR { a = 1 } b END;").0,
+        "PAR { a = 1 } b END ;"
+    );
+    assert_eq!(
+        invoke(defs, "SEQ { a = 1 }, { b = 2 } END;").0,
+        "seq { a = 1 } , { b = 2 } ;"
+    );
+    assert_eq!(
+        invoke(defs, "SEQ { a = 1 }, b END;").0,
+        "SEQ { a = 1 } , b END ;"
+    );
+}
+
+#[test]
+fn plural_grammar_categories_split_into_items() {
+    let defs = r#"define <ts'exp> "TYPES <types> END" as { [$1] };"#;
+    assert_eq!(
+        invoke(defs, "x = TYPES uint list of int END;").0,
+        "x = [ uint list of int ] ;"
+    );
+    assert_eq!(
+        invoke(defs, "x = TYPES uint + END;").0,
+        "x = TYPES uint + END ;"
+    );
+}
+
+#[test]
+fn nested_invocations_are_expanded_before_category_validation() {
+    // `INC x` is not e syntax until expanded; `BAD x` expands to
+    // something that is not an action, so the outer macro rejects it.
+    let defs = r#"define <i'action> "INC <name>" as { <name> += 1 };
+define <b'action> "BAD <name>" as { <name> + + };
+define <o'action> "RUN <block>" as { ran };"#;
+    assert_eq!(invoke(defs, "RUN { INC x };").0, "ran ;");
+    assert!(invoke(defs, "RUN { BAD x };").0.starts_with("RUN {"));
+    // A nested invocation inside a nested invocation's capture.
+    let defs = r#"define <n'exp> "NEG <exp>" as { (- <exp>) };
+define <o'exp> "USE <exp> ;" as { used };"#;
+    assert_eq!(invoke(defs, "x = USE NEG NEG a ;;").0, "x = used ;");
+}
+
+#[test]
+fn runaway_capture_expansion_reports_e0522() {
+    let defs = r#"define <g'exp> "GROW" as { GROW + GROW + GROW + GROW };
+define <o'exp> "USE <exp> ;" as { used };"#;
+    let (_, codes) = invoke(defs, "x = USE GROW ;;");
+    assert!(codes.contains(&"E0522".to_owned()), "{codes:?}");
+}
+
+#[test]
+fn categories_without_a_lawful_grammar_report_e0821() {
+    for category in ["file", "cmd", "files", "blob", "f'command"] {
+        let (text, codes) = expand(&format!(
+            "define <a'exp> \"U <{category}>\" as {{ 1 }};\nx = U y;"
+        ));
+        assert_eq!(codes, ["E0821"], "{category}");
+        // The macro is inert.
+        assert!(text.ends_with("x = U y ;"), "{text}");
+    }
 }
 
 /// Expansion of `x = <name> <arg>;` for a computed definition `body`

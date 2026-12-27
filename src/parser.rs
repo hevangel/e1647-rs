@@ -4498,7 +4498,7 @@ impl Parser {
                     };
                     (ty, init)
                 };
-                self.expect_punct(";", "E0105", "expected ';' after variable declaration")?;
+                self.expect_stmt_semi("expected ';' after variable declaration")?;
                 let end = self.last_end();
                 Some(Stmt::VarDecl {
                     name,
@@ -4512,13 +4512,13 @@ impl Parser {
             Some(TokenKind::Keyword(k)) if k == "while" => self.parse_while_statement(),
             Some(TokenKind::Keyword(k)) if k == "break" => {
                 self.bump();
-                self.expect_punct(";", "E0105", "expected ';' after 'break'")?;
+                self.expect_stmt_semi("expected ';' after 'break'")?;
                 let end = self.last_end();
                 Some(Stmt::Break { span: (start, end) })
             }
             Some(TokenKind::Keyword(k)) if k == "continue" => {
                 self.bump();
-                self.expect_punct(";", "E0105", "expected ';' after 'continue'")?;
+                self.expect_stmt_semi("expected ';' after 'continue'")?;
                 let end = self.last_end();
                 Some(Stmt::Continue { span: (start, end) })
             }
@@ -4547,7 +4547,7 @@ impl Parser {
                         }
                     }
                 }
-                self.expect_punct(";", "E0105", "expected ';' after 'print'")?;
+                self.expect_stmt_semi("expected ';' after 'print'")?;
                 let end = self.last_end();
                 Some(Stmt::Print {
                     exprs,
@@ -4670,7 +4670,7 @@ impl Parser {
                     }
                     self.expect_punct("}", "E0107", "expected '}' to close the keeping block")?;
                 }
-                self.expect_punct(";", "E0105", "expected ';' after the do statement")?;
+                self.expect_stmt_semi("expected ';' after the do statement")?;
                 let end = self.last_end();
                 Some(Stmt::SeqDo {
                     item,
@@ -4763,7 +4763,7 @@ impl Parser {
                         rhs: Box::new(operand),
                         span: (start, self.last_end()),
                     };
-                    self.expect_punct(";", "E0105", "expected ';' after assignment")?;
+                    self.expect_stmt_semi("expected ';' after assignment")?;
                     let end = self.last_end();
                     Some(Stmt::Assign {
                         target: expr,
@@ -6186,6 +6186,15 @@ impl Parser {
                 // `(a == 1).as_a(bool)` — parenthesized primaries take
                 // the same postfix chain as identifiers.
                 self.parse_postfix_chain(paren, start)
+            }
+            Some(TokenKind::Punctuation(p)) if matches!(p.as_str(), "&" | "|" | "^") => {
+                // LANG-29: a prefix `&`, `|` or `^` (also after `~`) is a
+                // reduction operator, a documented non-goal.
+                self.error_here(
+                    "E0860",
+                    "reduction operators (unary '&', '|', '^' and their negations) are not supported",
+                );
+                None
             }
             _ => {
                 self.error_here("E0108", "expected an expression");

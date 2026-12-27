@@ -1,0 +1,11 @@
+clk
+clocked wait done
+sampled a seen (expected)
+done
+instance never sampled a (expected once)
+a on never failed (expected)
+flag on never failed (expected)
+two sampled a failed (expected)
+items in one period failed (expected)
+braced sequence failed (expected)
+a on c2 failed (expected)

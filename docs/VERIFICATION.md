@@ -6882,3 +6882,33 @@ These profiles are published check vectors. The Part 2 Specman probes
 remain the source of the settings and edge-case observations needed for
 the e runtime's 32-bit methods.
 [CRC RevEng catalogue](https://reveng.sourceforge.io/crc-catalogue/17plus.htm)
+## Wave 40: temporal match ends, event clocks and same-cycle order
+
+- TMP-11: a sequence holds only when its last item ends at the last state of
+  the path, and a zero-count repeat item takes no state
+  (`tests/fixtures/temporal-samecycle/match-end.*`).
+- TMP-01 slice 3: event atoms, `cycle`, propositions and edges under an
+  explicit `@event` are evaluated over that event's periods
+  (`tests/fixtures/temporal-clocks/`). One unit test in `tests/temporal.rs`
+  now emits `clk` for its `@clk` right-hand side. TMP-01 stays open: a TCM's
+  sampling event is not the default clock of the waits in its body.
+- TMP-12: sampling points are built from the occurrences in emission order
+  (`tests/fixtures/temporal-samecycle/order.*`). No earlier fixture output
+  changed.
+- The period and same-point rules are this implementation's reading of
+  12.2; they have not been compared with a reference simulator.
+
+### HDL-03 closing evidence
+
+- CI runs 52181589744 and 52181586779 at d52901a concluded `success` in every
+  job, including `check-hdl-profile` with the live `port-write` and `vector`
+  fixtures. HDL-03 is checked; its remaining bridge limits are HDL-09.
+
+## Wave 40: MVL vector operators, typing and store widths (LANG-29)
+
+- Store paths, constant widths, named numeric types, casts, signs and part
+  assignment are pinned in `tests/fixtures/numerals/` and `tests/numerals.rs`.
+- Reduction operators are E0860, a non-goal: no lawful source available to
+  this project defines them for `e`.
+- The nine-state tables, cast and comparison rules are implementation
+  decisions; they have not been compared with a reference simulator.

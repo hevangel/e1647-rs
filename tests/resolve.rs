@@ -939,7 +939,7 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
                     "{}: {name}::{word}",
                     path.display()
                 );
-                if !declared.type_candidates(name).is_empty() {
+                if declared.resolve_type(name) != Resolution::Unresolved {
                     assert_eq!(
                         declared.type_has_enumerand(name, word),
                         oracle,
