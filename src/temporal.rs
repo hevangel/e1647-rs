@@ -465,9 +465,14 @@ fn holds_tight(
         // period following the one where the previous succeeded
         // (12.2.9). A first-match repeat item (12.2.12) tries every
         // repetition count within its bounds.
-        crate::ast::TemporalExpr::Sequence { items } => {
-            seq_holds(items, states, attempt, callbacks)
-        }
+        crate::ast::TemporalExpr::Sequence { items } => match items.as_slice() {
+            // An empty sequence (a zero count, 12.2.10) succeeds at once.
+            [] => Ok(true),
+            // Braces around a lone first-match repeat are grouping: it
+            // behaves as the repeat outside a sequence does.
+            [item] if is_first_match(item) => holds_tight(item, states, attempt, callbacks),
+            _ => seq_holds(items, states, attempt, callbacks),
+        },
         // Both TEs succeed in the same sampling periods (12.2.7).
         crate::ast::TemporalExpr::And(a, b) => Ok(holds_tight(a, states, attempt, callbacks)?
             && holds_tight(b, states, attempt, callbacks)?),
@@ -622,7 +627,10 @@ fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
     }
 }
 
-/// Sequence matching with strict splits and first-match repeats.
+/// Sequence matching with strict splits. A sequence holds tightly only
+/// when its last item ends at the last state (12.1.1.2), so no state may
+/// be left over. Nested sequences and repeats are spliced into the item
+/// list, which lets a zero-count repeat take no state at all.
 fn seq_holds(
     items: &[TemporalExpr],
     states: &[State],
@@ -630,37 +638,65 @@ fn seq_holds(
     callbacks: &EvalCallbacks,
 ) -> Result<bool, EvalError> {
     let Some((first, rest)) = items.split_first() else {
-        return Ok(true);
+        return Ok(states.is_empty());
     };
-    // A first-match repeat expands to k consecutive copies of its TE
-    // (k in the bounds) followed by the rest of the sequence —
-    // 12.2.12's equivalence `{[..]*TE1; @ev_a}` is
-    // `{@ev_a} or {[1]*TE1; @ev_a} or {[2]*TE1; @ev_a} ...`, so an
-    // omitted lower bound starts at zero.
-    if let crate::ast::TemporalExpr::Repeat {
-        kind: RepeatKind::FirstMatch,
-        low,
-        high,
-        te: inner,
-    } = first
-    {
-        let low = match low.as_ref() {
-            Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
-            None => 0,
-        };
-        let high = match high {
-            Some(expr) => repeat_bound(Some(expr), states.first(), callbacks)?,
-            None => states.len(),
-        };
-        for k in low..=high.min(states.len()) {
-            let expanded = unroll(inner, k);
-            let mut expanded_items = vec![expanded];
-            expanded_items.extend_from_slice(rest);
-            if seq_holds(&expanded_items, states, attempt, callbacks)? {
-                return Ok(true);
-            }
+    let splice = |head: &[TemporalExpr], copies: usize| {
+        let mut spliced = Vec::with_capacity(head.len() * copies + rest.len());
+        for _ in 0..copies {
+            spliced.extend_from_slice(head);
         }
-        return Ok(false);
+        spliced.extend_from_slice(rest);
+        spliced
+    };
+    match ungrouped(first) {
+        TemporalExpr::Sequence { items } => {
+            return seq_holds(&splice(items, 1), states, attempt, callbacks);
+        }
+        // A repeat item tries every count within its bounds: 12.2.12's
+        // equivalence `{[..]*TE1; @ev_a}` is `{@ev_a} or
+        // {[1]*TE1; @ev_a} or ...`, so an omitted lower bound starts at
+        // zero, and 12.2.10's zero count consumes nothing.
+        TemporalExpr::Repeat {
+            kind,
+            low,
+            high,
+            te: inner,
+        } => {
+            // Bounds are sampled where the item starts; an item after the
+            // last state reads the path's last sample.
+            let sample = states.first().or(attempt.states.last());
+            let bound = |expr: Option<&crate::ast::Expr>| repeat_bound(expr, sample, callbacks);
+            let (low, high) = if *kind == RepeatKind::Fixed {
+                let n = bound(low.as_ref())?;
+                (n, n)
+            } else {
+                let low = match low.as_ref() {
+                    Some(expr) => bound(Some(expr))?,
+                    None => 0,
+                };
+                let high = match high {
+                    Some(expr) => bound(Some(expr))?.min(states.len()),
+                    None => states.len(),
+                };
+                // With no item after it, the first match of a
+                // first-match repeat is its lowest count.
+                if *kind == RepeatKind::FirstMatch && rest.is_empty() {
+                    (low, high.min(low))
+                } else {
+                    (low, high)
+                }
+            };
+            // More copies than states cannot each take one (except of an
+            // empty operand, which adds nothing).
+            for k in low..=high {
+                let spliced = splice(std::slice::from_ref(&**inner), k);
+                if seq_holds(&spliced, states, attempt, callbacks)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        _ => {}
     }
     // The first item holds on some prefix; the rest must hold on the
     // strictly following states.
@@ -672,6 +708,25 @@ fn seq_holds(
         }
     }
     Ok(false)
+}
+
+fn is_first_match(te: &TemporalExpr) -> bool {
+    matches!(
+        ungrouped(te),
+        TemporalExpr::Repeat {
+            kind: RepeatKind::FirstMatch,
+            ..
+        }
+    )
+}
+
+/// `te` without the grouping and sampling wrappers around a sequence or
+/// repeat.
+fn ungrouped(te: &TemporalExpr) -> &TemporalExpr {
+    match te {
+        TemporalExpr::Group(inner) | TemporalExpr::Sampled { te: inner, .. } => ungrouped(inner),
+        _ => te,
+    }
 }
 
 /// `te` repeated `n` times as a sequence (an empty repetition holds
