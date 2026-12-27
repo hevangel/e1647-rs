@@ -14,7 +14,7 @@ than disguised as defects.
 
 **Progress.** After wave 40, 83 of 138 tasks (60.1%) are checked. Wave 40
 completed TMP-11, TMP-12, HDL-03, LANG-29 and LANG-03 and advanced TMP-01
-(explicit event clocks, slice 3). HDL-09 was added for the bridge limits that
+(explicit event clocks, slice 3) and TS-01 (one shared binding model). HDL-09 was added for the bridge limits that
 HDL-03 left without an owner. Wave 39 completed LANG-04 and TMP-03, and
 advanced LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It
 added TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
@@ -160,8 +160,35 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   they share no `BindingId` identity; event, method-layer, `when`-view
   family and static method registry lookups and the elaborator's
   composed-type, template and interface lookups still compare strings;
-  slice 6 (fallback removal) has not started (see
-  [NAME_RESOLUTION.md](NAME_RESOLUTION.md)).
+  slice 6 (fallback removal) has not started. Wave 40: one `ResolveModel`
+  is built from the declarations and the same instance serves
+  `check_declarations_with`, `elaborate_with` (which adds the composed layer
+  and returns it in `Elaborated::names`), `check_types` and the
+  interpreter, in the CLI and the browser sandbox. A composed member keeps
+  the `BindingId` of its declaration, including inherited, `when`-view and
+  template-instance copies. The separate enumeral and runtime models are
+  gone, and the interpreter's enumerand searches and several method and
+  event membership checks query the shared model. `tests/resolve.rs` has 49
+  tests. All `.e` files under `tests/fixtures/`, `examples/` and
+  `qualification/probes/` gave identical `parse`, `elab` and `run` output
+  and exit codes (`--seed 7`, 2595 invocations) before and after.
+  Remaining for the done-when:
+  - resolver-owned diagnostics for unresolved and ambiguous names. Value-use
+    references are recorded but nothing consumes them, so ambiguity found by
+    the resolver (for example two imports declaring one name) is not
+    reported and E0203/E0204/E0401 still come from the callers' own lookups;
+  - name comparisons outside the model: by a `.name ==` count, 57 lines in
+    `src/interp.rs`, 33 in `src/typing.rs`, 25 in `src/elab.rs` and 15 in
+    `src/check.rs` (not all of them name resolution), including method-layer
+    selection, `when`-view family scans, ports, static method and event
+    registries, and template and interface lookups;
+  - `elab.rs` still builds a temporary composed-field index for
+    `typeof()` (`from_composed_fields`), and `parser::parse` builds its own
+    model for the per-file well-formedness pass;
+  - runtime storage and event identity are still keyed by strings, not by
+    `BindingId`;
+  - fallback removal (slice 6 in
+    [NAME_RESOLUTION.md](NAME_RESOLUTION.md)) is incomplete.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.

@@ -157,7 +157,7 @@ recorded in the migration/task docs. Required cases:
 6. **Remove fallbacks.** Delete ad-hoc resolution only after the relevant
    category is covered by differential and fixture tests.
 
-### Slice status (through wave 39)
+### Slice status (through wave 40)
 
 - **Slice 1 (shadow model): done.** `ResolveModel` builds type, member,
   enumerand, method, parameter, local and loop scopes, `like` links and
@@ -209,9 +209,15 @@ recorded in the migration/task docs. Required cases:
   predicates), method-layer selection (`modifier`, `is_static`), lookups
   that compare `name` together with `name_span`, `when`-view family scans,
   enumerand-by-name searches, static method registries and runtime value
-  storage. The composed model is keyed by name and is a separate
-  `ResolveModel` instance from the checker's declaration model, so binding
-  ids are not shared between them.
+  storage. Wave 40 moved the enumerand-by-name searches and several method
+  and event membership checks onto the model.
+- **One shared model (wave 40).** The declaration model is built once and
+  handed to checking and elaboration; `adopt_composed` adds the composed
+  layer to the same instance, which `Elaborated::names` carries to the type
+  checker and the interpreter. Composed members keep their declaration's
+  `BindingId`. The composed layer is still indexed by type name. The
+  `typeof()` field index in `elab.rs` and the per-file pass in
+  `parser::parse` still build temporary models.
 - **Reference sites (wave 38).** `keep` constraints (not `bind`), cover
   events, item types and sampled expressions, `expect`/`assume` operands and
   `else` bodies, `typeof()`/`typeof_item()` arguments and the `numeric_type`
@@ -227,9 +233,10 @@ recorded in the migration/task docs. Required cases:
   "unknown template") is proven equal in span and message to the checker's
   over every fixture including the negative ones, but the checker still
   emits at its call sites to keep its walk order; no new codes.
-- **Slice 6 (fallback removal): not started.** Value-use references are
-  recorded but still not consumed, and no category is complete in the
-  checker, elaborator and runtime, so no fallback has been removed.
+- **Slice 6 (fallback removal): partly done.** Wave 40 removed the separate
+  enumeral and runtime model constructions from production paths. Value-use
+  references are still not consumed, and no category is complete in the
+  checker, elaborator and runtime.
 
 ## Test matrix
 

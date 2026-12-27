@@ -479,8 +479,9 @@ reading, nothing else.
   views; local declarations propagate known initializer kinds, but
   ambiguous kinds stay unknown and there is no interprocedural type
   inference or full name-resolution pass. The scope/binding model
-  in `src/resolve.rs` answers some checker, elaboration and interpreter
-  lookups (TS-01 is partial).
+  in `src/resolve.rs` is built once per program, shared by the checker,
+  elaboration and interpreter, and answers some of their lookups (TS-01 is
+  partial).
   Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
