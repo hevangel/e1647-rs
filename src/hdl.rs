@@ -90,6 +90,15 @@ pub trait Simulator {
     /// Assign an integer value to a signal.
     fn set(&mut self, path: &str, value: i64) -> Result<(), String>;
 
+    /// Write an integer to a signal of any width (HDL-03): the write behind
+    /// simple ports and `'path'` expressions. The default takes what
+    /// [`Simulator::set`] takes.
+    fn set_integer(&mut self, path: &str, value: i128) -> Result<(), String> {
+        let value = i64::try_from(value)
+            .map_err(|_| format!("the '{}' backend cannot write {value}", self.name()))?;
+        self.set(path, value)
+    }
+
     /// Read an integer value from a signal.
     fn get(&mut self, path: &str) -> Result<i128, String>;
 
@@ -498,13 +507,41 @@ impl HdlSession {
     pub fn set(&mut self, path: &str, value: i64) -> Result<(), String> {
         self.available()?;
         valid_signal_path(path)?;
-        i32::try_from(value).map_err(|_| "HDL bridge writes require a signed 32-bit value")?;
+        i32::try_from(value).map_err(|_| SET_RANGE_ERROR)?;
         let deadline = Instant::now() + self.timeout;
         let result = (|| {
             self.send(&format!("SET {path} {value}"))?;
             self.expect(&["OK"], deadline, &mut 0).map(|_| ())
         })();
         self.complete_exchange(result)
+    }
+
+    /// Write an integer to a signal of any width (HDL-03). With vector
+    /// transport the signal's width is read first (`GETV`): a signal of at
+    /// most 32 bits takes a signed 32-bit value with `SET` as before; a
+    /// wider signal, or a value above `0x7fff_ffff` on a 32-bit signal, is
+    /// written with `SETV`, sign- or zero-extended to the signal's width.
+    /// A value that does not fit is rejected before anything is written.
+    /// An integers-only bridge takes `SET` alone.
+    pub fn set_integer(&mut self, path: &str, value: i128) -> Result<(), String> {
+        self.available()?;
+        valid_signal_path(path)?;
+        let narrow = i32::try_from(value).ok();
+        if self.vector_capability()?.is_none() {
+            let value = narrow.ok_or_else(|| {
+                format!(
+                    "the simulator bridge carries integers only (signed 32-bit SET) and \
+                     cannot write {value} to '{path}'"
+                )
+            })?;
+            return self.set(path, i64::from(value));
+        }
+        let width = self.get_vector(path)?.width();
+        let bits = integer_bits(value, width)?;
+        match narrow {
+            Some(value) if width <= 32 => self.set(path, i64::from(value)),
+            _ => self.set_vector(path, &bits),
+        }
     }
 
     /// Read a signed 32-bit VPI integer; the bridge rejects wider/MVL signals.
@@ -723,6 +760,10 @@ impl Simulator for XezimSimulator {
         self.session.set(path, value)
     }
 
+    fn set_integer(&mut self, path: &str, value: i128) -> Result<(), String> {
+        self.session.set_integer(path, value)
+    }
+
     fn get(&mut self, path: &str) -> Result<i128, String> {
         self.session.get(path)
     }
@@ -870,96 +911,160 @@ pub enum SignalSource {
 }
 
 impl SignalSource {
-    /// Read a signal's value as of the given virtual cycle. The cycle is
-    /// the interpreter's sampling clock; a real session ignores it (the
-    /// backend reads the current simulated value).
+    /// Read a signal's value as of the given virtual cycle (`hdl_get`). The
+    /// cycle is the interpreter's sampling clock; a real session ignores it
+    /// (the backend reads the current simulated value). Integers only: as
+    /// with `GET`, a signal wider than 32 bits or holding an unknown bit is
+    /// an error.
     pub fn get(&mut self, path: &str, cycle: u64) -> Result<i128, String> {
-        match self.sample(path, cycle)? {
-            Sample::Int(value) => Ok(value),
-            Sample::Mvl(value) => value.level().map(i128::from).ok_or_else(|| {
+        let signals = match self {
+            SignalSource::Real(session) => return session.get(path),
+            SignalSource::Injected(signals) => signals,
+        };
+        match signals.stored(path, cycle)? {
+            Stored::Scalar(Sample::Int(value)) => Ok(value),
+            Stored::Scalar(Sample::Mvl(state)) => state.level().map(i128::from).ok_or_else(|| {
                 format!(
                     "'{path}' holds the MVL value {} at cycle {cycle}, which has no \
                      integer value",
-                    value.name()
+                    state.name()
                 )
             }),
+            Stored::Vector(vector) if vector.width() > 32 => Err(GET_WIDTH_ERROR.to_owned()),
+            Stored::Vector(vector) => {
+                narrow_integer(&vector).ok_or_else(|| no_integer(path, &vector, cycle))
+            }
         }
     }
 
-    /// Read a signal's sample as of the given virtual cycle, keeping an
-    /// MVL value as such (the event-port edge sampler's read). A real
-    /// session samples with `GET`, which is integer-only and rejects X/Z
-    /// signals.
+    /// Read a signal's sample as of the given virtual cycle, keeping a
+    /// single-bit unknown as its MVL state (the event-port edge sampler's
+    /// read). A real session reads like a port ([`Simulator::get_value`]),
+    /// so an X or Z bit is a sample rather than a bridge error; a wider
+    /// signal without an integer value has no sample.
     pub fn sample(&mut self, path: &str, cycle: u64) -> Result<Sample, String> {
-        match self {
-            SignalSource::Real(session) => session.get(path).map(Sample::Int),
-            SignalSource::Injected(signals) => {
-                match signals.get_stored(path, cycle).ok_or_else(|| {
-                    format!(
-                        "no value injected for '{path}' at cycle {cycle} (an unsampleable \
-                         signal never produces an edge)"
-                    )
-                })? {
-                    Stored::Scalar(sample) => Ok(sample),
-                    Stored::Vector(vector) => match vector.integer_value() {
-                        IntegerRead::Value(value) => Ok(Sample::Int(value)),
-                        IntegerRead::Unknown(_) | IntegerRead::TooWide => Err(format!(
-                            "'{path}' holds the MVL vector {} at cycle {cycle}, which has no \
-                             integer value",
-                            vector.render()
-                        )),
-                    },
+        let value = match self {
+            SignalSource::Real(session) => session.get_value(path)?,
+            SignalSource::Injected(signals) => match signals.stored(path, cycle)? {
+                // An injected MVL state keeps its strength (`MVL_L`, ...).
+                Stored::Scalar(sample) => return Ok(sample),
+                Stored::Vector(vector) if vector.width() > 32 => {
+                    return Err(GET_WIDTH_ERROR.to_owned());
                 }
-            }
+                Stored::Vector(vector) => port_value(vector),
+            },
+        };
+        match value {
+            PortValue::Int(value) => Ok(Sample::Int(value)),
+            PortValue::Vector(vector) => match vector.bits.as_slice() {
+                [state] => Ok(Sample::Mvl(*state)),
+                _ => Err(no_integer(path, &vector, cycle)),
+            },
         }
     }
 
-    /// Read a signal for an e port (HDL-03). Integers stay integers; a
-    /// signal wider than 32 bits, or holding an unknown bit, is a vector
-    /// (a single unknown bit is a 1-bit vector). The injected history
-    /// applies the live rule: a known vector of at most 32 bits reads as an
-    /// integer, `i32`-signed at exactly 32 bits like the bridge's `GET`.
+    /// Read a signal for an e port or a `'path'` expression (HDL-03).
+    /// Integers stay integers; a signal wider than 32 bits, or holding an
+    /// unknown bit, is a vector (a single unknown bit is a 1-bit vector).
+    /// The injected history applies the live rules: a known vector of at
+    /// most 32 bits reads as an integer, `i32`-signed at exactly 32 bits
+    /// like the bridge's `GET`, and a signal wider than the shipped bridge
+    /// reads is an error.
     pub fn read(&mut self, path: &str, cycle: u64) -> Result<PortValue, String> {
-        match self {
-            SignalSource::Real(session) => session.get_value(path),
-            SignalSource::Injected(signals) => {
-                match signals
-                    .get_stored(path, cycle)
-                    .ok_or_else(|| format!("no value injected for '{path}' at cycle {cycle}"))?
-                {
-                    Stored::Scalar(Sample::Int(value)) => Ok(PortValue::Int(value)),
-                    Stored::Scalar(Sample::Mvl(state)) => Ok(match state.level() {
-                        Some(level) => PortValue::Int(i128::from(level)),
-                        None => PortValue::Vector(MvlVector { bits: vec![state] }),
-                    }),
-                    Stored::Vector(vector) => Ok(match narrow_integer(&vector) {
-                        Some(value) => PortValue::Int(value),
-                        None => PortValue::Vector(vector),
-                    }),
-                }
+        let signals = match self {
+            SignalSource::Real(session) => return session.get_value(path),
+            SignalSource::Injected(signals) => signals,
+        };
+        Ok(match signals.stored(path, cycle)? {
+            Stored::Scalar(Sample::Int(value)) => PortValue::Int(value),
+            Stored::Scalar(Sample::Mvl(state)) => match state.level() {
+                Some(level) => PortValue::Int(i128::from(level)),
+                None => PortValue::Vector(MvlVector { bits: vec![state] }),
+            },
+            Stored::Vector(vector) if vector.width() > SHIPPED_VECTOR_WIDTH => {
+                return Err(format!(
+                    "ERR vector signal width must be from 1 to {SHIPPED_VECTOR_WIDTH} bits"
+                ));
             }
-        }
+            Stored::Vector(vector) => port_value(vector),
+        })
     }
 
     /// Write a packed vector to a signal (HDL-03). An injected source
-    /// records it from `cycle` on, exactly as given.
+    /// records it from `cycle` on under the shipped bridge's rules: at most
+    /// 256 bits, `MVL_L`/`MVL_H` become levels, `MVL_U`/`W`/`N` are
+    /// rejected, and the width must match a width the history already has.
     pub fn set_vector(&mut self, path: &str, value: &MvlVector, cycle: u64) -> Result<(), String> {
         match self {
             SignalSource::Real(session) => session.set_vector(path, value),
             SignalSource::Injected(signals) => {
-                signals.record(path, cycle, Stored::Vector(value.clone()));
+                check_injected_width(value.width())?;
+                let driven = parse_vector_digits(&vector_wire_digits(value)?)?;
+                if signals
+                    .width(path)
+                    .is_some_and(|width| width != value.width())
+                {
+                    return Err("ERR SETV width does not match the signal".to_owned());
+                }
+                signals.record(path, cycle, Stored::Vector(driven));
                 Ok(())
             }
         }
     }
 
-    /// Assign a value to a signal. An injected source records the value
-    /// from `cycle` on (until a later record overrides it).
+    /// Write an integer for a simple port or a `'path'` expression (HDL-03,
+    /// see [`Simulator::set_integer`]). An injected source knows a signal's
+    /// width from the vectors recorded for it, else from `declared` (the
+    /// port element's explicit width), and applies the live rules at that
+    /// width. With neither it records a signed 32-bit integer, reading a
+    /// larger unsigned 32-bit value back as a 32-bit signal would.
+    pub fn write_integer(
+        &mut self,
+        path: &str,
+        value: i128,
+        declared: Option<usize>,
+        cycle: u64,
+    ) -> Result<(), String> {
+        let signals = match self {
+            SignalSource::Real(session) => return session.set_integer(path, value),
+            SignalSource::Injected(signals) => signals,
+        };
+        let stored = match signals.width(path).or(declared) {
+            Some(width) => {
+                check_injected_width(width)?;
+                Stored::Vector(integer_bits(value, width)?)
+            }
+            None => {
+                let value = i32::try_from(value)
+                    .or_else(|_| u32::try_from(value).map(|value| value as i32))
+                    .map_err(|_| {
+                        format!(
+                            "the injected history knows no width for '{path}', so it cannot \
+                             take {value}; declare the width with at_vector"
+                        )
+                    })?;
+                Stored::Scalar(Sample::Int(i128::from(value)))
+            }
+        };
+        signals.record(path, cycle, stored);
+        Ok(())
+    }
+
+    /// `hdl_set`: assign a signed 32-bit integer, as `SET` does. An injected
+    /// source records the value from `cycle` on (until a later record
+    /// overrides it) and rejects what the bridge rejects: a value outside
+    /// signed 32 bits, or a signal it knows to be wider than 32 bits.
     pub fn set(&mut self, path: &str, value: i64, cycle: u64) -> Result<(), String> {
         match self {
             SignalSource::Real(session) => session.set(path, value),
             SignalSource::Injected(signals) => {
-                signals.record(path, cycle, Stored::Scalar(Sample::Int(i128::from(value))));
+                let narrow = i32::try_from(value).map_err(|_| SET_RANGE_ERROR)?;
+                let stored = match signals.width(path) {
+                    Some(width) if width > 32 => return Err(GET_WIDTH_ERROR.to_owned()),
+                    Some(width) => Stored::Vector(integer_bits(i128::from(narrow), width)?),
+                    None => Stored::Scalar(Sample::Int(i128::from(narrow))),
+                };
+                signals.record(path, cycle, stored);
                 Ok(())
             }
         }
@@ -1078,6 +1183,26 @@ impl InjectedSignals {
         }
     }
 
+    fn stored(&self, path: &str, cycle: u64) -> Result<Stored, String> {
+        self.get_stored(path, cycle).ok_or_else(|| {
+            format!(
+                "no value injected for '{path}' at cycle {cycle} (an unsampleable signal \
+                 never produces an edge)"
+            )
+        })
+    }
+
+    /// The signal's width, when a vector has been recorded for it.
+    fn width(&self, path: &str) -> Option<usize> {
+        self.records
+            .get(path)?
+            .iter()
+            .find_map(|(_, value)| match value {
+                Stored::Vector(vector) => Some(vector.width()),
+                Stored::Scalar(_) => None,
+            })
+    }
+
     fn get_stored(&self, path: &str, cycle: u64) -> Option<Stored> {
         let entries = self.records.get(path)?;
         let index = match entries.binary_search_by_key(&cycle, |(recorded, _)| *recorded) {
@@ -1102,6 +1227,70 @@ enum Stored {
 /// smaller of the two. The shipped bridge advertises 256, which keeps a
 /// `GETV`/`SETV` line and its reply inside its 1024-byte line buffers.
 pub const MAX_VECTOR_WIDTH: usize = 1024;
+
+/// The widest vector the shipped bridge carries (`BRIDGE_VECTOR_MAX_WIDTH`
+/// in `c/xezim_bridge.c`); the injected history applies the same limit.
+const SHIPPED_VECTOR_WIDTH: usize = 256;
+const SET_RANGE_ERROR: &str = "HDL bridge writes require a signed 32-bit value";
+/// The bridge's reply to `GET`/`SET` on a wider signal.
+const GET_WIDTH_ERROR: &str = "ERR signal width must be from 1 to 32 bits";
+
+fn check_injected_width(width: usize) -> Result<(), String> {
+    if width > SHIPPED_VECTOR_WIDTH {
+        return Err(format!(
+            "HDL bridge vector writes are limited to {SHIPPED_VECTOR_WIDTH} bits, got {width}"
+        ));
+    }
+    Ok(())
+}
+
+fn no_integer(path: &str, vector: &MvlVector, cycle: u64) -> String {
+    format!(
+        "'{path}' holds the MVL vector {} at cycle {cycle}, which has no integer value",
+        vector.render()
+    )
+}
+
+/// What a port reads from a recorded vector.
+fn port_value(vector: MvlVector) -> PortValue {
+    match narrow_integer(&vector) {
+        Some(value) => PortValue::Int(value),
+        None => PortValue::Vector(vector),
+    }
+}
+
+/// The `width` bits an integer write drives. A signal of at most 32 bits
+/// takes a signed 32-bit value, keeping its low bits as `SET` does, and a
+/// 32-bit one also an unsigned 32-bit value. A wider signal takes a value
+/// that fits its width, zero- or sign-extended.
+fn integer_bits(value: i128, width: usize) -> Result<MvlVector, String> {
+    let fits = if width <= 32 {
+        i32::try_from(value).is_ok() || (width == 32 && u32::try_from(value).is_ok())
+    } else if width >= 128 {
+        true
+    } else if value >= 0 {
+        value >> width == 0
+    } else {
+        value >> (width - 1) == -1
+    };
+    if !fits {
+        return Err(format!(
+            "HDL bridge cannot write {value} to a {width}-bit signal: the value does not fit"
+        ));
+    }
+    let bits = (0..width)
+        .rev()
+        .map(|index| {
+            // Above bit 127 the sign repeats.
+            if value >> index.min(127) & 1 == 1 {
+                Mvl::One
+            } else {
+                Mvl::Zero
+            }
+        })
+        .collect();
+    Ok(MvlVector { bits })
+}
 
 /// A signal read for an e port: an integer, or a packed vector when the
 /// signal is wider than 32 bits or holds an unknown (X/Z) bit.
@@ -1403,6 +1592,7 @@ mod tests {
                     "caps-bad" => reply("CAPS vector=wide"),
                     "caps-error" => reply("ERR owned caps failure"),
                     "caps-none" => reply("CAPS"),
+                    "integer-writes" => reply("CAPS vector=64"),
                     _ => reply("CAPS vector=8 future=1"),
                 }
             } else if let Some(path) = line.strip_prefix("GETV ") {
@@ -1411,10 +1601,17 @@ mod tests {
                     (_, "top.small") => reply("VECT 4 0101"),
                     (_, "top.big") => reply("VECT 9 010101010"),
                     (_, "top.digits") => reply("VECT 2 0q"),
+                    (_, "top.word") => reply(&format!("VECT 32 {}", "0".repeat(32))),
                     _ => reply("VECT 8 01xz01xz"),
                 }
             } else if let Some(rest) = line.strip_prefix("SETV ") {
-                if rest == "top.wide 4 01xz" {
+                let expected = [
+                    "top.wide 4 01xz".to_owned(),
+                    format!("top.wide 8 {}1", "0".repeat(7)),
+                    format!("top.wide 8 {}0", "1".repeat(7)),
+                    format!("top.word 32 1{}", "0".repeat(31)),
+                ];
+                if expected.iter().any(|line| line == rest) {
                     reply("OK");
                 } else {
                     reply(&format!("ERR owned unexpected SETV {rest}"));
@@ -1627,6 +1824,63 @@ mod tests {
         assert!(session.get_vector("top.digits").is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_integer_writes_pick_set_or_setv_by_width() {
+        let mut session = fixture_session("integer-writes");
+        // 8 bits: `SET`. 32 bits above i32::MAX: `SETV`.
+        session.set_integer("top.wide", 5).unwrap();
+        session.set_integer("top.word", 0x8000_0000).unwrap();
+        session.set_integer("top.word", -1).unwrap();
+        for (path, value) in [("top.wide", 1_i128 << 31), ("top.word", 1 << 32)] {
+            let error = session.set_integer(path, value).unwrap_err();
+            assert!(error.contains("does not fit"), "{error}");
+        }
+        session.finish_checked().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_integer_writes_on_a_legacy_bridge_stay_32_bit() {
+        let mut session = fixture_session("legacy");
+        session.set_integer("top.x", -1).unwrap();
+        let error = session.set_integer("top.x", 0x8000_0000).unwrap_err();
+        assert!(error.contains("integers only"), "{error}");
+        session.finish_checked().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_sampling_reads_unknown_bits() {
+        let mut source = SignalSource::Real(Box::new(XezimSimulator {
+            session: fixture_session("vector"),
+        }));
+        assert_eq!(source.sample("top.small", 0).unwrap(), Sample::Int(-123));
+        assert!(
+            source
+                .sample("top.other", 0)
+                .unwrap_err()
+                .contains("no integer value")
+        );
+    }
+
+    #[test]
+    fn integer_bits_extend_and_reject_by_width() {
+        let bits = |value, width| integer_bits(value, width).map(|v| v.render());
+        assert_eq!(bits(5, 4).unwrap(), "4'b0101");
+        assert_eq!(bits(300, 8).unwrap(), "8'b00101100");
+        assert_eq!(bits(1, 40).unwrap(), format!("40'b{}1", "0".repeat(39)));
+        assert_eq!(bits(-2, 40).unwrap(), format!("40'b{}0", "1".repeat(39)));
+        assert_eq!(bits(-1, 200).unwrap(), format!("200'b{}", "1".repeat(200)));
+        assert!(bits((1 << 40) - 1, 40).is_ok());
+        assert!(bits(1 << 40, 40).is_err());
+        assert!(bits(-(1 << 39), 40).is_ok());
+        assert!(bits(-(1 << 39) - 1, 40).is_err());
+        assert!(bits(0xffff_ffff, 32).is_ok());
+        assert!(bits(0x1_0000_0000, 32).is_err());
+        assert!(bits(0x8000_0000, 8).is_err());
+    }
+
     fn parse_vector(digits: &str) -> MvlVector {
         parse_vector_digits(digits).unwrap()
     }
@@ -1702,7 +1956,7 @@ mod tests {
         assert_eq!(source.read("t.bit", 2).unwrap(), PortValue::Int(1));
         // Integer reads of vectors: fine when known and in range.
         assert_eq!(source.get("t.known", 2).unwrap(), 6);
-        assert_eq!(source.get("t.wide", 1).unwrap(), (1_i128 << 40) - 1);
+        assert_eq!(source.get("t.wide", 1).unwrap_err(), GET_WIDTH_ERROR);
         let unknown = source.get("t.unk", 1).unwrap_err();
         assert!(unknown.contains("4'bxz01") && unknown.contains("no integer value"));
         assert!(source.sample("t.known", 3).is_err());
@@ -1712,20 +1966,20 @@ mod tests {
     fn injected_vector_writes_are_recorded_from_their_cycle() {
         let mut source = SignalSource::Injected(InjectedSignals::new());
         source.set_vector("t.v", &parse_vector("x1"), 2).unwrap();
-        // The vector is recorded exactly as written (even `u`/`w`/`n`, which
-        // a live bridge refuses), and a later integer write replaces it.
-        source.set_vector("t.v", &parse_vector("uwn"), 3).unwrap();
+        // As on a live bridge, `l`/`h` are driven as levels, `u`/`w`/`n` and
+        // another width are refused, and a later integer write replaces it.
+        source.set_vector("t.v", &parse_vector("lh"), 3).unwrap();
+        for refused in ["uw", "101"] {
+            assert!(source.set_vector("t.v", &parse_vector(refused), 3).is_err());
+        }
         assert!(source.read("t.v", 1).is_err());
         assert_eq!(
             source.read("t.v", 2).unwrap(),
             PortValue::Vector(parse_vector("x1"))
         );
-        assert_eq!(
-            source.read("t.v", 3).unwrap(),
-            PortValue::Vector(parse_vector("uwn"))
-        );
-        source.set("t.v", 5, 4).unwrap();
-        assert_eq!(source.read("t.v", 4).unwrap(), PortValue::Int(5));
+        assert_eq!(source.read("t.v", 3).unwrap(), PortValue::Int(1));
+        source.set("t.v", 2, 4).unwrap();
+        assert_eq!(source.read("t.v", 4).unwrap(), PortValue::Int(2));
     }
 
     #[test]

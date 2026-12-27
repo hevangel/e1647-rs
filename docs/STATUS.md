@@ -439,10 +439,11 @@ framing and, on Unix, owned process-group cleanup for descendant processes.
 Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
 public finish path is gone. Simple ports also carry packed
-four-state vectors, with E0800 for a width mismatch; `hdl_get`, `hdl_set`
-and signal expressions remain integer only. The CI profile runs the vector
-path against live xezim; plain integer writes to ports remain signed 32-bit
-(HDL-03).
+four-state vectors, with E0800 for a width mismatch, and so do `'path'`
+expressions; `hdl_get` and `hdl_set` remain 32-bit integers. The CI profile
+runs the vector path against live xezim. Integer writes to ports and `'path'`
+expressions above 32 bits go through `SETV`; their live `port-write` case has
+not yet passed in CI (HDL-03).
 E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
@@ -528,7 +529,7 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 39,
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 40,
 78 of its 137 tasks (56.9%) are checked; the 85% goal needs 117, a gap of
 39 tasks.
 

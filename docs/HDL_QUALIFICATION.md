@@ -29,6 +29,8 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
   five-cycle output. A printed MISMATCH cannot pass just because exit was zero.
 - Missing signals, X/Z reads, wide signals, out-of-range writes and whitespace/
   newline paths, with exact E0408 diagnostics and nonzero exit codes.
+- Integer writes (HDL-03, `port-write` fixture): 32-bit values above
+  `0x7fff_ffff` and writes to 40- and 64-bit signals, with exact read-back.
 - Vector transport (HDL-03, `vector` fixture and the raw `CAPS`/`GETV`/`SETV`
   commands): X/Z and 64-bit port reads, a 64-bit MVL write with read-back, and
   exact rejection of mismatched widths, counts and digits. Passed against
@@ -191,7 +193,8 @@ Signal paths contain 1..511 printable ASCII bytes without whitespace. The
 integer commands `GET` and `SET` (and so `hdl_get`/`hdl_set`) transport
 vpiIntVal, explicitly rejecting signals outside 1..32 bits, X/Z reads and
 writes outside signed 32-bit range. A 32-bit high bit is read as a signed
-integer. Wider and X/Z signals travel through the vector commands below.
+integer. Ports and `'path'` expressions carry wider and X/Z signals through the
+vector commands below.
 Rejected local paths/values send no command. The C bridge preserves the high/low halves
 of unsigned 64-bit delays, while the current e CLI accepts nonnegative i64
 delays. Actual simulator behavior beyond the profile's 0/1 steps is not
@@ -248,20 +251,41 @@ Port boundary (`simple_port`, `port$`):
   reads and writes. A plain `uint` or `int` accepts any width. `bool`,
   `real` and `string` ports take no vector (E0429). An `in` port still
   rejects e writes (E0428).
-- `hdl_get` and `hdl_set`, and `'path'` signal expressions, remain integer
-  only. `hdl_get` of an X/Z or wide signal still reports the bridge's
-  E0408 text, which `wide` and `mvl` fixtures pin.
+- A `'path'` signal expression reads and writes like a port, without an
+  element type: a read yields an integer or a `Value::Mvl`, and a write takes
+  either.
+- `hdl_get` and `hdl_set` remain integer only. `hdl_get` of an X/Z or wide
+  signal reports the bridge's E0408 text, which the `wide` and `mvl` fixtures
+  pin.
+- Event-port edge sampling reads like a port, so a single X or Z bit is a
+  sample. A signal of two or more bits with no integer value is an E0408.
 - A bound set of ports with no `hdl_path()` holds a written vector in the
   interpreter as given; the explicit-width check above still applies to the
   write.
 
+### Integer writes (HDL-03)
+
+A plain integer written to a simple port or a `'path'` expression (a known
+based literal such as `64'h1` is an integer) depends on the signal's width.
+When the bridge advertises vectors, the session reads the width with `GETV`
+before each such write. A signal of at most 32 bits takes a signed 32-bit
+value with `SET`. A 32-bit signal also takes values up to `0xffff_ffff`, and a
+wider signal takes any value that fits it; both go through `SETV`, zero- or
+sign-extended. A value that does not fit is an E0408 and nothing is written.
+A bridge without `CAPS` takes `SET` alone, and the E0408 says that it carries
+integers only. A signal wider than 256 bits cannot be written (the `GETV` of
+its width is a bridge error).
+
 The injected history carries the same values (`InjectedSignals::at_vector`,
-`SignalSource::set_vector`, `SignalSource::read`). A known injected vector of
-at most 32 bits reads as an integer, signed at exactly 32 bits like `GET`,
-so an injected twin prints what the live run prints. An integer recorded by
-`at` or written by `hdl_set` reads as an integer at any port width, whereas
-a live read of a signal wider than 32 bits is a vector; twins therefore
-inject such signals with `at_vector`.
+`SignalSource::set_vector`, `SignalSource::write_integer`,
+`SignalSource::read`) and applies the live rules. A known injected vector of
+at most 32 bits reads as an integer, signed at exactly 32 bits like `GET`.
+Writes wider than 256 bits, writes of `MVL_U`/`W`/`N`, a vector of another
+width than the signal's, and `hdl_get`/`hdl_set` on a signal wider than 32
+bits are rejected. The history learns a signal's width from vectors recorded
+for it, else from the port's explicit element width. With neither it takes
+only values of up to 32 bits and cannot apply a narrower signal's limit, so
+twins declare wide signals with `at_vector`.
 
 Evidence and its limits. Portable and run in every build: the owned
 transport doubles (`CAPS` answered, absent, malformed and failing; `GETV`
@@ -274,14 +298,12 @@ parsing, bounds and replies but not xezim. The live half, meaning the real
 `CAPS`/`GETV`/`SETV` replies from xezim, the `vector` fixture and the raw
 bridge commands in `scripts/qualify_hdl.py`, runs only in the CI job
 `check-hdl-profile`. That job passed with exact output at 8ec6412 (runs
-52058996588 and 52058991252).
+52058996588 and 52058991252). The `port-write` case (integer writes to 32-,
+40- and 64-bit signals, with its injected twin in `tests/hdl_profile.rs`) is
+newer than those runs and is qualified only once the job passes with it.
 
-The live run does not cover plain integer writes to wide ports. An integer
-value, including a known based literal such as `64'h1`, is written with
-`SET`: xezim sessions reject it with E0408 on a signal wider than 32 bits,
-and reject values above `0x7fff_ffff` on a 32-bit signal. An injected history
-accepts both, so twins can differ here. Reading a signal wider than 256 bits
-is a bridge error that ends the session. These gaps belong to HDL-03.
+Reading a signal wider than 256 bits is a bridge error that ends the session.
+`MVL_U`, `MVL_W` and `MVL_N` cannot be written.
 
 New diagnostic: E0800, a vector width that differs from the port's declared
 bit width.

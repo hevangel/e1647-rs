@@ -743,11 +743,14 @@ disposable workers (see
   bridge errors, drop and checked finish; non-Unix retains the
   direct-child-only fallback. Checked finish observes BYE and process status;
   the CLI reports failure as E0408, and the legacy error-ignoring public
-  finish path is removed. `hdl_get`, `hdl_set` and signal
-  expressions transfer signed 32-bit integers. Simple ports also carry packed
-  four-state vectors through `CAPS`/`GETV`/`SETV` (E0800 for a width
-  mismatch), a path the CI profile runs against live xezim; plain integer
-  writes remain signed 32-bit (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
+  finish path is removed. `hdl_get` and `hdl_set` transfer signed 32-bit
+  integers. Simple ports and `'path'` expressions also carry packed four-state
+  vectors through `CAPS`/`GETV`/`SETV` (E0800 for a port width mismatch), a
+  path the CI profile runs against live xezim. An integer write reads the
+  signal's width with `GETV` and uses `SET` or `SETV` accordingly
+  (`HdlSession::set_integer`); the injected history applies the same rules
+  (`SignalSource::write_integer`). The live fixture for integer writes awaits
+  CI (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
   e/HDL event ordering.

@@ -374,7 +374,8 @@ The native HDL bridge has an
 signed 32-bit transfers, counter edges, errors, VCD and HDL code coverage.
 Startup and command waits are bounded; simple ports also carry packed four-state vectors
 (E0800 for a width mismatch), a path the CI profile runs against live
-xezim; plain integer writes remain signed 32-bit (HDL-03). A separate CI job builds the image and runs the real profile. Explicit
+xezim. Integer writes to wider signals use the vector write; their live
+fixture awaits CI (HDL-03). A separate CI job builds the image and runs the real profile. Explicit
 `hdl_run` returns after due SystemVerilog nonblocking updates at the target
 tick. The e scheduler advances independently.
 
