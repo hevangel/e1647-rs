@@ -48,6 +48,12 @@ struct packet_s {
 struct child_s like packet_s {};
 extend sys {
     !packet: packet_s;
+    pulse() @sys.any is {
+        wait [2]*cycle;
+        emit packet.active_go;
+        wait cycle;
+        emit packet.active_go;
+    };
     flip() @sys.any is {
         packet.mode = idle;
     };
@@ -78,6 +84,8 @@ extend sys {
         wait [3]*cycle;
         packet.mode = active;
         emit packet.active_go;
+        wait cycle;
+        start pulse();
         compute packet.observe();
         out(packet.active'stored, "\n");
         var copied: packet_s = deep_copy(packet);

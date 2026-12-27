@@ -298,6 +298,9 @@ pub struct PathCursor {
 pub struct PathScope {
     pub events: BTreeSet<String>,
     pub context: u64,
+    /// Occurrences emitted up to this emission order precede the attempt
+    /// and are not sampled.
+    pub after: Option<i128>,
 }
 
 /// The timelines a path is read from: event timelines keyed by event
@@ -372,7 +375,11 @@ fn materialize(
     let mut occurrences: Vec<Vec<(i128, &String)>> = vec![Vec::new(); (end - begin) as usize];
     for (key, timeline) in &events {
         for sample in timeline.range(begin, end) {
-            occurrences[(sample.id.cycle - begin) as usize].push((emission_order(sample), *key));
+            let order = emission_order(sample);
+            if scope.is_some_and(|scope| scope.after.is_some_and(|after| order <= after)) {
+                continue;
+            }
+            occurrences[(sample.id.cycle - begin) as usize].push((order, *key));
         }
     }
     // Points follow emission order: a new one starts where an event
@@ -435,7 +442,7 @@ fn materialize(
 
 /// The position of an occurrence among all occurrences of the run (its
 /// within-timeline sequence for samples that carry none).
-fn emission_order(sample: &Sample) -> i128 {
+pub(crate) fn emission_order(sample: &Sample) -> i128 {
     sample
         .values
         .iter()
@@ -616,6 +623,7 @@ mod tests {
         let mut cursor = PathCursor::scoped(PathScope {
             events: BTreeSet::from(["a".to_owned()]),
             context: 7,
+            after: None,
         });
         let path = cursor.sync(&sources, 0, 1, 1);
         assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 1);

@@ -1,0 +1,34 @@
+cycle 1
+cycle 2
+fast entry
+cycle 3
+slow entry
+cycle 4
+fast wait cycle
+cycle 5
+cycle 6
+slow wait cycle
+cycle 7
+cycle 8
+fast wait [2]
+cycle 9
+cycle 10
+fast sync
+cycle 11
+cycle 12
+slow wait [2]
+cycle 13
+cycle 14
+fast wait [2]*@clk
+cycle 15
+slow sync
+cycle 16
+cycle 17
+cycle 18
+cycle 19
+cycle 20
+cycle 21
+slow wait [2]*@clk
+cycle 22
+cycle 23
+cycle 24
