@@ -303,6 +303,9 @@ struct TypeChecker<'a> {
     names: crate::resolve::ResolveModel,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
+    /// Declared types of typed locals, keyed by scope depth, for the
+    /// width check on store (LANG-29).
+    declared_locals: BTreeMap<(usize, String), TypeExpr>,
     /// Append-only during traversal so nested expressions can report all
     /// possible binding writes, including repeated writes of the same name.
     binding_writes: Vec<String>,
@@ -327,6 +330,7 @@ impl<'a> TypeChecker<'a> {
             types,
             names,
             locals: vec![BTreeMap::new()],
+            declared_locals: BTreeMap::new(),
             binding_writes: Vec::new(),
             return_ty: None,
             me_type: None,
@@ -344,7 +348,114 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn pop_scope(&mut self) {
+        let depth = self.locals.len();
+        self.declared_locals.retain(|(at, _), _| *at < depth);
         self.locals.pop();
+    }
+
+    fn declare_local_type(&mut self, name: &str, ty: Option<&TypeExpr>) {
+        let key = (self.locals.len(), name.to_owned());
+        match ty {
+            Some(ty) => self.declared_locals.insert(key, ty.clone()),
+            None => self.declared_locals.remove(&key),
+        };
+    }
+
+    /// The declared type of an assignment target or list receiver, where
+    /// it is known statically: a local, a field, or an element of either.
+    fn declared_type(&mut self, expr: &Expr) -> Option<TypeExpr> {
+        match expr {
+            Expr::Ident { name, .. } => {
+                match self
+                    .locals
+                    .iter()
+                    .rposition(|scope| scope.contains_key(name))
+                {
+                    Some(index) => self
+                        .declared_locals
+                        .get(&(index + 1, name.clone()))
+                        .cloned(),
+                    None => self.field_type(self.me_type?, name),
+                }
+            }
+            Expr::Paren { expr, .. } => self.declared_type(expr),
+            Expr::MemberAccess { object, name, .. } => {
+                // The object was already inferred and reported once.
+                let reported = self.diagnostics.len();
+                let object_ty = self.infer(object);
+                self.diagnostics.truncate(reported);
+                let Ty::Object(type_name) = object_ty else {
+                    return None;
+                };
+                self.field_type(&type_name, name)
+            }
+            Expr::Index { base, .. } => {
+                let base = self.declared_type(base)?;
+                match self.unaliased(&base) {
+                    TypeExpr::List { element, .. } => Some((**element).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn field_type(&self, type_name: &str, field: &str) -> Option<TypeExpr> {
+        self.find_type(type_name)?
+            .fields
+            .iter()
+            .find(|entry| entry.name == field)
+            .map(|entry| entry.ty.clone())
+    }
+
+    fn unaliased<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
+        for _ in 0..64 {
+            let TypeExpr::Named { name, .. } = ty else {
+                break;
+            };
+            match self
+                .find_type(name)
+                .filter(|declared| declared.kind == DeclarationKind::Type)
+                .and_then(|declared| declared.underlying.as_ref())
+            {
+                Some(underlying) => ty = underlying,
+                None => break,
+            }
+        }
+        ty
+    }
+
+    /// Width on store (LANG-29), static part: a vector literal that cannot
+    /// fit the declared slot, also inside a list literal.
+    fn check_store_width(&mut self, value: &Expr, target: &TypeExpr) {
+        let target = self.unaliased(target).clone();
+        match (value, &target) {
+            (Expr::Paren { expr, .. }, _) => self.check_store_width(expr, &target),
+            (Expr::ListConcat { items, .. }, TypeExpr::List { element, .. }) => {
+                for item in items {
+                    self.check_store_width(item, element);
+                }
+            }
+            (Expr::BitLiteral { text, span }, TypeExpr::Scalar { base, width, .. }) => {
+                if let Ok(crate::numeral::Based::Mvl(vector)) = crate::numeral::parse_based(text)
+                    && let Some(crate::numeral::SlotBits::Bits(bits)) =
+                        crate::numeral::slot_bits(*base, width.as_deref(), self.defines)
+                    && vector.significant_width() > bits
+                {
+                    self.diagnostics.push(self.error(
+                        "E0781",
+                        format!(
+                            "MVL value {} needs {} bits but the slot holds {bits}; \
+                             truncation is not performed",
+                            vector.render(),
+                            vector.significant_width()
+                        ),
+                        *span,
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn bind_local(&mut self, name: &str, ty: Ty) {
@@ -716,6 +827,10 @@ impl<'a> TypeChecker<'a> {
                     Ty::Unknown
                 };
                 self.bind_local(name, declared.unwrap_or(inferred));
+                self.declare_local_type(name, ty.as_ref());
+                if let (Some(ty), Some(init)) = (ty, init) {
+                    self.check_store_width(init, ty);
+                }
             }
             Stmt::Assign { target, value, .. } | Stmt::RgfAssign { target, value, .. } => {
                 // Resolve the target once while preserving value-before-target
@@ -726,6 +841,9 @@ impl<'a> TypeChecker<'a> {
                 let value_ty = self.infer_with_hint(Some(target_ty.clone()), value);
                 self.diagnostics.extend(target_errors);
                 self.check_assignable(&value_ty, &target_ty, value.span(), "assignment");
+                if let Some(declared) = self.declared_type(target) {
+                    self.check_store_width(value, &declared);
+                }
             }
             Stmt::ExprStmt { expr, .. } => {
                 self.infer(expr);
@@ -739,6 +857,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(return_ty) = self.return_ty {
                     let target = self.type_of(return_ty);
                     self.check_assignable(&value_ty, &target, value.span(), "return value");
+                    self.check_store_width(value, return_ty);
                 }
             }
             Stmt::If {
@@ -1514,6 +1633,15 @@ impl<'a> TypeChecker<'a> {
         let saved = self.expected_kind.take();
         let result = self.infer_call_inner(callee, args, span);
         self.expected_kind = saved;
+        if let Expr::MemberAccess { object, name, .. } = callee
+            && matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+            && let Some(item) = args.last()
+            && let Some(receiver) = self.declared_type(object)
+            && let TypeExpr::List { element, .. } = self.unaliased(&receiver)
+        {
+            let element = (**element).clone();
+            self.check_store_width(item, &element);
+        }
         result
     }
 
@@ -1948,6 +2076,7 @@ impl<'a> TypeChecker<'a> {
             };
             let target = self.type_of(param_ty);
             self.check_assignable(&kinds[position], &target, arg.span(), "argument");
+            self.check_store_width(arg, param_ty);
         }
     }
 
@@ -2259,6 +2388,7 @@ fn check_field_init(checker: &mut TypeChecker, field: &crate::ast::Field) {
     let target = checker.type_of(&field.ty);
     let value = checker.infer_with_hint(Some(target.clone()), init);
     checker.check_assignable(&value, &target, init.span(), "field init value");
+    checker.check_store_width(init, &field.ty);
 }
 
 /// An extension can omit result/parameter annotations supplied by its
@@ -2286,11 +2416,19 @@ fn check_method<'a>(
             .map(|ty| checker.type_of(ty))
             .unwrap_or(Ty::Unknown);
         checker.bind_local(&parameter.name, ty);
+        let declared = parameter.ty.as_ref().or_else(|| {
+            prototype
+                .params
+                .get(index)
+                .and_then(|parameter| parameter.ty.as_ref())
+        });
+        checker.declare_local_type(&parameter.name, declared);
     }
     if let Some(ty) = checker.return_ty
         && !method.params.iter().any(|p| p.name == "result")
     {
         checker.bind_local("result", checker.type_of(ty));
+        checker.declare_local_type("result", Some(ty));
     }
     // Bind every parameter before checking dependent annotation expressions;
     // even physically later parameters shadow owner fields.

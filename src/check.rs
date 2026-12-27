@@ -3309,13 +3309,32 @@ fn check_rgf_routine_args<'a>(
     });
 }
 
+/// Whether `expr` is a based literal with logic letters.
+fn is_mvl_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => is_mvl_literal(expr),
+        Expr::BitLiteral { text, .. } => matches!(
+            crate::numeral::parse_based(text),
+            Ok(crate::numeral::Based::Mvl(_))
+        ),
+        _ => false,
+    }
+}
+
 /// Check the `typeof()`/`typeof_item()` leaves of a type position (5.9):
 /// the argument's static type must be determinable (`E0208`), and
 /// `typeof_item()`'s argument must be a list (`E0209`).
 fn check_type_static_types(ty: &TypeExpr, scope: &TypeScope, diagnostics: &mut Vec<Diagnostic>) {
     match ty {
         TypeExpr::TypeOf { expr, span } => {
-            if static_type_of(expr, scope).is_none() {
+            if is_mvl_literal(expr) {
+                diagnostics.push(Diagnostic::new(
+                    "E0862",
+                    "typeof(): an MVL literal is a vector, which has no declarable type name",
+                    span.0,
+                    span.1,
+                ));
+            } else if static_type_of(expr, scope).is_none() {
                 diagnostics.push(Diagnostic::new(
                     "E0208",
                     "typeof(): cannot determine the static type of this expression",
