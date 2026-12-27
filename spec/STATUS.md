@@ -52,9 +52,11 @@ so later state matching uses the recorded values. Temporal `change`/`rise`/`fall
 also sample Boolean, integer, enumeral and finite real expressions;
 non-finite real samples are not retained. Each same-cycle occurrence of an
 event is its own sampling point, while propositions and edges are sampled
-once per cycle. The order between different events of one cycle is not
-recorded (TMP-12), and a sequence can match with states left over
-(TMP-11). This is expression-result history, not arbitrary variable
+once per cycle. Sampling points follow emission
+order, a sequence match ends at the end of its path, and temporal atoms
+under an explicit `@event` are sampled over that event's periods. A TCM's
+sampling event is not yet the default clock of the waits in its body
+(TMP-01). This is expression-result history, not arbitrary variable
 snapshots (TMP-02) or full event-specific timelines (TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
 edge-width checks (TMP-05).
 

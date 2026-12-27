@@ -621,9 +621,9 @@ disposable workers (see
   are retained; non-finite reals, MVL and custom-numeric edges are not
   sampled, and static edge-width legality remains a gap (TMP-05). Each
   occurrence of an event in one virtual cycle is its own sampling point;
-  propositions and edges are sampled once per cycle, the order between
-  different events of a cycle is not recorded (TMP-12), and a sequence can
-  match with states left over (TMP-11). Event-specific and per-instance compound timelines (TMP-01),
+  propositions and edges are sampled once per cycle, sampling points follow
+  emission order, and a sequence match ends at the end of its path. Atoms
+  under an explicit `@event` are sampled over that event's periods. Event-specific and per-instance compound timelines (TMP-01),
   arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
   rebinding (TMP-04) are the other remaining temporal boundaries.
   A temporal wait
@@ -872,7 +872,7 @@ Two diagnostics explain most of the current boundary behavior:
   global timeline. Finite real edge samples are retained; non-finite real
   samples are not. Per-instance/event-specific compound timelines (TMP-01),
   arbitrary variable snapshots rather than expression-result history
-  (TMP-02), same-cycle event order (TMP-12), sequence match ends (TMP-11),
+  (TMP-02), a TCM's sampling event as the default clock (TMP-01),
   indexed temporal paths and
   active rebinding (TMP-04), and MVL/custom-numeric edges plus static
   edge-width legality (TMP-05) remain gaps. Dotted physical event identity

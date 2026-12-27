@@ -497,8 +497,8 @@ reading, nothing else.
   event and rule ownership is per instance, with one global cycle log.
   Each same-cycle occurrence of an event is its own
   sampling point, while propositions and edges are sampled once per cycle.
-  The order between different events of one cycle is not recorded (TMP-12),
-  and a sequence can match with states left over (TMP-11). Finite real samples are retained; non-finite real samples are
+  Sampling points follow emission order, events that share a point are
+  simultaneous, and a sequence match ends at the end of its path. Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
   event-specific and
   per-instance compound timelines (TMP-01), arbitrary variable snapshots
@@ -507,8 +507,9 @@ reading, nothing else.
   `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
   expect rules and temporal waits read through timeline cursors; a
-  cursor reads only its operands' timelines, but only edge samples follow an
-  explicit event clock; event atoms still ignore `@event` (TMP-01).
+  cursor reads only its operands' timelines. Temporal atoms under an explicit
+  `@event` are sampled over that event's periods; a TCM's sampling event is
+  not the default clock of the waits in its body (TMP-01).
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear

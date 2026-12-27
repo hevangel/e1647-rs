@@ -12,22 +12,23 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 40, 78 of 137 tasks (56.9%) are checked. Wave 40 so
-far advanced HDL-03, which stays unchecked until CI job `check-hdl-profile`
-passes its new `port-write` case. Wave 39
+**Progress.** After wave 40, 80 of 137 tasks (58.4%) are checked. Wave 40
+completed TMP-11 and TMP-12, advanced TMP-01 (explicit event clocks, slice
+3) and advanced HDL-03, which stays unchecked until CI job
+`check-hdl-profile` passes its new `port-write` case. Wave 39
 completed LANG-04 and TMP-03, and advanced LANG-29, HDL-03, LANG-03, TMP-01
 (slices 3, 4 and 5) and TS-01. It added TMP-11 and TMP-12 for two temporal
 gaps that had no owner. The 85% goal needs 117 of 137 checked (116.45
-rounded up), so 39 more tasks remain; the gap is 28.1 percentage points.
+rounded up), so 37 more tasks remain; the gap is 26.6 percentage points.
 Earlier counts: after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
 that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 73 of 133 (54.9%); after wave 35 71 of 133 (53.4%); after wave 34 68 of 131
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 59 tasks are open.
-40 of them have at least one unchecked dependency, and 19 have all
-dependencies met (TS-01, TMP-01, TMP-11, TMP-12, GEN-01, EX-03, LANG-03,
+**What blocks 85%.** Counted from this file's task list: 57 tasks are open.
+40 of them have at least one unchecked dependency, and 17 have all
+dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-03,
 LANG-11, LANG-17, LANG-29, COV-01, HDL-01, HDL-03, WEB-03, QUAL-01, STD-01,
 STD-02, STD-03, STD-06). Eleven open tasks wait on things outside the
 repository: QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02,
@@ -38,7 +39,7 @@ task were completed, the ceiling would be 126 of 137 (92.0%), so 85% is
 reachable only by finishing nearly all repo-internal work, including the
 large chains behind TS-01 (21 open tasks depend on it, directly or
 transitively) and TMP-01 (8 transitively, 7 directly); together they gate
-28 of the 40 dependency-blocked tasks. Of the 19 tasks ready now, 15 are
+28 of the 40 dependency-blocked tasks. Of the 17 tasks ready now, 13 are
 repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked
 externally.
 
