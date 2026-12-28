@@ -751,9 +751,11 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
             path.display()
         );
         for t in &elaborated.types {
+            // Not `table.values()`: a type loses its entry when a later one
+            // declares the same names (two sequences both declare MAIN).
             assert_eq!(
                 m.is_enumeral_type(&t.name),
-                table.values().any(|v| *v == t.name),
+                t.kind == DeclarationKind::Type && !t.enumerals.is_empty(),
                 "{}: {}",
                 path.display(),
                 t.name

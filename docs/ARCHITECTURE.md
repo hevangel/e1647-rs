@@ -1037,8 +1037,15 @@ limits live in the PR bodies and the module headers.
   modes.
 - **Execution phases (Table 1, 9.13)** — setup → generate (pre/
   post_generate) → connect_pointers → connect_ports (E0420-gated
-  `do_bind`) → check_generation → the 13.2.2 scheduler → run DFS →
-  extract → check → expect/assume → quit/finalize; the recognized
+  `do_bind`) → check_generation → the 13.2.2 scheduler → `run()` of
+  objects not yet run → extract → check → expect/assume → quit/finalize.
+  In the scheduler `sys.run()` takes the first turn, then `run()` of every
+  other field-tree instance (its own coroutine, depth-first), then started
+  TCMs and sequence bodies declared as TCMs (`body() @event`, concurrent,
+  with `driver` as a field of the sequence). A sequence body without an
+  event still runs to completion before the scheduler. `stop_run()` ends
+  the run phase only; the post-run phases follow (EX-05, partial: there is
+  no `do`/`get_next_item`/`item_done` driver handshake). The recognized
   2019 library surface that has no model yet reports E0419 from the
   `UNIMPLEMENTED_2019` table.
 - **Tables (26, 32.3)** — `src/tables.rs` is a token pre-pass between

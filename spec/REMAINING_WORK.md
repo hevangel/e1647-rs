@@ -970,7 +970,13 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   sequences and the remaining execution-phase coordination needed for
   general testbenches rather than the current built-in-`sys` subset.
   **Depends:** EX-01, TMP-01. **Done when:** multi-sequence scheduling,
-  lifecycle and end-of-run behavior have integration coverage.
+  lifecycle and end-of-run behavior have integration coverage. Wave 44
+  (partial): sequence bodies declared as TCMs run concurrently on the
+  scheduler, `run()` of units runs at the start of the run phase (their
+  TCMs were never scheduled before), and `stop_run()` no longer skips
+  extract, check and finalize (`tests/fixtures/testbench/`). Remaining:
+  the driver handshake (`do` blocking until `get_next_item`/`item_done`)
+  and `do` of a sub-sequence.
 - [x] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
   remaining unsupported expression-taking forms and implicit index bindings
   currently diagnosed as E0405. **Done when:** the source-derived E0405

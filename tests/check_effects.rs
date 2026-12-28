@@ -186,7 +186,7 @@ fn error_break_run_stops_the_run_like_stop_run() {
     assert_eq!(result.dut_errors, 2);
     assert_eq!(
         result.output,
-        "dut_error: first\ndut_error: fatal\nChecking is complete - 2 DUT error(s).\n"
+        "dut_error: first\ndut_error: fatal\ncheck phase\nChecking is complete - 2 DUT error(s).\n"
     );
 }
 

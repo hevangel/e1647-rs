@@ -244,16 +244,16 @@
 //! `pre_generate()` and `post_generate()` depth-first over the field
 //! tree, then the binding passes `connect_pointers()` →
 //! `connect_ports()` → `check_generation()`, 9.13.2-9.13.4) → run
-//! (sys's `run()` blocks as the main coroutine; after the scheduler
-//! drains, `run()` on every other live field-tree instance, depth-first
-//! in field order) → extract (`extract()`, 28.3.3.6) → check
+//! (sys's `run()` blocks as the main coroutine, then `run()` of every
+//! other field-tree instance as its own coroutine, depth-first in field
+//! order, then the started TCMs and TCM sequence bodies) → extract (`extract()`, 28.3.3.6) → check
 //! (`check()`, 28.3.3.7, then the 11.4 expect/assume rule pass) →
 //! finalize (`quit()` then `finalize()`, 28.3.3.8). The field tree is
 //! the instance fields under `sys` (lists flattened, NULLs skipped);
 //! structs created outside it (a local `var`'s `gen`/`new`) take no
 //! phase calls. All the hooks are initially empty — a type that does
-//! not define one contributes nothing. A `stop_run()` skips the
-//! remaining phases. Coverage grading needs no move: collection is
+//! not define one contributes nothing. A `stop_run()` ends the run phase;
+//! extract, check and finalize still follow. Coverage grading needs no move: collection is
 //! emit-driven (14.2) and the grade is computed lazily (the report, or
 //! `covers.compute_overall_grade()`).
 //!
@@ -2295,6 +2295,9 @@ fn run_inner_ucd(
     // sequencer launches MAIN during test start; the inline subset runs
     // it synchronously with `driver` bound to the driver instance.
     let sequences: Vec<crate::elab::SequenceInfo> = elaborated.sequences.clone();
+    // A `body()` declared as a TCM is scheduled with the other TCMs
+    // instead; these wait here until the scheduler starts.
+    let mut scheduled_sequences = Vec::new();
     for sequence in &sequences {
         let Some(driver_index) = interp
             .instances
@@ -2304,7 +2307,6 @@ fn run_inner_ucd(
             continue;
         };
         let sequence_index = interp.instantiate(&sequence.name);
-        interp.instances[sequence_index].set("driver", Value::Object(driver_index));
         let types: &[crate::elab::ElaboratedType] = interp.types;
         if resolve_method_blocks(types, interp.names, &sequence.name, "body", origin_span())
             .is_err()
@@ -2347,6 +2349,28 @@ fn run_inner_ucd(
         }
         let program =
             crate::methods::Program::instance(types, interp.method_layers, &sequence.name, "body");
+        // No declaration holds `driver`; a TCM body's sampling event and
+        // frames read it from the instance.
+        if interp.instances[sequence_index].get("driver").is_none() {
+            interp.instances[sequence_index]
+                .fields
+                .push(("driver".to_owned(), Value::Object(driver_index)));
+        }
+        match interp.entry_event_key(&program, &[], sequence_index) {
+            Ok(Some(_)) => {
+                scheduled_sequences.push((sequence.name.clone(), sequence_index));
+                continue;
+            }
+            Ok(None) => {}
+            Err(diagnostic) => {
+                interp.output.push_str(&format!(
+                    "sequence {}: {}\n",
+                    sequence.name,
+                    diagnostic.render()
+                ));
+                continue;
+            }
+        }
         let mut locals = BTreeMap::new();
         locals.insert("driver".to_owned(), Value::Object(driver_index));
         interp.atomic_depth += 1;
@@ -2374,6 +2398,25 @@ fn run_inner_ucd(
     // from one synchronization action to the next; when no coroutine is
     // eligible, one cycle passes.
     interp.push_main_coroutine(sys_index);
+    let mut sequence_names = BTreeMap::new();
+    for (name, index) in scheduled_sequences {
+        let queued = interp.queue_tcm(
+            name.clone(),
+            "body".to_owned(),
+            Vec::new(),
+            index,
+            origin_span(),
+        );
+        if let Err(diagnostic) = queued {
+            interp
+                .output
+                .push_str(&format!("sequence {name}: {}\n", diagnostic.render()));
+        }
+        sequence_names.insert(index, name);
+    }
+    // The instances whose `run()` has been queued; filled after the
+    // first turn of sys's.
+    let mut ran: Option<BTreeSet<usize>> = None;
     // Cycle 0's sample only establishes the monitored values' baseline —
     // no previous value, so no edge can fire on it (and the level and
     // bare `@sim` items wait for the first cycle boundary too).
@@ -2473,10 +2516,15 @@ fn run_inner_ucd(
         interp.current_coroutine_id = Some(co.id);
         let previous_wait = (co.suspended_temporal, co.span, co.wait_start);
         interp.resume_wait_start = co.wait_start.take();
-        let name = match &co.kind {
-            CoroutineKind::Main { .. } => "run".to_owned(),
-            CoroutineKind::Tcm { method, .. } => method.clone(),
+        let label = match (&co.kind, co.me.and_then(|me| sequence_names.get(&me))) {
+            (CoroutineKind::Tcm { method, .. }, Some(name)) if method == "body" => {
+                format!("sequence {name}")
+            }
+            (CoroutineKind::Tcm { method, .. }, _) => format!("tcm {method}"),
+            (CoroutineKind::Main { .. }, _) => "run".to_owned(),
         };
+        let sys_turn =
+            matches!(co.kind, CoroutineKind::Main { instance, .. } if instance == sys_index);
         let outcome = interp.run_coroutine_turn(&mut co);
         interp.tracing = false;
         interp.exec_context.clear();
@@ -2497,52 +2545,57 @@ fn run_inner_ucd(
             }
             TurnOutcome::Error(diagnostic) => {
                 interp.retire_temporal_waits(co.id);
-                if matches!(co.kind, CoroutineKind::Main { .. }) {
+                if sys_turn {
                     diagnostics.push(diagnostic);
                     break;
                 }
-                interp
-                    .output
-                    .push_str(&format!("tcm {name}: {}\n", diagnostic.render()));
+                if matches!(co.kind, CoroutineKind::Main { .. }) {
+                    diagnostics.push(diagnostic);
+                } else {
+                    interp
+                        .output
+                        .push_str(&format!("{label}: {}\n", diagnostic.render()));
+                }
             }
+        }
+        if sys_turn && ran.is_none() && !interp.stop_requested {
+            ran = Some(interp.push_unit_run_coroutines(sys_index));
         }
     }
     // A rerun still pending when the run ends (stop_run(), the last
     // objection dropped) has no next cycle to reactivate in.
     interp.in_run_phase = false;
     interp.pending_reruns.clear();
-    // The Table 1 run phase on the rest of the field tree: sys's own
-    // run() blocks ran as the main coroutine above; after the scheduler
-    // drains, run() is called on every other live instance, depth-first
-    // in field order (28.3). The extract, check and finalize phases
-    // follow the same order. A `stop_run()` skips the remaining phases.
+    // `run()` of the instances not queued above (created during the run,
+    // or left when sys's `run()` failed). `stop_run()` ends the run phase.
     if !interp.stop_requested {
+        let ran = ran.unwrap_or_default();
         for index in interp.field_tree(sys_index).into_iter().skip(1) {
-            interp.call_phase_method(index, "run", &mut diagnostics);
+            if !ran.contains(&index) {
+                interp.call_phase_method(index, "run", &mut diagnostics);
+            }
         }
-        // The extract phase (28.3.3.6).
-        interp.run_phase_on_tree(sys_index, "extract", &mut diagnostics);
-        // The check phase (28.3.3.7): the per-struct check() hooks, then
-        // the expect/assume rules re-check at quit for anything the live
-        // monitoring did not already fire.
-        interp.run_phase_on_tree(sys_index, "check", &mut diagnostics);
     }
+    let stopped = interp.stop_requested;
+    // The post-run phases follow however the run phase ended (28.3). The
+    // extract phase (28.3.3.6), then check (28.3.3.7): the per-struct
+    // check() hooks, then the expect/assume rules re-check at quit for
+    // anything the live monitoring did not already fire.
+    interp.run_post_phase_on_tree(sys_index, &["extract"], &mut diagnostics);
+    interp.run_post_phase_on_tree(sys_index, &["check"], &mut diagnostics);
     interp.flush_coverage_illegal();
     // 11.4: the quit-time re-check of the rules the live passes did not
     // already fire — the streaming monitors consume any log growth since
     // the last boundary and report their end-of-run verdicts (12.3.3:
     // the obligation windows exhaust when the run ends — the earliest
     // sound closure point).
+    // A stopped run leaves its open temporal rules unreported.
+    interp.stop_requested = stopped;
     interp.sample_rule_values();
     check_expect_rules(&mut interp, true);
     // The finalize phase (28.3.3.8): `quit()` then `finalize()` on every
     // live instance, depth-first, sys first.
-    if !interp.stop_requested {
-        for index in interp.field_tree(sys_index) {
-            interp.call_phase_method(index, "quit", &mut diagnostics);
-            interp.call_phase_method(index, "finalize", &mut diagnostics);
-        }
-    }
+    interp.run_post_phase_on_tree(sys_index, &["quit", "finalize"], &mut diagnostics);
     interp.flush_coverage_illegal();
     // Specman closes every run with a DUT-error count; mirror it.
     if interp.dut_warnings > 0 {
@@ -2864,8 +2917,25 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Queue sys's composed `run()` plan as the main coroutine (13.2.2):
-    /// once at run start, and again when `sys.rerun()` reactivates it.
+    /// A post-run phase over the field tree. A `stop_run()` called in one
+    /// hook does not skip the others.
+    fn run_post_phase_on_tree(
+        &mut self,
+        root: usize,
+        hooks: &[&str],
+        diagnostics: &mut Vec<ExecError>,
+    ) {
+        for index in self.field_tree(root) {
+            for hook in hooks {
+                self.stop_requested = false;
+                self.call_phase_method(index, hook, diagnostics);
+            }
+        }
+    }
+
+    /// Queue an instance's composed `run()` plan as a coroutine (13.2.2):
+    /// sys's at run start and again when `sys.rerun()` reactivates it,
+    /// then one for each instance below it.
     fn push_main_coroutine(&mut self, sys_index: usize) {
         self.coroutines.push(Coroutine {
             kind: CoroutineKind::Main {
@@ -2886,6 +2956,91 @@ impl<'a> Interp<'a> {
             wait_start: None,
         });
         self.next_coroutine_id += 1;
+    }
+
+    /// Queue the TCM `method` of `instance` on the scheduler: `start`,
+    /// and a sequence whose `body()` is a TCM.
+    fn queue_tcm(
+        &mut self,
+        method_owner: String,
+        name: String,
+        values: Vec<Value>,
+        instance: usize,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let program =
+            crate::methods::Program::instance(self.types, self.method_layers, &method_owner, &name);
+        // 17.1.2: the TCM implicitly synchronizes on its
+        // designated sampling event upon entry, as if the action
+        // `sync @event` were added at the top of its code. The
+        // every-cycle events keep the implicit sync cycle of the
+        // stand-alone model (`sys.any` occurs automatically —
+        // 11.1.4.1.1; `sim` is the tick the virtual cycles stand
+        // in for); any other declared event parks the TCM until
+        // its occurrence — unless it already occurred this tick,
+        // when the entry sync succeeds immediately and the TCM
+        // is scheduled for the current cycle (17.2.1: "begins
+        // execution when its sampling event is emitted or
+        // immediately if the sampling event has already been
+        // emitted for the current tick" — it still runs only
+        // after the starter's turn yields, 17.2.2).
+        let event = self.entry_event_key(&program, &values, instance)?;
+        let (wake_event, eligible_at_cycle) = match event {
+            Some(path) if !is_every_cycle_event(&path) => {
+                if self.event_occurred_this_cycle(&path) {
+                    (None, self.cycle)
+                } else {
+                    (Some(path), self.cycle + 1)
+                }
+            }
+            _ => (None, self.cycle + 1),
+        };
+        self.coroutines.push(Coroutine {
+            kind: CoroutineKind::Tcm {
+                method_owner,
+                method: name,
+                progress: crate::methods::Progress::new(values),
+            },
+            id: self.next_coroutine_id,
+            path: Vec::new(),
+            frame: Frame::default(),
+            me: Some(instance),
+            // The implicit "sync cycle" before it commences; a
+            // parked TCM (wake_event set) starts when its event
+            // fires instead.
+            eligible_at_cycle,
+            wake_event,
+            clock: None,
+            wake_sync: None,
+            suspended_temporal: false,
+            temporal_waited: 0,
+            span,
+            wait_start: None,
+        });
+        self.next_coroutine_id += 1;
+        Ok(())
+    }
+
+    /// Queue `run()` of every instance below `sys` as its own coroutine,
+    /// depth-first in field order, ahead of the queue: the run phase
+    /// calls them after `sys.run()` and before any started TCM (28.3).
+    fn push_unit_run_coroutines(&mut self, sys_index: usize) -> BTreeSet<usize> {
+        let queued = self.coroutines.len();
+        let mut ran = BTreeSet::new();
+        for index in self.field_tree(sys_index).into_iter().skip(1) {
+            let type_name = self.instances[index].type_name.clone();
+            if resolve_method_blocks(self.types, self.names, &type_name, "run", origin_span())
+                .is_ok()
+            {
+                self.push_main_coroutine(index);
+                ran.insert(index);
+            }
+        }
+        for co in &mut self.coroutines[queued..] {
+            co.eligible_at_cycle = self.cycle;
+        }
+        self.coroutines.rotate_left(queued);
+        ran
     }
 
     /// The deactivation half of `rerun()` (28.3.5.1), at the end of the
@@ -4439,54 +4594,7 @@ impl<'a> Interp<'a> {
                         *span,
                     ));
                 }
-                // 17.1.2: the TCM implicitly synchronizes on its
-                // designated sampling event upon entry, as if the action
-                // `sync @event` were added at the top of its code. The
-                // every-cycle events keep the implicit sync cycle of the
-                // stand-alone model (`sys.any` occurs automatically —
-                // 11.1.4.1.1; `sim` is the tick the virtual cycles stand
-                // in for); any other declared event parks the TCM until
-                // its occurrence — unless it already occurred this tick,
-                // when the entry sync succeeds immediately and the TCM
-                // is scheduled for the current cycle (17.2.1: "begins
-                // execution when its sampling event is emitted or
-                // immediately if the sampling event has already been
-                // emitted for the current tick" — it still runs only
-                // after the starter's turn yields, 17.2.2).
-                let event = self.entry_event_key(&program, &values, instance)?;
-                let (wake_event, eligible_at_cycle) = match event {
-                    Some(path) if !is_every_cycle_event(&path) => {
-                        if self.event_occurred_this_cycle(&path) {
-                            (None, self.cycle)
-                        } else {
-                            (Some(path), self.cycle + 1)
-                        }
-                    }
-                    _ => (None, self.cycle + 1),
-                };
-                self.coroutines.push(Coroutine {
-                    kind: CoroutineKind::Tcm {
-                        method_owner,
-                        method: name,
-                        progress: crate::methods::Progress::new(values),
-                    },
-                    id: self.next_coroutine_id,
-                    path: Vec::new(),
-                    frame: Frame::default(),
-                    me: Some(instance),
-                    // The implicit "sync cycle" before it commences; a
-                    // parked TCM (wake_event set) starts when its event
-                    // fires instead.
-                    eligible_at_cycle,
-                    wake_event,
-                    clock: None,
-                    wake_sync: None,
-                    suspended_temporal: false,
-                    temporal_waited: 0,
-                    span: *span,
-                    wait_start: None,
-                });
-                self.next_coroutine_id += 1;
+                self.queue_tcm(method_owner, name, values, instance, *span)?;
                 Ok(Flow::Normal)
             }
             // `compute <call>;` keeps the caller parked while the

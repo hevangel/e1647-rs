@@ -1,4 +1,5 @@
 sys run 1
+worker run
 sys quit 1
 tick
 sys run 2
@@ -13,3 +14,5 @@ tick
 worker quit
 worker run
 after worker rerun
+sys quit 3
+worker quit
