@@ -12,9 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
-still open) and added TMP-13, so 87 of 139 tasks (62.6%) are checked and the
-85% goal needs 119, 32 more. Wave 42 completed TMP-04 (event rebinding and indexed temporal
+**Progress.** Wave 44 ticked TMP-10 after its live fixture passed in CI: 88
+of 139 tasks (63.3%) are checked and the 85% goal needs 119, 31 more.
+Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
+still open) and added TMP-13, so 87 of 139 tasks (62.6%) were checked. Wave 42 completed TMP-04 (event rebinding and indexed temporal
 paths), TMP-06 (`detach`, `delay`, `exec`) and TMP-02 (value history), and
 advanced TMP-10 (pending a CI run of its live-HDL fixture): 87 of 138 tasks
 (63.0%) are checked. After wave 41 it was 84
@@ -1191,7 +1192,7 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   50752843300 for commit b0dc697, whose `check-hdl-profile` job ran
   `sim-triggers` against xezim 0.11.3 with exact output, diagnostics and
   exit code. Remaining: TMP-10.
-- [ ] **TMP-10 (M): Wire mixed simulator triggers.** Sample triggers that
+- [x] **TMP-10 (M): Wire mixed simulator triggers.** Sample triggers that
   combine `@sim` items with non-`@sim` items, and groups that mix `and`
   and `or`. Today a mixed `and`/`or` group records `group_op = "mixed"`,
   reports E0402 and is not sampled, and non-`@sim` items in a `@sim`
@@ -1201,8 +1202,9 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   rejection with a pinned diagnostic. Wave 42: a group mixing `and` and `or`
   is sampled (`and` binds first), with an injected-history test and a new
   step in the `sim-triggers` profile case; a trigger combining `@sim` with
-  other events is rejected with `E0903` and a pinned test. Pending: the
-  `check-hdl-profile` CI job has not yet run the extended live fixture.
+  other events is rejected with `E0903` and a pinned test. The extended live
+  fixture passed in the `check-hdl-profile` CI job at bb72e03 (runs
+  52197803574 and 52197801090).
 - [x] **TMP-11 (M): Require a sequence match to end at the path end.** A
   sequence counts as matched when its items are used up even if states
   remain, so a sequence on the left of `=>` opens obligations at later
