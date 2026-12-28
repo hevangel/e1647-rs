@@ -157,8 +157,8 @@ disposable workers (see
   expressions into the clause 12 grammar (`TemporalExpr`: event atoms,
   `cycle`, propositions and edge samples, `{;}` sequences, `=>` yield,
   `and`/`or`/`not`/`fail`/`eventually`, repeats, and the binary
-  sampling `te @event`, and `detach(te)`; `delay(exp)` and `te exec
-  { .. }` parse and report specific `E0120` diagnostics) with
+  sampling `te @event`, `detach(te)`, `delay(exp)` and `te exec
+  { .. }`) with
   the `else` failure body parsed as actions. Clause 10
   `select { weight : choice; .. }` distributions parse — weights
   structurally, choices verbatim — and the rejection sampler applies
@@ -829,6 +829,7 @@ is still atomic in the code today.
 | `start Type::method()` or `compute Type::method()` | Any static-method scheduling | Clause 17.2.2: static methods are not TCMs; the interpreter rejects both forms with `E0402`. | **forbidden-by-rule** | Keep `E0402`; no continuation task. |
 | `on` / `on port$` / static `on` action blocks | `wait`, temporal `wait`, `sync`, `start` or `compute` | Clause 11.3 prohibits time-consuming actions and TCMs in the action block. The checker rejects them recursively with `E0210`. | **forbidden-by-rule** | Keep `E0210`; no continuation task. |
 | `check that ... else` and `expect`/`assume` failure actions | Time-consuming actions in the failure body | The repository treats these bodies as permanently atomic (EX-04): they have no continuation and must not advance time. A `wait` or `sync` written directly in a check/expect/assume failure action is `E0228` at check time; one reached at runtime through a called method is `E0425`. Clause 33 blocking calls report `E0421`, naming the boundary. An `expect` failure body that aborts before its `dut_error` still counts the failure. | **deliberately-atomic** (permanent, EX-04) | None. |
+| Temporal `exec` action blocks | Time-consuming actions in the block | The blocks run at success points found while a wait or rule is checked, so they have no continuation. A `wait` or `sync` written there is `E0902`; one reached through a call is `E0425`. | **deliberately-atomic** (implementation decision, TMP-06) | None. |
 
 Two diagnostics explain most of the current boundary behavior:
 
@@ -919,8 +920,7 @@ Two diagnostics explain most of the current boundary behavior:
   integer storage than the i128 model, and MVL reduction operators and part
   assignment (E0860, E0863). Real-valued set
   membership and full set-domain validation also remain unsupported.
-- `delay`/`exec` temporal expressions (they report specific `E0120`
-  diagnostics; `detach` evaluates on the single global timeline only);
+- simulator time units for `delay(exp)`, which counts virtual cycles;
   port direction and element type are kept by elaboration (`PortInfo`);
   a write to an `in` port or a second `out` port in a bound set reports
   `E0428`, element-type mismatches and wrongly typed writes `E0429`

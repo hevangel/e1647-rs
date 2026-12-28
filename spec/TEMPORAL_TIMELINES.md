@@ -262,6 +262,31 @@ up to and including the next one.
 - An occurrence counts only within the attempt: one that precedes the
   start of a wait or the end of the preceding sequence item is not sampled.
 
+## detach, delay and exec
+
+These are implementation decisions (TMP-06); no conformance is claimed.
+
+- `detach(te)` succeeds where `te` does, with `te` started anywhere from the
+  start of the enclosing attempt rather than where the enclosing sequence
+  reaches it. A `detach` that is the whole expression, or an `or`
+  alternative of it, is its operand.
+- `delay(n)` counts time, and the run loop's time unit is one virtual cycle;
+  a simulator's time units are not read. No sampling event applies to it,
+  including a TCM's default clock. At the start of an attempt it succeeds `n`
+  cycles after that start; after a preceding sequence item (or as the right
+  side of `=>`) it succeeds `n` cycles after what precedes it. The next
+  sequence item is sampled after that. `delay(0)` succeeds at once. A negative
+  or non-integer value is `E0402` in a wait and reported by the rule.
+- `te exec { actions }` runs the actions at each sampling point where `te`
+  succeeds, once per point, however many attempts succeed there. `te` is
+  started where the enclosing expression would start it: a sequence item
+  after the preceding items, the right side of `=>` after the left. Blocks of
+  sub-expressions run before those of the expressions containing them. In a
+  wait they run in the method's frame, up to the point where the wait
+  succeeds; in a rule they run on the declaring instance until the rule
+  fires. The actions are atomic: a `wait` or `sync` written there is `E0902`,
+  and one reached through a call is `E0425`.
+
 ## Default clock of a TCM
 
 In the body of an `@event` TCM, `event` (bound to the instance's physical

@@ -77,8 +77,7 @@
 //! - `E0119` reserved (the temporal expression of an `expect`/`assume`
 //!   member now reports `E0120` when missing)
 //! - `E0120` unsupported, unexpected or missing temporal-expression
-//!   construct (clause 12), with named messages for the recognized but
-//!   unsupported `delay(exp)` and `te exec { .. }` forms
+//!   construct (clause 12)
 //! - `E0121` `in_table` row/tuple arity mismatch (clause 4.11.8)
 //! - `E0122` `evaluate` result type cannot be inferred (clause 4.17.7) —
 //!   documented here per the migration's code allocation; raised by the
@@ -2829,23 +2828,15 @@ impl Parser {
                 event: Box::new(event),
             };
         }
-        // `te exec { actions }` runs actions on each success of `te`.
-        // The evaluator re-matches the retained history on every check,
-        // so it has no single success instant per attempt to run the
-        // actions at; that needs the per-attempt monitor cursors of the
-        // timeline model (TMP-01). The block is consumed so the
-        // diagnostic names the form.
-        if self.at_keyword("exec") {
-            self.error_here(
-                "E0120",
-                "'exec' action blocks in temporal expressions are not supported: actions need per-attempt success instants, which the retained-history evaluator does not track",
-            );
-            self.bump();
+        // `te exec { actions }` runs the actions on each success of `te`.
+        while self.eat_keyword("exec") {
             self.expect_punct("{", "E0106", "expected '{' to open the 'exec' block")?;
-            self.parse_statements();
+            let body = self.parse_statements();
             self.expect_punct("}", "E0107", "expected '}' to close the 'exec' block")?;
-            // Error recovery only, as for `delay`: the parse has failed.
-            return Some(te);
+            te = crate::ast::TemporalExpr::Exec {
+                te: Box::new(te),
+                body,
+            };
         }
         Some(te)
     }
@@ -2985,22 +2976,18 @@ impl Parser {
             )?;
             return Some(crate::ast::TemporalExpr::Detach(Box::new(inner)));
         }
-        // `delay(exp)` counts simulation time, which the virtual-cycle
-        // run loop does not model. The shape is consumed so the
-        // diagnostic names the form instead of a stray token.
-        if self.at_keyword("delay") {
-            self.error_here(
-                "E0120",
-                "'delay(exp)' is not supported: the run loop counts virtual cycles and has no simulation-time units to delay by",
-            );
-            self.bump();
+        // `delay(exp)` counts simulation time; the run loop's time unit is
+        // one virtual cycle.
+        if self.eat_keyword("delay") {
             self.expect_punct("(", "E0109", "expected '(' after 'delay'")?;
-            self.parse_expr()?;
+            let expr = self.parse_expr()?;
             self.expect_punct(")", "E0110", "expected ')' after the delay expression")?;
-            // Error recovery only: the E0120 above already fails the
-            // parse; the placeholder lets the enclosing form finish so
-            // later diagnostics stay accurate.
-            return Some(crate::ast::TemporalExpr::Cycle);
+            return Some(crate::ast::TemporalExpr::Repeat {
+                kind: crate::ast::RepeatKind::Delay,
+                low: Some(expr),
+                high: None,
+                te: Box::new(crate::ast::TemporalExpr::Cycle),
+            });
         }
         self.error_here(
             "E0120",

@@ -1432,6 +1432,10 @@ fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
         }
         Member::Expect(rule) => {
             use_temporal(model, scope, &rule.te, rule.span);
+            for body in rule.te.exec_bodies() {
+                let block = model.push_scope(scope, ScopeKind::Method);
+                declare_block(model, block, body);
+            }
             let block = model.push_scope(scope, ScopeKind::Method);
             declare_block(model, block, &rule.else_body);
         }
@@ -1491,6 +1495,7 @@ fn use_temporal(
         | T::Detach(inner) => {
             use_temporal(model, scope, inner, span);
         }
+        T::Exec { te, .. } => use_temporal(model, scope, te, span),
         T::Repeat { low, high, te, .. } => {
             for bound in [low, high].into_iter().flatten() {
                 use_expr(model, scope, bound, None);
@@ -1794,6 +1799,10 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
             Stmt::Wait { cycles, .. } => use_expr(model, scope, cycles, None),
             Stmt::WaitTemporal { te, span } | Stmt::Sync { te: Some(te), span } => {
                 use_temporal(model, scope, te, *span);
+                for body in te.exec_bodies() {
+                    let block = model.push_scope(scope, ScopeKind::Method);
+                    declare_block(model, block, body);
+                }
             }
             Stmt::Return {
                 value: Some(value), ..

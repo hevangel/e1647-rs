@@ -505,9 +505,8 @@ reading, nothing else.
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
   and arbitrary variable snapshots
   (TMP-02) remain
-  unsupported. A top-level `detach` whose operand needs more than the
-  current sampling point does not succeed, and
-  `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
+  unsupported. `detach`,
+  `delay` (in virtual cycles) and `exec` execute (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
   expect rules and temporal waits read through timeline cursors; a
   cursor reads only its operands' timelines. Temporal atoms under an explicit

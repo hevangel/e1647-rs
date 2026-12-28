@@ -767,6 +767,9 @@ pub fn check_annotation_module_scope(declarations: &[Declaration]) -> Vec<Diagno
         });
         for member in &declaration.members {
             if let Member::Expect(expect) = member {
+                for body in expect.te.exec_bodies() {
+                    state.statement_uses(body);
+                }
                 state.statement_uses(&expect.else_body);
             }
         }
@@ -2499,7 +2502,8 @@ fn temporal_operands<'a>(te: &'a TemporalExpr, out: &mut Vec<&'a Expr>) {
         | TemporalExpr::Fail(te)
         | TemporalExpr::Eventually(te)
         | TemporalExpr::Group(te)
-        | TemporalExpr::Detach(te) => temporal_operands(te, out),
+        | TemporalExpr::Detach(te)
+        | TemporalExpr::Exec { te, .. } => temporal_operands(te, out),
         TemporalExpr::Repeat { low, high, te, .. } => {
             out.extend(low.iter().chain(high.iter()));
             temporal_operands(te, out);
@@ -2547,11 +2551,11 @@ fn statement_bodies(statement: &Stmt) -> Vec<&[Stmt]> {
         | Stmt::StopRun { .. }
         | Stmt::SeqDo { .. }
         | Stmt::Wait { .. }
-        | Stmt::WaitTemporal { .. }
-        | Stmt::Sync { .. }
         | Stmt::Emit { .. }
         | Stmt::Start { .. }
         | Stmt::Compute { .. } => Vec::new(),
+        Stmt::WaitTemporal { te, .. } => te.exec_bodies(),
+        Stmt::Sync { te, .. } => te.as_ref().map_or_else(Vec::new, TemporalExpr::exec_bodies),
     }
 }
 
@@ -2569,6 +2573,7 @@ fn check_failure_actions(members: &[Member], diagnostics: &mut Vec<Diagnostic>) 
                     crate::ast::ExpectKind::Assume => "an 'assume' failure action (11.4)",
                 };
                 reject_failure_action_waits(&expect.else_body, what, diagnostics);
+                reject_exec_waits(&expect.te, diagnostics);
             }
             Member::When(when) => check_failure_actions(&when.members, diagnostics),
             _ => {}
@@ -2589,6 +2594,9 @@ fn find_check_failure_actions(statements: &[Stmt], diagnostics: &mut Vec<Diagnos
             );
             continue;
         }
+        if let Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } = statement {
+            reject_exec_waits(te, diagnostics);
+        }
         for_each_nested_body(statement, &mut |body| {
             find_check_failure_actions(body, diagnostics)
         });
@@ -2605,6 +2613,19 @@ fn reject_failure_action_waits(statements: &[Stmt], what: &str, diagnostics: &mu
         "failure actions run atomically and cannot contain time-consuming actions",
         diagnostics,
     );
+}
+
+/// `E0902` for a time-consuming action in an `exec` block of `te`.
+fn reject_exec_waits(te: &TemporalExpr, diagnostics: &mut Vec<Diagnostic>) {
+    for body in te.exec_bodies() {
+        reject_atomic_waits(
+            body,
+            "E0902",
+            "an 'exec' action block",
+            "exec actions run atomically and cannot contain time-consuming actions",
+            diagnostics,
+        );
+    }
 }
 
 /// EX-11: the expression operands of a temporal expression outside any
@@ -2808,6 +2829,9 @@ fn check_select_choice_evaluate_bodies(members: &[Member], diagnostics: &mut Vec
             }
             Member::Expect(expect) => {
                 temporal_operands(&expect.te, &mut found);
+                for body in expect.te.exec_bodies() {
+                    for_each_stmt_exprs(body, &mut |expr| found.push(expr));
+                }
                 statements = &expect.else_body;
             }
             Member::When(when) => {
@@ -2982,6 +3006,11 @@ fn check_statements<'a>(
 ) {
     for statement in statements {
         match statement {
+            Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => {
+                for body in te.exec_bodies() {
+                    check_statements(body, seen, scope, locals, method_name, diagnostics);
+                }
+            }
             Stmt::VarDecl {
                 name,
                 name_span,
@@ -3092,8 +3121,7 @@ fn check_statements<'a>(
             | Stmt::Continue { .. }
             | Stmt::Case { .. }
             | Stmt::Wait { .. }
-            | Stmt::WaitTemporal { .. }
-            | Stmt::Sync { .. }
+            | Stmt::Sync { te: None, .. }
             | Stmt::Emit { .. }
             | Stmt::Start { .. }
             | Stmt::Compute { .. }
@@ -3918,9 +3946,14 @@ fn for_each_stmt_expr<'a>(statement: &'a Stmt, f: &mut impl FnMut(&'a Expr)) {
                 for_each_stmt_exprs(default, f);
             }
         }
-        // `break`/`continue`/`stop_run`/`do` carry no expression; the
-        // temporal forms of `wait`/`sync` are the temporal engine's
-        // grammar, not walked here.
+        // Of the temporal forms of `wait`/`sync` only the `exec` action
+        // blocks are statements; the rest is the temporal grammar.
+        Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => {
+            for body in te.exec_bodies() {
+                for_each_stmt_exprs(body, f);
+            }
+        }
+        // `break`/`continue`/`stop_run`/`do` carry no expression.
         _ => {}
     }
 }
@@ -4256,6 +4289,11 @@ fn collect_statement_roots(statements: &[Stmt], roots: &mut Vec<(String, crate::
                 collect_statement_roots(then_body, roots);
                 if let Some(else_body) = else_body {
                     collect_statement_roots(else_body, roots);
+                }
+            }
+            Stmt::WaitTemporal { te, .. } | Stmt::Sync { te: Some(te), .. } => {
+                for body in te.exec_bodies() {
+                    collect_statement_roots(body, roots);
                 }
             }
             Stmt::While { cond, body, .. } => {

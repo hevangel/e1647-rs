@@ -3534,6 +3534,10 @@ fn substitute_temporal(te: &mut crate::ast::TemporalExpr, ctx: &mut Subst) {
         | TemporalExpr::Eventually(inner)
         | TemporalExpr::Detach(inner)
         | TemporalExpr::Group(inner) => substitute_temporal(inner, ctx),
+        TemporalExpr::Exec { te, body } => {
+            substitute_temporal(te, ctx);
+            substitute_statements(body, ctx);
+        }
         TemporalExpr::Repeat { low, high, te, .. } => {
             for bound in low.iter_mut().chain(high.iter_mut()) {
                 substitute_expr(bound, ctx);
@@ -4116,6 +4120,13 @@ fn collect_statement_spellings(statement: &crate::ast::Stmt, out: &mut Vec<(Stri
                 }
             }
         }
+        crate::ast::Stmt::WaitTemporal { te, .. } | crate::ast::Stmt::Sync { te: Some(te), .. } => {
+            for body in te.exec_bodies() {
+                for statement in body {
+                    collect_statement_spellings(statement, out);
+                }
+            }
+        }
         crate::ast::Stmt::While { cond, body, .. } => {
             collect_expression_spellings(cond, out);
             for statement in body {
@@ -4330,6 +4341,13 @@ fn resolve_statement_typeof(
             }
             if let Some(else_body) = else_body {
                 for inner in else_body {
+                    resolve_statement_typeof(inner, env, names);
+                }
+            }
+        }
+        crate::ast::Stmt::WaitTemporal { te, .. } | crate::ast::Stmt::Sync { te: Some(te), .. } => {
+            for body in te.exec_bodies_mut() {
+                for inner in body {
                     resolve_statement_typeof(inner, env, names);
                 }
             }

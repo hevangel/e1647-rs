@@ -613,14 +613,23 @@ fn detached_yield_rhs_continues_the_lhs_attempt() {
 }
 
 #[test]
-fn delay_and_exec_report_precise_unsupported_diagnostics() {
-    let delay = parse_temporal_expression("{@a; delay(10)}").expect_err("delay");
-    assert!(
-        delay.contains("E0120") && delay.contains("'delay(exp)'"),
-        "{delay}"
-    );
-    let exec = parse_temporal_expression("{@a; @b} exec { out(\"x\"); }").expect_err("exec");
-    assert!(exec.contains("E0120") && exec.contains("'exec'"), "{exec}");
+fn delay_and_exec_parse() {
+    let delay = parse_temporal_expression("{@a; delay(10)}").expect("delay");
+    let TemporalExpr::Sequence { items } = &delay else {
+        panic!("expected a sequence: {delay:?}");
+    };
+    assert!(matches!(
+        &items[1],
+        TemporalExpr::Repeat {
+            kind: e1647::ast::RepeatKind::Delay,
+            ..
+        }
+    ));
+    let exec = parse_temporal_expression("{@a; @b} exec { out(\"x\"); }").expect("exec");
+    assert!(matches!(&exec, TemporalExpr::Exec { body, .. } if body.len() == 1));
+    for text in ["delay 1", "delay(1", "@a exec out(1)", "@a exec { out(1);"] {
+        parse_temporal_expression(text).expect_err(text);
+    }
     // An unrelated unsupported construct keeps the generic message.
     let other = parse_temporal_expression("{@a; 3}").expect_err("other");
     assert!(

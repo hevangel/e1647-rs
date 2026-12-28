@@ -160,8 +160,8 @@ in the same pull request that lands the work.
       `change/rise/fall(exp)` edge samples, `{;}` sequences, `=>`
       yield, `and`/`or`/`not`/`fail`/`eventually`, `[n]*`/`~[l..h]*`/
       `[l..h]*` repeats, the `te @event` sampling operator and
-      `detach(te)`; `delay`/`exec` parse and report specific `E0120`
-      diagnostics) with the `else` failure
+      `detach(te)`, `delay` and
+      `exec`) with the `else` failure
       body parsed as ordinary actions, and temporal `wait` statements
       parse the same grammar (13.2.4, including the readability-only
       `until`), as do the `sync` synchronization actions (13.2.3, bare
@@ -237,8 +237,8 @@ in the same pull request that lands the work.
       receivers. Scoped action/list callbacks and observation remain atomic
       (classified in the
       [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)) —
-      `delay`/`exec` TEs (`detach` evaluates on the single global
-      timeline), select
+      simulator time units for
+      `delay`, select
       choice policies beyond the constant-expression subset (the
       full choice-expression grammar and soft-order interactions),
       `$1`-`$27` match captures, and cross-file include-order visibility now
