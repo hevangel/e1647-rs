@@ -51,11 +51,40 @@ pub enum TokenKind {
     Punctuation(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Position {
+    /// Byte offset. For a token of an imported file the bits from
+    /// [`Position::FILE_SHIFT`] up carry the file tag, so positions of
+    /// different files never collide; [`Position::offset`] removes it.
     pub byte: usize,
     pub line: usize,
     pub column: usize,
+}
+
+impl Position {
+    /// Where the file tag starts in [`Position::byte`].
+    pub const FILE_SHIFT: u32 = 24;
+
+    /// The byte offset within the file.
+    pub fn offset(&self) -> usize {
+        self.byte & ((1 << Self::FILE_SHIFT) - 1)
+    }
+
+    /// Which imported file the position is in; 0 is the entry file (and
+    /// synthetic positions). See [`crate::imports::Loaded::file_of`].
+    pub fn file_tag(&self) -> usize {
+        self.byte >> Self::FILE_SHIFT
+    }
+}
+
+impl fmt::Debug for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Position")
+            .field("byte", &self.offset())
+            .field("line", &self.line)
+            .field("column", &self.column)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

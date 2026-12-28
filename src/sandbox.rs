@@ -90,7 +90,7 @@ impl Response {
             );
         }
         // Bundle responses add a `file` member to each diagnostic: the
-        // bundle path for parse-stage diagnostics, otherwise null.
+        // bundle path its position is in.
         let file = |index: usize| match &self.bundle {
             None => String::new(),
             Some(bundle) => format!(
@@ -104,8 +104,8 @@ impl Response {
         let diagnostics = self.diagnostics.iter().enumerate().map(|(index, diagnostic)| format!(
             "{{\"code\":{},\"message\":{},\"start\":{{\"byte\":{},\"line\":{},\"column\":{}}},\"end\":{{\"byte\":{},\"line\":{},\"column\":{}}}{}}}",
             json_string(diagnostic.code), json_string(&diagnostic.message),
-            diagnostic.start.byte, diagnostic.start.line, diagnostic.start.column,
-            diagnostic.end.byte, diagnostic.end.line, diagnostic.end.column, file(index),
+            diagnostic.start.offset(), diagnostic.start.line, diagnostic.start.column,
+            diagnostic.end.offset(), diagnostic.end.line, diagnostic.end.column, file(index),
         )).collect::<Vec<_>>().join(",");
         let coverage = self.coverage.iter().flat_map(|ty| ty.groups.iter().map(|group| {
             let items = group.items.iter().map(|item| {
@@ -395,19 +395,27 @@ pub fn evaluate_bundle(
     });
     let (diagnostic_files, diagnostics) = loaded
         .diagnostics
-        .into_iter()
-        .map(|entry| (entry.file, entry.diagnostic))
+        .iter()
+        .map(|entry| (entry.file.clone(), entry.diagnostic.clone()))
         .unzip();
     response.diagnostics = diagnostics;
     response.bundle = Some(BundleInfo {
         entry: entry.to_owned(),
-        files: loaded.files,
+        files: loaded.files.clone(),
         diagnostic_files,
     });
     if !response.diagnostics.is_empty() {
         return response;
     }
-    finish(response, &loaded.declarations)
+    let mut response = finish(response, &loaded.declarations);
+    if let Some(bundle) = &mut response.bundle {
+        bundle.diagnostic_files = response
+            .diagnostics
+            .iter()
+            .map(|diagnostic| loaded.file_of(diagnostic.start).unwrap_or(entry).to_owned())
+            .collect();
+    }
+    response
 }
 
 /// An API error: stable code and message.

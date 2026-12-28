@@ -544,17 +544,19 @@ reading, nothing else.
 - When-qualified extensions such as `extend INC'kind s_seq` (the qualifier
   is ignored; write `when INC'kind` inside `extend s_seq`), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
-- The remaining out-of-scope list of the 2019 migration plan (TLM
-  sockets, the legacy `.xls` format, vendor coverage-database interchange (the
+- TLM (ports, sockets and `using prefix=` connections) is an explicit
+  exclusion: `interface_port`, `tlm_initiator_socket` and
+  `tlm_target_socket` member declarations report `E0744`.
+- The remaining out-of-scope list of the 2019 migration plan (the legacy `.xls` format, vendor coverage-database interchange (the
   project-owned `.ucd` format landed in wave 37,
   [COVERAGE_DATABASE.md](COVERAGE_DATABASE.md)), message-manager
   tables, encryption, the full reflection model) — semaphores moved out
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 48,
-103 of its 140 tasks (73.6%) are checked; the 85% goal needs 119, a gap of
-16 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 49,
+104 of its 140 tasks (74.3%) are checked; the 85% goal needs 119, a gap of
+15 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

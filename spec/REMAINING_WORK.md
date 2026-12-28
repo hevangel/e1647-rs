@@ -12,7 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 48 advanced TS-01 (shared enumerands bind by the expected
+**Progress.** Wave 49 completed STD-01 (TLM is an explicit exclusion,
+`E0744`) and advanced TS-01 (diagnostics name the imported file they are in;
+still open): 104 of 140 tasks (74.3%) are checked and the 85% goal needs 119,
+15 more. Wave 48 advanced TS-01 (shared enumerands bind by the expected
 type in the checker and at run time; still open) and completed GEN-12
 (temporal `keep` diagnostic): 103 of 140 tasks (73.6%) are checked and the
 85% goal needs 119, 16 more. Wave 47 completed GEN-02 (list sums and permutations),
@@ -49,7 +52,7 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 44 tasks are open.
+**What blocks 85%.** Counted from this file's task list: 43 tasks are open
 30 of them have at least one unchecked dependency, and 14 have all
 dependencies met (TS-01, LANG-11, LANG-17, GEN-02, GEN-04, EX-14, COV-01,
 HDL-01, WEB-03, WEB-06, QUAL-01, STD-01, STD-03, STD-06).
@@ -215,8 +218,9 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
     declaring type silently;
   - unknown identifiers in methods are reported when executed (`E0401`), not
     statically;
-  - the CLI attributes `E0201` to the declaring file since wave 48; other
-    checker diagnostics from imported files still name the entry file;
+  - since wave 49 every diagnostic from an imported file (parse, checking,
+    elaboration, typing and run time) names that file, in the CLI and in
+    browser bundles (`tests/name_binding.rs`);
   - `elab.rs` builds a temporary composed-field index for `typeof()`, and
     `parser::parse` builds its own model for the per-file pass;
   - runtime storage and event identity are keyed by strings, and fallback
@@ -1706,10 +1710,14 @@ Sources: `docs/e1647-rs_IEEE1647-2019_migration_plan.md` section 3 and
 into a milestone; semaphores are **not** in this list because clause 33
 structs already landed.
 
-- [ ] **STD-01 (L, candidate) — Model TLM.** Support
+- [x] **STD-01 (L, candidate) — Model TLM.** Support
   `interface_port ... using context, prefix=` and TLM socket changes.
   **Done when:** a scoped TLM model and independently authored examples are
-  documented, or the exclusion remains explicit.
+  documented, or the exclusion remains explicit. Wave 49 closes it on the
+  second branch: TLM is not modelled; `interface_port`,
+  `tlm_initiator_socket` and `tlm_target_socket` member declarations
+  report `E0744` (`tests/tlm_exclusion.rs`), and the exclusion is listed
+  under the deliberate scope boundaries.
 - [x] **STD-02 (M, candidate) — Implement Excel table readers.** Replace
   `excel_to_table()` / `read_table_from_excel()` stubs with a reviewed,
   dependency-conscious reader. **Done when:** supported formats/errors are
@@ -1783,6 +1791,8 @@ product decision rather than routine cleanup:
 
 - **IEEE 1647-2019 only.** There is no 2016 mode or per-revision test split.
   Legacy material is shared-subset/differential evidence only.
+- **No TLM model.** TLM ports and sockets (STD-01) are excluded and report
+  `E0744`.
 - **No conformance or commercial-compatibility claim.** A green corpus is
   evidence about that corpus, not about the whole standard.
 - **Resource bounds are not standard restrictions.** Coverage's 65536-based

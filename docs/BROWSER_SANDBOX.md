@@ -78,10 +78,9 @@ URLs or host state outside itself. Native code uses
 
 Bundle responses add, within response version 1, `entry`, `files` (the
 paths actually loaded, in load order, entry last) and a `file` member on
-every diagnostic. `file` is the bundle path for parse-stage and import
-diagnostics, whose positions are within that file. Diagnostics from later
-stages (well-formedness over the merged files, composition, typing and
-run) have `file: null`, because their spans carry no file identity yet.
+every diagnostic. `file` is the bundle path the diagnostic's position is in,
+for every stage (import, parse, well-formedness, composition, typing and
+run); a diagnostic with no source position names the entry file.
 Single-source responses are unchanged and omit these members.
 
 ## Host-capability decision (WEB-04)
