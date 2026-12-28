@@ -1,0 +1,9 @@
+18:13: error[E0228]: a 'check that' failure action (16.3.2.1) contains a temporal 'wait'; failure actions run atomically and cannot contain time-consuming actions
+18:42: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'wait'; failure actions run atomically and cannot contain time-consuming actions
+19:13: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'sync'; failure actions run atomically and cannot contain time-consuming actions
+19:42: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'sync'; failure actions run atomically and cannot contain time-consuming actions
+20:13: error[E0228]: a 'check that' failure action (16.3.2.1) contains a temporal 'wait'; failure actions run atomically and cannot contain time-consuming actions
+11:9: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+11:35: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+14:9: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+14:30: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)

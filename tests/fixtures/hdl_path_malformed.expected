@@ -1,0 +1,8 @@
+3:19: error[E0102]: expected a path segment after the opening quote
+4:22: error[E0102]: expected '.' or a closing quote in the quoted path
+5:27: error[E0102]: expected a path segment after '.'
+6:27: error[E0102]: expected an index expression inside '[...]'
+7:28: error[E0102]: expected ']' before the closing quote in the indexed HDL path
+8:24: error[E0102]: expected an escaped HDL identifier after '\'
+9:24: error[E0102]: whitespace is not allowed inside a quoted HDL path
+10:29: error[E0102]: expected '.' or a closing quote in the quoted path

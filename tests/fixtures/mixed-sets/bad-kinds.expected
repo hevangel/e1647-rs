@@ -1,0 +1,2 @@
+5:19: error[E0223]: set membership operand has kind 'string' — a numeric, boolean or enumeral value is required
+6:24: error[E0223]: the comparison compares 'int' with 'string'

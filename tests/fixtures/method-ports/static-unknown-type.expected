@@ -1,0 +1,1 @@
+3:5: error[E0430]: method port 'p' refers to unknown method_type 'missing_t'

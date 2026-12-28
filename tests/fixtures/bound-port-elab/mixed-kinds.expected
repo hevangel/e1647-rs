@@ -1,0 +1,1 @@
+7:5: error[E0427]: the keep bind set of 'd' in 'mix_u' mixes simple port(s) 'd' with event port(s) 'ev'; a bound set mixing simple and event ports has no shared value (9.13)

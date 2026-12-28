@@ -29,11 +29,20 @@
 //! unsupported shapes fall back to the
 //! rejection sampler, **not** a general constraint solver: fields are
 //! sampled inside their declared bounds and rejected when a required
-//! predicate is false. Generation tries the soft constraints together
-//! first and can retry with the hard constraints alone if that pass fails.
+//! predicate is false. Generation relaxes soft constraints by priority
+//! (GEN-05, see `SoftSelection`): later-declared soft constraints win,
+//! and a site tries soft subsets in priority order (at most 32, exact up
+//! to five soft constraints) before a final hard-only pass.
 //! Rejection sampling tries up to 1000 candidates per pass. A `when` subtype view's determinant
-//! fields are fixed to the view's values (6.7) and never sampled, while
-//! the enclosing type's when-block constraints stay unenforced. Every
+//! fields are fixed to the view's values (6.7) and never sampled. The
+//! constraints of the instance's active `when` views (nested views
+//! included) apply with the nominal type's constraints, both in a
+//! whole-object `gen` and in explicit `gen field`, `gen obj.field`, scalar
+//! `gen` and `chosen_from` co-constraints inside such an instance (GEN-10).
+//! Outside a whole-object `gen`, a view constraint that names a field
+//! introduced by a `when` view joins only where that field's per-view
+//! slot is the one generated (a view-declared struct field), and a scalar
+//! `gen` of a determinant ignores the views it determines. Every
 //! run takes an explicit seed and is fully deterministic per backend.
 //!
 //! The clause 10.5.8 `target chosen_from read_only(list)` keep form is
@@ -44,9 +53,13 @@
 //! (declared in the structs along the path) are evaluated with each
 //! candidate bound, and one satisfying element is picked uniformly with
 //! the seeded RNG. An empty list, or no satisfying element, is a
-//! generation contradiction (`E0417`). Pointer-equality constraints on
-//! the target are an unsupported shape (`E0402`); there is no ICFS
-//! machinery in this stage for the target to participate in.
+//! generation contradiction (`E0417`). Inside `gen` of the enclosing
+//! instance, a failed choice redraws the other fields, and after 100
+//! failures (at once when a whole-object equality binds another field to
+//! the target) the element is chosen first and the other fields are solved
+//! around it, its integer leaves being constants (GEN-08). Comparisons of
+//! the target as a whole object are evaluated like any other constraint.
+//! A list that the same `gen` draws is only filtered.
 //!
 //! Range-generated (`~`) fields (clause 6.9.7) are excluded from that
 //! sampling like `!` fields: after the other fields are concrete, each
@@ -64,12 +77,15 @@
 //! - `E0403` division by zero
 //! - `E0404` list index out of range
 //! - `E0405` call to an unsupported routine or list method
+//! - `E0540` a `files.*` routine that mutates the host file system (non-goal)
 //! - `E0406` recursion too deep
 //! - `E0407` no solution found for the constraints (1000 attempts)
 //! - `E0408` simulator bridge error from the `hdl_*` routines
 //! - `E0409` cycle budget exceeded (runaway TCM)
-//! - `E0410` unsupported string-match pattern shape (`/.../` or a
-//!   native meta-character)
+//! - `E0410` invalid or unsupported string-match pattern (a malformed
+//!   `/.../` expression, or a form `crate::string_match` does not
+//!   evaluate); for `set_check`, an AWK-style `/.../` match string; for
+//!   `set_check_by_name`, any wildcard
 //! - `E0411` `list_ptr==` operands must be lists of the same type
 //! - `E0412` `in_table` element type mismatch (clause 4.11.8): a tuple
 //!   element and a row element of incompatible kinds
@@ -82,12 +98,19 @@
 //! - `E0417` `chosen_from` contradiction (10.5.8): the read-only list is
 //!   empty, or none of its elements satisfies the other constraints on
 //!   paths through the target
+//! - `E0981` an `extend <type>: [..]` of a type that is not enumerated
+//!   (EX-14; raised by the checker)
+//! - `E0980` the joint generation of active `when` subtypes exceeds a
+//!   resource bound (GEN-11)
 //! - `E0317` a constraint involving a range-generated field whose shape
 //!   the reduced-set pass does not support (10.3.13; raised from `gen`)
 //! - `E0419` a call to a recognised 2019 predefined-library name that
-//!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`])
-//! - `E0420` `do_bind()` outside the connect_ports() generation
-//!   sub-phase (9.13.3)
+//!   is not implemented in this stage (see [`UNIMPLEMENTED_2019`]), and
+//!   the recognised but unmodeled `ERROR_AUTOMATIC` check effect
+//! - `E0420` a binding or lifecycle routine called outside the phase it
+//!   is legal in: `do_bind()`, `do_bind_unit()`, `connect()` or
+//!   `remap_hdl_path()` outside the connect_ports() generation sub-phase (9.13.3), and
+//!   `rerun()` outside the run phase (28.3.5.1)
 //! - `E0421` a blocking clause 33 call (`up()`/`down()`/`lock()`) that
 //!   must suspend but runs in a non-suspendable context (an atomic
 //!   region or a non-scheduled method)
@@ -97,6 +120,130 @@
 //! - `E0423` `locker.release()` by an entity that does not hold the lock,
 //!   or on a locker nothing holds (31.2.5: `lock()` and `release()` are
 //!   issued by the same entity)
+//! - `E0424` a `keep` form that can neither gate generation nor be
+//!   consumed as a recorded binding or attribute (GEN-07, see
+//!   "Keep-form classification" below); reported before the setup phase
+//!   through the run diagnostics, and the run continues without it
+//! - `E0425` a `wait`, `sync` or temporal wait reached inside a
+//!   permanently atomic boundary (EX-04): generation (a `gen` action, the
+//!   implicit root generation and the `pre_generate()`/`post_generate()`
+//!   hooks), coverage observation, or a `check that` / `expect` failure
+//!   action, directly or through a called method. These regions have no
+//!   continuation and must not advance time; direct waits in failure
+//!   actions are already `E0228` from the well-formedness pass. Clause 33
+//!   blocking calls there stay `E0421`, naming the boundary
+//! - `E0427` a `port$` read or write on a simple port whose bound set
+//!   (9.13) has no single value source: two or more different
+//!   `hdl_path()` bindings among its members, or an event port bound
+//!   into it (LANG-20, see "Bound port values" below)
+//! - `E0428` a bound-port direction violation (LANG-22): an e write
+//!   to an `in` port, or more than one `out` port in a bound set
+//!   (simple or event ports; `keep bind` sets report it at
+//!   elaboration, `do_bind_unit()` sets when the call binds them,
+//!   LANG-26); `do_bind_unit()` checks the whole set, so edges joined
+//!   with `keep bind` or earlier calls count (LANG-28). `emit` on an
+//!   `in` event port is deliberately allowed (an `in` port is
+//!   driven by the HDL side, and e code emitting it stands in for that
+//!   trigger, which tests rely on); `unit-binding/emit_in_event_port`
+//!   pins it
+//! - `E0429` a bound-port element type problem (LANG-22): the members of
+//!   a bound set declare different element types, or a written value
+//!   does not convert to the port's element type
+//! - `E0430` a method-port declaration problem found at elaboration
+//!   (LANG-19): an unknown `method_type`, an `in` method
+//!   port without a matching `port$` implementing method, or an `out`
+//!   method port that has one
+//! - `E0431` a method-port connection or call conflict at run time
+//!   (LANG-19): wrong directions, different `method_type`s, a method
+//!   port joined to another port kind, a second target for an `out`
+//!   port, `keep bind(p, empty)`, or a call through an unconnected `out`
+//!   port
+//! - `E0800` a vector written to or read from a simple port whose element
+//!   type has an explicit bit width (`uint(bits: N)`, `bit`, `byte`,
+//!   `nibble`) that differs from the vector's width (HDL-03)
+//!
+//! Method ports (LANG-19, 9.13). `method_type NAME(params) [: type];`
+//! declares a signature; `p: in|out method_port of NAME is instance;`
+//! declares a port. These rules are implementation decisions that
+//! await qualification (no public source gives the exact semantics): an
+//! `in` port is implemented by a method of the same unit named `p$`
+//! (`p$(x: int): int is { .. }`); an `out` port is called as `p$(args)`
+//! (bare, or `unit.p$(args)`) and runs the `in` port's method on the
+//! connected unit; `out.connect(in)` needs identical method types, runs
+//! only in connect_ports() and joins one `out` port to one `in` port
+//! (an `in` port takes many); `disconnect()` removes the connection.
+//! `keep bind` and `do_bind_unit()` do not bind method ports.
+//!
+//! ## Bound port values (LANG-20, 9.13)
+//!
+//! Simple ports joined by `keep bind(p, q)` or `do_bind_unit()` share
+//! one value across their bound set. With one HDL path in the set
+//! (several members naming the same path count once), every member
+//! reads and writes that HDL object. With none, the interpreter holds
+//! the value: a write stores it on each member of the writer's bound
+//! set at the time of the write, and a never-written member reads 0
+//! (elaboration keeps no element type, so no type default or
+//! conversion applies). A `disconnect()`ed port keeps the last value it
+//! held and then holds its own writes; any other lone port with no HDL
+//! path reports `E0401` on access. Port directions are not kept either, so any
+//! member may be read or written. Two different HDL paths in one set,
+//! or an event port in a simple port's set, report `E0427` on access.
+//! A sampled event-port edge occurs once on each port of the sampled
+//! port's bound set, and each port occurs at most once per sampling
+//! pass: two bound event ports with HDL paths occur once per edge. These
+//! rules are implementation decisions, not checked against a reference
+//! simulator. See [`Interp::simple_port_source`].
+//!
+//! ## Keep-form classification (GEN-07)
+//!
+//! Every parsed `keep` falls in one of three classes; none is dropped
+//! without a trace:
+//!
+//! 1. **Value constraints** — every form not listed below. They gate
+//!    `gen` through the solver or the rejection predicate. A predicate
+//!    the interpreter cannot evaluate (an unknown port attribute such as
+//!    `p.buffer_size()`) fails generation with its own diagnostic. Open
+//!    gap: unit instances below `sys` are instantiated, not generated,
+//!    so the value constraints of those unit types gate nothing yet.
+//! 2. **Recorded bindings and attributes** — consumed outside the value
+//!    problem, so generation skips them on purpose: the whole-constraint
+//!    `<port>.hdl_path() == "<path>"` on a port of the declaring type
+//!    (the port's HDL binding, recorded by elaboration);
+//!    `<event port>.edge() == change|rise|fall|any_change` (9.7.3, the
+//!    event-port sampler); `<field>.pack_options() == ..` and
+//!    `<field>.per_inst_cover() == ..` naming a field of the same
+//!    declaration (7.3.4/7.3.5, recorded in `unit_attributes`); and
+//!    `keep bind(p, q)` between two ports of the declaring unit or
+//!    `keep bind(p, empty)` (9.13, the port binding model).
+//! 3. **Unsupported** — any other `keep bind`, and any constraint that
+//!    calls `hdl_path()`, `delayed()`, `edge()`, `pack_options()` or
+//!    `per_inst_cover()` without being exactly a class-2 form: unit
+//!    `hdl_path()`, `delayed()` (no write-delay model exists), an
+//!    attribute combined with other operators (`x == 1 or
+//!    p.hdl_path() == "a"`), and so on. These report `E0424`.
+//!
+//! `select` distributions (GEN-06) and `chosen_from` (GEN-08) keep their
+//! own paths and are not classified here.
+//!
+//! ## `select` distributions (GEN-06, 10.3.12.3)
+//!
+//! A `<field> == select { <weight> : <choice>; .. }` conjunct (either
+//! operand order) biases the field within its current legal range: the
+//! declared range narrowed by the site's simple domain constraints and,
+//! for ranges of at most 4096 values, by the predicates over the field
+//! alone. Choices are values, `[a, b .. c]` range lists, `min`, `max`,
+//! `edges`, `others` (inside the range and not named by a value arm),
+//! `normal(center, stddev)` and `pass` (no bias). Numeric, bool and
+//! enumerated fields are supported (`min`/`max`/`edges`/`normal` need a
+//! numeric field). Each attempt redraws: arms with no value in the range
+//! are ineligible, later selects on a field draw first and earlier ones
+//! refine within the chosen arm, and a select with no eligible weight
+//! leaves the field unbiased. In the soft order selects rank below every
+//! ordinary soft constraint. A select anywhere else in a constraint, a
+//! non-constant or negative weight, an unevaluable choice and an
+//! unsupported field type report `E0426`. In action position a select is
+//! one weighted draw per evaluation over value, range-list and `normal`
+//! choices; the range keywords report `E0426` there.
 //!
 //! ## Execution phases (Table 1, 28.3; generation sub-phases 9.13)
 //!
@@ -105,16 +252,16 @@
 //! `pre_generate()` and `post_generate()` depth-first over the field
 //! tree, then the binding passes `connect_pointers()` →
 //! `connect_ports()` → `check_generation()`, 9.13.2-9.13.4) → run
-//! (sys's `run()` blocks as the main coroutine; after the scheduler
-//! drains, `run()` on every other live field-tree instance, depth-first
-//! in field order) → extract (`extract()`, 28.3.3.6) → check
+//! (sys's `run()` blocks as the main coroutine, then `run()` of every
+//! other field-tree instance as its own coroutine, depth-first in field
+//! order, then the started TCMs and TCM sequence bodies) → extract (`extract()`, 28.3.3.6) → check
 //! (`check()`, 28.3.3.7, then the 11.4 expect/assume rule pass) →
 //! finalize (`quit()` then `finalize()`, 28.3.3.8). The field tree is
 //! the instance fields under `sys` (lists flattened, NULLs skipped);
 //! structs created outside it (a local `var`'s `gen`/`new`) take no
 //! phase calls. All the hooks are initially empty — a type that does
-//! not define one contributes nothing. A `stop_run()` skips the
-//! remaining phases. Coverage grading needs no move: collection is
+//! not define one contributes nothing. A `stop_run()` ends the run phase;
+//! extract, check and finalize still follow. Coverage grading needs no move: collection is
 //! emit-driven (14.2) and the grade is computed lazily (the report, or
 //! `covers.compute_overall_grade()`).
 //!
@@ -142,10 +289,9 @@
 //! equality) are depth-bounded so a list that was illegally stored inside
 //! itself renders or compares unequal instead of overflowing the stack.
 //! A list value also carries the declared element type of its creation
-//! site when it is known (`list of int` → `"int"`); the value model does
-//! not infer it from the items, so the `list_ptr==` same-type check is
-//! skipped for a pair where either side's creation site could not know —
-//! a documented approximation.
+//! site when it is known (`list of int` → `"int"`). `list_ptr==` requires
+//! both element types to be known and equal; an unknown creation-site
+//! type reports E0411 instead of silently comparing identity.
 //!
 //! ## Clause 27 list pseudo-methods — documented gaps
 //!
@@ -191,8 +337,9 @@
 //! `emit` records the firing and immediately executes the event's `on`
 //! action blocks (clause 11.2), in composition order, on the instance
 //! the event path resolves to. The simulator-side triggers fire through
-//! the same machinery: `rise/fall/change(HDL expression) @sim` events
-//! (11.1.4.2) and bound event ports (9.5, 9.7.3) are sampled every
+//! the same machinery: events whose trigger items all sample `@sim`
+//! (11.1.4.2: edge, `true(exp)`, bare/`cycle` items, `or` lists and
+//! single-operator grouped guards) and bound event ports (9.5, 9.7.3) are sampled every
 //! virtual cycle while an HDL source is available — a live session or
 //! the injected per-cycle test seam ([`crate::hdl::SignalSource`]);
 //! without one they never fire (HDL signals without a simulator). A TCM
@@ -201,14 +348,16 @@
 //! the one-cycle implicit sync of the stand-alone model.
 
 use crate::ast::{
-    BinaryOp, DeclarationKind, EventDecl, Expr, Field, KeepConstraint, MethodDecl, OnDecl,
-    ScalarBase, Stmt, TypeExpr, UnaryOp, WhenQualifier,
+    BinaryOp, DeclarationKind, Expr, Field, KeepConstraint, MethodDecl, OnDecl, ScalarBase, Stmt,
+    TypeExpr, UnaryOp, WhenQualifier,
 };
 use crate::diagnostic::Diagnostic;
 use crate::elab::Elaborated;
 use crate::lexer::Position;
 use crate::lexer::Token;
 use crate::lexer::TokenKind;
+use crate::numeral::SlotBits;
+use crate::resolve::Namespace;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -222,14 +371,79 @@ pub struct RunResult {
     pub output: String,
     pub diagnostics: Vec<Diagnostic>,
     pub coverage: Vec<crate::coverage::TypeCoverage>,
+    /// Occurrence and sample timelines (TMP-01); temporal waits and rules
+    /// execute from these.
+    pub shadow_timelines: crate::timeline::TimelineSet,
+    /// Inconsistencies between the global cycle timeline and the event
+    /// timelines (TMP-01). Always 0 when they agree.
+    pub shadow_divergences: u64,
     /// Failed DUT checks, independent of fatal interpreter diagnostics.
     pub dut_errors: usize,
+    /// Failed DUT checks whose effect was set to WARNING (16.3.6).
+    pub dut_warnings: usize,
+    /// The run's log is its captured `output`; each
+    /// `files.flush_log_file()` call (30.5.16) records the output length
+    /// at the call, the prefix committed by that flush.
+    pub log_flushes: Vec<usize>,
+    /// The `set_config`/`set_config_max` state at the end of the run
+    /// (29.9). See `docs/RUNTIME_CONFIG.md` for the accepted surface.
+    pub runtime_config: RuntimeConfig,
+}
+
+/// The radix the `print` action uses for integer values, selected by
+/// `set_config(print, radix, dec|hex|bin)`. Decimal is the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrintRadix {
+    #[default]
+    Dec,
+    Hex,
+    Bin,
+}
+
+/// Accepted runtime configuration (29.9). Configuration values are
+/// implementation-defined; this is the implementation's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeConfig {
+    /// The `cover` category. Runtime collection starts disabled.
+    pub cover: crate::coverage::CoverageConfig,
+    /// The `print` category's `radix` option.
+    pub print_radix: PrintRadix,
+    /// The `memory` category's `gc_threshold` option. The interpreter
+    /// has no garbage collector, so the value is validated and recorded
+    /// without further effect. `None` until a call sets it.
+    pub memory_gc_threshold: Option<u64>,
+    /// The coverage hierarchy configuration recorded by the LANG-16
+    /// `covers.*` calls.
+    pub coverage_hierarchy: crate::coverage::CoverageHierarchy,
+    /// The `message` category and the messages recorded under it
+    /// (STD-03, `docs/RUNTIME_CONFIG.md`).
+    pub messages: crate::messages::MessageConfig,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            cover: crate::coverage::CoverageConfig {
+                mode: false,
+                ..Default::default()
+            },
+            print_radix: PrintRadix::Dec,
+            memory_gc_threshold: None,
+            coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
+            messages: crate::messages::MessageConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 #[allow(clippy::derive_partial_eq_without_eq)] // Real(f64) has no total equality
 pub enum Value {
     Int(i128),
+    /// A nine-state logic vector from an MVL literal (LANG-01,
+    /// `crate::numeral`). Only `==`/`!=` between vectors and operations
+    /// on fully known levels are defined. A simple port transports a
+    /// vector to and from the HDL side (HDL-03).
+    Mvl(crate::numeral::MvlVector),
     Real(f64),
     Bool(bool),
     Str(String),
@@ -576,6 +790,32 @@ struct Frame {
     return_type: Option<TypeExpr>,
     /// The selected view remains available to a suspended method.
     method_owner: Option<String>,
+    /// The TCM's sampling event, bound to its physical key: the default
+    /// sampling clock of the body's temporal actions (17.1.2). `None`
+    /// outside a TCM and for the every-cycle events.
+    clock: Option<String>,
+}
+
+fn restore_binding(frame: &mut Frame, name: &str, value: Option<Value>, ty: Option<TypeExpr>) {
+    match value {
+        Some(value) => frame.locals.insert(name.to_owned(), value),
+        None => frame.locals.remove(name),
+    };
+    match ty {
+        Some(ty) => frame.local_types.insert(name.to_owned(), ty),
+        None => frame.local_types.remove(name),
+    };
+}
+
+/// `get_csv_file_name`, `get_excel_file_name` or `get_excel_sheet_name`
+/// (32.3) of a table or row with this source.
+fn table_source_name(routine: &str, file: Option<&str>, sheet: Option<&str>) -> String {
+    let name = match (routine, sheet) {
+        ("get_csv_file_name", None) | ("get_excel_file_name", Some(_)) => file,
+        ("get_excel_sheet_name", _) => sheet,
+        _ => None,
+    };
+    name.unwrap_or_default().to_owned()
 }
 
 struct InstanceRule {
@@ -589,6 +829,33 @@ struct InstanceRule {
     monitor: crate::temporal::RuleMonitor,
     start: usize,
     retired: bool,
+    path: crate::timeline::PathCursor,
+    // Event references can be rebound between attempts (TMP-04). The
+    // monitors of one rule form a family, one per distinct binding.
+    family: usize,
+    /// The cycle ranges (`from`, `until`) in which this binding starts
+    /// attempts; an open range marks the binding in effect.
+    windows: Vec<(u64, Option<u64>)>,
+    rebind_failed: bool,
+    /// The sampling points whose `exec` blocks have run.
+    exec_seen: usize,
+}
+
+impl InstanceRule {
+    fn current(&self) -> bool {
+        self.windows
+            .last()
+            .is_some_and(|(_, until)| until.is_none())
+    }
+}
+
+/// The most distinct event bindings one rule instance monitors.
+const RULE_BINDING_LIMIT: usize = 64;
+
+/// The sampling clock of an edge sample, see [`Interp::temporal_clock`].
+enum TemporalClock {
+    Global,
+    Stream(Option<crate::timeline::SampleId>),
 }
 
 #[derive(Clone, Copy)]
@@ -597,8 +864,10 @@ enum TemporalEdgeValue {
     Real(f64),
 }
 
+#[derive(Clone)]
 struct TemporalEdgeHistory {
     context: u64,
+    event: Option<String>,
     routine: crate::ast::EdgeRoutine,
     expr: Expr,
     cycle: u64,
@@ -610,7 +879,11 @@ struct TemporalWaitSampling {
     te: crate::ast::TemporalExpr,
     frame: Frame,
     me: Option<usize>,
-    observed: usize,
+    /// The last cycle whose sampling points have all been checked.
+    observed: u64,
+    path: crate::timeline::PathCursor,
+    /// The `exec` blocks already run: (position, sampling point).
+    fired: BTreeSet<(usize, (u64, u32))>,
 }
 
 /// Completed evaluation nodes retain their values across a suspended call.
@@ -684,9 +957,10 @@ enum Flow {
 /// loop body is re-entered mid-iteration (the condition is re-checked
 /// only when the iteration completes, exactly like the `while` model
 /// this generalizes). Value-expression calls add a saved evaluation tree
-/// and a synthetic call level to the same path. Scoped evaluate/constructor
-/// actions, list callbacks, generation/observation, `on` blocks and check
-/// failure actions retain the atomic model.
+/// and a synthetic call level to the same path; list callbacks use the same
+/// tree, so completed items are not re-evaluated. Scoped evaluate/constructor
+/// actions, generation/observation, `on` blocks and check failure actions
+/// retain the atomic model.
 #[derive(Debug, Clone)]
 enum Child {
     Evaluation(Box<StatementEvaluation>),
@@ -738,6 +1012,25 @@ struct PathLevel {
     child: Option<Child>,
 }
 
+/// What a coroutine parked in the sequence driver handshake waits for
+/// (EX-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeWait {
+    /// `get_next_item()` on this driver: a `do` to offer an item.
+    Item(usize),
+    /// A `do`: the driver's `item_done` for the offer with this serial.
+    Done(u64),
+}
+
+/// The items offered to one sequence driver.
+#[derive(Debug, Default)]
+struct DriverQueue {
+    offered: std::collections::VecDeque<(u64, Value)>,
+    /// The offer `get_next_item()` returned and `item_done` has not closed.
+    current: Option<u64>,
+    last_offer_cycle: Option<u64>,
+}
+
 /// A suspension raised by a synchronization action, collected by the
 /// scheduler when the turn unwinds.
 struct PendingSuspension {
@@ -748,9 +1041,12 @@ struct PendingSuspension {
     temporal: bool,
     span: crate::ast::Span,
     wait_start: Option<usize>,
+    /// The default sampling clock of a suspended temporal action.
+    clock: Option<String>,
     /// A clause 33 sync wait riding the suspension (the blocking call
     /// parks until the wake pass services it).
     wake_sync: Option<(Rc<RefCell<SyncState>>, u64)>,
+    handshake: Option<HandshakeWait>,
 }
 
 /// One concurrently scheduled execution (clause 13.2.2): the main
@@ -773,11 +1069,16 @@ struct Coroutine {
     /// (17.1.2: "as if the action sync @event was added at the top").
     /// Cleared when the event fires.
     wake_event: Option<String>,
+    /// Set while the coroutine is suspended at a temporal action sampled
+    /// by its TCM's event: an occurrence resumes it in the same cycle.
+    clock: Option<String>,
     /// Set while the coroutine is parked on a clause 33 blocking call
     /// (`up()` at the maximum, `down()` with no resource, `lock()` while
     /// held): the object and this call's waiter serial. The wake pass
     /// services the oldest waiter whose condition holds.
     wake_sync: Option<(Rc<RefCell<SyncState>>, u64)>,
+    /// Set while the coroutine is parked in the driver handshake.
+    handshake: Option<HandshakeWait>,
     /// Whether the coroutine is suspended at a temporal wait (drives
     /// the per-wait runaway guard).
     suspended_temporal: bool,
@@ -844,21 +1145,46 @@ impl Rng {
     }
 }
 
-/// One `rise/fall/change(HDL expression) @sim` event trigger (11.1.4.2),
-/// collected from the elaborated types for the per-cycle sampling.
+/// One event trigger whose every item samples `@sim` (11.1.4.2),
+/// collected from the elaborated types for the per-cycle sampling:
+/// `rise/fall/change(exp) @sim`, `true(exp) @sim`, `[cycle] @sim`, the
+/// `or`-joined multi-item forms of those, and the grouped guards
+/// `(item and item ...) @sim` / `(item or item ...) @sim`.
 #[derive(Clone)]
 struct SimTrigger {
     /// The type that declares the event; every instance of it owns the
     /// event (11.1.2).
     type_name: String,
     event_name: String,
-    /// `rise` / `fall` / `change` as written.
-    routine: String,
-    /// The monitored HDL expression inside the edge routine's
-    /// parentheses.
-    condition: Expr,
+    /// The sampled items, in source order.
+    items: Vec<SimTriggerItem>,
+    /// The alternatives of the trigger, as ranges of `items`: the event
+    /// occurs at a sampling point when every item of one alternative holds
+    /// there, and once even if several alternatives do.
+    alternatives: Vec<std::ops::Range<usize>>,
     span: crate::ast::Span,
     subtype_local: bool,
+}
+
+/// One item of a [`SimTrigger`].
+#[derive(Clone)]
+struct SimTriggerItem {
+    /// `rise` / `fall` / `change` / `true` as written; absent for a bare
+    /// `@sim` (or `cycle @sim`) item, which holds at every sampling point.
+    routine: Option<String>,
+    /// The monitored expression inside the routine's parentheses.
+    condition: Option<Expr>,
+}
+
+/// Where a simple port's value lives (LANG-20, see
+/// [`Interp::simple_port_source`]).
+enum SimplePortSource {
+    /// The one HDL path of the port's bound set: reads and writes go
+    /// through the simulator bridge.
+    Hdl(String),
+    /// No member of the bound set has an HDL path: the value is held by
+    /// the interpreter, and a write reaches every listed member.
+    Shared(Vec<(usize, String)>),
 }
 
 struct BoundEventPort {
@@ -923,20 +1249,97 @@ fn coverage_midpoint(lo: i128, hi: i128) -> i128 {
     ((lo + (hi - lo) / 2) ^ sign) as i128
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct GenerationDomains {
     integers: IntegerDomains,
-    list_lengths: BTreeMap<String, (i128, i128)>,
+    /// Allowed lengths per list field as a canonical interval set, so a
+    /// mixed set (`l.size() in [1, 3 .. 5]`) keeps its gaps.
+    list_lengths: IntegerDomains,
     integer_alternatives: Vec<Vec<IntegerDomains>>,
+    /// The site's `field == select { .. }` distributions, highest
+    /// priority (latest declared) first. Each generation attempt draws
+    /// them afresh (see [`Interp::draw_selects`]).
+    selects: Vec<SelectPlan>,
+    /// List fields under `keep <list>.all_different(it)`, whose items are
+    /// drawn without repetition.
+    distinct: BTreeSet<String>,
+    /// List fields under `keep <list>.sum(it) <op> <constant>`: the
+    /// interval of totals the generated items are drawn to add up to.
+    sums: BTreeMap<String, (i128, i128)>,
+    /// List fields under `keep <list>.is_a_permutation({..})` over integer
+    /// constants, generated as a shuffle of those items.
+    permutations: BTreeMap<String, Vec<i128>>,
+    /// Values a select draw fixed for bool and enum fields.
+    fixed: BTreeMap<String, Value>,
 }
+
+/// One `field == select { .. }` distribution resolved against the
+/// field's type (GEN-06). Values are coded as integers: the value itself
+/// for numeric fields, 0/1 for `FALSE`/`TRUE`, and the declaration index
+/// for enumerals.
+#[derive(Clone)]
+struct SelectPlan {
+    field: String,
+    kind: SelectFieldKind,
+    /// The candidate codes: the declared range narrowed by the site's
+    /// simple domain constraints and single-field predicates.
+    domain: Vec<(i128, i128)>,
+    arms: Vec<(u128, SelectChoice)>,
+}
+
+#[derive(Clone)]
+enum SelectFieldKind {
+    Integer,
+    Bool,
+    Enum {
+        type_name: String,
+        enumerals: Vec<String>,
+    },
+}
+
+/// An evaluated select choice (see [`SelectChoiceSyntax`]).
+#[derive(Clone)]
+enum SelectChoice {
+    Min,
+    Max,
+    Edges,
+    Others,
+    Pass,
+    Normal { center: i128, stddev: i128 },
+    Values(Vec<(i128, i128)>),
+}
+
+/// Domains larger than this are not scanned value by value for the
+/// single-field predicates that bound a select's legal range.
+const SELECT_LEGAL_SCAN_LIMIT: u128 = 4096;
 
 type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
-const MAX_JOINT_INDEX_CHOICES: i128 = 8;
-const MAX_JOINT_INDEX_FIELDS: usize = 3;
-const MAX_JOINT_GUARDS: usize = 4;
+mod connected;
+
+/// The part of a `keep` list the sampler asks the solver for.
+struct PartialProblem {
+    problem: crate::solve::Problem,
+    /// The solver's arithmetic matches the interpreter's.
+    exact: bool,
+    /// An `Unsat` of the solver may be reported.
+    unsat_final: bool,
+}
+
+/// Rejection attempts before the sampler asks the solver for the
+/// translatable part of a constraint list (GEN-16).
+const PARTIAL_SOLVE_AFTER: usize = 100;
+const JOINT_INDEX_SLOT_BOUND: &str = "one list index may reach at most 64 slots";
+const JOINT_INDEX_FIELD_BOUND: &str = "one list index may add at most 8 generated fields";
+const JOINT_GUARD_BOUND: &str = "at most 8 guards are split";
+
+/// Resource bounds of the joint solve of active `when` subtypes (GEN-11);
+/// a coupling constraint beyond one of them reports E0980.
+const MAX_JOINT_INDEX_CHOICES: i128 = 64;
+const MAX_JOINT_INDEX_FIELDS: usize = 8;
+const MAX_JOINT_GUARDS: usize = 8;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -950,13 +1353,21 @@ impl GenerationDomains {
                 self.narrow_integers(name, canonical_set(vec![range]))
             }
             GenerationTarget::ListLength(name) => {
-                intersect_domain(&mut self.list_lengths, name, range)
+                narrow_integer_domain(&mut self.list_lengths, name, canonical_set(vec![range]))
             }
         }
     }
 
     fn narrow_integers(&mut self, name: &str, allowed: Vec<(i128, i128)>) {
         narrow_integer_domain(&mut self.integers, name, allowed);
+    }
+
+    fn narrow_sum(&mut self, list: &str, (low, high): (i128, i128)) {
+        let total = self
+            .sums
+            .entry(list.to_string())
+            .or_insert((i128::MIN, i128::MAX));
+        *total = (total.0.max(low), total.1.min(high));
     }
 
     fn add_integer_alternatives(&mut self, alternatives: Vec<IntegerDomains>) {
@@ -986,16 +1397,32 @@ impl GenerationDomains {
 
 struct Interp<'a> {
     types: &'a [crate::elab::ElaboratedType],
+    /// The program's shared binding model (TS-01), the one elaboration
+    /// built and the type checker read.
+    names: &'a crate::resolve::ResolveModel,
     subtype_ranges: &'a BTreeMap<String, Option<(i128, i128)>>,
     instances: Vec<ObjectInstance>,
     rng: Rng,
     /// The run's seed, handed to the constraint-solver backend for `gen`.
     seed: u64,
+    /// How many per-type solves `try_solve_fields` has issued this run.
+    /// Each solve after the first derives a fresh backend seed from it,
+    /// so a retried enclosing generation (for example a `when` view whose
+    /// predicate rejects a sub-object) gets a different assignment for the
+    /// sub-object instead of the same one every attempt (GEN-14).
+    solve_calls: std::cell::Cell<u64>,
+    /// How many pinned sub-object generations are on the stack (GEN-04).
+    connected_depth: usize,
+    /// Sequences whose fields are being defaulted (EX-14).
+    defaulting_sequences: BTreeSet<&'a str>,
     solver: &'a dyn crate::solve::SolverBackend,
     output: String,
     depth: usize,
     /// Where signal values come from: a live simulator session (spawned
     /// by `hdl_load`) or the injected per-cycle test seam.
+    /// Ticks the simulator runs at each virtual cycle boundary, set by
+    /// `hdl_sync` (HDL-02).
+    hdl_sync: Option<u64>,
     hdl: Option<crate::hdl::SignalSource>,
     /// Virtual simulation time in cycles, advanced by `wait` statements.
     cycle: u64,
@@ -1003,28 +1430,41 @@ struct Interp<'a> {
     wait_budget: u64,
     /// Events fired by `emit`, keyed by their path as written.
     emitted: std::collections::BTreeSet<String>,
-    /// The `rise/fall/change(HDL expression) @sim` event triggers
+    /// The `@sim` event triggers
     /// (11.1.4.2) collected from the elaborated types.
     sim_triggers: Vec<SimTrigger>,
     /// The last sampled value per monitored trigger, keyed by (instance,
     /// event-or-port path) — the edge detection's baseline. `None` marks
     /// a trigger whose expression has not been sampleable yet.
-    sim_prev: BTreeMap<String, i128>,
-    sim_trigger_prev: BTreeMap<(usize, String, String), i128>,
+    sim_prev: BTreeMap<String, crate::hdl::Sample>,
+    /// The last sampled value per edge item of a `@sim` trigger, keyed by
+    /// (instance, declaring type, event, item index).
+    sim_trigger_prev: BTreeMap<(usize, String, String, usize), i128>,
     /// The `keep <port>.edge() == <value>` attribute values (9.7.3)
     /// per (type name, port name); the sampling default is `change`.
     port_edges: BTreeMap<(String, String), String>,
-    /// The run's temporal log (clause 12): one state per virtual cycle,
-    /// recording which events occurred in it. `emit` writes here and
-    /// temporal waits and per-instance rules read it. Physical instance
-    /// event keys isolate owners; events still share one global cycle log.
-    temporal_log: Vec<crate::temporal::State>,
+    /// Occurrence and sample timelines (clause 12, TMP-01): the global
+    /// cycle timeline, one timeline per physical event key and one
+    /// expression-sample timeline per rule or wait context. Temporal
+    /// waits and per-instance rules read their sampled paths from these
+    /// through cursors.
+    shadow_timelines: crate::timeline::TimelineSet,
+    shadow_event_timelines: BTreeMap<String, crate::timeline::TimelineId>,
+    /// Expression-sample timeline of each rule or wait context.
+    sample_timelines: BTreeMap<u64, crate::timeline::TimelineId>,
+    shadow_occurrences: u64,
+    /// Count of internal timeline inconsistencies (always 0 when sound).
+    shadow_divergences: std::cell::Cell<u64>,
     instance_rules: Vec<InstanceRule>,
     next_rule_instance: usize,
     active_subtype_rules: BTreeMap<(usize, usize, usize), usize>,
     rules_enabled: bool,
     sampling_temporal: bool,
     temporal_wait_contexts: BTreeMap<(Option<u64>, usize, usize, Option<usize>), u64>,
+    /// Pending `wait [n]*cycle`/`sync` actions under a TCM sampling event,
+    /// keyed like the temporal waits: the clock's occurrence total that
+    /// completes each.
+    clocked_waits: BTreeMap<(Option<u64>, usize, usize, Option<usize>), u64>,
     next_temporal_context: u64,
     temporal_edges: Vec<TemporalEdgeHistory>,
     temporal_wait_sampling: BTreeMap<u64, TemporalWaitSampling>,
@@ -1035,9 +1475,10 @@ struct Interp<'a> {
     /// Set while a coroutine turn executes: statement walks record
     /// their descent for the resume path.
     tracing: bool,
-    /// Atomic regions (scoped action/list callbacks, generation/observation,
-    /// `on` blocks and check failure actions): waits keep the inline spin instead
-    /// of suspending.
+    /// Atomic regions (scoped actions, static methods, `on`
+    /// blocks, and the permanently atomic boundaries of
+    /// [`AtomicBoundary`]): no suspension. Waits keep the inline spin
+    /// except inside an [`AtomicBoundary`], where they are `E0425`.
     atomic_depth: usize,
     /// The statement-tree descent of the current turn.
     exec_context: Vec<PathLevel>,
@@ -1052,6 +1493,13 @@ struct Interp<'a> {
     /// identity (`lock()` and `release()` are issued by the same
     /// entity, 31.2.5).
     current_coroutine_id: Option<u64>,
+    /// The declared sequences: their structs and driver units.
+    sequences: &'a [crate::elab::SequenceInfo],
+    /// The driver handshake state per driver instance (EX-05).
+    drivers: BTreeMap<usize, DriverQueue>,
+    next_do_serial: u64,
+    /// The handshake wait raised by the current turn.
+    pending_handshake: Option<HandshakeWait>,
     /// The serial source for coroutine ids.
     next_coroutine_id: u64,
     /// The log start of a resumed temporal wait, restored before the
@@ -1064,13 +1512,50 @@ struct Interp<'a> {
     evaluating_coverage: bool,
     coverage_was_enabled: bool,
     coverage_illegal_pending: Vec<String>,
+    /// The non-coverage `set_config` categories (29.9).
+    print_radix: PrintRadix,
+    memory_gc_threshold: Option<u64>,
+    /// The `message` category (STD-03).
+    message_config: crate::messages::MessageConfig,
+    /// The `covers.*` coverage hierarchy configuration (LANG-16).
+    coverage_hierarchy: crate::coverage::CoverageHierarchy,
+    /// `covers.set_unicov_hier()` labels keyed by the unit instance, so
+    /// a label follows the physical unit across rebinding.
+    unicov_units: BTreeMap<usize, String>,
+    /// The radix `format_value` applies to integers while a `print`
+    /// action renders a value; `None` (decimal) everywhere else.
+    active_print_radix: Option<PrintRadix>,
     /// Set by `stop_run()`; unwinds the whole run.
     stop_requested: bool,
-    /// Failed `check that` conditions (`dut_error`), reported like
-    /// Specman's DUT-error count.
+    /// Failed checks (`check that`, `dut_error`) reported under an
+    /// error effect, reported like Specman's DUT-error count.
     dut_errors: usize,
+    /// Failed checks reported under the WARNING effect (16.3.6).
+    dut_warnings: usize,
+    /// The check-effect rules installed by `set_check` and
+    /// `set_check_by_name`, in call order; the last matching rule wins.
+    check_rules: Vec<CheckRule>,
+    /// The failing `check` action whose else body is running: its name
+    /// and whether a `dut_error` in the body has reported it yet.
+    active_check: Option<ActiveCheck>,
+    /// The permanently atomic regions currently executing, innermost
+    /// last (EX-04).
+    atomic_boundaries: Vec<AtomicBoundary>,
+    /// The outstanding TEST_DONE objections (raised minus dropped).
+    test_done_objections: usize,
+    /// Set when a drop_objection(TEST_DONE) returns the count to zero:
+    /// the scheduler stops resuming TCMs, the post-run phases still run.
+    objections_ended: bool,
+    /// The output length at each `files.flush_log_file()` call.
+    log_flushes: Vec<usize>,
     /// `define` constants resolved to values.
     defines: std::collections::BTreeMap<String, Value>,
+    /// The `$0`-`$N` captures of the run's last successful `~` / `!~`
+    /// match (clause 4.12): index 0 is `$0`. One store for the whole run,
+    /// shared by all methods and TCMs (an assumption; no standard text
+    /// pinned the scope). Empty before any successful match; a failed
+    /// match leaves it unchanged; a `$N` past the end reads as "".
+    match_captures: Vec<String>,
     /// Source definitions for constant expressions parsed from select arms.
     define_expressions: &'a BTreeMap<String, Expr>,
     /// The static field store (T2.1): one shared occurrence per
@@ -1110,12 +1595,13 @@ struct Interp<'a> {
     /// store key is the same name.
     static_fields: &'a BTreeMap<String, Vec<Field>>,
     static_methods: &'a BTreeMap<String, Vec<MethodDecl>>,
-    static_events: &'a BTreeMap<String, Vec<EventDecl>>,
     static_ons: &'a BTreeMap<String, Vec<OnDecl>>,
     /// The annotation types (clause 35.2) by name with their
     /// `repeatable` flag: `new` of one is rejected (E0402) and the
     /// clause 35.4 API dispatch resolves against it.
     annotation_types: &'a BTreeMap<String, bool>,
+    /// The `method_type` signatures (9.13) by name.
+    method_types: &'a BTreeMap<String, crate::ast::MethodDecl>,
     /// The attached annotations (clause 35.3) by annotation type name —
     /// the clause 35.4 `get_all_annotations()` reads this registry.
     attached_annotations: &'a BTreeMap<String, Vec<crate::elab::AttachedAnnotation>>,
@@ -1148,22 +1634,52 @@ struct Interp<'a> {
     /// `disconnect()` / `disconnect_bound_set()` (9.13) since run start,
     /// as (instance, port) pairs.
     disconnected_ports: BTreeSet<(usize, String)>,
+    /// Procedural port bindings made by `do_bind_unit()` (9.13.5,
+    /// LANG-14): undirected (instance, port) pairs, possibly across
+    /// instances. `disconnect()` drops the edges that touch its port.
+    unit_port_binds: Vec<((usize, String), (usize, String))>,
+    /// The values held by simple ports whose bound set has no
+    /// `hdl_path()` (LANG-20, see [`Interp::simple_port_source`]): a
+    /// write stores the value on every port of the writer's bound set.
+    port_values: BTreeMap<(usize, String), Value>,
     /// Whether the generate phases have completed (`post_generate()`
     /// has run): `covers.sample_cg()` is not permitted before it
     /// (14.8.2.10).
     post_generate_done: bool,
     /// TRUE while the `connect_ports()` sub-phase pass runs (9.13.3):
-    /// `do_bind()` is legal only inside it (`E0420` elsewhere).
+    /// `do_bind()`, `do_bind_unit()` and `remap_hdl_path()` are legal
+    /// only inside it (`E0420` elsewhere).
     in_connect_ports: bool,
+    /// TRUE while the run-phase scheduler loop runs: `rerun()`
+    /// (28.3.5.1) is legal only then (`E0420` elsewhere).
+    in_run_phase: bool,
+    /// Instances whose `rerun()` is pending, in call order: at the end
+    /// of the current tick their coroutines are removed and `quit()`
+    /// runs; at the start of the next cycle `run()` runs again.
+    pending_reruns: Vec<usize>,
     /// The last overall coverage grade computed by
     /// `covers.compute_overall_grade()` (14.9.6), read back by
     /// `covers.get_overall_grade()`.
     overall_grade: Option<f64>,
+    /// The coverage database path (COV-11): set by
+    /// `covers.set_ucd_path()`, read by `covers.get_ucd_path()`, used by
+    /// `covers.write_ucd()` and `covers.read_ucd()`. Empty when unset.
+    ucd_path: String,
+    /// Database groups read before their per-unit instance existed
+    /// (COV-14). They are merged when the instance appears; any still
+    /// pending at the end of the run is an E0662 diagnostic.
+    pending_ucd: Vec<crate::coverage::ucd::UcdDatabase>,
     /// The table read-cache (32.3, T9.3): a table read from a file is
     /// cached and read-only — one shared value per (file, tag), so
     /// modifying it is the copy-first runtime error. Keyed by the
     /// resolved path and the tag.
-    table_cache: BTreeMap<(String, String), Rc<RefCell<crate::tables::TableValue>>>,
+    table_cache: BTreeMap<(String, Option<String>, String), Rc<RefCell<crate::tables::TableValue>>>,
+    /// GEN-13: the unit instances whose own fields are being generated,
+    /// each with the names of its unit-instance fields. A constraint
+    /// conjunct over a path through one of those fields is deferred to
+    /// the child's generation (and the parent's post-check), so the
+    /// parent's candidates are not judged against ungenerated children.
+    deferred_unit_children: Vec<(usize, Vec<String>)>,
 }
 
 /// How many `wait` statements and scheduler cycles one run may consume
@@ -1192,6 +1708,148 @@ const INSTANCE_WALK_MAX_INDICES: usize = 16;
 /// the E0419 message instead of an invented arity check.
 const MAX_STUB_ARGS: usize = usize::MAX;
 
+/// The enum type name carried by the predefined `TEST_DONE` value.
+const OBJECTION_KIND: &str = "objection_kind";
+
+/// The enum type name carried by the predefined check-effect values.
+const CHECK_EFFECT: &str = "check_effect";
+
+/// The predefined check-effect names (16.3.6) that evaluate to
+/// [`CHECK_EFFECT`] values when no declared enumerand shadows them.
+const CHECK_EFFECT_NAMES: &[&str] = &[
+    "ERROR",
+    "ERROR_CONTINUE",
+    "ERROR_BREAK_RUN",
+    "ERROR_AUTOMATIC",
+    "WARNING",
+    "IGNORE",
+];
+
+/// The modeled check effects (see `call_set_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckEffect {
+    Error,
+    ErrorContinue,
+    ErrorBreakRun,
+    Warning,
+    Ignore,
+}
+
+/// One `set_check` (`by_name == false`, message match) or
+/// `set_check_by_name` rule.
+#[derive(Debug, Clone)]
+struct CheckRule {
+    by_name: bool,
+    pattern: String,
+    effect: CheckEffect,
+    root: Option<usize>,
+}
+
+/// The failing check whose else body is running.
+#[derive(Debug, Clone)]
+struct ActiveCheck {
+    name: Option<String>,
+    reported: bool,
+}
+
+/// A permanently atomic region (EX-04): generation, coverage observation
+/// and check/rule failure actions take effect within one scheduler state.
+/// No continuation exists for them, so a synchronization action reached
+/// inside one (directly or through a called method) is `E0425` instead of
+/// the inline cycle spin other atomic regions keep. The spin would advance
+/// time mid-observation or mid-failure while the caller's turn never
+/// yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicBoundary {
+    /// `gen` actions, the implicit root generation and the 9.13
+    /// generation sub-phase hooks (constraints, `pre_generate()`,
+    /// `post_generate()`).
+    Generation,
+    /// Cover-group item, filter, `ignore`/`illegal` and derived-item
+    /// expressions (clause 14).
+    CoverageObservation,
+    /// The `else` body of a failing `check that` (16.3.2.1).
+    CheckFailure,
+    /// The `else` body of a failed `expect`/`assume` rule (11.4).
+    RuleFailure,
+    /// A temporal expression's sampled operands (`true(...)`, `rise(...)`,
+    /// numeric repeat bounds; 12.1.1) at a sampling point (EX-12).
+    TemporalSampling,
+    /// A temporal expression's `exec` action block, run at a success.
+    TemporalExec,
+}
+
+impl AtomicBoundary {
+    fn describe(self) -> &'static str {
+        match self {
+            AtomicBoundary::Generation => "generation (clause 10)",
+            AtomicBoundary::CoverageObservation => "coverage observation (clause 14)",
+            AtomicBoundary::CheckFailure => "a 'check that' failure action (16.3.2.1)",
+            AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
+            AtomicBoundary::TemporalSampling => "temporal sampling (12.1)",
+            AtomicBoundary::TemporalExec => "a temporal 'exec' action block",
+        }
+    }
+}
+
+/// The `set_check` message match: case-insensitive over the whole
+/// string; `...` matches any characters, `*` any run of non-whitespace
+/// characters, everything else matches itself.
+fn check_message_matches(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Piece {
+        Char(char),
+        Any,
+        Word,
+    }
+    let lowered = pattern.to_lowercase();
+    let mut pieces = Vec::new();
+    let mut rest = lowered.as_str();
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("...") {
+            pieces.push(Piece::Any);
+            rest = after;
+        } else {
+            pieces.push(if c == '*' {
+                Piece::Word
+            } else {
+                Piece::Char(c)
+            });
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    // reachable[j]: the pieces so far can consume exactly text[..j].
+    let mut reachable = vec![false; text.len() + 1];
+    reachable[0] = true;
+    for piece in pieces {
+        let mut next = vec![false; text.len() + 1];
+        for start in 0..=text.len() {
+            if !reachable[start] {
+                continue;
+            }
+            match piece {
+                Piece::Char(c) => {
+                    if text.get(start) == Some(&c) {
+                        next[start + 1] = true;
+                    }
+                }
+                Piece::Any => next[start..].iter_mut().for_each(|slot| *slot = true),
+                Piece::Word => {
+                    next[start] = true;
+                    let mut end = start;
+                    while end < text.len() && !text[end].is_whitespace() {
+                        end += 1;
+                        next[end] = true;
+                    }
+                }
+            }
+        }
+        reachable = next;
+    }
+    reachable[text.len()]
+}
+
 /// The recognised 2019 predefined-library names this stage does not
 /// implement (T8): a call resolves to the table (so the parser accepts
 /// it), the arity is checked where the migration plan states a
@@ -1201,35 +1859,15 @@ const MAX_STUB_ARGS: usize = usize::MAX;
 /// consulted only when nothing else resolves.
 /// `(name, clause, arity (min, max))`.
 const UNIMPLEMENTED_2019: &[(&str, &str, (usize, usize))] = &[
-    // 28.3.5.1: deactivate a struct at the end of the current tick and
-    // reactivate it next cycle — the coroutine model has no per-tick
-    // struct activation to suspend.
-    ("rerun", "28.3.5.1", (0, 0)),
-    // 9.13.5-9.13.12 port-binding surface beyond the `keep bind`
-    // simple_port model: unit-level binding, directed method-port
-    // connection and HDL-path remapping.
-    ("do_bind_unit", "9.13.5-9.13.12", (2, 2)),
-    ("connect", "9.13.5-9.13.12", (1, 1)),
-    ("remap_hdl_path", "9.13.5-9.13.12", (1, 1)),
-    // 16.3.7: set a named check's severity/effect, rooted at a unit.
-    ("set_check_by_name", "16.3.7", (2, 3)),
-    // 14.9.15-14.9.17 coverage-configuration calls.
-    ("set_per_inst_for_struct", "14.9.15-14.9.17", (2, 2)),
-    ("set_unicov_hier", "14.9.15-14.9.17", (2, 2)),
-    ("set_cross_instance_collection", "14.9.15-14.9.17", (3, 3)),
-    ("get_top_size_items", "14.9.15-14.9.17", (1, 1)),
-    // 30.5.16: the log-file flush of the predefined files struct.
-    ("flush_log_file", "30.5.16", (0, 0)),
+    // `rerun()` (28.3.5.1), `do_bind_unit()`, `connect()` and
+    // `remap_hdl_path()` (9.13) left this table in LANG-14: see
+    // `Interp::request_rerun`, `Interp::do_bind_unit` and
+    // `Interp::call_port_method`.
+    // The 14.9.15-14.9.17 coverage-configuration calls left this table
+    // in LANG-16: see `Interp::call_covers_method`.
     // 19.1: `swap` is a predefined pack tool name; the byte-order swap
     // itself is not implemented.
     ("swap", "19.1", (1, 1)),
-    // 35.4: the element-taking annotation API and the
-    // definition-element surface need an rf_definition_element model;
-    // only get_all_annotations() is implemented (T10.3).
-    ("get_attached_annotation", "35.4", (1, 1)),
-    ("get_attached_annotations_list", "35.4", (1, 1)),
-    ("get_definition_element", "35.4", (0, 0)),
-    ("is_applicable", "35.4", (1, 1)),
     // ----------------------------------------------------------------
     // The clause 32.1 reflection catalogue (T11.1): recognised names
     // with no reflection model — the catalogue is
@@ -1402,11 +2040,43 @@ pub fn run_with_signals(
     )
 }
 
+/// The coverage database files of one `e1647 run` (COV-14).
+#[derive(Debug, Clone, Default)]
+pub struct UcdRun {
+    /// A database merged into the run's coverage before the run: its counts
+    /// are added once collection is enabled, and groups of per-unit
+    /// instances are added when the instance exists.
+    pub load: Option<crate::coverage::ucd::UcdDatabase>,
+    /// A path the run's coverage database is written to after the run.
+    pub save: Option<String>,
+}
+
+/// [`run_with_solver`] with a coverage database to load before the run and
+/// a path to save it to after the run (docs/COVERAGE_DATABASE.md).
+pub fn run_with_ucd(
+    elaborated: &Elaborated,
+    seed: u64,
+    solver: &dyn crate::solve::SolverBackend,
+    ucd: &UcdRun,
+) -> RunResult {
+    run_inner_ucd(elaborated, seed, solver, None, Some(ucd))
+}
+
 fn run_inner(
     elaborated: &Elaborated,
     seed: u64,
     solver: &dyn crate::solve::SolverBackend,
     hdl: Option<crate::hdl::SignalSource>,
+) -> RunResult {
+    run_inner_ucd(elaborated, seed, solver, hdl, None)
+}
+
+fn run_inner_ucd(
+    elaborated: &Elaborated,
+    seed: u64,
+    solver: &dyn crate::solve::SolverBackend,
+    hdl: Option<crate::hdl::SignalSource>,
+    ucd: Option<&UcdRun>,
 ) -> RunResult {
     // Resolve literal defines and integer constant expressions.
     let defines: std::collections::BTreeMap<String, Value> = elaborated
@@ -1429,9 +2099,12 @@ fn run_inner(
             Some((name.clone(), value))
         })
         .collect();
-    // The simulator-side event triggers: the `rise/fall/change(HDL
-    // expression) @sim` shapes (11.1.4.2) that the run loop samples each
-    // virtual cycle.
+    // The simulator-side event triggers: the triggers whose every item
+    // samples `@sim` (11.1.4.2) that the run loop samples each virtual
+    // cycle. A grouped guard joining its items with both `and` and `or`
+    // keeps no structure in the parsed item list, so it is reported
+    // instead of being read as either operator.
+    let mut sim_trigger_diagnostics = Vec::new();
     let sim_triggers: Vec<SimTrigger> = elaborated
         .types
         .iter()
@@ -1446,44 +2119,79 @@ fn run_inner(
                 .enumerate()
                 .filter_map(move |(position, event)| {
                     let trigger = event.trigger.as_ref()?;
-                    // Only the single-item edge shapes are wired: multi-item
-                    // triggers, `cycle`, grouped guards and `true(exp)`
-                    // samples would need the temporal engine at the sampling
-                    // point (documented v1 limit).
-                    if trigger.cycle || trigger.group_op.is_some() || trigger.items.len() != 1 {
-                        return None;
-                    }
-                    let item = &trigger.items[0];
                     // `@sim` is the simulation tick the virtual cycles stand
-                    // in for; other sampling events are not wired here.
-                    if item.path.as_slice() != ["sim"] {
+                    // in for. Event-to-event triggers are not wired, so a
+                    // trigger that combines the two is rejected rather than
+                    // sampled for its `@sim` half alone.
+                    let on_sim = |item: &crate::ast::EventTriggerItem| item.path == ["sim"];
+                    if !trigger.items.iter().any(on_sim) {
                         return None;
                     }
-                    let routine = item.routine.as_deref()?;
-                    if !matches!(routine, "rise" | "fall" | "change") {
-                        return None;
+                    if !trigger.items.iter().all(on_sim) {
+                        return Some(Err(ExecError::new(
+                            "E0903",
+                            format!(
+                                "unsupported trigger of event '{}': it combines '@sim' items \
+                                 with items on other events, which are not wired",
+                                event.name
+                            ),
+                            event.span.0,
+                            event.span.1,
+                        )));
                     }
-                    Some(SimTrigger {
+                    let mut items = Vec::new();
+                    for item in &trigger.items {
+                        match (item.routine.as_deref(), &item.condition) {
+                            (Some("rise" | "fall" | "change" | "true"), Some(_)) | (None, None) => {
+                                items.push(SimTriggerItem {
+                                    routine: item.routine.clone(),
+                                    condition: item.condition.clone(),
+                                });
+                            }
+                            _ => return None,
+                        }
+                    }
+                    // The items of a group are split at its `or`s; an `or`
+                    // list has one alternative per item.
+                    let splits: Vec<usize> = match trigger.group_op.as_deref() {
+                        Some("and") => Vec::new(),
+                        Some("mixed") => trigger.or_before.clone(),
+                        _ => (1..items.len()).collect(),
+                    };
+                    let starts = std::iter::once(0).chain(splits.iter().copied());
+                    let ends = splits.iter().copied().chain(std::iter::once(items.len()));
+                    let alternatives = starts.zip(ends).map(|(from, to)| from..to).collect();
+                    Some(Ok(SimTrigger {
                         type_name: ty.name.clone(),
                         event_name: event.name.clone(),
-                        routine: routine.to_owned(),
-                        condition: item.condition.clone()?,
+                        items,
+                        alternatives,
                         span: event.span,
                         subtype_local: !ty.when_of.is_empty() && position >= inherited,
-                    })
+                    }))
                 })
+        })
+        .filter_map(|trigger| {
+            trigger
+                .map_err(|diagnostic| sim_trigger_diagnostics.push(diagnostic))
+                .ok()
         })
         .collect();
     let mut interp = Interp {
         types: elaborated.types.as_slice(),
+        names: &elaborated.names,
         subtype_ranges: &elaborated.subtype_ranges,
         instances: Vec::new(),
         rng: Rng::new(seed),
         seed,
+        solve_calls: std::cell::Cell::new(0),
+        connected_depth: 0,
+        defaulting_sequences: BTreeSet::new(),
         solver,
         output: String::new(),
         depth: 0,
         hdl,
+        hdl_sync: None,
         cycle: 0,
         wait_budget: WAIT_BUDGET,
         emitted: std::collections::BTreeSet::new(),
@@ -1491,18 +2199,31 @@ fn run_inner(
         sim_prev: BTreeMap::new(),
         sim_trigger_prev: BTreeMap::new(),
         port_edges: collect_port_edge_attributes(elaborated),
-        temporal_log: Vec::new(),
+        shadow_timelines: {
+            let mut timelines = crate::timeline::TimelineSet::new();
+            timelines.create(crate::timeline::TimelineKind::GlobalCycle);
+            timelines
+        },
+        shadow_event_timelines: BTreeMap::new(),
+        sample_timelines: BTreeMap::new(),
+        shadow_occurrences: 0,
+        shadow_divergences: std::cell::Cell::new(0),
         instance_rules: Vec::new(),
         next_rule_instance: 0,
         active_subtype_rules: BTreeMap::new(),
         rules_enabled: false,
         sampling_temporal: false,
         temporal_wait_contexts: BTreeMap::new(),
+        clocked_waits: BTreeMap::new(),
         next_temporal_context: 1u64 << 32,
         temporal_edges: Vec::new(),
         temporal_wait_sampling: BTreeMap::new(),
         coroutines: Vec::new(),
         method_layers: &elaborated.method_layers,
+        sequences: &elaborated.sequences,
+        drivers: BTreeMap::new(),
+        next_do_serial: 0,
+        pending_handshake: None,
         tracing: false,
         atomic_depth: 0,
         exec_context: Vec::new(),
@@ -1520,16 +2241,30 @@ fn run_inner(
         evaluating_coverage: false,
         coverage_was_enabled: false,
         coverage_illegal_pending: Vec::new(),
+        print_radix: PrintRadix::Dec,
+        memory_gc_threshold: None,
+        message_config: crate::messages::MessageConfig::default(),
+        coverage_hierarchy: crate::coverage::CoverageHierarchy::default(),
+        unicov_units: BTreeMap::new(),
+        active_print_radix: None,
         stop_requested: false,
         dut_errors: 0,
+        dut_warnings: 0,
+        check_rules: Vec::new(),
+        active_check: None,
+        atomic_boundaries: Vec::new(),
+        test_done_objections: 0,
+        objections_ended: false,
+        log_flushes: Vec::new(),
         defines,
+        match_captures: Vec::new(),
         define_expressions: &elaborated.defines,
         statics: BTreeMap::new(),
         static_fields: &elaborated.static_fields,
         static_methods: &elaborated.static_methods,
-        static_events: &elaborated.static_events,
         static_ons: &elaborated.static_ons,
         annotation_types: &elaborated.annotation_types,
+        method_types: &elaborated.method_types,
         attached_annotations: &elaborated.attached_annotations,
         static_context: None,
         expected_type: None,
@@ -1537,11 +2272,34 @@ fn run_inner(
         type_port_binds: collect_type_port_binds(elaborated),
         type_port_unbound: collect_type_port_unbound(elaborated),
         disconnected_ports: BTreeSet::new(),
+        unit_port_binds: Vec::new(),
+        port_values: BTreeMap::new(),
         post_generate_done: false,
         in_connect_ports: false,
+        in_run_phase: false,
+        pending_reruns: Vec::new(),
         overall_grade: None,
+        ucd_path: String::new(),
+        pending_ucd: Vec::new(),
         table_cache: BTreeMap::new(),
+        deferred_unit_children: Vec::new(),
     };
+    // GEN-07: every parsed `keep` either participates in generation or is
+    // consumed as a recorded attribute/binding; the rest report E0424
+    // through the run diagnostics before any phase runs.
+    let unconsumed = unconsumed_keep_forms(
+        elaborated,
+        &interp.type_port_binds,
+        &interp.type_port_unbound,
+        &interp.port_edges,
+    );
+    interp.pending_diagnostics.extend(unconsumed);
+    interp.pending_diagnostics.extend(sim_trigger_diagnostics);
+    if let Some(database) = ucd.and_then(|ucd| ucd.load.clone()) {
+        interp.pending_ucd.push(database);
+    }
+    let ucd_save = ucd.and_then(|ucd| ucd.save.clone());
+    let ucd_load = ucd.is_some_and(|ucd| ucd.load.is_some());
     // The static fields are created at declaration (clause 6.9.3):
     // every store entry exists before any instance does, initialised
     // from the init value or the type default. Init values are constant
@@ -1577,26 +2335,28 @@ fn run_inner(
             .or_default()
             .insert(field.name, value);
     }
-    let types: &[crate::elab::ElaboratedType] = interp.types;
-    let Some(_) = types
-        .iter()
-        .find(|t| t.name == "sys" && t.kind == DeclarationKind::Unit)
+    let Some(_) = interp
+        .type_named("sys")
+        .filter(|t| t.kind == DeclarationKind::Unit)
     else {
         // No `sys`: a declarations-only program runs to completion with no
         // output.
+        interp.finish_ucd(ucd_save.as_deref(), ucd_load);
+        let coverage = interp.coverage_report();
         return RunResult {
+            runtime_config: interp.runtime_config(),
             dut_errors: interp.dut_errors,
+            dut_warnings: interp.dut_warnings,
+            log_flushes: interp.log_flushes,
             output: interp.output,
             diagnostics: interp
                 .pending_diagnostics
                 .into_iter()
                 .map(ExecError::into_diagnostic)
                 .collect(),
-            coverage: if interp.coverage_was_enabled {
-                crate::coverage::for_report(&interp.coverage)
-            } else {
-                Vec::new()
-            },
+            coverage,
+            shadow_divergences: interp.shadow_divergences.get(),
+            shadow_timelines: interp.shadow_timelines,
         };
     };
     let sys_index = interp.instantiate("sys");
@@ -1608,7 +2368,10 @@ fn run_inner(
     // (respecting `keep` constraints and skipping `!` fields); mirror
     // that so corpus testbenches see generated lists/scalars. Both this
     // and the sequence start happen even when no explicit run() exists.
-    if let Err(diagnostic) = interp.gen_object(sys_index, &[]) {
+    let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
+        interp.gen_object(sys_index, &[])
+    });
+    if let Err(diagnostic) = generated {
         interp
             .output
             .push_str(&format!("implicit gen: {}\n", diagnostic.render()));
@@ -1619,8 +2382,10 @@ fn run_inner(
     // `connect_pointers()` (9.13.2), `connect_ports()` (9.13.3 — the
     // only sub-phase `do_bind()` may run in) and `check_generation()`
     // (9.13.4).
-    interp.run_phase_on_tree(sys_index, "pre_generate", &mut diagnostics);
-    interp.run_phase_on_tree(sys_index, "post_generate", &mut diagnostics);
+    interp.within_boundary(AtomicBoundary::Generation, |interp| {
+        interp.run_phase_on_tree(sys_index, "pre_generate", &mut diagnostics);
+        interp.run_phase_on_tree(sys_index, "post_generate", &mut diagnostics);
+    });
     interp.post_generate_done = true;
     interp.run_phase_on_tree(sys_index, "connect_pointers", &mut diagnostics);
     interp.in_connect_ports = true;
@@ -1631,6 +2396,9 @@ fn run_inner(
     // sequencer launches MAIN during test start; the inline subset runs
     // it synchronously with `driver` bound to the driver instance.
     let sequences: Vec<crate::elab::SequenceInfo> = elaborated.sequences.clone();
+    // A `body()` declared as a TCM is scheduled with the other TCMs
+    // instead; these wait here until the scheduler starts.
+    let mut scheduled_sequences = Vec::new();
     for sequence in &sequences {
         let Some(driver_index) = interp
             .instances
@@ -1640,13 +2408,71 @@ fn run_inner(
             continue;
         };
         let sequence_index = interp.instantiate(&sequence.name);
-        interp.instances[sequence_index].set("driver", Value::Object(driver_index));
         let types: &[crate::elab::ElaboratedType] = interp.types;
-        if resolve_method_blocks(types, &sequence.name, "body", origin_span()).is_err() {
+        if resolve_method_blocks(types, interp.names, &sequence.name, "body", origin_span())
+            .is_err()
+        {
+            continue;
+        }
+        // GEN-17: the started MAIN sequence is generated, not just
+        // created, so its fields hold values under the sequence type's
+        // `keep` constraints when body() starts. Without a solution
+        // the body does not start. GEN-19: the sequence's
+        // `pre_generate()` runs before its fields are generated and
+        // `post_generate()` after (9.13). Struct objects generated under
+        // the sequence get both hooks after the solve, as the sys tree
+        // does; units already in the sys tree (the driver) are not
+        // revisited.
+        let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
+            interp.call_phase_method(sequence_index, "pre_generate", &mut diagnostics);
+            // The started sequence is the MAIN variant (EX-14).
+            interp.gen_object(sequence_index, &[main_kind_keep()])?;
+            let sys_tree: BTreeSet<usize> = interp.field_tree(sys_index).into_iter().collect();
+            let tree: Vec<usize> = interp
+                .field_tree(sequence_index)
+                .into_iter()
+                .filter(|&index| index == sequence_index || !sys_tree.contains(&index))
+                .collect();
+            for &index in tree.iter().filter(|&&index| index != sequence_index) {
+                interp.call_phase_method(index, "pre_generate", &mut diagnostics);
+            }
+            for &index in &tree {
+                interp.call_phase_method(index, "post_generate", &mut diagnostics);
+            }
+            Ok::<(), ExecError>(())
+        });
+        if let Err(diagnostic) = generated {
+            interp.output.push_str(&format!(
+                "sequence {}: {}\n",
+                sequence.name,
+                diagnostic.render()
+            ));
             continue;
         }
         let program =
             crate::methods::Program::instance(types, interp.method_layers, &sequence.name, "body");
+        // No declaration holds `driver`; a TCM body's sampling event and
+        // frames read it from the instance.
+        if interp.instances[sequence_index].get("driver").is_none() {
+            interp.instances[sequence_index]
+                .fields
+                .push(("driver".to_owned(), Value::Object(driver_index)));
+        }
+        match interp.entry_event_key(&program, &[], sequence_index) {
+            Ok(Some(_)) => {
+                scheduled_sequences.push((sequence.name.clone(), sequence_index));
+                continue;
+            }
+            Ok(None) => {}
+            Err(diagnostic) => {
+                interp.output.push_str(&format!(
+                    "sequence {}: {}\n",
+                    sequence.name,
+                    diagnostic.render()
+                ));
+                continue;
+            }
+        }
         let mut locals = BTreeMap::new();
         locals.insert("driver".to_owned(), Value::Object(driver_index));
         interp.atomic_depth += 1;
@@ -1673,32 +2499,43 @@ fn run_inner(
     // — 17.1.2). Round-robin turns run atomically
     // from one synchronization action to the next; when no coroutine is
     // eligible, one cycle passes.
-    interp.coroutines.push(Coroutine {
-        kind: CoroutineKind::Main {
-            instance: sys_index,
-            progress: crate::methods::Progress::new(Vec::new()),
-        },
-        id: interp.next_coroutine_id,
-        path: Vec::new(),
-        frame: Frame::default(),
-        me: Some(sys_index),
-        eligible_at_cycle: 0,
-        wake_event: None,
-        wake_sync: None,
-        suspended_temporal: false,
-        temporal_waited: 0,
-        span: origin_span(),
-        wait_start: None,
-    });
-    interp.next_coroutine_id += 1;
+    interp.push_main_coroutine(sys_index);
+    let mut sequence_names = BTreeMap::new();
+    for (name, index) in scheduled_sequences {
+        let queued = interp.queue_tcm(
+            name.clone(),
+            "body".to_owned(),
+            Vec::new(),
+            index,
+            origin_span(),
+        );
+        if let Err(diagnostic) = queued {
+            interp
+                .output
+                .push_str(&format!("sequence {name}: {}\n", diagnostic.render()));
+        }
+        sequence_names.insert(index, name);
+    }
+    // The instances whose `run()` has been queued; filled after the
+    // first turn of sys's.
+    let mut ran: Option<BTreeSet<usize>> = None;
     // Cycle 0's sample only establishes the monitored values' baseline —
-    // no previous value, so no edge can fire on it.
-    interp.sample_sim_events();
+    // no previous value, so no edge can fire on it (and the level and
+    // bare `@sim` items wait for the first cycle boundary too).
+    interp.sample_sim_events(true);
     // The clause 11.4 live monitoring: one pass per scheduler cycle
     // boundary, over every not-yet-fired rule.
     interp.rules_enabled = true;
     interp.refresh_instance_rules();
-    while !interp.coroutines.is_empty() && !interp.stop_requested {
+    // The last TEST_DONE objection dropped ends the scheduling: the
+    // remaining TCMs are not resumed, the post-run phases still run.
+    // A pending `rerun()` keeps the loop alive past an empty queue: the
+    // idle branch below ends the tick and reactivates the instance.
+    interp.in_run_phase = true;
+    while (!interp.coroutines.is_empty() || !interp.pending_reruns.is_empty())
+        && !interp.stop_requested
+        && !interp.objections_ended
+    {
         // The clause 33 wake pass: a blocking call parked a coroutine on
         // a sync object; service the oldest waiter whose condition
         // holds, before the turn pick — a resource produced in one
@@ -1706,8 +2543,16 @@ fn run_inner(
         // scheduling round.
         interp.service_sync_waiters();
         let Some(index) = interp.coroutines.iter().position(|c| {
-            c.eligible_at_cycle <= interp.cycle && c.wake_event.is_none() && c.wake_sync.is_none()
+            c.eligible_at_cycle <= interp.cycle
+                && c.wake_event.is_none()
+                && c.wake_sync.is_none()
+                && c.handshake.is_none()
         }) else {
+            // Only idle drivers are left: no sequence can offer an item
+            // any more, so the run phase ends (EX-05).
+            if interp.only_idle_drivers() {
+                break;
+            }
             // Nobody eligible: suspended coroutines wait for the next
             // occurrence of their sampling event — one cycle passes.
             if interp.wait_budget == 0 {
@@ -1719,11 +2564,33 @@ fn run_inner(
                 break;
             }
             interp.wait_budget -= 1;
+            // 28.3.5.1: the tick ends, so every pending `rerun()` target
+            // is deactivated (its coroutines removed, `quit()` run).
+            let reruns = std::mem::take(&mut interp.pending_reruns);
+            for &index in &reruns {
+                interp.deactivate_for_rerun(index, &mut diagnostics);
+            }
             interp.advance_temporal_cycles(1);
             // The virtual cycle advanced: sample the simulator-side
             // triggers (11.1.4.2). A fire feeds the temporal log, runs
             // the event's `on` blocks and wakes TCMs parked on it.
-            interp.sample_sim_events();
+            interp.sample_sim_events(false);
+            // The next cycle starts: the rerun targets are reactivated:
+            // sys's `run()` plan becomes a fresh main coroutine, any
+            // other instance's `run()` blocks are called.
+            for index in reruns {
+                if interp.stop_requested {
+                    break;
+                }
+                if index == sys_index {
+                    interp.push_main_coroutine(sys_index);
+                    if let Some(main) = interp.coroutines.last_mut() {
+                        main.eligible_at_cycle = interp.cycle;
+                    }
+                } else {
+                    interp.call_phase_method(index, "run", &mut diagnostics);
+                }
+            }
             // The clause 11.4 monitoring: a rule that has become
             // unsatisfiable over the log prefix fires here — the failure
             // is reported (else body runs, DUT error counted) at the
@@ -1756,13 +2623,19 @@ fn run_inner(
         interp.tracing = true;
         interp.exec_context.clear();
         interp.pending_wake_sync = None;
+        interp.pending_handshake = None;
         interp.current_coroutine_id = Some(co.id);
         let previous_wait = (co.suspended_temporal, co.span, co.wait_start);
         interp.resume_wait_start = co.wait_start.take();
-        let name = match &co.kind {
-            CoroutineKind::Main { .. } => "run".to_owned(),
-            CoroutineKind::Tcm { method, .. } => method.clone(),
+        let label = match (&co.kind, co.me.and_then(|me| sequence_names.get(&me))) {
+            (CoroutineKind::Tcm { method, .. }, Some(name)) if method == "body" => {
+                format!("sequence {name}")
+            }
+            (CoroutineKind::Tcm { method, .. }, _) => format!("tcm {method}"),
+            (CoroutineKind::Main { .. }, _) => "run".to_owned(),
         };
+        let sys_turn =
+            matches!(co.kind, CoroutineKind::Main { instance, .. } if instance == sys_index);
         let outcome = interp.run_coroutine_turn(&mut co);
         interp.tracing = false;
         interp.exec_context.clear();
@@ -1783,51 +2656,65 @@ fn run_inner(
             }
             TurnOutcome::Error(diagnostic) => {
                 interp.retire_temporal_waits(co.id);
-                if matches!(co.kind, CoroutineKind::Main { .. }) {
+                if sys_turn {
                     diagnostics.push(diagnostic);
                     break;
                 }
-                interp
-                    .output
-                    .push_str(&format!("tcm {name}: {}\n", diagnostic.render()));
+                if matches!(co.kind, CoroutineKind::Main { .. }) {
+                    diagnostics.push(diagnostic);
+                } else {
+                    interp
+                        .output
+                        .push_str(&format!("{label}: {}\n", diagnostic.render()));
+                }
+            }
+        }
+        if sys_turn && ran.is_none() && !interp.stop_requested {
+            ran = Some(interp.push_unit_run_coroutines(sys_index));
+        }
+    }
+    // A rerun still pending when the run ends (stop_run(), the last
+    // objection dropped) has no next cycle to reactivate in.
+    interp.in_run_phase = false;
+    interp.pending_reruns.clear();
+    // `run()` of the instances not queued above (created during the run,
+    // or left when sys's `run()` failed). `stop_run()` ends the run phase.
+    if !interp.stop_requested {
+        let ran = ran.unwrap_or_default();
+        for index in interp.field_tree(sys_index).into_iter().skip(1) {
+            if !ran.contains(&index) {
+                interp.call_phase_method(index, "run", &mut diagnostics);
             }
         }
     }
-    // The Table 1 run phase on the rest of the field tree: sys's own
-    // run() blocks ran as the main coroutine above; after the scheduler
-    // drains, run() is called on every other live instance, depth-first
-    // in field order (28.3). The extract, check and finalize phases
-    // follow the same order. A `stop_run()` skips the remaining phases.
-    if !interp.stop_requested {
-        for index in interp.field_tree(sys_index).into_iter().skip(1) {
-            interp.call_phase_method(index, "run", &mut diagnostics);
-        }
-        // The extract phase (28.3.3.6).
-        interp.run_phase_on_tree(sys_index, "extract", &mut diagnostics);
-        // The check phase (28.3.3.7): the per-struct check() hooks, then
-        // the expect/assume rules re-check at quit for anything the live
-        // monitoring did not already fire.
-        interp.run_phase_on_tree(sys_index, "check", &mut diagnostics);
-    }
+    let stopped = interp.stop_requested;
+    // The post-run phases follow however the run phase ended (28.3). The
+    // extract phase (28.3.3.6), then check (28.3.3.7): the per-struct
+    // check() hooks, then the expect/assume rules re-check at quit for
+    // anything the live monitoring did not already fire.
+    interp.run_post_phase_on_tree(sys_index, &["extract"], &mut diagnostics);
+    interp.run_post_phase_on_tree(sys_index, &["check"], &mut diagnostics);
     interp.flush_coverage_illegal();
     // 11.4: the quit-time re-check of the rules the live passes did not
     // already fire — the streaming monitors consume any log growth since
     // the last boundary and report their end-of-run verdicts (12.3.3:
     // the obligation windows exhaust when the run ends — the earliest
     // sound closure point).
+    // A stopped run leaves its open temporal rules unreported.
+    interp.stop_requested = stopped;
     interp.sample_rule_values();
     check_expect_rules(&mut interp, true);
     // The finalize phase (28.3.3.8): `quit()` then `finalize()` on every
     // live instance, depth-first, sys first.
-    if !interp.stop_requested {
-        for index in interp.field_tree(sys_index) {
-            interp.call_phase_method(index, "quit", &mut diagnostics);
-            interp.call_phase_method(index, "finalize", &mut diagnostics);
-        }
-    }
+    interp.run_post_phase_on_tree(sys_index, &["quit", "finalize"], &mut diagnostics);
     interp.flush_coverage_illegal();
     // Specman closes every run with a DUT-error count; mirror it.
-    if interp.dut_errors > 0 {
+    if interp.dut_warnings > 0 {
+        interp.output.push_str(&format!(
+            "Checking is complete - {} DUT error(s), {} DUT warning(s).\n",
+            interp.dut_errors, interp.dut_warnings
+        ));
+    } else if interp.dut_errors > 0 {
         interp.output.push_str(&format!(
             "Checking is complete - {} DUT error(s).\n",
             interp.dut_errors
@@ -1835,21 +2722,25 @@ fn run_inner(
     }
     interp.prepare_coverage_instances(true);
     interp.refresh_coverage_effects();
+    interp.finish_ucd(ucd_save.as_deref(), ucd_load);
     // Field init-value failures collected during instance creation
     // (clause 6.9.1/6.9.4) join the run's diagnostics.
     diagnostics.append(&mut interp.pending_diagnostics);
+    let coverage = interp.coverage_report();
+    let shadow_divergences = interp.final_shadow_divergences();
     RunResult {
+        runtime_config: interp.runtime_config(),
         dut_errors: interp.dut_errors,
+        dut_warnings: interp.dut_warnings,
+        log_flushes: interp.log_flushes,
         output: interp.output,
         diagnostics: diagnostics
             .into_iter()
             .map(ExecError::into_diagnostic)
             .collect(),
-        coverage: if interp.coverage_was_enabled {
-            crate::coverage::for_report(&interp.coverage)
-        } else {
-            Vec::new()
-        },
+        coverage,
+        shadow_divergences,
+        shadow_timelines: interp.shadow_timelines,
     }
 }
 
@@ -1878,27 +2769,73 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         }
         let callbacks = historical_temporal_callbacks(context as u64);
         let end = if at_quit {
-            interp.temporal_log.len()
+            interp.cycle as usize + 1
         } else {
-            (interp.cycle as usize).min(interp.temporal_log.len())
+            interp.cycle as usize
         };
         let rule = &mut interp.instance_rules[context];
         let end = rule.end.map_or(end, |closed| end.min(closed));
         let start = rule.start.min(end);
-        let verdict = rule
-            .monitor
-            .observe(&interp.temporal_log[start..end], &callbacks);
+        let sources = crate::timeline::PathSources {
+            timelines: &interp.shadow_timelines,
+            events: &interp.shadow_event_timelines,
+            contexts: &interp.sample_timelines,
+        };
+        let path = rule
+            .path
+            .sync(&sources, start as u64, end as u64, interp.cycle);
+        let windows = &rule.windows;
+        let may_start = |cycle| {
+            windows
+                .iter()
+                .any(|&(from, until)| from <= cycle && until.is_none_or(|until| cycle < until))
+        };
         let kind = format!("{:?}", rule.declaration.kind).to_lowercase();
+        // `exec` blocks run at each new point where their operand succeeds,
+        // before the rule's verdict there.
+        let mut actions = Vec::new();
+        let mut exec_error = None;
+        if !rule.te.exec_bodies().is_empty() {
+            for end in rule.exec_seen..path.len() {
+                match crate::temporal::exec_successes(
+                    &rule.te,
+                    &path[..=end],
+                    &may_start,
+                    &callbacks,
+                ) {
+                    Ok(found) => actions.extend(found.into_iter().map(|(_, body)| body)),
+                    Err(error) => exec_error = Some(error),
+                }
+            }
+            rule.exec_seen = path.len();
+        }
+        let verdict = rule.monitor.observe_attempts(path, &callbacks, &may_start);
+        let verdict = match exec_error {
+            Some(error) => Err(error),
+            None => verdict,
+        };
+        if !actions.is_empty() {
+            let (owner, view) = (rule.owner, rule.view.clone());
+            for body in actions {
+                run_rule_exec(interp, &body, &kind, owner, view.clone());
+            }
+        }
+        let rule = &mut interp.instance_rules[context];
         match verdict {
             Ok(failed) => {
-                if failed || (at_quit && rule.end.is_none() && rule.monitor.failed_at_end()) {
+                let at_end = at_quit && rule.end.is_none() && rule.monitor.failed_at_end();
+                let closed = rule.end == Some(end);
+                if failed || (at_end && !covered_by_family(interp, context)) {
+                    let family = interp.instance_rules[context].family;
+                    retire_family(interp, family);
+                    let rule = &mut interp.instance_rules[context];
                     rule.retired = true;
                     let owner = rule.owner;
                     let declaration = rule.declaration.clone();
                     let view = rule.view.clone();
                     fire_expect_rule(interp, &declaration, &kind, owner, view);
-                } else if rule.end == Some(end) {
-                    rule.retired = true;
+                } else if closed {
+                    interp.instance_rules[context].retired = true;
                 }
             }
             Err(err) => {
@@ -1907,6 +2844,59 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
                     "{kind} rule cannot be evaluated over the run: {err:?}\n"
                 ));
             }
+        }
+        if interp.instance_rules[context].retired {
+            interp.release_sample_timeline(context as u64);
+        }
+    }
+}
+
+/// Run one `exec` block of a rule on the declaring instance.
+fn run_rule_exec(
+    interp: &mut Interp,
+    body: &[Stmt],
+    kind: &str,
+    owner: usize,
+    view: Option<String>,
+) {
+    let mut frame = Frame {
+        method_owner: view,
+        ..Frame::default()
+    };
+    let result = interp.within_boundary(AtomicBoundary::TemporalExec, |interp| {
+        interp.exec_block(body, &mut frame, Some(owner))
+    });
+    if let Err(diagnostic) = result {
+        interp.output.push_str(&format!(
+            "{kind} rule exec block: {}\n",
+            diagnostic.render()
+        ));
+    }
+}
+
+/// A rule that only has to succeed once is judged over all its bindings:
+/// the last monitor of the family reports, and only when none succeeded.
+fn covered_by_family(interp: &Interp, context: usize) -> bool {
+    let rule = &interp.instance_rules[context];
+    rule.monitor.succeeded().is_some()
+        && interp
+            .instance_rules
+            .iter()
+            .enumerate()
+            .any(|(other, member)| {
+                member.family == rule.family
+                    && (member.monitor.succeeded() == Some(true)
+                        || (other > context && !member.retired))
+            })
+}
+
+/// A rule fires once: stop every monitor of its other bindings.
+fn retire_family(interp: &mut Interp, family: usize) {
+    for context in 0..interp.instance_rules.len() {
+        let rule = &mut interp.instance_rules[context];
+        if rule.family == family && !rule.retired {
+            rule.retired = true;
+            interp.release_sample_timeline(context as u64);
         }
     }
 }
@@ -1933,11 +2923,30 @@ fn fire_expect_rule(
             method_owner: view,
             ..Frame::default()
         };
-        if let Err(diagnostic) = interp.exec_block(&expect_rule.else_body, &mut frame, Some(owner))
-        {
+        // The failure action is permanently atomic (EX-04): it runs at
+        // the rule's verdict, outside any coroutine. A `dut_error` in the
+        // body reports the failure; tracking it as the active check lets
+        // a body that aborts before reporting still count the failure
+        // instead of dropping it.
+        let outer = interp.active_check.replace(ActiveCheck {
+            name: None,
+            reported: false,
+        });
+        let result = interp.within_boundary(AtomicBoundary::RuleFailure, |interp| {
+            interp.exec_block(&expect_rule.else_body, &mut frame, Some(owner))
+        });
+        let reported =
+            std::mem::replace(&mut interp.active_check, outer).is_some_and(|check| check.reported);
+        if let Err(diagnostic) = result {
             interp
                 .output
                 .push_str(&format!("{kind} rule else body: {}\n", diagnostic.render()));
+            if !reported {
+                interp.dut_errors += 1;
+                interp.output.push_str(&format!(
+                    "{kind} rule failed: temporal property not satisfied, else body aborted before reporting\n"
+                ));
+            }
         }
     }
 }
@@ -1949,6 +2958,14 @@ fn instance_event_key(owner: usize, name: &str) -> String {
 
 fn origin_span() -> crate::ast::Span {
     (origin(), origin())
+}
+
+enum JointFieldKind {
+    Integer,
+    Boolean,
+    ListLength(TypeExpr),
+    ListSelection,
+    ListElement { position: usize, boolean: bool },
 }
 
 impl<'a> Interp<'a> {
@@ -2011,11 +3028,170 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// A post-run phase over the field tree. A `stop_run()` called in one
+    /// hook does not skip the others.
+    fn run_post_phase_on_tree(
+        &mut self,
+        root: usize,
+        hooks: &[&str],
+        diagnostics: &mut Vec<ExecError>,
+    ) {
+        for index in self.field_tree(root) {
+            for hook in hooks {
+                self.stop_requested = false;
+                self.call_phase_method(index, hook, diagnostics);
+            }
+        }
+    }
+
+    /// Queue an instance's composed `run()` plan as a coroutine (13.2.2):
+    /// sys's at run start and again when `sys.rerun()` reactivates it,
+    /// then one for each instance below it.
+    fn push_main_coroutine(&mut self, sys_index: usize) {
+        self.coroutines.push(Coroutine {
+            kind: CoroutineKind::Main {
+                instance: sys_index,
+                progress: crate::methods::Progress::new(Vec::new()),
+            },
+            id: self.next_coroutine_id,
+            path: Vec::new(),
+            frame: Frame::default(),
+            me: Some(sys_index),
+            eligible_at_cycle: 0,
+            wake_event: None,
+            clock: None,
+            wake_sync: None,
+            handshake: None,
+            suspended_temporal: false,
+            temporal_waited: 0,
+            span: origin_span(),
+            wait_start: None,
+        });
+        self.next_coroutine_id += 1;
+    }
+
+    /// Queue the TCM `method` of `instance` on the scheduler: `start`,
+    /// and a sequence whose `body()` is a TCM.
+    fn queue_tcm(
+        &mut self,
+        method_owner: String,
+        name: String,
+        values: Vec<Value>,
+        instance: usize,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let program =
+            crate::methods::Program::instance(self.types, self.method_layers, &method_owner, &name);
+        // 17.1.2: the TCM implicitly synchronizes on its
+        // designated sampling event upon entry, as if the action
+        // `sync @event` were added at the top of its code. The
+        // every-cycle events keep the implicit sync cycle of the
+        // stand-alone model (`sys.any` occurs automatically —
+        // 11.1.4.1.1; `sim` is the tick the virtual cycles stand
+        // in for); any other declared event parks the TCM until
+        // its occurrence — unless it already occurred this tick,
+        // when the entry sync succeeds immediately and the TCM
+        // is scheduled for the current cycle (17.2.1: "begins
+        // execution when its sampling event is emitted or
+        // immediately if the sampling event has already been
+        // emitted for the current tick" — it still runs only
+        // after the starter's turn yields, 17.2.2).
+        let event = self.entry_event_key(&program, &values, instance)?;
+        let (wake_event, eligible_at_cycle) = match event {
+            Some(path) if !is_every_cycle_event(&path) => {
+                if self.event_occurred_this_cycle(&path) {
+                    (None, self.cycle)
+                } else {
+                    (Some(path), self.cycle + 1)
+                }
+            }
+            _ => (None, self.cycle + 1),
+        };
+        self.coroutines.push(Coroutine {
+            kind: CoroutineKind::Tcm {
+                method_owner,
+                method: name,
+                progress: crate::methods::Progress::new(values),
+            },
+            id: self.next_coroutine_id,
+            path: Vec::new(),
+            frame: Frame::default(),
+            me: Some(instance),
+            // The implicit "sync cycle" before it commences; a
+            // parked TCM (wake_event set) starts when its event
+            // fires instead.
+            eligible_at_cycle,
+            wake_event,
+            clock: None,
+            wake_sync: None,
+            handshake: None,
+            suspended_temporal: false,
+            temporal_waited: 0,
+            span,
+            wait_start: None,
+        });
+        self.next_coroutine_id += 1;
+        Ok(())
+    }
+
+    /// Queue `run()` of every instance below `sys` as its own coroutine,
+    /// depth-first in field order, ahead of the queue: the run phase
+    /// calls them after `sys.run()` and before any started TCM (28.3).
+    fn push_unit_run_coroutines(&mut self, sys_index: usize) -> BTreeSet<usize> {
+        let queued = self.coroutines.len();
+        let mut ran = BTreeSet::new();
+        for index in self.field_tree(sys_index).into_iter().skip(1) {
+            let type_name = self.instances[index].type_name.clone();
+            if resolve_method_blocks(self.types, self.names, &type_name, "run", origin_span())
+                .is_ok()
+            {
+                self.push_main_coroutine(index);
+                ran.insert(index);
+            }
+        }
+        for co in &mut self.coroutines[queued..] {
+            co.eligible_at_cycle = self.cycle;
+        }
+        self.coroutines.rotate_left(queued);
+        ran
+    }
+
+    /// The deactivation half of `rerun()` (28.3.5.1), at the end of the
+    /// tick: every coroutine running on the instance (sys's main `run()`
+    /// plan, the TCMs started on it) is removed with its temporal waits
+    /// and its place in a clause 33 wait queue, then the instance's
+    /// `quit()` blocks run. A locker held by a removed coroutine stays
+    /// held (no holder-to-locker index exists).
+    fn deactivate_for_rerun(&mut self, index: usize, diagnostics: &mut Vec<ExecError>) {
+        let mut position = 0;
+        while position < self.coroutines.len() {
+            if self.coroutines[position].me != Some(index) {
+                position += 1;
+                continue;
+            }
+            let co = self.coroutines.remove(position);
+            if let Some((sync, serial)) = &co.wake_sync {
+                sync.borrow_mut()
+                    .waiters
+                    .retain(|(waiting, _)| waiting != serial);
+            }
+            if let Some(HandshakeWait::Done(serial)) = co.handshake {
+                for queue in self.drivers.values_mut() {
+                    queue.offered.retain(|(offered, _)| *offered != serial);
+                    queue.current = queue.current.filter(|&current| current != serial);
+                }
+            }
+            self.retire_temporal_waits(co.id);
+        }
+        self.call_phase_method(index, "quit", diagnostics);
+    }
+
     /// Run every composed block of the phase method `name` on one
     /// instance, if the instance's type defines any.
     fn call_phase_method(&mut self, index: usize, name: &str, diagnostics: &mut Vec<ExecError>) {
         let type_name = self.instances[index].type_name.clone();
-        let defined = resolve_method_blocks(self.types, &type_name, name, origin_span()).is_ok();
+        let defined =
+            resolve_method_blocks(self.types, self.names, &type_name, name, origin_span()).is_ok();
         if !defined {
             return;
         }
@@ -2114,11 +3290,15 @@ type TemporalValues<'te> = (
 /// elaborated member lists (base types first, then extends).
 fn resolve_method_blocks<'a>(
     types: &'a [crate::elab::ElaboratedType],
+    names: &crate::resolve::ResolveModel,
     type_name: &str,
     name: &str,
     span: crate::ast::Span,
 ) -> Result<Vec<&'a MethodDecl>, ExecError> {
-    let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+    let Some(ty) = names
+        .composed_type_index(type_name)
+        .and_then(|index| types.get(index))
+    else {
         return Err(ExecError::new(
             "E0401",
             format!("unknown type '{type_name}'"),
@@ -2126,12 +3306,28 @@ fn resolve_method_blocks<'a>(
             span.1,
         ));
     };
-    let blocks: Vec<&'a MethodDecl> = ty
-        .methods
+    let blocks: Vec<&'a MethodDecl> = names
+        .composed_member_index(&ty.name, Namespace::Method, name)
+        .map_or(&[][..], |first| &ty.methods[first..])
         .iter()
         .filter(|method| method.name == name)
         .collect();
     if blocks.is_empty() {
+        if let Some(owner) = types.iter().find(|ty| {
+            ty.methods
+                .iter()
+                .any(|method| method.is_static && method.name == name)
+        }) {
+            return Err(ExecError::new(
+                "E0401",
+                format!(
+                    "static method '{name}' on '{}' must be called as {}::{name}",
+                    owner.name, owner.name
+                ),
+                span.0,
+                span.1,
+            ));
+        }
         return Err(ExecError::new(
             "E0401",
             format!("method '{name}' not found on '{type_name}'"),
@@ -2169,7 +3365,7 @@ impl<'a> Interp<'a> {
         let mut ports = Vec::new();
         let mut when_of: Vec<(String, String)> = Vec::new();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        if let Some(ty) = types.iter().find(|t| t.name == type_name) {
+        if let Some(ty) = self.type_named(type_name) {
             for field in &ty.fields {
                 // A static field does not live in instances (clause
                 // 6.9.3): its one shared occurrence is in the per-type
@@ -2179,6 +3375,11 @@ impl<'a> Interp<'a> {
                 if field.is_static {
                     continue;
                 }
+                // A sequence holding sequences of its own type (EX-14)
+                // defaults the nested one to NULL: each level would
+                // otherwise allocate the next without end.
+                let family = self.sequence_family(type_name);
+                let outermost = family.is_some_and(|name| self.defaulting_sequences.insert(name));
                 // Clause 6.9.1/6.9.4: initialize before init() and retain
                 // the type default if an initializer fails.
                 let value = match self.initial_field_value(field) {
@@ -2189,6 +3390,9 @@ impl<'a> Interp<'a> {
                     }
                 };
                 fields.push((field.name.clone(), value));
+                if outermost && let Some(name) = family {
+                    self.defaulting_sequences.remove(name);
+                }
             }
             for port in &ty.ports {
                 if let Some(hdl_path) = &port.hdl_path {
@@ -2197,7 +3401,7 @@ impl<'a> Interp<'a> {
             }
             when_of = ty.when_of.clone();
         } else if let Some(base_name) = type_name.rsplit(' ').next()
-            && let Some(base) = types.iter().find(|t| t.name == base_name)
+            && let Some(base) = self.type_named(base_name)
         {
             // A when-qualified type spelling (`good packet`) whose exact
             // subtype view was not synthesized (no `when good packet`
@@ -2238,7 +3442,7 @@ impl<'a> Interp<'a> {
         // composed call's first error is collected and instance creation still
         // succeeds, like a field init failure.
         if self.depth <= 100
-            && resolve_method_blocks(types, type_name, "init", origin_span()).is_ok()
+            && resolve_method_blocks(types, self.names, type_name, "init", origin_span()).is_ok()
         {
             let saved_hint = self.expected_type.take();
             if let Err(diagnostic) = self.call_method(index, "init", Vec::new(), origin_span()) {
@@ -2254,9 +3458,8 @@ impl<'a> Interp<'a> {
     /// field's type, a Boolean, or a numeric literal.
     fn determinant_value(&self, index: usize, id: &str, word: &str) -> Option<Value> {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let ty = types.iter().find(|t| t.name == type_name)?;
-        let field = ty.fields.iter().find(|field| field.name == id)?;
+        let ty = self.type_named(&type_name)?;
+        let field = self.field_of(ty, id)?;
         match &field.ty {
             TypeExpr::Scalar {
                 base: ScalarBase::Bool,
@@ -2264,15 +3467,11 @@ impl<'a> Interp<'a> {
             } => Some(Value::Bool(word.eq_ignore_ascii_case("true"))),
             TypeExpr::Scalar { .. } => word.parse::<i128>().ok().map(Value::Int),
             TypeExpr::Named { name, .. } => {
-                let declared = types
-                    .iter()
-                    .find(|t| &t.name == name && t.kind == DeclarationKind::Type)?;
+                let declared = self
+                    .type_named(name)
+                    .filter(|t| t.kind == DeclarationKind::Type)?;
                 // The word must be one of the type's enumerands.
-                if !declared
-                    .enumerals
-                    .iter()
-                    .any(|enumeral| enumeral.name == word)
-                {
+                if !self.names.type_has_enumerand(&declared.name, word) {
                     return None;
                 }
                 Some(Value::Enum {
@@ -2286,6 +3485,43 @@ impl<'a> Interp<'a> {
             }),
             _ => None,
         }
+    }
+
+    /// A new object for the sequence-typed slot `name`.
+    fn new_sub_sequence(
+        &mut self,
+        name: &str,
+        slot_is_local: bool,
+        frame: &Frame,
+        me: usize,
+    ) -> Option<usize> {
+        let type_name = match self.declared_type_of(name, slot_is_local, frame, me)? {
+            TypeExpr::Named { name, .. } => name,
+            TypeExpr::WhenQualified { value, base, .. } => when_view_name(&value, &base)?,
+            _ => return None,
+        };
+        let family = self.sequence_family(&type_name)?;
+        let outermost = self.defaulting_sequences.insert(family);
+        let index = self.instantiate(&type_name);
+        if outermost {
+            self.defaulting_sequences.remove(family);
+        }
+        Some(index)
+    }
+
+    /// The sequence that `type_name` is, or is a kind view of.
+    fn sequence_family(&self, type_name: &str) -> Option<&'a str> {
+        let base = type_name.rsplit(' ').next()?;
+        let sequences: &'a [crate::elab::SequenceInfo] = self.sequences;
+        sequences
+            .iter()
+            .find(|sequence| sequence.name == base)
+            .map(|sequence| sequence.name.as_str())
+    }
+
+    fn is_defaulting_sequence(&self, type_name: &str) -> bool {
+        self.sequence_family(type_name)
+            .is_some_and(|name| self.defaulting_sequences.contains(name))
     }
 
     fn default_for(&mut self, ty: &TypeExpr) -> Value {
@@ -2341,8 +3577,7 @@ impl<'a> Interp<'a> {
                 {
                     return Value::Void;
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if let Some(t) = types.iter().find(|t| t.name == name.as_str()) {
+                if let Some(t) = self.type_named(name.as_str()) {
                     // Clause 5.2.9/5.4.4.4: an interface-typed value is a
                     // pointer to an instance that implements the
                     // interface, or NULL — the default.
@@ -2368,13 +3603,13 @@ impl<'a> Interp<'a> {
                 // Scalar/list/reference aliases default through their
                 // declared representation, rather than creating an object
                 // whose type happens to be the alias's name (clause 5).
-                if let Some(declared) = types.iter().find(|declared| declared.name == *name)
+                if let Some(declared) = self.type_named(name)
                     && declared.kind == DeclarationKind::Type
                     && let Some(underlying) = &declared.underlying
                 {
                     return self.default_for_alias_depth(underlying, alias_depth + 1);
                 }
-                if self.depth > 100 {
+                if self.depth > 100 || self.is_defaulting_sequence(name) {
                     return Value::Void;
                 }
                 self.depth += 1;
@@ -2389,7 +3624,7 @@ impl<'a> Interp<'a> {
                 let Some(view_name) = when_view_name(value, base) else {
                     return Value::Void;
                 };
-                if self.depth > 100 {
+                if self.depth > 100 || self.is_defaulting_sequence(&view_name) {
                     return Value::Void;
                 }
                 self.depth += 1;
@@ -2400,7 +3635,7 @@ impl<'a> Interp<'a> {
                 // determinants on the base-carried instance: `good
                 // packet` means the instance's `good` determinant is
                 // TRUE from instantiation on (6.7).
-                if !self.types.iter().any(|t| t.name == view_name) {
+                if self.type_named(&view_name).is_none() {
                     let words = when_spelling_words(value, base);
                     if let Some(base_name) = when_view_base(base) {
                         for word in words {
@@ -2418,10 +3653,9 @@ impl<'a> Interp<'a> {
             // custom numeric value it is (T7.1), not as its struct.
             TypeExpr::TemplateRef { name, args, .. } => {
                 let instance = crate::ast::template_instance_name(name, args);
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if types
-                    .iter()
-                    .any(|t| t.name == instance && t.kind == DeclarationKind::NumericType)
+                if self
+                    .type_named(&instance)
+                    .is_some_and(|t| t.kind == DeclarationKind::NumericType)
                 {
                     return self.new_custom_numeric(&instance, origin_span());
                 }
@@ -2451,12 +3685,11 @@ impl<'a> Interp<'a> {
     /// `TRUE'good`); otherwise the word is an enumerand of some field's
     /// type (`red` of `color`).
     fn set_spelled_determinant(&mut self, index: usize, base_name: &str, word: &str) {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(base) = types.iter().find(|t| t.name == base_name) else {
+        let Some(base) = self.type_named(base_name) else {
             return;
         };
         // Boolean field named by the word (the bare `TRUE'good` form).
-        if let Some(field) = base.fields.iter().find(|field| field.name == word)
+        if let Some(field) = self.field_of(base, word)
             && matches!(
                 &field.ty,
                 TypeExpr::Scalar {
@@ -2471,11 +3704,9 @@ impl<'a> Interp<'a> {
         // An enumerand of a field's declared or inline enumeral type.
         for field in &base.fields {
             let holds = match &field.ty {
-                TypeExpr::Named { name, .. } => types.iter().any(|t| {
-                    &t.name == name
-                        && t.kind == DeclarationKind::Type
-                        && t.enumerals.iter().any(|e| e.name == word)
-                }),
+                TypeExpr::Named { name, .. } => {
+                    self.type_named(name).is_some() && self.names.type_has_enumerand(name, word)
+                }
                 TypeExpr::InlineEnum { names, .. } => names.iter().any(|n| n == word),
                 _ => false,
             };
@@ -2616,7 +3847,10 @@ impl<'a> Interp<'a> {
             ));
         }
         match (statement, child) {
-            (Stmt::Compute { .. } | Stmt::ExprStmt { .. }, Child::Call(call)) => self
+            (
+                Stmt::Compute { .. } | Stmt::ExprStmt { .. } | Stmt::SeqDo { .. },
+                Child::Call(call),
+            ) => self
                 .exec_statement_call(call.as_ref().clone(), frame, Some(rest))
                 .map(|flow| match flow {
                     Flow::Return(_) => Flow::Normal,
@@ -3020,6 +4254,17 @@ impl<'a> Interp<'a> {
                 let hint = self.contextual_type_of(target, frame, me);
                 let value = self.eval_with_hint(hint, value, frame, me)?;
                 match target {
+                    // Only a successful `~` / `!~` match sets the
+                    // string-match captures (clause 4.12).
+                    Expr::Ident { name, span }
+                        if crate::string_match::capture_variable(name).is_some() =>
+                    {
+                        Err(self.error(
+                            "E0402",
+                            format!("the string-match capture '{name}' cannot be assigned"),
+                            *span,
+                        ))
+                    }
                     Expr::HdlPath { path, span } => {
                         if self.hdl.is_none() {
                             return Err(self.error(
@@ -3028,15 +4273,23 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         }
-                        let Some(int_value) = as_i64(&value) else {
-                            return Err(self.error(
-                                "E0402",
-                                "signal assignment expects an integer (or boolean) value",
-                                *span,
-                            ));
-                        };
                         let cycle = self.cycle;
-                        match self.hdl.as_mut().unwrap().set(path, int_value, cycle) {
+                        let signals = self.hdl.as_mut().unwrap();
+                        let written = match &value {
+                            Value::Mvl(vector) => signals.set_vector(path, vector, cycle),
+                            _ => {
+                                let Some(int_value) = as_i128(&value) else {
+                                    return Err(self.error(
+                                        "E0402",
+                                        "signal assignment expects an integer (or boolean) \
+                                         value",
+                                        *span,
+                                    ));
+                                };
+                                signals.write_integer(path, int_value, None, cycle)
+                            }
+                        };
+                        match written {
                             Ok(()) => Ok(Flow::Normal),
                             Err(msg) => Err(self.error("E0408", msg, *span)),
                         }
@@ -3060,6 +4313,9 @@ impl<'a> Interp<'a> {
                             ));
                         };
                         let list = self.read_slot(base, frame, me)?;
+                        if matches!(list, Value::Mvl(_)) {
+                            return Err(self.vector_part_assignment(*span));
+                        }
                         let Value::List(list) = list else {
                             return Err(self.error("E0402", "indexed value is not a list", *span));
                         };
@@ -3073,8 +4329,21 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         }
+                        let value = match self.contextual_type_of(base, frame, me) {
+                            Some(TypeExpr::List { element, .. })
+                                if matches!(value, Value::Mvl(_) | Value::List(_)) =>
+                            {
+                                self.bind_slot_value(value, Some(&element), *span)?
+                            }
+                            _ => self.bind_list_item(list.element.as_deref(), value, *span)?,
+                        };
                         list.items.borrow_mut()[i as usize] = value;
                         Ok(Flow::Normal)
+                    }
+                    Expr::BitSlice { base, span, .. }
+                        if matches!(self.read_slot(base, frame, me), Ok(Value::Mvl(_))) =>
+                    {
+                        Err(self.vector_part_assignment(*span))
                     }
                     _ => {
                         self.write_slot(target, value, frame, me, statement.span())?;
@@ -3112,6 +4381,12 @@ impl<'a> Interp<'a> {
                         frame.locals.get("result").cloned().unwrap_or(Value::Void)
                     }
                     None => Value::Void,
+                };
+                let value = if matches!(value, Value::Mvl(_) | Value::List(_)) {
+                    let return_type = frame.return_type.clone();
+                    self.bind_slot_value(value, return_type.as_ref(), statement.span())?
+                } else {
+                    value
                 };
                 Ok(Flow::Return(value))
             }
@@ -3162,12 +4437,20 @@ impl<'a> Interp<'a> {
                     let value = self.eval(expr, frame, me)?;
                     // A custom numeric value renders through
                     // numeric_to_string(dec) (T7.3); the absence of the
-                    // method is the checked E0418.
+                    // method is the checked E0418. Other values render
+                    // infallibly, with integers in the configured print
+                    // radix (29.9).
+                    let rendered = if matches!(value, Value::Custom { .. }) {
+                        self.format_value_checked(&value, *span)?
+                    } else {
+                        self.active_print_radix = Some(self.print_radix);
+                        let rendered = self.format_value(&value);
+                        self.active_print_radix = None;
+                        rendered
+                    };
                     let text = match expr {
-                        Expr::Ident { name, .. } => {
-                            format!("{name} = {}", self.format_value_checked(&value, *span)?)
-                        }
-                        _ => self.format_value_checked(&value, *span)?,
+                        Expr::Ident { name, .. } => format!("{name} = {rendered}"),
+                        _ => rendered,
                     };
                     parts.push(text);
                 }
@@ -3184,17 +4467,9 @@ impl<'a> Interp<'a> {
                 item,
                 keeping,
                 span,
-            } => self.exec_gen_with_keeping(
-                &Expr::Ident {
-                    name: item.clone(),
-                    span: *span,
-                },
-                keeping,
-                frame,
-                me,
-                *span,
-            ),
+            } => self.exec_do(item, keeping, frame, me, *span),
             Stmt::Check {
+                name,
                 condition,
                 else_body,
                 span,
@@ -3207,19 +4482,38 @@ impl<'a> Interp<'a> {
                     ));
                 };
                 if !holds {
-                    // Specman counts DUT errors and keeps running; the
-                    // else body (typically `dut_error(...)`) reports.
-                    self.dut_errors += 1;
+                    // The failure is reported once under the check's
+                    // effect (16.3.6): by the first `dut_error(...)` of
+                    // the else body, or (when the body reports nothing)
+                    // silently with an empty message after it.
+                    let outer = self.active_check.replace(ActiveCheck {
+                        name: name.clone(),
+                        reported: false,
+                    });
                     // The else body continues the same atomic fragment
                     // (the check is a leaf statement; the resume path
-                    // does not descend into it) — waits inside keep the
-                    // inline spin.
-                    self.atomic_depth += 1;
-                    let result = self.exec_block(else_body, frame, me);
-                    self.atomic_depth -= 1;
+                    // does not descend into it). It is permanently
+                    // atomic (EX-04): direct waits are E0228 statically,
+                    // and a suspension reached through a call is E0425,
+                    // so the body never resumes or replays. A body that
+                    // aborts before its `dut_error` still reports the
+                    // failure below.
+                    let result = self.within_boundary(AtomicBoundary::CheckFailure, |this| {
+                        this.exec_block(else_body, frame, me)
+                    });
+                    let reported = std::mem::replace(&mut self.active_check, outer)
+                        .is_some_and(|check| check.reported);
+                    if !reported {
+                        self.report_check_failure(name.as_deref(), None, "dut_error", me);
+                    }
                     result?;
                 }
-                Ok(Flow::Normal)
+                // An ERROR_BREAK_RUN effect stops the run like stop_run().
+                Ok(if self.stop_requested {
+                    Flow::Stop
+                } else {
+                    Flow::Normal
+                })
             }
             Stmt::ForEach {
                 var,
@@ -3299,12 +4593,16 @@ impl<'a> Interp<'a> {
                 self.for_to_loop(var, *down, end_v, body, frame, me, start_v, None)
             }
             Stmt::Wait { cycles, span } => {
+                if let Some(clock) = self.default_clock(frame) {
+                    return self.clocked_wait(Some(cycles), &clock, *span, frame, me);
+                }
                 let Value::Int(n) = self.eval(cycles, frame, me)? else {
                     return Err(self.error("E0402", "wait count must be an integer", *span));
                 };
                 if n < 0 {
                     return Err(self.error("E0402", "wait count must be non-negative", *span));
                 }
+                self.reject_boundary_suspension("'wait'", *span)?;
                 // In a coroutine turn the wait suspends for n
                 // occurrences of the sampling event (13.2.2) — the
                 // scheduler advances time; resumption skips this
@@ -3337,6 +4635,10 @@ impl<'a> Interp<'a> {
                     // 13.2.3: the bare sync suspends for one occurrence
                     // of the default sampling event; in this model the
                     // default event fires every cycle.
+                    self.reject_boundary_suspension("'sync'", *span)?;
+                    if let Some(clock) = self.default_clock(frame) {
+                        return self.clocked_wait(None, &clock, *span, frame, me);
+                    }
                     if self.suspend_eligible() {
                         return self.suspend_here(frame, *span, true, self.cycle + 1, false, None);
                     }
@@ -3383,7 +4685,7 @@ impl<'a> Interp<'a> {
                 let Expr::Call { callee, args, .. } = call else {
                     return Err(self.error("E0402", "start expects a method call", *span));
                 };
-                let hints = if args.iter().any(expr_needs_context) {
+                let hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else {
                     Vec::new()
@@ -3433,7 +4735,7 @@ impl<'a> Interp<'a> {
                 let method_owner = self
                     .explicit_method_owner(instance, &name, *span)?
                     .to_owned();
-                resolve_method_blocks(self.types, &method_owner, &name, *span)?;
+                resolve_method_blocks(self.types, self.names, &method_owner, &name, *span)?;
                 let program = crate::methods::Program::instance(
                     self.types,
                     self.method_layers,
@@ -3451,53 +4753,7 @@ impl<'a> Interp<'a> {
                         *span,
                     ));
                 }
-                // 17.1.2: the TCM implicitly synchronizes on its
-                // designated sampling event upon entry, as if the action
-                // `sync @event` were added at the top of its code. The
-                // every-cycle events keep the implicit sync cycle of the
-                // stand-alone model (`sys.any` occurs automatically —
-                // 11.1.4.1.1; `sim` is the tick the virtual cycles stand
-                // in for); any other declared event parks the TCM until
-                // its occurrence — unless it already occurred this tick,
-                // when the entry sync succeeds immediately and the TCM
-                // is scheduled for the current cycle (17.2.1: "begins
-                // execution when its sampling event is emitted or
-                // immediately if the sampling event has already been
-                // emitted for the current tick" — it still runs only
-                // after the starter's turn yields, 17.2.2).
-                let event = self.entry_event_key(&program, &values, instance)?;
-                let (wake_event, eligible_at_cycle) = match event {
-                    Some(path) if !is_every_cycle_event(&path) => {
-                        if self.event_occurred_this_cycle(&path) {
-                            (None, self.cycle)
-                        } else {
-                            (Some(path), self.cycle + 1)
-                        }
-                    }
-                    _ => (None, self.cycle + 1),
-                };
-                self.coroutines.push(Coroutine {
-                    kind: CoroutineKind::Tcm {
-                        method_owner,
-                        method: name,
-                        progress: crate::methods::Progress::new(values),
-                    },
-                    id: self.next_coroutine_id,
-                    path: Vec::new(),
-                    frame: Frame::default(),
-                    me: Some(instance),
-                    // The implicit "sync cycle" before it commences; a
-                    // parked TCM (wake_event set) starts when its event
-                    // fires instead.
-                    eligible_at_cycle,
-                    wake_event,
-                    wake_sync: None,
-                    suspended_temporal: false,
-                    temporal_waited: 0,
-                    span: *span,
-                    wait_start: None,
-                });
-                self.next_coroutine_id += 1;
+                self.queue_tcm(method_owner, name, values, instance, *span)?;
                 Ok(Flow::Normal)
             }
             // `compute <call>;` keeps the caller parked while the
@@ -3506,7 +4762,7 @@ impl<'a> Interp<'a> {
                 let Expr::Call { callee, args, .. } = call else {
                     return Err(self.error("E0402", "compute expects a method call", *span));
                 };
-                let hints = if args.iter().any(expr_needs_context) {
+                let hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else {
                     Vec::new()
@@ -3570,7 +4826,8 @@ impl<'a> Interp<'a> {
                 let mut matched: Option<(Option<usize>, &Vec<Stmt>)> = None;
                 'arms: for (arm_index, (alternatives, body)) in arms.iter().enumerate() {
                     for alternative in alternatives {
-                        let alt_value = self.eval(alternative, frame, me)?;
+                        let hint = value_enum_hint(&value);
+                        let alt_value = self.eval_with_hint(hint, alternative, frame, me)?;
                         if matches!(
                             self.apply_binary(
                                 BinaryOp::Eq,
@@ -3620,7 +4877,9 @@ impl<'a> Interp<'a> {
         me: Option<usize>,
         span: crate::ast::Span,
     ) -> Result<Flow, ExecError> {
-        self.atomic_value(|this| this.exec_gen_inner(expr, keeping, frame, me, span))
+        self.within_boundary(AtomicBoundary::Generation, |this| {
+            this.exec_gen_inner(expr, keeping, frame, me, span)
+        })
     }
 
     fn exec_gen_inner(
@@ -3682,25 +4941,42 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             };
-            let other = self.chosen_from_other_constraints(instance, &remaining, true);
+            let other =
+                self.chosen_from_other_constraints(instance, &remaining, &SoftSelection::default());
             self.gen_chosen_from(instance, &remaining, &list, &other, true, span)?;
             return Ok(Flow::Normal);
         }
         // A struct instance is randomized in place, recursively — under
         // the enclosing instance's constraints that reference it
-        // (10.3.6-10.3.7's connected field sets, v1: depth-2 paths).
+        // (10.3.6-10.3.7's connected field sets).
+        // A NULL sub-sequence slot gets its object before `keeping`
+        // selects its kind (EX-14).
+        let current = match current {
+            Value::Void if !keeping.is_empty() => {
+                match self.new_sub_sequence(name, slot_is_local, frame, me_index) {
+                    Some(index) => {
+                        let value = Value::Object(index);
+                        self.store(slot_is_local, name, value.clone(), frame, me_index, span)?;
+                        value
+                    }
+                    None => Value::Void,
+                }
+            }
+            current => current,
+        };
         if let Value::Object(index) = current {
-            let obj_type_name = self.instances[me_index].type_name.clone();
-            let types: &[crate::elab::ElaboratedType] = self.types;
-            let enclosing = types
-                .iter()
-                .find(|t| !slot_is_local && t.name == obj_type_name)
-                .map(|t| t.constraints.as_slice())
-                .unwrap_or_default();
-            let mut rebased =
-                rebase_constraints(enclosing, name, |name| self.is_generation_constant(name));
-            rebased.extend_from_slice(keeping);
-            self.gen_object(index, &rebased)?;
+            let mut extra = Vec::new();
+            for keep in keeping {
+                let mut keep = keep.clone();
+                self.resolve_keeping_expr(&mut keep.expr, index, frame, me_index)?;
+                extra.push(keep);
+            }
+            if slot_is_local {
+                self.gen_object(index, &extra)?;
+            } else {
+                let path = std::slice::from_ref(name);
+                self.gen_connected(&[me_index], path, index, extra, span)?;
+            }
             return Ok(Flow::Normal);
         }
         if !keeping.is_empty() {
@@ -3716,14 +4992,24 @@ impl<'a> Interp<'a> {
             ));
         };
         let obj_type_name = self.instances[me_index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let constraints: Vec<_> = types
-            .iter()
-            .find(|t| {
-                !slot_is_local && t.name == frame.method_owner.as_deref().unwrap_or(&obj_type_name)
-            })
+        let owner = frame.method_owner.as_deref().unwrap_or(&obj_type_name);
+        // A method of the instance's own type or of one of its `when`
+        // views sees the active views' constraints as well (GEN-10), except
+        // those of views the generated field determines.
+        let mut constraints: Vec<&KeepConstraint> = self
+            .type_named(owner)
+            .filter(|_| !slot_is_local)
             .map(|t| t.constraints.iter().collect())
             .unwrap_or_default();
+        if !slot_is_local && self.type_is_a(owner, &obj_type_name) {
+            // A view-field name resolves in the method's scope only, so
+            // only view constraints over the nominal type's fields join.
+            for keep in self.instance_constraints(me_index, Some(name), |_, _| false) {
+                if !constraints.iter().any(|held| held.span == keep.span) {
+                    constraints.push(keep);
+                }
+            }
+        }
         let field_types = [(name.clone(), declared_ty)];
         let declared_ty = &field_types[0].1;
         let mut passes = generation_constraint_passes(&constraints).peekable();
@@ -3750,9 +5036,10 @@ impl<'a> Interp<'a> {
                 }
                 Err(error) => return Err(error),
             }
-            let domains = self.constraint_domains(&constraints, &field_types)?;
+            let base_domains = self.constraint_domains(&constraints, &field_types)?;
             let predicates = generation_predicates(&constraints);
             for _ in 0..1000 {
+                let domains = self.draw_selects(&base_domains);
                 let candidate = self.sample_generation_field(name, declared_ty, &domains)?;
                 self.store(slot_is_local, name, candidate, frame, me_index, span)?;
                 if self.generation_candidate_matches(&predicates, Some(frame), me_index, span)? {
@@ -3769,13 +5056,233 @@ impl<'a> Interp<'a> {
         ))
     }
 
+    /// Scope one inline `do <item> keeping { .. }` constraint to the
+    /// generated item (the object `item`), in place. `it.f` and its
+    /// `.f` shorthand name the item's field `f`, as does a bare `f` that
+    /// is a field of the item's type (or of a type related to it by
+    /// `like`/`when`). Any other bare name that resolves in the `do`'s
+    /// scope (a local of the body, a field of the sequence) and any
+    /// `me.`/local/field-rooted path is an input of the generation: it is
+    /// read once, when the `do` starts, and enters the constraint as a
+    /// constant (integer, boolean or enumeral; other kinds report
+    /// E0402). The remaining names (enumerals, defines) stay as written.
+    /// A constraint over the whole item (`it` alone) reports E0402.
+    fn resolve_keeping_expr(
+        &mut self,
+        expr: &mut Expr,
+        item: usize,
+        frame: &mut Frame,
+        me_index: usize,
+    ) -> Result<(), ExecError> {
+        match expr {
+            Expr::Ident { name, span } => {
+                if name == "it" || name == "me" {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "a keeping constraint on the whole '{name}' is not supported; \
+                             constrain the item's fields (`it.f` or `.f`)"
+                        ),
+                        *span,
+                    ));
+                }
+                if self.item_has_field(item, name) {
+                    return Ok(());
+                }
+                let span = *span;
+                let value = if let Some(value) = frame.locals.get(name.as_str()) {
+                    Some(value.clone())
+                } else {
+                    self.read_instance_field(me_index, frame.method_owner.as_deref(), name)?
+                };
+                if let Some(value) = value {
+                    *expr = self.keeping_constant(&value, name, span)?;
+                }
+                Ok(())
+            }
+            Expr::MemberAccess {
+                object, name, span, ..
+            } if matches!(object.as_ref(), Expr::Ident { name: root, .. } if root == "it") => {
+                let span = *span;
+                let name = name.clone();
+                if !self.item_has_field(item, &name) {
+                    return Err(self.error(
+                        "E0401",
+                        format!(
+                            "unknown field 'it.{name}' in keeping: the item type '{}' has no \
+                             field '{name}'",
+                            self.instances[item].type_name
+                        ),
+                        span,
+                    ));
+                }
+                *expr = Expr::Ident { name, span };
+                Ok(())
+            }
+            Expr::MemberAccess { .. } => {
+                let mut root = &*expr;
+                while let Expr::MemberAccess { object, .. } = root {
+                    root = object;
+                }
+                let Expr::Ident { name: root, .. } = root else {
+                    return Ok(());
+                };
+                if root == "it" {
+                    // A deeper `it.f.g` path: scope the inner `it.f`.
+                    if let Expr::MemberAccess { object, .. } = expr {
+                        self.resolve_keeping_expr(object, item, frame, me_index)?;
+                    }
+                    return Ok(());
+                }
+                if self.item_has_field(item, root) {
+                    return Ok(());
+                }
+                let enclosing = root == "me"
+                    || frame.locals.contains_key(root.as_str())
+                    || self
+                        .read_instance_field(me_index, frame.method_owner.as_deref(), root)?
+                        .is_some();
+                if enclosing {
+                    let span = expr.span();
+                    let value = self.eval(expr, frame, Some(me_index))?;
+                    let rendered = expr_path_segments(expr)
+                        .map(|segments| segments.join("."))
+                        .unwrap_or_default();
+                    *expr = self.keeping_constant(&value, &rendered, span)?;
+                }
+                Ok(())
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Expr::MemberAccess { object, .. } = callee.as_mut() {
+                    self.resolve_keeping_expr(object, item, frame, me_index)?;
+                }
+                for arg in args {
+                    self.resolve_keeping_expr(arg, item, frame, me_index)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { lhs, rhs, .. } => {
+                self.resolve_keeping_expr(lhs, item, frame, me_index)?;
+                self.resolve_keeping_expr(rhs, item, frame, me_index)
+            }
+            Expr::Unary { expr: inner, .. }
+            | Expr::Paren { expr: inner, .. }
+            | Expr::CastAs { expr: inner, .. } => {
+                self.resolve_keeping_expr(inner, item, frame, me_index)
+            }
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.resolve_keeping_expr(cond, item, frame, me_index)?;
+                self.resolve_keeping_expr(then_expr, item, frame, me_index)?;
+                self.resolve_keeping_expr(else_expr, item, frame, me_index)
+            }
+            Expr::Index { base, index, .. } => {
+                self.resolve_keeping_expr(base, item, frame, me_index)?;
+                self.resolve_keeping_expr(index, item, frame, me_index)
+            }
+            Expr::BitSlice {
+                base, high, low, ..
+            } => {
+                self.resolve_keeping_expr(base, item, frame, me_index)?;
+                self.resolve_keeping_expr(high, item, frame, me_index)?;
+                self.resolve_keeping_expr(low, item, frame, me_index)
+            }
+            Expr::InSet { element, set, .. } => {
+                self.resolve_keeping_expr(element, item, frame, me_index)?;
+                match set {
+                    crate::ast::InSetExpr::Items(items) => {
+                        for entry in items {
+                            self.resolve_keeping_expr(entry, item, frame, me_index)?;
+                        }
+                        Ok(())
+                    }
+                    crate::ast::InSetExpr::Range(low, high) => {
+                        self.resolve_keeping_expr(low, item, frame, me_index)?;
+                        self.resolve_keeping_expr(high, item, frame, me_index)
+                    }
+                    crate::ast::InSetExpr::Union(_) => {
+                        for entry in set.sub_exprs_mut() {
+                            self.resolve_keeping_expr(entry, item, frame, me_index)?;
+                        }
+                        Ok(())
+                    }
+                    crate::ast::InSetExpr::Expr(inner) => {
+                        self.resolve_keeping_expr(inner, item, frame, me_index)
+                    }
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `name` is a field of the item instance's type or of a
+    /// type related to it by `like` or `when` (a supertype or a
+    /// subtype view).
+    fn item_has_field(&self, item: usize, name: &str) -> bool {
+        let type_name = &self.instances[item].type_name;
+        self.types.iter().any(|ty| {
+            (self.type_is_a(&ty.name, type_name) || self.type_is_a(type_name, &ty.name))
+                && self.field_of(ty, name).is_some()
+        })
+    }
+
+    /// An enclosing value read into a keeping constraint as a constant.
+    fn keeping_constant(
+        &self,
+        value: &Value,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Result<Expr, ExecError> {
+        match value {
+            Value::Int(number) => {
+                let literal = Expr::IntLiteral {
+                    text: number.unsigned_abs().to_string(),
+                    span,
+                };
+                Ok(if *number < 0 {
+                    Expr::Paren {
+                        expr: Box::new(Expr::Unary {
+                            op: crate::ast::UnaryOp::Negate,
+                            expr: Box::new(literal),
+                            span,
+                        }),
+                        span,
+                    }
+                } else {
+                    literal
+                })
+            }
+            Value::Bool(value) => Ok(Expr::BoolLiteral {
+                value: *value,
+                span,
+            }),
+            Value::Enum { name, .. } => Ok(Expr::Ident {
+                name: name.clone(),
+                span,
+            }),
+            other => Err(self.error(
+                "E0402",
+                format!(
+                    "keeping reads '{name}' from the enclosing scope as a constant, but it is \
+                     {}; only integer, boolean and enumeral values are supported",
+                    self.value_kind(other)
+                ),
+                span,
+            )),
+        }
+    }
+
     /// `gen <path>;` — the target is a simple member path: a bare
     /// identifier root (the enclosing instance, one of its fields, or a
     /// local) followed by field names. A clause 10.5.8 chosen_from
     /// governing the path assigns a list element to the target slot;
     /// without one, a struct-typed final field is randomized in place
-    /// under the parent type's constraints that reference it (10.3.6 to
-    /// 10.3.7's connected field sets, v1: depth-2 paths).
+    /// under every enclosing instance's constraints over the path (10.3.6
+    /// to 10.3.7's connected field sets; see [`Interp::gen_connected`]).
     fn exec_gen_field_path(
         &mut self,
         expr: &Expr,
@@ -3837,37 +5344,176 @@ impl<'a> Interp<'a> {
         if let Some((instance, remaining, list)) =
             self.find_governing_chosen_from(walk_instance, &walk_remaining)?
         {
-            let other = self.chosen_from_other_constraints(walk_instance, &walk_remaining, true);
+            let other = self.chosen_from_other_constraints(
+                walk_instance,
+                &walk_remaining,
+                &SoftSelection::default(),
+            );
             self.gen_chosen_from(instance, &remaining, &list, &other, true, span)?;
             return Ok(());
         }
-        // Plain generation of the final field: single-segment paths only —
-        // the deeper enclosing-constraint scoping needs full CFS support.
-        let [field] = rest else {
+        // Plain generation of the final field, under the constraints of
+        // every instance along the path that reach it.
+        if walk_remaining.is_empty() {
             return Err(self.error(
                 "E0402",
-                "gen of a field path deeper than one segment is only supported for a chosen_from target (10.5.8)",
+                "gen of a field path needs a field after the instance",
                 span,
             ));
-        };
-        let Some(Value::Object(target_index)) = self.instances[base].get(field).cloned() else {
-            return Err(self.error(
-                "E0402",
-                format!("gen of field '{field}' requires a struct-typed field"),
-                span,
-            ));
-        };
-        let parent_type_name = self.instances[base].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let enclosing = types
-            .iter()
-            .find(|t| t.name == parent_type_name)
-            .map(|t| t.constraints.as_slice())
-            .unwrap_or_default();
-        let rebased =
-            rebase_constraints(enclosing, field, |name| self.is_generation_constant(name));
-        self.gen_object(target_index, &rebased)?;
-        Ok(())
+        }
+        let mut owners = Vec::new();
+        let mut target = walk_instance;
+        for field in &walk_remaining {
+            let Some(Value::Object(next)) = self.instances[target].get(field).cloned() else {
+                return Err(self.error(
+                    "E0402",
+                    format!("gen of field '{field}' requires a struct-typed field"),
+                    span,
+                ));
+            };
+            owners.push(target);
+            target = next;
+        }
+        self.gen_connected(&owners, &walk_remaining, target, Vec::new(), span)
+    }
+
+    /// Generate `target`, reached from `owners[0]` through the fields
+    /// `path` (`owners[k]` holds `path[k]`). Every constraint of an owner
+    /// over the rest of the path is rebased, one field at a time, onto the
+    /// target; other values it reads (sibling fields, say) enter as
+    /// literals. Each such constraint is then checked as written in its
+    /// owner, and the target is regenerated while one fails (GEN-04).
+    fn gen_connected(
+        &mut self,
+        owners: &[usize],
+        path: &[String],
+        target: usize,
+        extra: Vec<KeepConstraint>,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        // (owner level, constraint, declaring active view)
+        let mut directed: Vec<(usize, KeepConstraint, Option<String>)> = Vec::new();
+        for (level, (&owner, field)) in owners.iter().zip(path).enumerate() {
+            let next = owners.get(level + 1).copied().unwrap_or(target);
+            let keeps = self.instance_constraints(owner, None, |view, names| {
+                self.view_field_holds_object(owner, view, field, names, next)
+            });
+            for keep in keeps {
+                if !keep.is_bind && expr_extends_path(&keep.expr, &path[level..]) {
+                    let view = self.declaring_active_view(owner, keep);
+                    directed.push((level, keep.clone(), view));
+                }
+            }
+        }
+        if self.bind_generated_path(owners, path, &directed).is_some() {
+            // The existing object is an input: it is checked, not redrawn.
+            for (level, keep, view) in &directed {
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
+                if !keep.is_soft
+                    && !self.generation_candidate_matches(
+                        &predicates,
+                        Some(&mut frame),
+                        owners[*level],
+                        keep.span,
+                    )?
+                {
+                    self.instances[owners[owners.len() - 1]]
+                        .set(&path[path.len() - 1], Value::Object(target));
+                    return Err(self.error(
+                        "E0407",
+                        format!(
+                            "no solution found for the constraints connected to '{}'",
+                            path.join(".")
+                        ),
+                        span,
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        for attempt in 0..UNIT_TREE_ATTEMPTS {
+            let mut carried: Vec<(KeepConstraint, usize, Option<&str>)> = Vec::new();
+            for (level, (&owner, field)) in owners.iter().zip(path).enumerate() {
+                carried.extend(
+                    directed
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (at, _, _))| *at == level)
+                        .map(|(id, (_, keep, view))| (keep.clone(), id, view.as_deref())),
+                );
+                carried = std::mem::take(&mut carried)
+                    .into_iter()
+                    .filter_map(|(mut keep, id, view)| {
+                        keep.expr = match rebase_expr(&keep.expr, field, &|name| {
+                            self.is_generation_constant(name)
+                        }) {
+                            Some(expr) => expr,
+                            None => self.rebase_unit_constraint(
+                                &UnitRebase {
+                                    parent: owner,
+                                    view,
+                                    child: field,
+                                    children: &[],
+                                },
+                                &keep.expr,
+                            )?,
+                        };
+                        Some((keep, id, None))
+                    })
+                    .collect();
+            }
+            let rebased: BTreeSet<usize> = carried.iter().map(|(_, id, _)| *id).collect();
+            let keeps: Vec<KeepConstraint> = carried
+                .into_iter()
+                .map(|(keep, _, _)| keep)
+                .chain(extra.iter().cloned())
+                .collect();
+            let last = attempt + 1 == UNIT_TREE_ATTEMPTS || directed.is_empty();
+            match self.gen_object(target, &keeps) {
+                Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if !last => continue,
+                generated => generated?,
+            }
+            let mut holds = true;
+            for (id, (level, keep, view)) in directed.iter().enumerate() {
+                // A rebased soft constraint was weighed by the target's
+                // own soft passes; another is dropped on the last attempt.
+                if keep.is_soft && (last || rebased.contains(&id)) {
+                    continue;
+                }
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
+                if !self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    owners[*level],
+                    keep.span,
+                )? {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                return Ok(());
+            }
+            if last {
+                break;
+            }
+        }
+        Err(self.error(
+            "E0407",
+            format!(
+                "no solution found for the constraints connected to '{}'",
+                path.join(".")
+            ),
+            span,
+        ))
     }
 
     /// Walk a gen target path outermost-first, looking for the clause
@@ -3887,7 +5533,7 @@ impl<'a> Interp<'a> {
         let mut remaining: Vec<String> = start_remaining.to_vec();
         loop {
             let type_name = self.instances[instance].type_name.clone();
-            let Some(ty) = self.types.iter().find(|t| t.name == type_name) else {
+            let Some(ty) = self.type_named(&type_name) else {
                 return Ok(None);
             };
             for constraint in &ty.constraints {
@@ -3933,24 +5579,24 @@ impl<'a> Interp<'a> {
         &self,
         start_instance: usize,
         start_remaining: &[String],
-        include_soft: bool,
+        soft: &SoftSelection,
     ) -> Vec<(usize, KeepConstraint)> {
         let mut other = Vec::new();
         let mut instance = start_instance;
         let mut remaining: Vec<String> = start_remaining.to_vec();
         loop {
-            let type_name = self.instances[instance].type_name.clone();
-            if let Some(ty) = self.types.iter().find(|t| t.name == type_name) {
-                for constraint in &ty.constraints {
-                    if constraint.is_bind
-                        || (!include_soft && constraint.is_soft)
-                        || matches!(constraint.expr, Expr::ChosenFrom { .. })
-                    {
-                        continue;
-                    }
-                    if expr_extends_path(&constraint.expr, &remaining) {
-                        other.push((instance, constraint.clone()));
-                    }
+            // The active `when` views' constraints over the nominal
+            // fields gate the choice too (GEN-10); they are evaluated in
+            // the instance's nominal scope.
+            for constraint in self.instance_constraints(instance, None, |_, _| false) {
+                if constraint.is_bind
+                    || !soft.admits(constraint)
+                    || matches!(constraint.expr, Expr::ChosenFrom { .. })
+                {
+                    continue;
+                }
+                if expr_extends_path(&constraint.expr, &remaining) {
+                    other.push((instance, constraint.clone()));
                 }
             }
             if remaining.len() <= 1 {
@@ -3994,32 +5640,27 @@ impl<'a> Interp<'a> {
             ));
         };
         let items = list.items.borrow().clone();
-        // Pointer-equality (and the other whole-object identity and
-        // type-narrowing comparisons) on the target are unsupported
-        // 10.5.8 shapes — reported instead of silently ignored.
-        for (_, keep) in other {
-            if let Some(shape) = constraint_compares_target_whole(&keep.expr, slot_remaining) {
-                return Err(self.error(
-                    "E0402",
-                    format!(
-                        "chosen_from: a {shape} constraint on the target '{target_text}' is not supported (10.5.8)"
-                    ),
-                    span,
-                ));
-            }
-        }
         let original = self.instances[target_instance]
             .get(target_field)
             .cloned()
             .ok_or_else(|| self.error("E0401", format!("unknown field '{target_text}'"), span))?;
-        let can_relax = retry_without_soft && other.iter().any(|(_, keep)| keep.is_soft);
+        // Explicit generation relaxes the soft co-constraints by the
+        // GEN-05 priority policy (see `SoftSelection`); filtering the list
+        // has no side effects, so the first subset with a satisfying
+        // element is the greatest one by priority.
+        let selections = if retry_without_soft {
+            let ranked: Vec<_> = other.iter().map(|(_, keep)| keep).collect();
+            soft_subsets(&ranked)
+        } else {
+            vec![SoftSelection::default()]
+        };
         let selection = (|| {
-            for include_soft in std::iter::once(true).chain(can_relax.then_some(false)) {
+            for soft in &selections {
                 let mut satisfying = Vec::new();
                 'candidate: for candidate in &items {
                     self.instances[target_instance].set(target_field, candidate.clone());
                     for (instance, keep) in other {
-                        if !include_soft && keep.is_soft {
+                        if !soft.admits(keep) {
                             continue;
                         }
                         match self.eval(&keep.expr, &mut Frame::default(), Some(*instance))? {
@@ -4053,6 +5694,7 @@ impl<'a> Interp<'a> {
             target_field,
             selection.as_ref().unwrap_or(&original).clone(),
         );
+        self.refresh_view_units(target_instance)?;
         selection.map(|_| ())
     }
 
@@ -4072,14 +5714,14 @@ impl<'a> Interp<'a> {
         let last = slot_remaining.len() - 1;
         for (position, segment) in slot_remaining.iter().enumerate() {
             let type_name = self.instances[instance].type_name.clone();
-            let Some(ty) = self.types.iter().find(|t| t.name == type_name) else {
+            let Some(ty) = self.type_named(&type_name) else {
                 return Err(self.error(
                     "E0401",
                     format!("unknown type '{type_name}' in chosen_from target '{target_text}'"),
                     span,
                 ));
             };
-            let Some(field) = ty.fields.iter().find(|field| &field.name == segment) else {
+            let Some(field) = self.field_of(ty, segment) else {
                 return Err(self.error(
                     "E0401",
                     format!("unknown field '{segment}' in chosen_from target '{target_text}'"),
@@ -4142,12 +5784,8 @@ impl<'a> Interp<'a> {
             return Some(field.ty.clone());
         }
         let obj_type = self.instances[me].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let ty = types.iter().find(|t| t.name == obj_type)?;
-        ty.fields
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| field.ty.clone())
+        let ty = self.type_named(&obj_type)?;
+        self.field_of(ty, name).map(|field| field.ty.clone())
     }
 
     fn store(
@@ -4171,9 +5809,9 @@ impl<'a> Interp<'a> {
         }
         if let Some((slot, _)) = self.subtype_field_slot(me, frame.method_owner.as_deref(), name) {
             self.instances[me].subtype_fields.insert(slot, value);
-            Ok(())
+            self.refresh_view_units(me)
         } else if self.instances[me].set(name, value) {
-            Ok(())
+            self.refresh_view_units(me)
         } else {
             Err(self.error("E0401", format!("unknown field '{name}'"), span))
         }
@@ -4338,13 +5976,10 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<crate::ast::Field, ExecError> {
         let type_name = scope.unwrap_or(&self.instances[instance].type_name);
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(type_name) else {
             return Err(self.error("E0401", format!("unknown type '{type_name}'"), span));
         };
-        ty.fields
-            .iter()
-            .find(|f| f.name == field)
+        self.field_of(ty, field)
             .cloned()
             .ok_or_else(|| self.error("E0401", format!("unknown field '{field}'"), span))
     }
@@ -4426,9 +6061,8 @@ impl<'a> Interp<'a> {
     fn is_unit_typed(&self, ty: &TypeExpr) -> bool {
         match ty {
             TypeExpr::Named { name, .. } => self
-                .types
-                .iter()
-                .any(|t| &t.name == name && t.kind == DeclarationKind::Unit),
+                .type_named(name)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit),
             // A when-qualified unit type is unit-typed as well; its
             // view carries the base's kind.
             TypeExpr::WhenQualified { base, .. } => self.is_unit_typed(base),
@@ -4444,24 +6078,455 @@ impl<'a> Interp<'a> {
         let TypeExpr::Named { name, .. } = ty else {
             return false;
         };
-        crate::builtins::is_builtin_type(name) && !self.types.iter().any(|t| &t.name == name)
+        crate::builtins::is_builtin_type(name) && self.type_named(name).is_none()
     }
 
+    /// Generate one object: its own fields under its type's constraints
+    /// and `enclosing`, then (GEN-13) the unit instances below it.
     fn gen_object(&mut self, index: usize, enclosing: &[KeepConstraint]) -> Result<(), ExecError> {
+        let children = self.unit_instance_field_names(index);
+        if children.is_empty() {
+            return self.gen_object_fields(index, enclosing);
+        }
+        self.gen_unit_tree(index, enclosing, children)
+    }
+
+    /// The names of the `is instance` unit fields an instance of this
+    /// object's type (or of one of its `when` views) holds: the child
+    /// units generation reaches below it (9.2, 10.3). Unit references
+    /// (no `is instance`), `!` and static fields are not generated.
+    fn unit_instance_field_names(&self, index: usize) -> Vec<String> {
+        let nominal = &self.instances[index].type_name;
+        let mut names: Vec<String> = Vec::new();
+        for ty in self.types.iter().filter(|ty| {
+            &ty.name == nominal || (!ty.when_of.is_empty() && self.type_is_a(&ty.name, nominal))
+        }) {
+            for field in &ty.fields {
+                if field.is_instance
+                    && !field.no_gen
+                    && !field.is_static
+                    && self.is_unit_typed(&field.ty)
+                    && !names.contains(&field.name)
+                {
+                    names.push(field.name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    /// The child-unit field names whose constraint paths are deferred
+    /// while this instance's own fields are generated.
+    fn deferred_children_of(&self, index: usize) -> Option<&[String]> {
+        self.deferred_unit_children
+            .iter()
+            .rev()
+            .find(|(owner, _)| *owner == index)
+            .map(|(_, names)| names.as_slice())
+    }
+
+    /// GEN-13: generate a unit instance and the unit instances below
+    /// it, top-down. The unit's own fields are generated first, with
+    /// every constraint conjunct over a path through a child unit
+    /// deferred. Each child is then generated under its own type's
+    /// constraints plus the deferred parent constraints that rebase
+    /// onto it (parent field values already fixed enter as literals).
+    /// Finally every deferred constraint is checked against the
+    /// generated tree as written; a constraint that could not be
+    /// rebased (it spans two child units, or names a value that has no
+    /// literal form) is enforced only by this check. A failed check, or
+    /// a child that has no solution, regenerates the unit and its
+    /// children, up to [`UNIT_TREE_ATTEMPTS`] times; then E0407.
+    ///
+    /// GEN-22/GEN-23 (decided: continue on failure): a child whose constraints have
+    /// no solution makes this return E0407 on the last attempt, which
+    /// stops generation of the rest of the tree like every other E0407.
+    /// The implicit generation of `sys` reports it in the run output and
+    /// the run continues; the objects generated so far keep their values
+    /// and the failing child keeps its last rejected candidate. Pinned
+    /// by `tests/fixtures/unit-gen/unsat_child_continues.e`.
+    fn gen_unit_tree(
+        &mut self,
+        index: usize,
+        enclosing: &[KeepConstraint],
+        names: Vec<String>,
+    ) -> Result<(), ExecError> {
+        let type_name = self.instances[index].type_name.clone();
+        let span = self
+            .type_named(&type_name)
+            .map_or_else(origin_span, |ty| ty.span);
+        for attempt in 0..UNIT_TREE_ATTEMPTS {
+            self.deferred_unit_children.push((index, names.clone()));
+            let own = self.gen_object_fields(index, enclosing);
+            self.deferred_unit_children.pop();
+            own?;
+            self.release_inactive_view_units(index);
+            // GEN-17: an active view's constraints are admitted too,
+            // each read in the frame of the view declaring it, where the
+            // view's own fields (and child units) resolve to its slots.
+            let directed: Vec<(KeepConstraint, Option<String>)> = self
+                .instance_constraints(index, None, |_, _| true)
+                .into_iter()
+                .map(|keep| (keep, self.declaring_active_view(index, keep)))
+                .chain(enclosing.iter().map(|keep| (keep, None)))
+                .filter(|(keep, _)| !keep.is_bind && expr_touches_paths(&keep.expr, &names))
+                .map(|(keep, view)| (keep.clone(), view))
+                .collect();
+            let last = attempt + 1 == UNIT_TREE_ATTEMPTS || directed.is_empty();
+            let children: Vec<(String, usize)> = self
+                .active_instance_fields(index)
+                .into_iter()
+                .filter_map(|(name, value)| match value {
+                    Value::Object(child) if names.contains(&name) => Some((name, child)),
+                    _ => None,
+                })
+                .collect();
+            let mut rebased_spans = Vec::new();
+            let mut retry = false;
+            for (name, child) in children {
+                let path = [name.clone()];
+                let mut keeps = Vec::new();
+                for (keep, view) in directed
+                    .iter()
+                    .filter(|(keep, _)| expr_extends_path(&keep.expr, &path))
+                {
+                    let scope = UnitRebase {
+                        parent: index,
+                        view: view.as_deref(),
+                        child: &name,
+                        children: &names,
+                    };
+                    if let Some(expr) = self.rebase_unit_constraint(&scope, &keep.expr) {
+                        rebased_spans.push(keep.span);
+                        keeps.push(KeepConstraint {
+                            expr,
+                            ..keep.clone()
+                        });
+                    }
+                }
+                if self.depth > 50 {
+                    return Err(self.error("E0406", "recursion too deep", span));
+                }
+                self.depth += 1;
+                let generated = self.gen_object(child, &keeps);
+                self.depth -= 1;
+                match generated {
+                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if !last => {
+                        retry = true;
+                        break;
+                    }
+                    generated => generated?,
+                }
+            }
+            if retry {
+                continue;
+            }
+            let mut holds = true;
+            for (keep, view) in &directed {
+                // A rebased soft constraint was weighed by the child's
+                // own soft passes; an unrebased one is dropped only on
+                // the final attempt.
+                if keep.is_soft && (last || rebased_spans.contains(&keep.span)) {
+                    continue;
+                }
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
+                if !self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    keep.span,
+                )? {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                return Ok(());
+            }
+            if last {
+                break;
+            }
+        }
+        Err(self.error(
+            "E0407",
+            format!(
+                "no solution found for the constraints over the unit instances of '{type_name}' after {UNIT_TREE_ATTEMPTS} attempts"
+            ),
+            span,
+        ))
+    }
+
+    /// Rebase a parent constraint onto the child unit field `child`:
+    /// `child.f...` paths lose their first segment, parent field values
+    /// (already generated) become literals, and constants stay. `None`
+    /// when any part cannot be expressed in the child's frame: a path
+    /// through another child unit, a parent value without a literal
+    /// form, a bare name the child also declares, or an unsupported
+    /// expression shape. Such constraints are enforced by the
+    /// post-generation check only.
+    fn rebase_unit_constraint(&mut self, scope: &UnitRebase<'_>, expr: &Expr) -> Option<Expr> {
+        let UnitRebase {
+            parent,
+            view,
+            child,
+            children,
+        } = *scope;
+        let rebase =
+            |this: &mut Self, inner: &Expr| this.rebase_unit_constraint(scope, inner).map(Box::new);
+        if let Some(segments) = constraint_path_segments(expr) {
+            let span = expr.span();
+            let (first, rest) = segments.split_first()?;
+            if first == child {
+                let (head, tail) = rest.split_first()?;
+                let start = if self.is_generation_constant(head) {
+                    Expr::MemberAccess {
+                        object: Box::new(Expr::Ident {
+                            name: "me".to_owned(),
+                            span,
+                        }),
+                        name: head.clone(),
+                        name_span: span,
+                        span,
+                    }
+                } else {
+                    Expr::Ident {
+                        name: head.clone(),
+                        span,
+                    }
+                };
+                return Some(tail.iter().fold(start, |object, name| Expr::MemberAccess {
+                    object: Box::new(object),
+                    name: name.clone(),
+                    name_span: span,
+                    span,
+                }));
+            }
+            if children.contains(first) {
+                return None;
+            }
+            let parent_field = self
+                .active_instance_fields(parent)
+                .into_iter()
+                .any(|(name, _)| &name == first);
+            if rest.is_empty() && !parent_field {
+                if self.is_generation_constant(first) {
+                    return Some(expr.clone());
+                }
+                // An enumerand or other unqualified constant evaluates
+                // the same in the child's frame, unless the child type
+                // declares a member of that name.
+                return (!self.child_unit_shadows(parent, child, first)?).then(|| expr.clone());
+            }
+            if !parent_field {
+                return None;
+            }
+            let mut frame = Frame {
+                method_owner: view.map(str::to_owned),
+                ..Frame::default()
+            };
+            let value = self.eval(expr, &mut frame, Some(parent)).ok()?;
+            // GEN-17: an enumerated parent value enters as its bare
+            // enumerand when that name means the same value in the
+            // child's frame: exactly one declared enumerated type has
+            // it, and the child type declares no member of that name.
+            if let Value::Enum { type_name, name } = &value {
+                let declaring = self
+                    .names
+                    .composed_enumerand_owners(name)
+                    .collect::<Vec<_>>();
+                if declaring != [type_name.as_str()]
+                    || self.child_unit_shadows(parent, child, name)?
+                {
+                    return None;
+                }
+                return Some(Expr::Ident {
+                    name: name.clone(),
+                    span,
+                });
+            }
+            return value_literal(&value, span);
+        }
+        Some(match expr {
+            Expr::IntLiteral { .. }
+            | Expr::RealLiteral { .. }
+            | Expr::BitLiteral { .. }
+            | Expr::BoolLiteral { .. }
+            | Expr::StringLiteral { .. } => expr.clone(),
+            Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
+                op: *op,
+                lhs: rebase(self, lhs)?,
+                rhs: rebase(self, rhs)?,
+                span: *span,
+            },
+            Expr::Unary { op, expr, span } => Expr::Unary {
+                op: *op,
+                expr: rebase(self, expr)?,
+                span: *span,
+            },
+            Expr::Paren { expr, span } => Expr::Paren {
+                expr: rebase(self, expr)?,
+                span: *span,
+            },
+            Expr::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+                span,
+            } => Expr::Ternary {
+                cond: rebase(self, cond)?,
+                then_expr: rebase(self, then_expr)?,
+                else_expr: rebase(self, else_expr)?,
+                span: *span,
+            },
+            Expr::InSet { element, set, span } => Expr::InSet {
+                element: rebase(self, element)?,
+                set: match set {
+                    crate::ast::InSetExpr::Items(items) => crate::ast::InSetExpr::Items(
+                        items
+                            .iter()
+                            .map(|item| self.rebase_unit_constraint(scope, item))
+                            .collect::<Option<_>>()?,
+                    ),
+                    crate::ast::InSetExpr::Range(low, high) => {
+                        crate::ast::InSetExpr::Range(rebase(self, low)?, rebase(self, high)?)
+                    }
+                    // A mixed literal's parts are value runs and ranges.
+                    crate::ast::InSetExpr::Union(parts) => crate::ast::InSetExpr::Union(
+                        parts
+                            .iter()
+                            .map(|part| match part {
+                                crate::ast::InSetExpr::Items(items) => {
+                                    Some(crate::ast::InSetExpr::Items(
+                                        items
+                                            .iter()
+                                            .map(|item| self.rebase_unit_constraint(scope, item))
+                                            .collect::<Option<_>>()?,
+                                    ))
+                                }
+                                crate::ast::InSetExpr::Range(low, high) => {
+                                    Some(crate::ast::InSetExpr::Range(
+                                        rebase(self, low)?,
+                                        rebase(self, high)?,
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Option<_>>()?,
+                    ),
+                    crate::ast::InSetExpr::Expr(inner) => {
+                        crate::ast::InSetExpr::Expr(rebase(self, inner)?)
+                    }
+                },
+                span: *span,
+            },
+            // A call rebases only as a method of a path through the
+            // child (`child.items.size()`): a bare callee could name a
+            // parent method the child's frame does not see.
+            Expr::Call { callee, args, span } => {
+                let segments = constraint_path_segments(callee)?;
+                if segments.first().map(String::as_str) != Some(child) || segments.len() < 3 {
+                    return None;
+                }
+                Expr::Call {
+                    callee: rebase(self, callee)?,
+                    args: args
+                        .iter()
+                        .map(|arg| self.rebase_unit_constraint(scope, arg))
+                        .collect::<Option<_>>()?,
+                    span: *span,
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The active `when` view of `owner` whose own constraints (beyond
+    /// its parent view's) include `keep`; `None` for a constraint of the
+    /// nominal type.
+    fn declaring_active_view(&self, owner: usize, keep: &KeepConstraint) -> Option<String> {
+        self.types
+            .iter()
+            .filter(|view| self.active_when_view(owner, view))
+            .find(|view| {
+                let start = self
+                    .when_parent(view)
+                    .map_or(0, |parent| parent.constraints.len());
+                view.constraints
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|own| std::ptr::eq(own, keep))
+            })
+            .map(|view| view.name.clone())
+    }
+
+    /// Whether the child unit held in `parent`'s field `child` (in the
+    /// nominal type or an active `when` view) declares a field or
+    /// method named `name`, so a bare `name` would mean something else
+    /// in the child's frame. `None` when the field holds no object.
+    fn child_unit_shadows(&self, parent: usize, child: &str, name: &str) -> Option<bool> {
+        let child_type = self.active_instance_fields(parent).into_iter().find_map(
+            |(field, value)| match value {
+                Value::Object(index) if field == child => {
+                    Some(self.instances[index].type_name.clone())
+                }
+                _ => None,
+            },
+        )?;
+        Some(self.types.iter().any(|ty| {
+            (ty.name == child_type || self.type_is_a(&ty.name, &child_type))
+                && (self.field_of(ty, name).is_some() || self.method_of(ty, name).is_some())
+        }))
+    }
+
+    /// The object's own fields under its type's constraints and
+    /// `enclosing` (the unit instances below it are generated by
+    /// [`Interp::gen_unit_tree`]).
+    fn gen_object_fields(
+        &mut self,
+        index: usize,
+        enclosing: &[KeepConstraint],
+    ) -> Result<(), ExecError> {
         let type_name = self.instances[index].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(&type_name) else {
             return Err(self.error(
                 "E0401",
                 format!("unknown type '{type_name}'"),
                 origin_span(),
             ));
         };
-        let constraints: Vec<_> = ty.constraints.iter().chain(enclosing).collect();
+        // GEN-13: the conjuncts over child-unit paths wait for the
+        // children's generation.
+        let shared: Vec<KeepConstraint>;
+        let constraints: Vec<&KeepConstraint> = match self.deferred_children_of(index) {
+            Some(children) => {
+                shared = ty
+                    .constraints
+                    .iter()
+                    .chain(enclosing)
+                    .filter_map(|keep| {
+                        if keep.is_bind || !expr_touches_paths(&keep.expr, children) {
+                            return Some(keep.clone());
+                        }
+                        Some(KeepConstraint {
+                            expr: strip_path_conjuncts(&keep.expr, children)?,
+                            ..keep.clone()
+                        })
+                    })
+                    .collect();
+                shared.iter().collect()
+            }
+            None => ty.constraints.iter().chain(enclosing).collect(),
+        };
         let checkpoint =
             (!ty.whens.is_empty()).then(|| (self.instances.len(), self.instances[index].clone()));
         let mut passes = generation_constraint_passes(&constraints).peekable();
-        while let Some((include_soft, constraints)) = passes.next() {
+        while let Some((soft, constraints)) = passes.next() {
             let retry_determinants = ty.fields.iter().any(|field| {
                 !field.is_const
                     && !field.no_gen
@@ -4478,13 +6543,12 @@ impl<'a> Interp<'a> {
                     ty,
                     enclosing,
                     &constraints,
-                    include_soft,
+                    &soft,
                     &[],
                 );
                 let base_succeeded = base.is_ok();
-                let outcome = base.and_then(|()| {
-                    self.gen_active_subtypes(index, ty, enclosing, include_soft, &[])
-                });
+                let outcome =
+                    base.and_then(|()| self.gen_active_subtypes(index, ty, enclosing, &soft, &[]));
                 if outcome.is_err()
                     && let Some(checkpoint) = &checkpoint
                 {
@@ -4517,7 +6581,7 @@ impl<'a> Interp<'a> {
         index: usize,
         parent: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         if parent.whens.is_empty() {
@@ -4538,7 +6602,7 @@ impl<'a> Interp<'a> {
             .map(|field| field.name.clone())
             .collect();
         let solved = if active.len() > 1 {
-            self.solve_active_siblings(index, parent, &active, enclosing, include_soft, fixed)?
+            self.solve_active_siblings(index, parent, &active, enclosing, soft, fixed)?
         } else {
             None
         };
@@ -4566,7 +6630,7 @@ impl<'a> Interp<'a> {
                     .iter()
                     .chain(enclosing)
                     .chain(&shared)
-                    .filter(|keep| include_soft || !keep.is_soft)
+                    .filter(|keep| soft.admits(keep))
                     .collect::<Vec<_>>();
                 let mut held = fixed.to_vec();
                 // Every child selector is fixed by the branch selection already made.
@@ -4606,14 +6670,14 @@ impl<'a> Interp<'a> {
                     .constraints
                     .iter()
                     .chain(enclosing)
-                    .filter(|keep| include_soft || !keep.is_soft)
+                    .filter(|keep| soft.admits(keep))
                     .collect::<Vec<_>>();
                 self.gen_selected_view(index, view, enclosing, &constraints, fixed)?;
             } else if !fields.is_empty() || !constraints.is_empty() {
                 let held = solved.as_ref().map(|scopes| &scopes[branch + 1]);
                 self.gen_subtype_fields(index, view, fields, constraints, true, held)?;
             }
-            self.gen_active_subtypes(index, view, enclosing, include_soft, descendant_fixed)?;
+            self.gen_active_subtypes(index, view, enclosing, soft, descendant_fixed)?;
         }
         Ok(())
     }
@@ -4621,30 +6685,170 @@ impl<'a> Interp<'a> {
     /// Build one scalar constraint problem for independently active siblings.
     /// The parent contributes one binding per shared field, while each
     /// sibling gets its own bindings even when two declarations share a name.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn apply_joint_candidate(
+        &mut self,
+        index: usize,
+        problem: &crate::solve::Problem,
+        fields: &BTreeMap<String, (usize, &crate::ast::Field, JointFieldKind)>,
+        views: &[&crate::elab::ElaboratedType],
+        validation: &[(Vec<Expr>, BTreeMap<String, Vec<Expr>>)],
+        range_fields: &[Vec<(String, TypeExpr)>],
+        parent: &crate::elab::ElaboratedType,
+        values: &[i128],
+    ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
+        let mut held = vec![BTreeSet::new(); views.len()];
+        for (variable, value) in problem.vars.iter().zip(values.iter().copied()) {
+            let (scope, field, kind) = &fields[&variable.name];
+            // Range variables are existential witnesses. The range
+            // pass computes their complete sets and concrete values.
+            if field.range_gen {
+                continue;
+            }
+            let value = match kind {
+                JointFieldKind::Integer => Value::Int(value),
+                JointFieldKind::Boolean => Value::Bool(value == 1),
+                JointFieldKind::ListLength(element) => self.sample_list(element, value as usize)?,
+                JointFieldKind::ListElement { .. } | JointFieldKind::ListSelection => continue,
+            };
+            self.set_generated_field(index, &views[*scope].name, &field.name, value);
+            held[*scope].insert(field.name.clone());
+        }
+        for (variable, value) in problem.vars.iter().zip(values.iter().copied()) {
+            let (scope, field, kind) = &fields[&variable.name];
+            let JointFieldKind::ListElement { position, boolean } = kind else {
+                continue;
+            };
+            let Some(Value::List(list)) =
+                self.read_instance_field(index, Some(&views[*scope].name), &field.name)?
+            else {
+                return Ok(None);
+            };
+            let mut items = list.items.borrow_mut();
+            let Some(item) = items.get_mut(*position) else {
+                // Slots that belong only to an unselected index are
+                // witnesses, and need not be present in the list.
+                continue;
+            };
+            *item = if *boolean {
+                Value::Bool(value == 1)
+            } else {
+                Value::Int(value)
+            };
+        }
+        // Validate in the original scopes and reduce ranges from the
+        // committed candidate rather than the solver's witnesses.
+        for (scope, (view, (plain, ranges))) in views.iter().zip(validation).enumerate() {
+            let mut frame = Frame {
+                method_owner: Some(view.name.clone()),
+                ..Frame::default()
+            };
+            let predicates = plain.iter().collect::<Vec<_>>();
+            if !self.generation_candidate_matches(
+                &predicates,
+                Some(&mut frame),
+                index,
+                view.span,
+            )? {
+                return Ok(None);
+            }
+            if scope != 0 {
+                self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
+                held[scope].extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
+            }
+        }
+        for (name, field_ty) in &range_fields[0] {
+            let scoped_constraints =
+                views
+                    .iter()
+                    .zip(validation)
+                    .flat_map(|(view, (_, ranges))| {
+                        ranges
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .map(|expr| (*view, expr))
+                    });
+            self.generate_scoped_rgf_field(index, parent, name, field_ty, scoped_constraints)?;
+        }
+        for scope in &mut held {
+            scope.extend(range_fields[0].iter().map(|(name, _)| name.clone()));
+        }
+        Ok(Some(held))
+    }
+
     fn solve_active_siblings(
         &mut self,
         index: usize,
         parent: &'a crate::elab::ElaboratedType,
         siblings: &[&'a crate::elab::ElaboratedType],
         enclosing: &[KeepConstraint],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<Option<Vec<BTreeSet<String>>>, ExecError> {
-        enum JointFieldKind {
-            Integer,
-            Boolean,
-            ListLength(TypeExpr),
-            ListSelection,
-            ListElement { position: usize, boolean: bool },
-        }
-
-        let views: Vec<_> = std::iter::once(parent)
+        let mut views: Vec<_> = std::iter::once(parent)
             .chain(siblings.iter().copied())
             .collect();
+        // Each scope's field owners: a field at a position below an entry's
+        // prefix length belongs to that entry's scope.
+        let mut owners: Vec<Vec<(usize, usize)>> =
+            std::iter::once(vec![(parent.fields.len(), 0)])
+                .chain((1..views.len()).map(|scope| {
+                    vec![(parent.fields.len(), 0), (views[scope].fields.len(), scope)]
+                }))
+                .collect();
+        // GEN-15: the active views nested in each sibling join the joint
+        // problem as extra scopes. Only views whose determinants are all
+        // parent fields join (the parent is generated, and the joint
+        // solve holds them as selectors); views over range-generated
+        // fields keep the later per-view generation.
+        let mut nested_selectors = BTreeSet::new();
+        let mut frontier: Vec<usize> = (1..views.len()).collect();
+        while let Some(base) = frontier.pop() {
+            let base_view = views[base];
+            if base_view.fields[parent.fields.len()..]
+                .iter()
+                .any(|field| field.range_gen)
+            {
+                continue;
+            }
+            for view in self.types.iter().filter(|view| {
+                !view.when_of.is_empty() && view.base.as_deref() == Some(base_view.name.as_str())
+            }) {
+                let determined_by_parent = view.when_of.iter().all(|(name, _)| {
+                    self.field_position(view, name)
+                        .is_some_and(|position| position < parent.fields.len())
+                });
+                if !determined_by_parent
+                    || !self.instance_matches_view(index, view, false)
+                    || view.fields[base_view.fields.len()..]
+                        .iter()
+                        .any(|field| field.range_gen)
+                {
+                    continue;
+                }
+                nested_selectors.extend(view.when_of.iter().map(|(name, _)| name.as_str()));
+                let scope = views.len();
+                let mut chain = owners[base].clone();
+                chain.push((view.fields.len(), scope));
+                owners.push(chain);
+                views.push(view);
+                frontier.push(scope);
+            }
+        }
+        let owner_of = |scope: usize, position: usize| {
+            owners[scope]
+                .iter()
+                .find(|(end, _)| position < *end)
+                .map_or(scope, |(_, owner)| *owner)
+        };
         let range_fields: Vec<Vec<_>> = views
             .iter()
             .enumerate()
             .map(|(scope, view)| {
+                if scope > siblings.len() {
+                    return Vec::new();
+                }
                 let start = if scope == 0 { 0 } else { parent.fields.len() };
                 view.fields[start..]
                     .iter()
@@ -4665,48 +6869,99 @@ impl<'a> Interp<'a> {
             })
             .flat_map(|view| view.when_of.iter().map(|(name, _)| name.as_str()))
             .chain(parent.when_of.iter().map(|(name, _)| name.as_str()))
+            .chain(nested_selectors)
             .collect();
-        let constraint_sets: Vec<Vec<&KeepConstraint>> = views
+        // GEN-21: while a unit's own fields are generated, the conjuncts
+        // over its child-unit paths wait for the children (GEN-13):
+        // `gen_unit_tree` rebases them onto each child and checks them
+        // after the children are generated.
+        let deferred = self.deferred_children_of(index);
+        let scoped: Vec<Vec<KeepConstraint>> = views
             .iter()
             .enumerate()
             .map(|(scope, view)| {
-                if scope == 0 {
+                let keeps: Vec<&KeepConstraint> = if scope == 0 {
                     parent.constraints.iter().chain(enclosing).collect()
                 } else {
-                    view.constraints[parent.constraints.len()..]
-                        .iter()
-                        .collect()
-                }
+                    let inherited = if scope > siblings.len() {
+                        self.when_parent(view)
+                            .map_or(view.constraints.len(), |base| base.constraints.len())
+                    } else {
+                        parent.constraints.len()
+                    };
+                    view.constraints[inherited..].iter().collect()
+                };
+                keeps
+                    .into_iter()
+                    .filter_map(|keep| match deferred {
+                        Some(children)
+                            if !keep.is_bind && expr_touches_paths(&keep.expr, children) =>
+                        {
+                            Some(KeepConstraint {
+                                expr: strip_path_conjuncts(&keep.expr, children)?,
+                                ..keep.clone()
+                            })
+                        }
+                        _ => Some(keep.clone()),
+                    })
+                    .collect()
             })
             .collect();
-        let has_soft = include_soft
-            && constraint_sets
-                .iter()
-                .flatten()
-                .any(|keep| keep.is_soft && !keep.is_bind);
+        let constraint_sets: Vec<Vec<&KeepConstraint>> =
+            scoped.iter().map(|keeps| keeps.iter().collect()).collect();
+        let parent_names: BTreeSet<String> = parent
+            .fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
+        // The soft subsets of the joint problem in GEN-05 priority order
+        // (see `SoftSelection`), each narrowing the caller's selection. The
+        // last subset drops every soft constraint of the joint problem.
+        let admitted: Vec<&KeepConstraint> = constraint_sets
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|keep| soft.admits(keep))
+            .collect();
+        let mut selections = soft_subsets(&admitted)
+            .into_iter()
+            .map(|inner| soft.narrowed(&inner));
         // Split only when a guard blocks the ordinary translation.
         // Prove every supported choice before relaxing soft constraints.
-        let mut with_soft = include_soft;
+        let mut joint_soft = selections.next().expect("at least one soft subset");
         let mut pending = vec![BTreeMap::new()];
         let mut declined = false;
+        // Some choice was too large to search, so a failure is not a
+        // proof of unsatisfiability.
+        let mut unproven = false;
+        // GEN-20: one backend seed per joint solve, drawn from the
+        // per-solve sequence on first use (the run seed for the run's
+        // first solve), so a whole-object retry draws a different joint
+        // assignment and guard preference. The guard search and the soft
+        // relaxation inside this call share the seed.
+        let joint_seed = std::cell::OnceCell::new();
         'attempt: loop {
             let Some(guards) = pending.pop() else {
                 if declined {
                     return Ok(None);
                 }
-                if with_soft && has_soft {
-                    with_soft = false;
+                if let Some(next) = selections.next() {
+                    joint_soft = next;
                     pending.push(BTreeMap::new());
                     continue;
                 }
-                return Err(self.error(
-                    "E0407",
+                let message = if unproven {
+                    format!(
+                        "no solution found for the constraints of active when subtypes of '{}' within the search budget",
+                        parent.name
+                    )
+                } else {
                     format!(
                         "the constraints of active when subtypes of '{}' are unsatisfiable",
                         parent.name
-                    ),
-                    parent.span,
-                ));
+                    )
+                };
+                return Err(self.error("E0407", message, parent.span));
             };
             let mut next_guard = None;
             let mut bounds = BTreeMap::new();
@@ -4719,7 +6974,7 @@ impl<'a> Interp<'a> {
             for (scope, (view, keeps)) in views.iter().zip(&constraint_sets).enumerate() {
                 let constraints = keeps
                     .iter()
-                    .filter(|keep| !keep.is_bind && (with_soft || !keep.is_soft))
+                    .filter(|keep| !keep.is_bind && joint_soft.admits(keep))
                     .map(|keep| keep.expr.clone())
                     .collect::<Vec<_>>();
                 let visible_ranges = if scope == 0 {
@@ -4741,6 +6996,9 @@ impl<'a> Interp<'a> {
                             && fixed.iter().any(|held| held.name == field.name))
                 };
                 for mut expr in constraints {
+                    let couples_parent = !rgf_field_refs(&expr, &parent_names).is_empty();
+                    // The resource bound this constraint exceeded, if any.
+                    let mut exceeded = None;
                     let mut bind = |operand: JointOperand<'_>,
                                     required: bool,
                                     span: crate::ast::Span| {
@@ -4765,11 +7023,7 @@ impl<'a> Interp<'a> {
                                         })
                                     )
                                 {
-                                    let owner = if position < parent.fields.len() {
-                                        0
-                                    } else {
-                                        scope
-                                    };
+                                    let owner = owner_of(scope, position);
                                     let key = (owner, name.to_owned());
                                     if let Some(&value) = guards.get(&key) {
                                         let binding = format!("{owner}:{name}");
@@ -4834,9 +7088,7 @@ impl<'a> Interp<'a> {
                             GenerationTarget::Integer(name) => (name, false),
                             GenerationTarget::ListLength(name) => (name, true),
                         };
-                        let Some(position) =
-                            view.fields.iter().position(|field| field.name == name)
-                        else {
+                        let Some(position) = self.field_position(view, name) else {
                             if length {
                                 return None;
                             }
@@ -4880,6 +7132,10 @@ impl<'a> Interp<'a> {
                                     return None;
                                 }
                                 let index_expr = generated_index(item, &is_fixed_name)?;
+                                if index_expr.fields.len() > MAX_JOINT_INDEX_FIELDS {
+                                    exceeded = Some(JOINT_INDEX_FIELD_BOUND);
+                                    return None;
+                                }
                                 // Bound each side before combining them. A small
                                 // net offset alone does not rule out intermediate
                                 // wraparound in the original typed expression.
@@ -4925,10 +7181,7 @@ impl<'a> Interp<'a> {
                                 let mut field_bounds = Vec::new();
                                 for term in index_expr.fields {
                                     let index_name = term.name;
-                                    let index_position = view
-                                        .fields
-                                        .iter()
-                                        .position(|field| field.name == index_name)?;
+                                    let index_position = self.field_position(view, index_name)?;
                                     let index_field = &view.fields[index_position];
                                     if index_field.is_static
                                         || index_field.range_gen
@@ -4962,6 +7215,9 @@ impl<'a> Interp<'a> {
                                             return None;
                                         };
                                         if !(1..=MAX_JOINT_INDEX_CHOICES).contains(&stride) {
+                                            if stride > MAX_JOINT_INDEX_CHOICES {
+                                                exceeded = Some(JOINT_INDEX_SLOT_BOUND);
+                                            }
                                             return None;
                                         }
                                         stride as i64
@@ -4974,11 +7230,7 @@ impl<'a> Interp<'a> {
                                     field_bounds.push((a.min(b), a.max(b)));
                                     first_slot = first_slot.checked_add(a.min(b))?;
                                     last_slot = last_slot.checked_add(a.max(b))?;
-                                    let index_scope = if index_position < parent.fields.len() {
-                                        0
-                                    } else {
-                                        scope
-                                    };
+                                    let index_scope = owner_of(scope, index_position);
                                     let binding = format!("{index_scope}:{index_name}");
                                     bounds
                                         .entry(binding.clone())
@@ -5013,16 +7265,14 @@ impl<'a> Interp<'a> {
                                 // Small negative differences are either negative at
                                 // runtime or wrap above the maximum list length.
                                 let first_slot = first_slot.max(0);
-                                if last_slot >= MAX_GENERATED_LIST_LENGTH
-                                    || last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES
-                                {
+                                if last_slot >= MAX_GENERATED_LIST_LENGTH {
                                     return None;
                                 }
-                                let list_scope = if position < parent.fields.len() {
-                                    0
-                                } else {
-                                    scope
-                                };
+                                if last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES {
+                                    exceeded = Some(JOINT_INDEX_SLOT_BOUND);
+                                    return None;
+                                }
+                                let list_scope = owner_of(scope, position);
                                 let list_binding = format!("{list_scope}:{name}");
                                 index_terms.retain(|_, coefficient| *coefficient != 0);
                                 let index_key = index_terms
@@ -5204,11 +7454,7 @@ impl<'a> Interp<'a> {
                             JointFieldKind::Boolean
                                 | JointFieldKind::ListElement { boolean: true, .. }
                         );
-                        let owner = if position < parent.fields.len() {
-                            0
-                        } else {
-                            scope
-                        };
+                        let owner = owner_of(scope, position);
                         if field.is_static
                             || (field.range_gen
                                 && !range_fields[owner]
@@ -5309,11 +7555,20 @@ impl<'a> Interp<'a> {
                             boolean,
                         ))
                     };
-                    if !scope_generation_expr(&mut expr, true, true, &mut bind) {
+                    let scoped = scope_generation_expr(&mut expr, true, true, &mut bind);
+                    let over_guards = next_guard.is_some() && guards.len() >= MAX_JOINT_GUARDS;
+                    if !scoped
+                        && couples_parent
+                        && let Some(bound) = exceeded.or(over_guards.then_some(JOINT_GUARD_BOUND))
+                    {
+                        return Err(self.joint_bound_error(parent, bound));
+                    }
+                    if !scoped {
                         match next_guard.take() {
                             Some(key) if guards.len() < MAX_JOINT_GUARDS => {
                                 let mut alternate = guards.clone();
-                                let preferred = (self.seed >> guards.len()) & 1 != 0;
+                                let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+                                let preferred = (seed >> guards.len()) & 1 != 0;
                                 alternate.insert(key.clone(), !preferred);
                                 pending.push(alternate);
                                 let mut first = guards;
@@ -5353,157 +7608,189 @@ impl<'a> Interp<'a> {
                         .max(bounds.0);
                 }
             }
-            let Ok(mut problem) = crate::solve::translate(&expressions, &bounds) else {
+            // Bindings whose field type is signed (or that are list lengths
+            // and selections) may carry narrowed non-negative bounds; the
+            // solver must still treat them as signed operands.
+            let signed: BTreeSet<String> = fields
+                .iter()
+                .filter(|(_, (_, field, kind))| match kind {
+                    JointFieldKind::Integer => self
+                        .generation_int_range(&field.ty)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(low, _)| low < 0),
+                    JointFieldKind::ListLength(_) | JointFieldKind::ListSelection => true,
+                    JointFieldKind::Boolean | JointFieldKind::ListElement { .. } => false,
+                })
+                .map(|(binding, _)| binding.clone())
+                .collect();
+            let Ok(mut problem) =
+                crate::solve::translate_with_signed(&expressions, &bounds, &signed)
+            else {
                 declined = true;
                 continue 'attempt;
             };
             problem.constraints.extend(indexed_choices.into_values());
-            let assignment = match self.solver.solve(&problem, self.seed) {
+            let seed = *joint_seed.get_or_init(|| self.next_solve_seed());
+            let assignment = match self.solver.solve(&problem, seed) {
                 crate::solve::SolveOutcome::Unsupported => {
-                    crate::solve::solve_with_linear_bounds(&problem, self.seed)
+                    crate::solve::solve_with_linear_bounds(&problem, seed)
                 }
                 outcome => outcome,
             };
-            let values = match assignment {
+            let assignment = match assignment {
+                crate::solve::SolveOutcome::Unsupported => {
+                    crate::solve::solve_by_search(&problem, seed)
+                }
+                outcome => outcome,
+            };
+            let solver_values = match assignment {
                 crate::solve::SolveOutcome::Solved(values)
                     if values.len() == problem.vars.len()
                         && problem.vars.iter().zip(&values).all(|(var, value)| {
                             (i128::from(var.lower)..=i128::from(var.upper)).contains(value)
                         }) =>
                 {
-                    values
+                    Some(values)
+                }
+                crate::solve::SolveOutcome::Unsat if !crate::solve::precision_safe(&problem) => {
+                    None
+                }
+                // A solution outside the narrowed solver domains: leave
+                // the views to sequential sampling.
+                crate::solve::SolveOutcome::Unsat
+                    if matches!(
+                        unsat_verdict(&problem, &expressions, &bounds, &joint_field_types(&fields),),
+                        crate::solve::SolveOutcome::Solved(_)
+                    ) =>
+                {
+                    declined = true;
+                    continue 'attempt;
                 }
                 crate::solve::SolveOutcome::Unsat => continue 'attempt,
+                // The search gave up: a resource bound, not a reason to
+                // change strategy (GEN-11).
+                crate::solve::SolveOutcome::Unsupported => {
+                    unproven = true;
+                    continue 'attempt;
+                }
                 _ => {
                     declined = true;
                     continue 'attempt;
                 }
             };
             let checkpoint = (self.instances.len(), self.instances[index].clone());
-            let mut held = vec![BTreeSet::new(); views.len()];
-            let outcome = (|| {
-                for (variable, &value) in problem.vars.iter().zip(&values) {
-                    let (scope, field, kind) = &fields[&variable.name];
-                    // Range variables are existential witnesses. The range
-                    // pass computes their complete sets and concrete values.
-                    if field.range_gen {
-                        continue;
+            if let Some(values) = solver_values {
+                match self.apply_joint_candidate(
+                    index,
+                    &problem,
+                    &fields,
+                    &views,
+                    &validation,
+                    &range_fields,
+                    parent,
+                    &values,
+                ) {
+                    Ok(Some(held)) => return Ok(Some(held)),
+                    Ok(None) | Err(ExecError::Diagnostic(_)) => {
+                        self.restore_generation_candidate(index, &checkpoint);
                     }
-                    let value = match kind {
-                        JointFieldKind::Integer => Value::Int(value),
-                        JointFieldKind::Boolean => Value::Bool(value == 1),
-                        JointFieldKind::ListLength(element) => {
-                            self.sample_list(element, value as usize)?
-                        }
-                        JointFieldKind::ListElement { .. } | JointFieldKind::ListSelection => {
-                            continue;
-                        }
-                    };
-                    self.set_generated_field(index, &views[*scope].name, &field.name, value);
-                    held[*scope].insert(field.name.clone());
-                }
-                for (variable, value) in problem.vars.iter().zip(values) {
-                    let (scope, field, kind) = &fields[&variable.name];
-                    let JointFieldKind::ListElement { position, boolean } = kind else {
-                        continue;
-                    };
-                    let Some(Value::List(list)) =
-                        self.read_instance_field(index, Some(&views[*scope].name), &field.name)?
-                    else {
-                        return Ok(false);
-                    };
-                    let mut items = list.items.borrow_mut();
-                    let Some(item) = items.get_mut(*position) else {
-                        // Slots that belong only to an unselected index are
-                        // witnesses, and need not be present in the list.
-                        continue;
-                    };
-                    *item = if *boolean {
-                        Value::Bool(value == 1)
-                    } else {
-                        Value::Int(value)
-                    };
-                }
-                // Validate in the original scopes and reduce ranges from the
-                // committed candidate rather than the solver's witnesses.
-                for (scope, (view, (plain, ranges))) in views.iter().zip(&validation).enumerate() {
-                    let mut frame = Frame {
-                        method_owner: Some(view.name.clone()),
-                        ..Frame::default()
-                    };
-                    let predicates = plain.iter().collect::<Vec<_>>();
-                    if !self.generation_candidate_matches(
-                        &predicates,
-                        Some(&mut frame),
-                        index,
-                        view.span,
-                    )? {
-                        return Ok(false);
+                    Err(error) => {
+                        self.restore_generation_candidate(index, &checkpoint);
+                        return Err(error);
                     }
-                    if scope != 0 {
-                        self.generate_rgf_fields(index, &range_fields[scope], ranges, view)?;
-                        held[scope]
-                            .extend(range_fields[scope].iter().map(|(name, _)| name.clone()));
-                    }
-                }
-                for (name, field_ty) in &range_fields[0] {
-                    let scoped_constraints =
-                        views
-                            .iter()
-                            .zip(&validation)
-                            .flat_map(|(view, (_, ranges))| {
-                                ranges
-                                    .get(name)
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|expr| (*view, expr))
-                            });
-                    self.generate_scoped_rgf_field(
-                        index,
-                        parent,
-                        name,
-                        field_ty,
-                        scoped_constraints,
-                    )?;
-                }
-                for scope in &mut held {
-                    scope.extend(range_fields[0].iter().map(|(name, _)| name.clone()));
-                }
-                Ok(true)
-            })();
-            match outcome {
-                Ok(true) => {}
-                Ok(false) | Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) => {
-                    self.restore_generation_candidate(index, &checkpoint);
-                    declined = true;
-                    continue 'attempt;
-                }
-                Err(error) => {
-                    self.restore_generation_candidate(index, &checkpoint);
-                    return Err(error);
                 }
             }
-            return Ok(Some(held));
+
+            // The mathematical solver can report Unsat for a problem whose
+            // wrapped 32-bit semantics still has a solution. Search bounded
+            // domains with the interpreter's own candidate validation so
+            // the fallback preserves the actual generation semantics.
+            let mut ranges = Vec::with_capacity(problem.vars.len());
+            let mut combinations: u128 = 1;
+            let mut searchable = !problem.vars.is_empty();
+            for var in &problem.vars {
+                let width = (i128::from(var.upper) - i128::from(var.lower) + 1).max(0) as u128;
+                combinations = combinations.saturating_mul(width.max(1));
+                if width == 0 || combinations > 262_144 {
+                    searchable = false;
+                    break;
+                }
+                ranges.push((var.lower, var.upper));
+            }
+            if searchable {
+                let mut candidate: Vec<i128> =
+                    ranges.iter().map(|(lower, _)| i128::from(*lower)).collect();
+                loop {
+                    match self.apply_joint_candidate(
+                        index,
+                        &problem,
+                        &fields,
+                        &views,
+                        &validation,
+                        &range_fields,
+                        parent,
+                        &candidate,
+                    ) {
+                        Ok(Some(held)) => return Ok(Some(held)),
+                        Ok(None) | Err(ExecError::Diagnostic(_)) => {
+                            self.restore_generation_candidate(index, &checkpoint);
+                        }
+                        Err(error) => {
+                            self.restore_generation_candidate(index, &checkpoint);
+                            return Err(error);
+                        }
+                    }
+                    if !next_assignment(&mut candidate, &ranges) {
+                        break;
+                    }
+                }
+                // Exhaustive search over the bounded domain proved there
+                // is no assignment under the interpreter's own semantics,
+                // unless that domain is narrower than some field's type.
+                if matches!(
+                    unsat_verdict(&problem, &expressions, &bounds, &joint_field_types(&fields),),
+                    crate::solve::SolveOutcome::Solved(_)
+                ) {
+                    declined = true;
+                }
+                continue 'attempt;
+            }
+            // Too large to search: nothing was proved.
+            unproven = true;
+            self.restore_generation_candidate(index, &checkpoint);
+            continue 'attempt;
         }
+    }
+
+    fn joint_bound_error(&self, parent: &crate::elab::ElaboratedType, bound: &str) -> ExecError {
+        self.error(
+            "E0980",
+            format!(
+                "joint generation of the active when subtypes of '{}' exceeds a resource bound: {bound}",
+                parent.name
+            ),
+            parent.span,
+        )
     }
 
     fn gen_selected_view(
         &mut self,
         index: usize,
-        view: &crate::elab::ElaboratedType,
+        view: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         constraints: &[&KeepConstraint],
         fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         let checkpoint = (self.instances.len(), self.instances[index].clone());
         let mut passes = generation_constraint_passes(constraints).peekable();
-        while let Some((with_soft, expressions)) = passes.next() {
+        while let Some((soft, expressions)) = passes.next() {
             match self.gen_object_with_constraints(
                 index,
                 view,
                 enclosing,
                 &expressions,
-                with_soft,
+                &soft,
                 fixed,
             ) {
                 Err(ExecError::Diagnostic(Diagnostic {
@@ -5552,7 +7839,7 @@ impl<'a> Interp<'a> {
                 continue;
             };
             let present = self.instances[index].subtype_fields.contains_key(&slot);
-            let generative = !field.no_gen && !field.is_const;
+            let generative = !field.no_gen && !field.is_const && !self.is_unit_typed(&field.ty);
             if !present {
                 let value = if generative {
                     Value::Void
@@ -5609,10 +7896,11 @@ impl<'a> Interp<'a> {
                     }
                 });
             }
-            let domains = self.constraint_domains(&sampling, &field_types)?;
+            let base_domains = self.constraint_domains(&sampling, &field_types)?;
             let predicates = generation_predicates(&plain);
             let attempts = if fields.is_empty() { 1 } else { 1000 };
             for _ in 0..attempts {
+                let domains = self.draw_selects(&base_domains);
                 let len = self.instances.len();
                 let saved = self.instances[index].subtype_fields.clone();
                 let saved_rgf = self.instances[index].subtype_rgf.clone();
@@ -5659,10 +7947,10 @@ impl<'a> Interp<'a> {
     fn gen_object_with_constraints(
         &mut self,
         index: usize,
-        ty: &crate::elab::ElaboratedType,
+        ty: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         constraints: &[Expr],
-        include_soft: bool,
+        soft: &SoftSelection,
         fixed: &[crate::ast::Field],
     ) -> Result<(), ExecError> {
         let type_name = &ty.name;
@@ -5784,7 +8072,7 @@ impl<'a> Interp<'a> {
             self.split_rgf_constraints(constraints, &rgf_fields, type_span)?;
         // Simple range/equality constraints narrow the per-field sampling
         // domains; everything else is enforced by the rejection predicate.
-        let domains = self.constraint_domains(&plain_constraints, &field_types)?;
+        let base_domains = self.constraint_domains(&plain_constraints, &field_types)?;
         let predicates = generation_predicates(&plain_constraints);
         let checkpoint = joint.then(|| (self.instances.len(), self.instances[index].clone()));
         // Solver-backed path: linear problems go to the backend
@@ -5798,6 +8086,8 @@ impl<'a> Interp<'a> {
             type_span,
             joint,
         )? {
+            let domains = self.draw_selects(&base_domains);
+            let mut unfitted = false;
             for (name, field_ty) in &field_types {
                 match assignment.iter().find(|(assigned, _)| assigned == name) {
                     Some((_, value)) => {
@@ -5815,35 +8105,56 @@ impl<'a> Interp<'a> {
                 }
             }
             for (field, list_expr) in &chosen_specs {
-                let other = self.chosen_from_other_constraints(
-                    index,
-                    std::slice::from_ref(field),
-                    include_soft,
-                );
+                let other =
+                    self.chosen_from_other_constraints(index, std::slice::from_ref(field), soft);
                 let mut other = other;
                 other.extend(
                     enclosing
                         .iter()
-                        .filter(|keep| include_soft || !keep.is_soft)
+                        .filter(|keep| soft.admits(keep))
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
-                self.gen_chosen_from(
+                match self.gen_chosen_from(
                     index,
                     std::slice::from_ref(field),
                     list_expr,
                     &other,
                     false,
                     type_span,
-                )?;
-            }
-            match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
-                Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. }))
-                    if let Some(checkpoint) = &checkpoint =>
-                {
-                    self.restore_generation_candidate(index, checkpoint)
+                ) {
+                    Ok(()) => {}
+                    Err(ExecError::Diagnostic(diagnostic)) if diagnostic.code == "E0417" => {
+                        unfitted = true;
+                    }
+                    Err(error) => return Err(error),
                 }
-                result => return result,
+            }
+            // A selected `when` view takes the solver's answer even when
+            // its domains or arithmetic differ from the interpreter's, so
+            // the interpreter checks the candidate before it is kept.
+            if unfitted {
+                if let Some(checkpoint) = &checkpoint {
+                    self.restore_generation_candidate(index, checkpoint);
+                }
+            } else if !joint
+                || self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    type_span,
+                )?
+            {
+                match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
+                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. }))
+                        if let Some(checkpoint) = &checkpoint =>
+                    {
+                        self.restore_generation_candidate(index, checkpoint)
+                    }
+                    result => return result,
+                }
+            } else if let Some(checkpoint) = &checkpoint {
+                self.restore_generation_candidate(index, checkpoint);
             }
         }
         let equalities = if joint {
@@ -5851,9 +8162,120 @@ impl<'a> Interp<'a> {
         } else {
             Vec::new()
         };
-        for _ in 0..1000 {
+        let partial = self.partial_solver_problem(&field_types, &plain_constraints)?;
+        let mut gave_up = false;
+        let mut connected =
+            self.connected_set(index, ty, &field_types, &plain_constraints, &chosen_names)?;
+        // GEN-08: a list that generation does not redraw lets a target be
+        // assigned first, so the other fields are solved around it.
+        let generated_names: BTreeSet<String> = field_types
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !chosen_names.contains(name))
+            .collect();
+        let targets_assignable_first = !chosen_specs.is_empty()
+            && chosen_specs.iter().all(|(_, list)| {
+                rgf_field_refs(list, &generated_names).is_empty()
+                    && rgf_field_refs(list, &chosen_names).is_empty()
+            });
+        let targets_bound = connected.as_ref().is_some_and(|set| {
+            set.aliases
+                .iter()
+                .any(|(from, to)| chosen_names.contains(&from[0]) || chosen_names.contains(&to[0]))
+        });
+        let mut no_element = None;
+        // Below a pinned sub-object the solver is asked at once, so that
+        // the attempts of nested levels do not multiply.
+        let connected_after = if self.connected_depth > 0 {
+            0
+        } else {
+            PARTIAL_SOLVE_AFTER
+        };
+        let mut connected_failures = 0;
+        for attempt in 0..1000 {
+            let domains = self.draw_selects(&base_domains);
             let mut alternative_domains =
                 self.sample_integer_alternatives(&domains.integer_alternatives);
+            // Plain rejection sampling gets the first attempts, so shapes
+            // it solves keep their draws; the solver steers the integer
+            // fields once the constraint list proved hard to hit by luck.
+            // An inexact candidate may fail the interpreter's check, so
+            // sampling keeps every other attempt.
+            if let Some(PartialProblem {
+                problem,
+                exact,
+                unsat_final,
+            }) = partial.as_ref().filter(|partial| {
+                attempt >= PARTIAL_SOLVE_AFTER && (partial.exact || (!gave_up && attempt % 2 == 0))
+            }) {
+                let seed = self.next_solve_seed();
+                let outcome = match self.solver.solve(problem, seed) {
+                    crate::solve::SolveOutcome::Unsupported => {
+                        crate::solve::solve_by_search(problem, seed)
+                    }
+                    outcome => outcome,
+                };
+                match outcome {
+                    crate::solve::SolveOutcome::Solved(values)
+                        if values.len() == problem.vars.len() =>
+                    {
+                        for (var, value) in problem.vars.iter().zip(values) {
+                            alternative_domains.insert(var.name.clone(), vec![(value, value)]);
+                        }
+                    }
+                    crate::solve::SolveOutcome::Unsupported | crate::solve::SolveOutcome::Unsat
+                        if !*exact && !*unsat_final =>
+                    {
+                        // Searching again would cost the same budget.
+                        gave_up = true;
+                    }
+                    crate::solve::SolveOutcome::Unsat if *unsat_final => {
+                        return Err(self.error(
+                            "E0407",
+                            format!("the constraints of '{type_name}' are unsatisfiable"),
+                            type_span,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            // GEN-08: give each target an element of its list before the
+            // other fields are solved. Plain sampling and filtering get
+            // the first attempts.
+            let preassigned = targets_assignable_first
+                && (targets_bound || attempt >= PARTIAL_SOLVE_AFTER)
+                && self.preassign_chosen_targets(index, type_name, &chosen_specs)?;
+            if preassigned {
+                connected =
+                    self.connected_set(index, ty, &field_types, &plain_constraints, &chosen_names)?;
+            }
+            // GEN-04: one solve over the fields and sub-object leaves.
+            let mut solution = BTreeMap::new();
+            if let Some(problem) = connected.as_ref().and_then(|set| set.problem.as_ref())
+                && (preassigned || attempt >= connected_after)
+                && attempt % 2 == 0
+                && connected_failures < UNIT_TREE_ATTEMPTS
+            {
+                let seed = self.next_solve_seed();
+                let outcome = match self.solver.solve(problem, seed) {
+                    crate::solve::SolveOutcome::Unsupported => {
+                        crate::solve::solve_by_search(problem, seed)
+                    }
+                    outcome => outcome,
+                };
+                if let crate::solve::SolveOutcome::Solved(values) = outcome {
+                    for (var, value) in problem.vars.iter().zip(values) {
+                        if field_types.iter().any(|(name, _)| *name == var.name) {
+                            alternative_domains.insert(var.name.clone(), vec![(value, value)]);
+                        }
+                        solution.insert(var.name.clone(), value);
+                    }
+                } else if !preassigned {
+                    // Searching again would cost the same budget. Another
+                    // chosen element poses another problem.
+                    connected_failures = UNIT_TREE_ATTEMPTS;
+                }
+            }
             for (names, natural) in &equalities {
                 let allowed = names.iter().fold(natural.clone(), |allowed, name| {
                     let bounds = alternative_domains
@@ -5871,12 +8293,40 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            let mut unsolved = false;
             for (name, field_ty) in &field_types {
                 // A chosen_from target is assigned a list element after
                 // the other fields are sampled (so co-constraints see
                 // their values), not sampled here.
                 if chosen_names.contains(name) {
                     continue;
+                }
+                if let Some(set) = &connected {
+                    // A bound field takes another path's object below.
+                    if set.aliases.contains_key(std::slice::from_ref(name)) {
+                        continue;
+                    }
+                    if let Some(object_type) = set.fields.get(name) {
+                        let pins = set.pins(name, &solution, type_span);
+                        if !pins.is_empty() {
+                            match self.gen_pinned_object(object_type, &pins, type_span) {
+                                Ok(child) => self.set_generated_field(
+                                    index,
+                                    type_name,
+                                    name,
+                                    Value::Object(child),
+                                ),
+                                Err(ExecError::Diagnostic(Diagnostic {
+                                    code: "E0407", ..
+                                })) => {
+                                    connected_failures += 1;
+                                    unsolved = true;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let value = match alternative_domains.get(name) {
                     Some(allowed) => self.sample_int_in(field_ty, allowed)?,
@@ -5888,30 +8338,55 @@ impl<'a> Interp<'a> {
             // other fields carry their sampled values, so the constraints
             // co-constraining paths through the target and another field
             // evaluate meaningfully.
+            if let Some(set) = &connected {
+                self.bind_connected(index, type_name, set);
+            }
             for (field, list_expr) in &chosen_specs {
-                let other = self.chosen_from_other_constraints(
-                    index,
-                    std::slice::from_ref(field),
-                    include_soft,
-                );
+                let other =
+                    self.chosen_from_other_constraints(index, std::slice::from_ref(field), soft);
                 let mut other = other;
                 other.extend(
                     enclosing
                         .iter()
-                        .filter(|keep| include_soft || !keep.is_soft)
+                        .filter(|keep| soft.admits(keep))
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
-                self.gen_chosen_from(
-                    index,
-                    std::slice::from_ref(field),
-                    list_expr,
-                    &other,
-                    false,
-                    type_span,
-                )?;
+                let chosen = if preassigned {
+                    self.chosen_target_holds(&other, type_span)
+                } else {
+                    self.gen_chosen_from(
+                        index,
+                        std::slice::from_ref(field),
+                        list_expr,
+                        &other,
+                        false,
+                        type_span,
+                    )
+                    .map(|()| true)
+                };
+                match chosen {
+                    Ok(true) => {}
+                    Ok(false) => unsolved = true,
+                    // No element fits these values of the other fields;
+                    // the next attempt draws them again.
+                    Err(ExecError::Diagnostic(diagnostic))
+                        if diagnostic.code == "E0417" && targets_assignable_first =>
+                    {
+                        no_element = Some(diagnostic);
+                        unsolved = true;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            if self.generation_candidate_matches(&predicates, Some(&mut frame), index, type_span)? {
+            if !unsolved
+                && self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    type_span,
+                )?
+            {
                 match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
                     Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if joint => {}
                     result => return result,
@@ -5921,11 +8396,81 @@ impl<'a> Interp<'a> {
                 self.restore_generation_candidate(index, checkpoint);
             }
         }
+        if let Some(diagnostic) = no_element {
+            return Err(ExecError::Diagnostic(diagnostic));
+        }
         Err(self.error(
             "E0407",
             format!("no solution found for the constraints of '{type_name}' after 1000 attempts"),
             type_span,
         ))
+    }
+
+    /// Give every chosen_from target a random element of its list
+    /// (GEN-08); `false` when a list is empty or is not a list, which
+    /// [`Interp::gen_chosen_from`] diagnoses.
+    fn preassign_chosen_targets(
+        &mut self,
+        index: usize,
+        type_name: &str,
+        chosen_specs: &[(String, Expr)],
+    ) -> Result<bool, ExecError> {
+        for (field, list_expr) in chosen_specs {
+            let Value::List(list) = self.eval(list_expr, &mut Frame::default(), Some(index))?
+            else {
+                return Ok(false);
+            };
+            let item = {
+                let items = list.items.borrow();
+                if items.is_empty() {
+                    return Ok(false);
+                }
+                items[self.rng.below(items.len() as u128) as usize].clone()
+            };
+            self.set_generated_field(index, type_name, field, item);
+        }
+        Ok(true)
+    }
+
+    /// Whether the constraints on an already assigned target hold.
+    fn chosen_target_holds(
+        &mut self,
+        other: &[(usize, KeepConstraint)],
+        span: crate::ast::Span,
+    ) -> Result<bool, ExecError> {
+        for (instance, keep) in other {
+            match self.eval(&keep.expr, &mut Frame::default(), Some(*instance))? {
+                Value::Bool(true) => {}
+                Value::Bool(false) => return Ok(false),
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        "constraint did not evaluate to a boolean",
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A new object of `type_name` generated under `pins` (GEN-04).
+    fn gen_pinned_object(
+        &mut self,
+        type_name: &str,
+        pins: &[KeepConstraint],
+        span: crate::ast::Span,
+    ) -> Result<usize, ExecError> {
+        if self.depth > 50 {
+            return Err(self.error("E0406", "recursion too deep", span));
+        }
+        self.depth += 1;
+        self.connected_depth += 1;
+        let index = self.instantiate(type_name);
+        let result = self.gen_object(index, pins);
+        self.connected_depth -= 1;
+        self.depth -= 1;
+        result.map(|()| index)
     }
 
     /// Sample fields tied by bare integer equalities from one shared domain
@@ -6006,26 +8551,59 @@ impl<'a> Interp<'a> {
                 rgf_constraints.push(constraint.clone());
             }
         }
-        // Every rgf-involving constraint must match a supported reduced-
-        // set shape (10.3.13), checked before anything is generated so an
-        // unsupported shape is a deterministic E0317.
+        // Every rgf-involving constraint must constrain one field's set at
+        // a time (10.3.13), checked before anything is generated so an
+        // unsupported shape is a deterministic E0317. A constraint outside
+        // the interval algebra is split into its conjuncts first (GEN-09).
         let rgf_order: Vec<String> = rgf_fields.iter().map(|(name, _)| name.clone()).collect();
-        for constraint in &rgf_constraints {
-            if let Err(field) = rgf_constraint_shape(constraint, &rgf_names, &rgf_order) {
-                return Err(self.error(
-                    "E0317",
-                    format!("unsupported constraint shape for range-generated field '{field}'"),
-                    type_span,
-                ));
-            }
-        }
-        // The per-field constraint bookkeeping: each rgf-involving
-        // constraint carries exactly one rgf atom (the shape check); the
-        // map groups them by the field that atom constrains.
         let mut per_field: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
-        for constraint in &rgf_constraints {
-            if let Ok(Some(field)) = rgf_constraint_atom_field(constraint, &rgf_names, &rgf_order) {
-                per_field.entry(field).or_default().push(constraint.clone());
+        for constraint in rgf_constraints {
+            if let Ok(Some(field)) = rgf_constraint_atom_field(&constraint, &rgf_names, &rgf_order)
+            {
+                per_field.entry(field).or_default().push(constraint);
+                continue;
+            }
+            for conjunct in rgf_conjuncts(&constraint) {
+                let refs = rgf_field_refs(&conjunct, &rgf_names);
+                let Some(first) = refs.first() else {
+                    plain_constraints.push(conjunct);
+                    continue;
+                };
+                let unsupported = |field: &str, reason: &str| {
+                    self.error(
+                        "E0317",
+                        format!(
+                            "unsupported constraint shape for range-generated field '{field}': {reason}"
+                        ),
+                        type_span,
+                    )
+                };
+                if refs.iter().any(|name| name != first) {
+                    let field = rgf_first_in(&rgf_order, &refs);
+                    return Err(unsupported(&field, "it relates two range-generated fields"));
+                }
+                if rgf_constraint_atom_field(&conjunct, &rgf_names, &rgf_order).is_err() {
+                    if rgf_exp_generative(&conjunct) {
+                        return Err(unsupported(
+                            first,
+                            "select and bitwise operators do not reduce a set",
+                        ));
+                    }
+                    let small = rgf_fields
+                        .iter()
+                        .find(|(name, _)| name == first)
+                        .and_then(|(_, ty)| self.type_value_range_at(ty, false, 0))
+                        .is_some_and(|(low, high)| {
+                            high.saturating_sub(low) < RGF_ENUMERATION_LIMIT
+                        });
+                    if !small {
+                        return Err(unsupported(
+                            first,
+                            "it needs a field type of at most 65536 values",
+                        ));
+                    }
+                }
+                per_field.entry(first.clone()).or_default().push(conjunct);
             }
         }
         Ok((plain_constraints, per_field))
@@ -6039,9 +8617,27 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<bool, ExecError> {
         for predicate in predicates {
+            // GEN-13: a conjunct over a child-unit path is judged after
+            // the children are generated, not against their old values.
+            if self
+                .deferred_children_of(index)
+                .is_some_and(|children| expr_touches_paths(predicate, children))
+            {
+                continue;
+            }
             let mut empty_frame = Frame::default();
             let frame = frame.as_deref_mut().unwrap_or(&mut empty_frame);
-            match self.eval(predicate, frame, Some(index))? {
+            let value = match self.eval(predicate, frame, Some(index)) {
+                // A candidate that divides by zero does not satisfy the
+                // constraint; a constant zero divisor is reported.
+                Err(ExecError::Diagnostic(error))
+                    if error.code == "E0403" && has_variable_divisor(predicate) =>
+                {
+                    return Ok(false);
+                }
+                value => value?,
+            };
+            match value {
                 Value::Bool(true) => {}
                 Value::Bool(false) => return Ok(false),
                 _ => {
@@ -6118,8 +8714,19 @@ impl<'a> Interp<'a> {
                 method_owner: Some(view.name.clone()),
                 ..Frame::default()
             };
-            let contribution =
-                self.rgf_contribution(constraint, name, index, &full_set, view.span, &mut frame)?;
+            let names = BTreeSet::from([name.to_owned()]);
+            let order = [name.to_owned()];
+            let contribution = if rgf_constraint_atom_field(constraint, &names, &order).is_ok() {
+                self.rgf_contribution(constraint, name, index, &full_set, view.span, &mut frame)?
+            } else {
+                let target = RgfTarget {
+                    index,
+                    view: &owner.name,
+                    name,
+                    ty: field_ty,
+                };
+                self.rgf_enumerate(constraint, &target, full_range, view.span, &mut frame)?
+            };
             set = intersect_interval_sets(&set, &contribution);
         }
         if set.is_empty() {
@@ -6146,9 +8753,54 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// The exact value set of a single-field constraint outside the
+    /// interval algebra (GEN-09): evaluate it with the field holding each
+    /// value of its type, at most [`RGF_ENUMERATION_LIMIT`] of them.
+    fn rgf_enumerate(
+        &mut self,
+        constraint: &Expr,
+        target: &RgfTarget<'_>,
+        (low, high): (i128, i128),
+        span: crate::ast::Span,
+        frame: &mut Frame,
+    ) -> Result<Vec<(i128, i128)>, ExecError> {
+        let mut set: Vec<(i128, i128)> = Vec::new();
+        for value in low..=high {
+            let concrete = self.rgf_concrete_value(target.ty, value, span)?;
+            self.set_generated_field(target.index, target.view, target.name, concrete);
+            let holds = match self.eval(constraint, frame, Some(target.index)) {
+                Err(ExecError::Diagnostic(error))
+                    if error.code == "E0403" && has_variable_divisor(constraint) =>
+                {
+                    false
+                }
+                result => match result? {
+                    Value::Bool(holds) => holds,
+                    other => {
+                        return Err(self.error(
+                            "E0402",
+                            format!(
+                                "constraint did not evaluate to a boolean, got {}",
+                                self.value_kind(&other)
+                            ),
+                            span,
+                        ));
+                    }
+                },
+            };
+            if holds {
+                match set.last_mut() {
+                    Some((_, last)) if *last + 1 == value => *last = value,
+                    _ => set.push((value, value)),
+                }
+            }
+        }
+        Ok(set)
+    }
+
     /// The value set one supported constraint shape contributes to rgf
     /// field `field`, with the instance's other fields concrete. The
-    /// shape was validated by [`rgf_constraint_shape`]; every node that
+    /// shape was validated by [`rgf_constraint_atom_field`]; every node that
     /// does not involve the field is rgf-free and evaluates as a Boolean
     /// constant here.
     fn rgf_contribution(
@@ -6186,6 +8838,21 @@ impl<'a> Interp<'a> {
             }
             // An implication whose antecedent is FALSE contributes the
             // full type range (the constraint is vacuously satisfied).
+            // An antecedent over the field itself: everything outside it,
+            // or inside the consequent.
+            Expr::Binary {
+                op: BinaryOp::Imply,
+                lhs,
+                rhs,
+                ..
+            } if !rgf_field_refs(lhs, &BTreeSet::from([field.to_owned()])).is_empty() => {
+                let left = self.rgf_contribution(lhs, field, index, full_set, span, frame)?;
+                let right = self.rgf_contribution(rhs, field, index, full_set, span, frame)?;
+                Ok(union_interval_sets(
+                    &complement_interval_set(&left, full_set[0]),
+                    &right,
+                ))
+            }
             Expr::Binary {
                 op: BinaryOp::Imply,
                 lhs,
@@ -6218,6 +8885,11 @@ impl<'a> Interp<'a> {
                 {
                     let contained = self.rgf_set_contribution(set, index, span, frame)?;
                     return Ok(complement_interval_set(&contained, full_set[0]));
+                }
+                if !rgf_field_refs(inner, &BTreeSet::from([field.to_owned()])).is_empty() {
+                    let inner =
+                        self.rgf_contribution(inner, field, index, full_set, span, frame)?;
+                    return Ok(complement_interval_set(&inner, full_set[0]));
                 }
                 match self.eval(expr, frame, Some(index))? {
                     Value::Bool(true) => Ok(full_set.to_vec()),
@@ -6311,6 +8983,13 @@ impl<'a> Interp<'a> {
                 for item in items {
                     let value = self.rgf_scalar_operand(item, index, span, frame)?;
                     intervals.push((value, value));
+                }
+                Ok(canonical_set(intervals))
+            }
+            crate::ast::InSetExpr::Union(parts) => {
+                let mut intervals = Vec::new();
+                for part in parts {
+                    intervals.extend(self.rgf_set_contribution(part, index, span, frame)?);
                 }
                 Ok(canonical_set(intervals))
             }
@@ -6421,18 +9100,14 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Translate the type's `keep` constraints over its integer scalar
-    /// fields and pass them to the selected solver.
-    /// `Ok(None)` means the caller must use the rejection sampler:
-    /// translation unsupported, backend unavailable, or search unknown.
-    fn try_solve_fields(
+    /// The solver variable bounds of the integer fields and the foldable
+    /// constraints that go with them; `None` when no field is an integer.
+    #[allow(clippy::type_complexity)]
+    fn solver_inputs(
         &self,
         field_types: &[(String, TypeExpr)],
         constraints: &[Expr],
-        type_name: &str,
-        span: crate::ast::Span,
-        enumerate_linear: bool,
-    ) -> Result<Option<Vec<(String, i128)>>, ExecError> {
+    ) -> Result<Option<(BTreeMap<String, (i64, i64)>, Vec<Expr>)>, ExecError> {
         let mut bounds = BTreeMap::new();
         for (name, ty) in field_types {
             if self.is_generation_constant(name) {
@@ -6462,13 +9137,48 @@ impl<'a> Interp<'a> {
         for constraint in &mut solver_constraints {
             self.fold_solver_integer_constants(constraint);
         }
+        Ok(Some((bounds, solver_constraints)))
+    }
+
+    /// Translate the type's `keep` constraints over its integer scalar
+    /// fields and pass them to the selected solver.
+    /// `Ok(None)` means the caller must use the rejection sampler:
+    /// translation unsupported, backend unavailable, or search unknown.
+    fn try_solve_fields(
+        &self,
+        field_types: &[(String, TypeExpr)],
+        constraints: &[Expr],
+        type_name: &str,
+        span: crate::ast::Span,
+        enumerate_linear: bool,
+    ) -> Result<Option<Vec<(String, i128)>>, ExecError> {
+        let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
+        else {
+            return Ok(None);
+        };
         let problem = match crate::solve::translate(&solver_constraints, &bounds) {
             Ok(problem) => problem,
             Err(_) => return Ok(None),
         };
-        let outcome = match self.solver.solve(&problem, self.seed) {
+        if !enumerate_linear && !crate::solve::precision_safe(&problem) {
+            // The assignment would be checked by the mathematical solver
+            // but the interpreter wraps this expression's arithmetic.
+            // Let seeded rejection sampling enforce the real semantics.
+            return Ok(None);
+        }
+        let seed = self.next_solve_seed();
+        let outcome = match self.solver.solve(&problem, seed) {
             crate::solve::SolveOutcome::Unsupported if enumerate_linear => {
-                crate::solve::solve_by_enumeration(&problem, self.seed)
+                crate::solve::solve_by_enumeration(&problem, seed)
+            }
+            outcome => outcome,
+        };
+        // The backend gave up (no Pumpkin in this build, or a domain
+        // product beyond the enumeration cap): the seeded propagation
+        // search solves what rejection sampling reaches only by luck.
+        let outcome = match outcome {
+            crate::solve::SolveOutcome::Unsupported => {
+                crate::solve::solve_by_search(&problem, seed)
             }
             outcome => outcome,
         };
@@ -6488,15 +9198,78 @@ impl<'a> Interp<'a> {
                         .collect(),
                 ))
             }
-            crate::solve::SolveOutcome::Unsat => Err(self.error(
-                "E0407",
-                format!("the constraints of '{type_name}' are unsatisfiable"),
-                span,
-            )),
+            crate::solve::SolveOutcome::Unsat
+                if unsat_verdict(&problem, &solver_constraints, &bounds, field_types)
+                    == crate::solve::SolveOutcome::Unsat =>
+            {
+                Err(self.error(
+                    "E0407",
+                    format!("the constraints of '{type_name}' are unsatisfiable"),
+                    span,
+                ))
+            }
+            crate::solve::SolveOutcome::Unsat => Ok(None),
             crate::solve::SolveOutcome::Unsupported | crate::solve::SolveOutcome::Solved(_) => {
                 Ok(None)
             }
         }
+    }
+
+    /// The translatable part of a constraint list that is not translatable
+    /// as a whole (GEN-16): the rejection sampler draws the solved fields
+    /// from this problem on every attempt and checks every constraint on
+    /// the result. `None` when everything translates (the full solve
+    /// handles it), nothing does, or the partial problem is not
+    /// precision-safe.
+    fn partial_solver_problem(
+        &self,
+        field_types: &[(String, TypeExpr)],
+        constraints: &[Expr],
+    ) -> Result<Option<PartialProblem>, ExecError> {
+        let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
+        else {
+            return Ok(None);
+        };
+        let Some((problem, skipped)) = crate::solve::translate_partial(
+            &solver_constraints,
+            &bounds,
+            &std::collections::BTreeSet::new(),
+        ) else {
+            return Ok(None);
+        };
+        // A fully translated, precision-safe list was already solved
+        // exactly. A problem that is not precision-safe (wide domains) is
+        // still worth solving: its answer is only a candidate, and the
+        // interpreter checks every constraint on it.
+        let exact = crate::solve::precision_safe(&problem);
+        if exact && skipped == 0 {
+            return Ok(None);
+        }
+        // Whether an `Unsat` of the translated part holds over the full
+        // field ranges. The full list is checked, so a list with an
+        // untranslatable constraint needs every variable's domain to be
+        // exact.
+        let unsat_final = unsat_verdict(&problem, &solver_constraints, &bounds, field_types)
+            == crate::solve::SolveOutcome::Unsat;
+        Ok(Some(PartialProblem {
+            problem,
+            exact,
+            unsat_final,
+        }))
+    }
+
+    /// The backend seed for the next `try_solve_fields` or joint sibling
+    /// (`solve_active_siblings`) solve: the run
+    /// seed for the first solve, then a deterministic splitmix64 mix of
+    /// the run seed and the solve count, so each attempt differs while the
+    /// run stays reproducible per seed.
+    fn next_solve_seed(&self) -> u64 {
+        let calls = self.solve_calls.get();
+        self.solve_calls.set(calls.wrapping_add(1));
+        if calls == 0 {
+            return self.seed;
+        }
+        Rng::new(self.seed ^ calls.wrapping_mul(0xD1B5_4A32_D192_ED03)).next_u64()
     }
 
     fn is_generation_constant(&self, name: &str) -> bool {
@@ -6534,34 +9307,35 @@ impl<'a> Interp<'a> {
             self.collect_domain_leaves(constraint, &mut domains);
         }
         // 10.3.12.3: a `select` distribution biases the choice within
-        // the current range of legal values — the range already
-        // narrowed by the other constraints. The drawn value narrows
-        // the field to a point; the rejection predicate skips
-        // select-shaped constraints, so this bias is their whole
-        // effect. When no other constraint narrowed the field, the
-        // bias draws over the field type's natural range.
-        for constraint in constraints {
-            for (field, arms) in select_leaves(constraint) {
-                if self.is_generation_constant(&field) {
+        // the current range of legal values. The plans are resolved here
+        // and drawn per attempt by `draw_selects`; the rejection
+        // predicate skips select-shaped conjuncts, so this bias is their
+        // whole effect. Later-declared selects take priority, matching
+        // the GEN-05 soft order.
+        let predicates = generation_predicates(constraints);
+        for constraint in constraints.iter().rev() {
+            let leaves = select_leaves(constraint).map_err(|span| {
+                self.error(
+                    "E0426",
+                    "a select distribution must be one operand of '==' with a generated field path (10.3.12.3)",
+                    span,
+                )
+            })?;
+            for leaf in leaves.iter().rev() {
+                let [field] = leaf.path.as_slice() else {
+                    // A deeper path is rebased when its own struct is
+                    // generated (`p.v == select` gating `gen p`).
+                    continue;
+                };
+                if self.is_generation_constant(field) {
                     continue;
                 }
-                let Some((_, ty)) = field_types.iter().find(|(name, _)| *name == field) else {
+                let Some((_, ty)) = field_types.iter().find(|(name, _)| name == field) else {
+                    // Not generated at this site.
                     continue;
                 };
-                let Some(range) = self.generation_int_range(ty)? else {
-                    continue;
-                };
-                let declared = [range];
-                let narrowed = domains
-                    .integers
-                    .get(&field)
-                    .map(|allowed| intersect_interval_sets(&declared, allowed));
-                let Some(value) =
-                    self.sample_select(arms, narrowed.as_deref().unwrap_or(&declared))
-                else {
-                    continue;
-                };
-                domains.narrow_integers(&field, vec![(value, value)]);
+                let plan = self.select_plan(field, ty, leaf, &domains, &predicates)?;
+                domains.selects.push(plan);
             }
         }
         if !domains.integer_alternatives.is_empty() {
@@ -6616,6 +9390,35 @@ impl<'a> Interp<'a> {
             Expr::InSet { element, set, .. } => {
                 self.narrow_membership_domain(element, set, negated, domains);
             }
+            Expr::Call { callee, args, .. }
+                if !negated
+                    && matches!(args.as_slice(), [] | [Expr::Ident { .. }])
+                    && args
+                        .iter()
+                        .all(|arg| matches!(arg, Expr::Ident { name, .. } if name == "it")) =>
+            {
+                if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
+                    && name == "all_different"
+                    && let Some(list) = own_field_name(object)
+                {
+                    domains.distinct.insert(list.to_string());
+                }
+            }
+            Expr::Call { callee, args, .. }
+                if !negated
+                    && matches!(callee.as_ref(), Expr::MemberAccess { name, .. } if name == "is_a_permutation") =>
+            {
+                if let Expr::MemberAccess { object, .. } = callee.as_ref()
+                    && let Some(list) = own_field_name(object)
+                    && let [Expr::ListConcat { items, .. }] = args.as_slice()
+                    && let Some(values) = items
+                        .iter()
+                        .map(|item| self.const_int_eval(item))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    domains.permutations.insert(list.to_string(), values);
+                }
+            }
             // A negated compound expression can allow values from either
             // branch. Its individual leaves cannot narrow the domain.
             _ if negated => {}
@@ -6662,6 +9465,11 @@ impl<'a> Interp<'a> {
                 ..
             } => {
                 for (side, other) in [(lhs, rhs), (rhs, lhs)] {
+                    if let Some(list) = summed_list(side)
+                        && let Some(value) = self.const_int_eval(other)
+                    {
+                        domains.narrow_sum(list, (value, value));
+                    }
                     if let Some(target) = self.generation_target(side)
                         && let Some(value) = self.const_int_eval(other)
                     {
@@ -6680,6 +9488,18 @@ impl<'a> Interp<'a> {
                 ) =>
             {
                 for (side, other, direct) in [(lhs, rhs, true), (rhs, lhs, false)] {
+                    if let Some(list) = summed_list(side)
+                        && let Some(value) = self.const_int_eval(other)
+                    {
+                        let below = matches!(op, BinaryOp::Lt | BinaryOp::Le) == direct;
+                        let strict = i128::from(matches!(op, BinaryOp::Lt | BinaryOp::Gt));
+                        let range = if below {
+                            (i128::MIN, value.saturating_sub(strict))
+                        } else {
+                            (value.saturating_add(strict), i128::MAX)
+                        };
+                        domains.narrow_sum(list, range);
+                    }
                     let Some(target) = self.generation_target(side) else {
                         continue;
                     };
@@ -6758,27 +9578,31 @@ impl<'a> Interp<'a> {
         let Some(target) = self.generation_target(element) else {
             return;
         };
-        if let GenerationTarget::ListLength(_) = target {
-            if !negated
-                && let InSetExpr::Range(low, high) = set
-                && let (Some(low), Some(high)) =
-                    (self.const_int_eval(low), self.const_int_eval(high))
-            {
-                domains.narrow(target, (low, high));
-            }
+        if matches!(set, InSetExpr::Expr(_)) {
             return;
         }
-        let GenerationTarget::Integer(name) = target else {
+        let Some(ranges) = self.constant_integer_set_intervals(set) else {
             return;
         };
-        if let Some(ranges) = self.constant_integer_set_intervals(set) {
-            let allowed = canonical_set(ranges);
-            let allowed = if negated {
-                complement_interval_set(&allowed, (i128::MIN, i128::MAX))
-            } else {
-                allowed
-            };
-            domains.narrow_integers(name, allowed);
+        let allowed = canonical_set(ranges);
+        // A length is never negative, so a negated length literal's
+        // complement starts at zero.
+        let floor = match target {
+            GenerationTarget::Integer(_) => i128::MIN,
+            GenerationTarget::ListLength(_) => 0,
+        };
+        let allowed = if negated {
+            complement_interval_set(&allowed, (floor, i128::MAX))
+        } else {
+            allowed
+        };
+        match target {
+            GenerationTarget::Integer(name) => domains.narrow_integers(name, allowed),
+            // Lengths narrow through any constant literal: a range, a
+            // value list or a mixed set (`l.size() in [1, 3 .. 5]`).
+            GenerationTarget::ListLength(name) => {
+                narrow_integer_domain(&mut domains.list_lengths, name, allowed)
+            }
         }
     }
 
@@ -6796,6 +9620,13 @@ impl<'a> Interp<'a> {
                 .iter()
                 .map(|item| self.const_int_eval(item).map(|value| (value, value)))
                 .collect(),
+            InSetExpr::Union(parts) => {
+                let mut intervals = Vec::new();
+                for part in parts {
+                    intervals.extend(self.constant_integer_set_intervals(part)?);
+                }
+                Some(intervals)
+            }
             InSetExpr::Expr(_) => None,
         }
     }
@@ -6855,41 +9686,463 @@ impl<'a> Interp<'a> {
     /// Evaluate an expression expected to be an instance-independent
     /// integer constant (`2*K`, `100`); `None` on anything else.
     fn const_int_eval(&mut self, expr: &Expr) -> Option<i128> {
+        // A select draws a value when evaluated (GEN-06); it is never a
+        // constant.
+        if first_select_span(expr).is_some() {
+            return None;
+        }
         match self.eval(expr, &mut Frame::default(), None) {
             Ok(Value::Int(value)) => Some(value),
             _ => None,
         }
     }
 
-    /// Draw one value from a select distribution over the given range
-    /// (10.3.12.3): an arm is chosen with probability weight/(sum of
-    /// all weights), weights being integers, and the arm's choice maps
-    /// to a value of the range — `min`/`max` take the extremes,
-    /// `edges` picks one of them, `others` draws uniformly strictly
-    /// inside, and `normal(center, stddev)` draws a Box–Muller normal
-    /// clamped to the range (the choice keywords' example figures are
-    /// images in the local copy; these readings follow the corpus
-    /// usage). `None` when an arm's weight or choice cannot be
-    /// evaluated — the field then keeps its unwidened domain.
-    fn sample_select(
+    /// Resolve one `field == select { .. }` leaf against the field's type
+    /// (GEN-06, 10.3.12.3). Weights must be non-negative integer
+    /// constants and every choice must evaluate; anything else reports
+    /// `E0426` instead of leaving the field unbiased.
+    ///
+    /// The plan's domain is the "current range of legal values" the
+    /// choices refer to: the declared range, narrowed by the site's simple
+    /// domain constraints and, for domains of at most
+    /// [`SELECT_LEGAL_SCAN_LIMIT`] values, by every predicate over the
+    /// field alone (`keep x % 2 == 0`). Constraints that relate the field
+    /// to other fields are not part of that range; the rejection predicate
+    /// still enforces them, and each attempt draws again.
+    ///
+    /// Choice readings (the reference figures for the keywords are not
+    /// reproduced here; these follow the corpus usage):
+    ///
+    /// - a value or a `[a, b .. c]` range list takes those values;
+    /// - `min`/`max` take the lowest/highest value of the range and
+    ///   `edges` either of them (numeric fields only);
+    /// - `others` takes the values strictly inside the range that no
+    ///   value or range-list arm of the same select names;
+    /// - `normal(center, stddev)` draws a normal value projected onto the
+    ///   closest value of the range (numeric fields only);
+    /// - `pass` leaves the field to the lower-priority selects and the
+    ///   unbiased sampler.
+    fn select_plan(
+        &mut self,
+        field: &str,
+        ty: &TypeExpr,
+        leaf: &SelectLeaf<'_>,
+        domains: &GenerationDomains,
+        predicates: &[&Expr],
+    ) -> Result<SelectPlan, ExecError> {
+        let span = leaf.span;
+        let resolved = self.resolved_hint_type(ty, 0);
+        let (kind, declared) = if let Some(range) = self.generation_int_range(ty)? {
+            (SelectFieldKind::Integer, range)
+        } else if let Some(TypeExpr::Scalar {
+            base: ScalarBase::Bool,
+            ..
+        }) = &resolved
+        {
+            (SelectFieldKind::Bool, (0, 1))
+        } else if let Some(TypeExpr::Named { name, .. }) = &resolved
+            && let Some(declared) = self
+                .type_named(name)
+                .filter(|entry| entry.kind == DeclarationKind::Type && !entry.enumerals.is_empty())
+        {
+            let enumerals: Vec<String> = declared
+                .enumerals
+                .iter()
+                .map(|enumeral| enumeral.name.clone())
+                .collect();
+            let last = enumerals.len() as i128 - 1;
+            (
+                SelectFieldKind::Enum {
+                    type_name: name.clone(),
+                    enumerals,
+                },
+                (0, last),
+            )
+        } else {
+            return Err(self.error(
+                "E0426",
+                format!(
+                    "select distribution on field '{field}' of type '{}': only numeric, bool and enumerated fields are supported",
+                    ty.render()
+                ),
+                span,
+            ));
+        };
+        let mut domain = vec![declared];
+        if matches!(kind, SelectFieldKind::Integer) {
+            if let Some(allowed) = domains.integers.get(field) {
+                domain = intersect_interval_sets(&domain, allowed);
+            }
+            domain = self.select_legal_codes(field, domain, predicates);
+        }
+        let mut arms = Vec::with_capacity(leaf.arms.len());
+        for arm in leaf.arms {
+            let weight = self
+                .const_int_eval(&arm.weight)
+                .and_then(|weight| u128::try_from(weight).ok())
+                .ok_or_else(|| {
+                    self.error(
+                        "E0426",
+                        format!(
+                            "select weight '{}' is not a non-negative integer constant",
+                            crate::ast::render_expr_compact(&arm.weight)
+                        ),
+                        arm.weight.span(),
+                    )
+                })?;
+            let choice = self.select_choice(&arm.choice, &kind).map_err(|reason| {
+                self.error(
+                    "E0426",
+                    format!(
+                        "select choice '{}' cannot be evaluated: {reason}",
+                        crate::macros::render_tokens_text(&arm.choice)
+                    ),
+                    span,
+                )
+            })?;
+            arms.push((weight, choice));
+        }
+        if arms
+            .iter()
+            .try_fold(0u128, |total, (weight, _)| total.checked_add(*weight))
+            .is_none()
+        {
+            return Err(self.error(
+                "E0426",
+                "the select weights overflow their 128-bit sum",
+                span,
+            ));
+        }
+        Ok(SelectPlan {
+            field: field.to_owned(),
+            kind,
+            domain,
+            arms,
+        })
+    }
+
+    /// Evaluate one choice of a generation select for a field of `kind`;
+    /// the error is the reason it cannot be evaluated.
+    fn select_choice(
+        &mut self,
+        tokens: &[Token],
+        kind: &SelectFieldKind,
+    ) -> Result<SelectChoice, String> {
+        let numeric = |keyword: &str| match kind {
+            SelectFieldKind::Integer => Ok(()),
+            _ => Err(format!("'{keyword}' needs a numeric field")),
+        };
+        match parse_select_choice(tokens)? {
+            SelectChoiceSyntax::Keyword("min") => numeric("min").map(|()| SelectChoice::Min),
+            SelectChoiceSyntax::Keyword("max") => numeric("max").map(|()| SelectChoice::Max),
+            SelectChoiceSyntax::Keyword("edges") => numeric("edges").map(|()| SelectChoice::Edges),
+            SelectChoiceSyntax::Keyword("others") => Ok(SelectChoice::Others),
+            SelectChoiceSyntax::Keyword(_) => Ok(SelectChoice::Pass),
+            SelectChoiceSyntax::Normal(center, stddev) => {
+                numeric("normal")?;
+                let center = self.select_value_code(&center, kind)?;
+                let stddev = self.select_value_code(&stddev, kind)?;
+                Ok(SelectChoice::Normal { center, stddev })
+            }
+            SelectChoiceSyntax::Set(items) => {
+                let mut ranges = Vec::with_capacity(items.len());
+                for (low, high) in &items {
+                    let low = self.select_value_code(low, kind)?;
+                    let high = match high {
+                        Some(high) => self.select_value_code(high, kind)?,
+                        None => low,
+                    };
+                    if low <= high {
+                        ranges.push((low, high));
+                    }
+                }
+                Ok(SelectChoice::Values(canonical_set(ranges)))
+            }
+            SelectChoiceSyntax::Value(value) => {
+                let code = self.select_value_code(&value, kind)?;
+                Ok(SelectChoice::Values(vec![(code, code)]))
+            }
+        }
+    }
+
+    /// The code of one constant select value for a field of `kind` (see
+    /// [`SelectPlan`]). Integer arithmetic is checked like declaration
+    /// bounds.
+    fn select_value_code(&mut self, expr: &Expr, kind: &SelectFieldKind) -> Result<i128, String> {
+        let text = crate::ast::render_expr_compact(expr);
+        match kind {
+            SelectFieldKind::Integer => match eval_choice_const(expr, self.define_expressions) {
+                Some(crate::elab::Const::Int(value)) => Ok(value),
+                _ => Err(format!("'{text}' is not an integer constant")),
+            },
+            SelectFieldKind::Bool => match eval_choice_const(expr, self.define_expressions) {
+                Some(crate::elab::Const::Bool(value)) => Ok(i128::from(value)),
+                _ => Err(format!("'{text}' is not a boolean constant")),
+            },
+            SelectFieldKind::Enum {
+                type_name,
+                enumerals,
+            } => {
+                let name = match expr {
+                    Expr::Ident { name, .. } => Some(name.clone()),
+                    _ => match self.eval(expr, &mut Frame::default(), None) {
+                        Ok(Value::Enum {
+                            type_name: found,
+                            name,
+                        }) if found == *type_name => Some(name),
+                        _ => None,
+                    },
+                };
+                name.and_then(|name| enumerals.iter().position(|item| *item == name))
+                    .map(|index| index as i128)
+                    .ok_or_else(|| format!("'{text}' is not an enumeral of '{type_name}'"))
+            }
+        }
+    }
+
+    /// Narrow a select's numeric domain by the predicates over its field
+    /// alone, scanning at most [`SELECT_LEGAL_SCAN_LIMIT`] values. A
+    /// predicate that does not evaluate for a value keeps the value.
+    fn select_legal_codes(
+        &mut self,
+        field: &str,
+        domain: Vec<(i128, i128)>,
+        predicates: &[&Expr],
+    ) -> Vec<(i128, i128)> {
+        let size = domain.iter().try_fold(0u128, |total, &(low, high)| {
+            total.checked_add(high.abs_diff(low).checked_add(1)?)
+        });
+        if size.is_none_or(|size| size > SELECT_LEGAL_SCAN_LIMIT) {
+            return domain;
+        }
+        let relevant: Vec<Expr> = predicates
+            .iter()
+            .filter(|predicate| {
+                single_field_predicate(predicate, field, &|name| self.is_generation_constant(name))
+            })
+            .map(|predicate| (*predicate).clone())
+            .collect();
+        if relevant.is_empty() {
+            return domain;
+        }
+        let mut legal = Vec::new();
+        for &(low, high) in &domain {
+            for value in low..=high {
+                let rejected = relevant.iter().any(|predicate| {
+                    let mut candidate = predicate.clone();
+                    fold_generation_integers(&mut candidate, &|name| {
+                        (name == field).then_some(value)
+                    });
+                    matches!(
+                        self.eval(&candidate, &mut Frame::default(), None),
+                        Ok(Value::Bool(false))
+                    )
+                });
+                if !rejected {
+                    legal.push((value, value));
+                }
+            }
+        }
+        canonical_set(legal)
+    }
+
+    /// Draw the site's select distributions for one generation attempt
+    /// (GEN-06): highest priority first, each select picks an arm with
+    /// probability weight/(sum of the eligible weights) and narrows its
+    /// field to the arm's values. An arm is eligible when it names at
+    /// least one value of the field's current range — the plan's domain
+    /// as already narrowed by higher-priority selects — and `pass` is
+    /// always eligible. A select with no eligible weight cannot be
+    /// satisfied in that range and leaves the field unbiased, like a
+    /// dropped soft constraint.
+    fn draw_selects(&mut self, base: &GenerationDomains) -> GenerationDomains {
+        let mut domains = base.clone();
+        if base.selects.is_empty() {
+            return domains;
+        }
+        let mut discrete: BTreeMap<String, Vec<(i128, i128)>> = BTreeMap::new();
+        for plan in &base.selects {
+            let integer = matches!(plan.kind, SelectFieldKind::Integer);
+            let current = if integer {
+                domains.integers.get(&plan.field)
+            } else {
+                discrete.get(&plan.field)
+            }
+            .map_or_else(
+                || plan.domain.clone(),
+                |held| intersect_interval_sets(&plan.domain, held),
+            );
+            let (Some(&(lo, _)), Some(&(_, hi))) = (current.first(), current.last()) else {
+                continue;
+            };
+            let named = canonical_set(
+                plan.arms
+                    .iter()
+                    .flat_map(|(_, choice)| match choice {
+                        SelectChoice::Values(values) => values.clone(),
+                        _ => Vec::new(),
+                    })
+                    .collect(),
+            );
+            // Each arm's values in the current range; `None` for `pass`.
+            let sets: Vec<Option<Vec<(i128, i128)>>> = plan
+                .arms
+                .iter()
+                .map(|(_, choice)| match choice {
+                    SelectChoice::Min => Some(vec![(lo, lo)]),
+                    SelectChoice::Max => Some(vec![(hi, hi)]),
+                    SelectChoice::Edges => Some(canonical_set(vec![(lo, lo), (hi, hi)])),
+                    SelectChoice::Others => {
+                        let inside = if hi - lo >= 2 {
+                            intersect_interval_sets(&current, &[(lo + 1, hi - 1)])
+                        } else {
+                            Vec::new()
+                        };
+                        Some(intersect_interval_sets(
+                            &inside,
+                            &complement_interval_set(&named, (i128::MIN, i128::MAX)),
+                        ))
+                    }
+                    SelectChoice::Normal { .. } => Some(current.clone()),
+                    SelectChoice::Values(values) => Some(intersect_interval_sets(&current, values)),
+                    SelectChoice::Pass => None,
+                })
+                .collect();
+            let weights: Vec<u128> = plan
+                .arms
+                .iter()
+                .zip(&sets)
+                .map(|((weight, _), set)| match set {
+                    Some(set) if set.is_empty() => 0,
+                    _ => *weight,
+                })
+                .collect();
+            // The plan checked that the weights' sum fits.
+            let total: u128 = weights.iter().sum();
+            if total == 0 {
+                continue;
+            }
+            let mut pick = self.rng.below(total);
+            let mut chosen = 0;
+            for (index, weight) in weights.iter().enumerate() {
+                if pick < *weight {
+                    chosen = index;
+                    break;
+                }
+                pick -= weight;
+            }
+            let allowed = match (&plan.arms[chosen].1, &sets[chosen]) {
+                (SelectChoice::Pass, _) | (_, None) => continue,
+                (SelectChoice::Normal { center, stddev }, _) => {
+                    let value = self.draw_normal(*center, *stddev);
+                    let Some(nearest) = current
+                        .iter()
+                        .map(|&(low, high)| value.clamp(low, high))
+                        .min_by_key(|candidate| value.abs_diff(*candidate))
+                    else {
+                        continue;
+                    };
+                    vec![(nearest, nearest)]
+                }
+                (_, Some(set)) => set.clone(),
+            };
+            if integer {
+                for alternatives in &mut domains.integer_alternatives {
+                    for alternative in alternatives.iter_mut() {
+                        if let Some(held) = alternative.get_mut(&plan.field) {
+                            *held = intersect_interval_sets(held, &allowed);
+                        }
+                    }
+                    alternatives
+                        .retain(|alternative| alternative.values().all(|held| !held.is_empty()));
+                }
+                domains.narrow_integers(&plan.field, allowed);
+            } else {
+                discrete.insert(plan.field.clone(), allowed);
+            }
+        }
+        for (field, allowed) in discrete {
+            let Some(code) = self.draw_integer_domain(&allowed) else {
+                continue;
+            };
+            let Some(plan) = base.selects.iter().find(|plan| plan.field == field) else {
+                continue;
+            };
+            let value = match &plan.kind {
+                SelectFieldKind::Bool => Value::Bool(code != 0),
+                SelectFieldKind::Enum {
+                    type_name,
+                    enumerals,
+                } => Value::Enum {
+                    type_name: type_name.clone(),
+                    name: enumerals[code as usize].clone(),
+                },
+                SelectFieldKind::Integer => continue,
+            };
+            domains.fixed.insert(field, value);
+        }
+        domains
+    }
+
+    /// A Box–Muller normal draw from the seeded RNG, rounded to an
+    /// integer (saturating at the i128 range).
+    fn draw_normal(&mut self, center: i128, stddev: i128) -> i128 {
+        let u1 = self.rng.unit_f64().max(f64::EPSILON);
+        let u2 = self.rng.unit_f64();
+        let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+        (center as f64 + stddev as f64 * z).round() as i128
+    }
+
+    /// A `select { .. }` in action position (GEN-06): one weighted draw
+    /// with the seeded RNG each time the expression is evaluated. Weights
+    /// and choices evaluate in the current scope. A value choice yields
+    /// its value, a `[a, b .. c]` range list a uniform draw from its
+    /// integers and `normal(center, stddev)` a rounded normal draw. The
+    /// range keywords (`min`, `max`, `edges`, `others`, `pass`) refer to
+    /// a generated field's legal range, which an action has not got; they
+    /// report `E0426`, as do negative weights and an all-zero total.
+    fn eval_action_select(
         &mut self,
         arms: &[crate::ast::SelectArm],
-        domain: &[(i128, i128)],
-    ) -> Option<i128> {
-        let lo = domain.first()?.0;
-        let hi = domain.last()?.1;
-        let mut weights = Vec::new();
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let mut weights = Vec::with_capacity(arms.len());
         let mut total = 0u128;
         for arm in arms {
-            let weight = u128::try_from(self.const_int_eval(&arm.weight)?).ok()?;
-            total = total.checked_add(weight)?;
+            let weight = match self.eval(&arm.weight, frame, me)? {
+                Value::Int(weight) => u128::try_from(weight).ok(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                self.error(
+                    "E0426",
+                    format!(
+                        "select weight '{}' is not a non-negative integer",
+                        crate::ast::render_expr_compact(&arm.weight)
+                    ),
+                    arm.weight.span(),
+                )
+            })?;
+            total = total.checked_add(weight).ok_or_else(|| {
+                self.error(
+                    "E0426",
+                    "the select weights overflow their 128-bit sum",
+                    span,
+                )
+            })?;
             weights.push(weight);
         }
         if total == 0 {
-            return None;
+            return Err(self.error(
+                "E0426",
+                "every weight of the select is zero, so no choice can be drawn",
+                span,
+            ));
         }
         let mut pick = self.rng.below(total);
-        let mut chosen = arms.len() - 1;
+        let mut chosen = 0;
         for (index, weight) in weights.iter().enumerate() {
             if pick < *weight {
                 chosen = index;
@@ -6897,37 +10150,64 @@ impl<'a> Interp<'a> {
             }
             pick -= weight;
         }
-        let (kind, args) = select_choice(&arms[chosen].choice, self.define_expressions)?;
-        let drawn = match kind {
-            "min" => lo,
-            "max" => hi,
-            "edges" => {
-                if self.rng.below(2) == 0 {
-                    lo
-                } else {
-                    hi
+        let tokens = &arms[chosen].choice;
+        let text = crate::macros::render_tokens_text(tokens);
+        let syntax = parse_select_choice(tokens).map_err(|reason| {
+            self.error(
+                "E0426",
+                format!("select choice '{text}' cannot be evaluated: {reason}"),
+                span,
+            )
+        })?;
+        let integer =
+            |this: &mut Self, expr: &Expr, frame: &mut Frame| match this.eval(expr, frame, me)? {
+                Value::Int(value) => Ok(value),
+                _ => Err(this.error(
+                    "E0426",
+                    format!(
+                        "select choice '{text}': '{}' is not an integer",
+                        crate::ast::render_expr_compact(expr)
+                    ),
+                    span,
+                )),
+            };
+        match syntax {
+            SelectChoiceSyntax::Keyword(keyword) => Err(self.error(
+                "E0426",
+                format!(
+                    "select choice '{keyword}' refers to a generated field's legal range; in an action, use values, range lists or normal()"
+                ),
+                span,
+            )),
+            SelectChoiceSyntax::Normal(center, stddev) => {
+                let center = integer(self, &center, frame)?;
+                let stddev = integer(self, &stddev, frame)?;
+                Ok(Value::Int(self.draw_normal(center, stddev)))
+            }
+            SelectChoiceSyntax::Set(items) => {
+                let mut ranges = Vec::with_capacity(items.len());
+                for (low, high) in &items {
+                    let low = integer(self, low, frame)?;
+                    let high = match high {
+                        Some(high) => integer(self, high, frame)?,
+                        None => low,
+                    };
+                    if low <= high {
+                        ranges.push((low, high));
+                    }
+                }
+                let ranges = canonical_set(ranges);
+                match self.draw_integer_domain(&ranges) {
+                    Some(value) => Ok(Value::Int(value)),
+                    None => Err(self.error(
+                        "E0426",
+                        format!("select choice '{text}' names no value"),
+                        span,
+                    )),
                 }
             }
-            "others" => self
-                .draw_integer_domain(&intersect_interval_sets(domain, &[(lo + 1, hi - 1)]))
-                .unwrap_or(lo),
-            "normal" => {
-                let (center, stddev) = args?;
-                // Box–Muller from the seeded RNG, projected onto the
-                // closest allowed value, including at gaps in the domain.
-                let u1 = self.rng.unit_f64().max(f64::EPSILON);
-                let u2 = self.rng.unit_f64();
-                let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
-                let value = center as f64 + stddev as f64 * z;
-                let rounded = value.round() as i128;
-                domain
-                    .iter()
-                    .map(|&(low, high)| rounded.clamp(low, high))
-                    .min_by_key(|value| rounded.abs_diff(*value))?
-            }
-            _ => return None,
-        };
-        Some(drawn)
+            SelectChoiceSyntax::Value(value) => self.eval(&value, frame, me),
+        }
     }
 
     /// Sample an integer-valued scalar inside the declared bounds
@@ -7010,31 +10290,154 @@ impl<'a> Interp<'a> {
         ty: &TypeExpr,
         domains: &GenerationDomains,
     ) -> Result<Value, ExecError> {
-        if let Some(&(minimum, maximum)) = domains.list_lengths.get(field)
+        if let Some(values) = domains.permutations.get(field)
+            && let Some(list) = self.sample_permutation(ty, values)?
+        {
+            return Ok(list);
+        }
+        if let Some(allowed) = domains.list_lengths.get(field)
             && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
         {
-            let low = minimum.max(0);
-            let high = if minimum == i128::MIN {
-                maximum.min(DEFAULT_GENERATED_LIST_MAX)
-            } else if maximum == i128::MAX {
-                low.max(DEFAULT_GENERATED_LIST_MAX)
-            } else {
-                maximum
-            }
-            .min(MAX_GENERATED_LIST_LENGTH);
+            let candidates = list_length_candidates(allowed);
             // A contradictory length leaves an empty candidate for the
             // usual constraint validation and soft-constraint retry.
-            let length = match low.cmp(&high) {
-                std::cmp::Ordering::Less => low + self.rng.below((high - low + 1) as u128) as i128,
-                std::cmp::Ordering::Equal => low,
-                std::cmp::Ordering::Greater => 0,
-            };
-            return self.sample_list(&element, length as usize);
+            let total: u128 = candidates
+                .iter()
+                .map(|&(low, high)| (high - low + 1) as u128)
+                .sum();
+            let mut length = candidates.first().map_or(0, |&(low, _)| low);
+            if total > 1 {
+                let mut pick = self.rng.below(total) as i128;
+                for &(low, high) in &candidates {
+                    if pick <= high - low {
+                        length = low + pick;
+                        break;
+                    }
+                    pick -= high - low + 1;
+                }
+            }
+            let list = self.sample_list(&element, length as usize)?;
+            if domains.distinct.contains(field) {
+                self.make_items_distinct(&list, &element)?;
+            }
+            if let Some(&total) = domains.sums.get(field) {
+                self.make_items_sum(&list, &element, total)?;
+            }
+            return Ok(list);
+        }
+        if let Some(value) = domains.fixed.get(field) {
+            return Ok(value.clone());
         }
         if let Some(range) = domains.integers.get(field) {
             return self.sample_int_in(ty, range);
         }
-        self.sample_type(ty)
+        let value = self.sample_type(ty)?;
+        if domains.distinct.contains(field)
+            && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
+        {
+            self.make_items_distinct(&value, &element)?;
+        }
+        if let Some(&total) = domains.sums.get(field)
+            && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
+        {
+            self.make_items_sum(&value, &element, total)?;
+        }
+        Ok(value)
+    }
+
+    /// A shuffle of `values` as the list field's value; `None` when the
+    /// element type cannot hold them all, which leaves the field to
+    /// sampling and the constraint to reject it.
+    fn sample_permutation(
+        &mut self,
+        ty: &TypeExpr,
+        values: &[i128],
+    ) -> Result<Option<Value>, ExecError> {
+        let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0) else {
+            return Ok(None);
+        };
+        let Some((low, high)) = self.generation_int_range(&element)? else {
+            return Ok(None);
+        };
+        if values.iter().any(|value| !(low..=high).contains(value)) {
+            return Ok(None);
+        }
+        let mut items: Vec<Value> = values.iter().map(|&value| Value::Int(value)).collect();
+        self.shuffle_generated(&mut items);
+        Ok(Some(Value::List(ListValue {
+            items: Rc::new(RefCell::new(items)),
+            element: Some(element.render()),
+        })))
+    }
+
+    fn shuffle_generated(&mut self, items: &mut [Value]) {
+        for last in (1..items.len()).rev() {
+            let other = self.rng.below(last as u128 + 1) as usize;
+            items.swap(last, other);
+        }
+    }
+
+    /// Redraw the items of a generated integer list so they add up to a
+    /// total in `total`. Each draw stays near the average still needed.
+    /// A total the length cannot reach leaves the list as sampled.
+    fn make_items_sum(
+        &mut self,
+        list: &Value,
+        element: &TypeExpr,
+        total: (i128, i128),
+    ) -> Result<(), ExecError> {
+        let Value::List(list) = list else {
+            return Ok(());
+        };
+        let Some((low, high)) = self.generation_int_range(element)? else {
+            return Ok(());
+        };
+        let length = list.items.borrow().len() as i128;
+        let (Some(least), Some(most)) = (length.checked_mul(low), length.checked_mul(high)) else {
+            return Ok(());
+        };
+        let (from, to) = (total.0.max(least), total.1.min(most));
+        if from > to {
+            return Ok(());
+        }
+        // The interval is at most `length * 2^64` wide.
+        let mut remaining = from + self.rng.below((to - from) as u128 + 1) as i128;
+        let mut items = Vec::new();
+        for left in (0..length).rev() {
+            let average = remaining.div_euclid(left + 1);
+            let spread = (average - low).min(high - average);
+            let from = (average - spread).max(remaining - left * high);
+            let to = (average + spread).min(remaining - left * low).max(from);
+            let item = from + self.rng.below((to - from) as u128 + 1) as i128;
+            remaining -= item;
+            items.push(Value::Int(item));
+        }
+        self.shuffle_generated(&mut items);
+        *list.items.borrow_mut() = items;
+        Ok(())
+    }
+
+    /// Redraw repeated scalar items of a generated list. A list that cannot
+    /// be made distinct keeps repeats, and the constraint rejects it.
+    fn make_items_distinct(&mut self, list: &Value, element: &TypeExpr) -> Result<(), ExecError> {
+        let Value::List(list) = list else {
+            return Ok(());
+        };
+        let length = list.items.borrow().len();
+        let mut redraws = length.saturating_mul(64).saturating_add(1024);
+        let mut seen = BTreeSet::new();
+        for position in 0..length {
+            let mut item = list.items.borrow()[position].clone();
+            if !matches!(item, Value::Int(_) | Value::Bool(_) | Value::Enum { .. }) {
+                return Ok(());
+            }
+            while !seen.insert(format!("{item:?}")) && redraws > 0 {
+                redraws -= 1;
+                item = self.sample_type(element)?;
+            }
+            list.items.borrow_mut()[position] = item;
+        }
+        Ok(())
     }
 
     fn sample_list(&mut self, element: &TypeExpr, length: usize) -> Result<Value, ExecError> {
@@ -7096,8 +10499,7 @@ impl<'a> Interp<'a> {
                 if let Some(list @ TypeExpr::List { .. }) = self.resolved_hint_type(ty, 0) {
                     return self.sample_type(&list);
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                if let Some(t) = types.iter().find(|t| t.name == name.as_str()) {
+                if let Some(t) = self.type_named(name.as_str()) {
                     // Clause 5.2.9: no object is of an interface type — a
                     // generated interface-typed field stays NULL.
                     if t.kind == DeclarationKind::Interface {
@@ -7146,7 +10548,7 @@ impl<'a> Interp<'a> {
                 // its qualifier words as determinants (6.7) — but after
                 // the base fields' generation, which must not overwrite
                 // them back.
-                if !self.types.iter().any(|t| t.name == view_name) {
+                if self.type_named(&view_name).is_none() {
                     let words = when_spelling_words(value, base);
                     if let Some(base_name) = when_view_base(base) {
                         for word in words {
@@ -7206,7 +10608,7 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<&str, ExecError> {
         let nominal = self.instances[receiver].type_name.as_str();
-        let Some(base) = self.types.iter().find(|ty| ty.name == nominal) else {
+        let Some(base) = self.type_named(nominal) else {
             return Ok(nominal);
         };
         if !base.when_of.is_empty() || base.whens.is_empty() {
@@ -7315,13 +10717,7 @@ impl<'a> Interp<'a> {
                     }
                     _ => return None,
                 };
-                let method = self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == owner)?
-                    .methods
-                    .iter()
-                    .find(|method| method.name == *name)?;
+                let method = self.methods_from(&owner, name).first()?;
                 Self::statement_type_name(method.return_type.as_ref()?)
             }
             _ => None,
@@ -7363,16 +10759,10 @@ impl<'a> Interp<'a> {
             }
             _ => return Ok(None),
         };
-        if !self.types.iter().any(|ty| {
-            ty.name == type_name
-                && ty
-                    .methods
-                    .iter()
-                    .any(|method| method.name == *name && !method.is_static)
-        }) {
+        if !self.has_instance_method(&type_name, name) {
             return Ok(None);
         }
-        let hints = if args.iter().any(expr_needs_context) {
+        let hints = if self.args_need_context(args) {
             self.call_arg_hints(callee, args.len(), frame, me)
         } else {
             Vec::new()
@@ -7451,21 +10841,18 @@ impl<'a> Interp<'a> {
             TypeExpr::Scalar { .. } | TypeExpr::List { .. } | TypeExpr::InlineEnum { .. } => true,
             TypeExpr::Named { name, .. } => {
                 name == "set"
-                    || self.types.iter().any(|entry| {
-                        entry.name == *name
-                            && matches!(
-                                entry.kind,
-                                crate::ast::DeclarationKind::Type
-                                    | crate::ast::DeclarationKind::NumericType
-                            )
+                    || self.type_named(name).is_some_and(|entry| {
+                        matches!(
+                            entry.kind,
+                            crate::ast::DeclarationKind::Type
+                                | crate::ast::DeclarationKind::NumericType
+                        )
                     })
             }
             TypeExpr::TemplateRef { name, args, .. } => {
                 let canonical = crate::ast::template_instance_name(name, args);
-                self.types.iter().any(|entry| {
-                    entry.name == canonical
-                        && entry.kind == crate::ast::DeclarationKind::NumericType
-                })
+                self.type_named(&canonical)
+                    .is_some_and(|entry| entry.kind == crate::ast::DeclarationKind::NumericType)
             }
             _ => false,
         };
@@ -7483,9 +10870,15 @@ impl<'a> Interp<'a> {
         progress: &crate::methods::Progress,
         kind: crate::methods::BodyKind,
         span: crate::ast::Span,
+        me: Option<usize>,
     ) -> Result<Frame, ExecError> {
         let mut frame = self.method_frame(block, program.prototype, &progress.args, span)?;
         frame.method_owner = program.owner.map(str::to_owned);
+        if let Some(me) = me {
+            frame.clock = self
+                .entry_event_key(program, &progress.args, me)?
+                .filter(|event| !is_every_cycle_event(event));
+        }
         if let Some(ty) = frame.return_type.clone()
             && !block.params.iter().any(|p| p.name == "result")
         {
@@ -7556,7 +10949,8 @@ impl<'a> Interp<'a> {
                 progress.pc += 1;
                 continue;
             };
-            let mut frame = self.method_execution_frame(method, program, &progress, kind, span)?;
+            let mut frame =
+                self.method_execution_frame(method, program, &progress, kind, span, me)?;
             if let Some(locals) = locals {
                 for (name, value) in locals {
                     frame
@@ -7575,6 +10969,158 @@ impl<'a> Interp<'a> {
         Ok(progress.result)
     }
 
+    fn is_sequence(&self, index: usize) -> bool {
+        // A sequence kind is a `when` subtype of the sequence (EX-14).
+        let type_name = &self.instances[index].type_name;
+        self.sequences
+            .iter()
+            .any(|seq| self.type_is_a(type_name, &seq.name))
+    }
+
+    /// Whether `name` on `receiver` is the built-in `get_next_item()` of a
+    /// sequence driver: a user body for the method replaces it.
+    fn is_get_next_item(&self, receiver: usize, name: &str, args: usize) -> bool {
+        if name != "get_next_item" || args != 0 {
+            return false;
+        }
+        let type_name = &self.instances[receiver].type_name;
+        self.sequences.iter().any(|seq| &seq.driver == type_name)
+            && resolve_method_blocks(self.types, self.names, type_name, name, origin_span())
+                .is_ok_and(|blocks| blocks.iter().all(|block| block.body.is_empty()))
+    }
+
+    fn no_item_context(&self, span: crate::ast::Span) -> ExecError {
+        self.error(
+            "E0961",
+            "'get_next_item()' blocks until a sequence offers an item: it needs a TCM context",
+            span,
+        )
+    }
+
+    /// The driver side of the handshake (EX-05): take the oldest offered
+    /// item, or park until a `do` offers one.
+    fn get_next_item(
+        &mut self,
+        driver: usize,
+        frame: &Frame,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !self.suspend_eligible() || self.sampling_temporal {
+            return Err(self.no_item_context(span));
+        }
+        let queue = self.drivers.entry(driver).or_default();
+        if queue.current.is_some() {
+            return Err(self.error(
+                "E0960",
+                "'get_next_item()' called again before 'emit item_done' for the previous item",
+                span,
+            ));
+        }
+        if let Some((serial, item)) = queue.offered.pop_front() {
+            queue.current = Some(serial);
+            return Ok(item);
+        }
+        self.pending_handshake = Some(HandshakeWait::Item(driver));
+        self.suspend_here(frame, span, false, self.cycle, false, None)?;
+        Err(ExecError::Suspend)
+    }
+
+    fn wake_handshake(&mut self, wait: HandshakeWait) {
+        for co in &mut self.coroutines {
+            if co.handshake == Some(wait) {
+                co.handshake = None;
+                co.eligible_at_cycle = self.cycle;
+            }
+        }
+    }
+
+    /// The driver emitted `item_done`: release the `do` of the current item.
+    fn complete_item(&mut self, driver: usize) {
+        if let Some(serial) = self
+            .drivers
+            .get_mut(&driver)
+            .and_then(|queue| queue.current.take())
+        {
+            self.wake_handshake(HandshakeWait::Done(serial));
+        }
+    }
+
+    fn only_idle_drivers(&self) -> bool {
+        !self.coroutines.is_empty()
+            && self.pending_reruns.is_empty()
+            && self.sim_triggers.is_empty()
+            && self
+                .coroutines
+                .iter()
+                .all(|co| matches!(co.handshake, Some(HandshakeWait::Item(_))))
+    }
+
+    /// `do <item>` (EX-05): generate the item, then either run it (a
+    /// sub-sequence) or offer it to the sequence's driver and block until
+    /// `item_done`. A body that cannot suspend only generates the item.
+    fn exec_do(
+        &mut self,
+        item: &str,
+        keeping: &[KeepConstraint],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Flow, ExecError> {
+        let target = Expr::Ident {
+            name: item.to_owned(),
+            span,
+        };
+        let flow = self.exec_gen_with_keeping(&target, keeping, frame, me, span)?;
+        if !matches!(flow, Flow::Normal) {
+            return Ok(flow);
+        }
+        let Some(sequence) = me.filter(|&index| self.is_sequence(index)) else {
+            return Ok(Flow::Normal);
+        };
+        let Some(&Value::Object(driver)) = self.instances[sequence].get("driver") else {
+            return Ok(Flow::Normal);
+        };
+        let value = self.eval(&target, frame, me)?;
+        let Value::Object(object) = value else {
+            return Ok(Flow::Normal);
+        };
+        if self.is_sequence(object) {
+            // The sub-sequence runs on its parent's driver, inside this
+            // coroutine: the `do` completes when its body returns.
+            match self.instances[object]
+                .fields
+                .iter_mut()
+                .find(|(name, _)| name == "driver")
+            {
+                Some((_, slot)) => *slot = Value::Object(driver),
+                None => self.instances[object]
+                    .fields
+                    .push(("driver".to_owned(), Value::Object(driver))),
+            }
+            let name = self.instances[object].type_name.clone();
+            if resolve_method_blocks(self.types, self.names, &name, "body", span).is_err() {
+                return Ok(Flow::Normal);
+            }
+            return self.begin_statement_call(object, "body", Vec::new(), span, frame);
+        }
+        if !self.suspend_eligible() || self.sampling_temporal {
+            return Ok(Flow::Normal);
+        }
+        let serial = self.next_do_serial;
+        self.next_do_serial += 1;
+        let cycle = self.cycle;
+        let queue = self.drivers.entry(driver).or_default();
+        queue.offered.push_back((serial, value));
+        // Several handshakes in one cycle spend the cycle budget, so a
+        // driver and a sequence that never wait end with E0409.
+        if queue.last_offer_cycle.replace(cycle) == Some(cycle) {
+            self.charge_zero_time(cycle as usize, span)?;
+        }
+        self.wake_handshake(HandshakeWait::Item(driver));
+        self.pending_handshake = Some(HandshakeWait::Done(serial));
+        self.suspend_here(frame, span, true, self.cycle, false, None)
+    }
+
     fn begin_statement_call(
         &mut self,
         receiver: usize,
@@ -7583,8 +11129,15 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
         caller: &Frame,
     ) -> Result<Flow, ExecError> {
+        if self.is_get_next_item(receiver, name, args.len()) {
+            return match self.get_next_item(receiver, caller, span) {
+                Ok(_) => Ok(Flow::Normal),
+                Err(ExecError::Suspend) => Ok(Flow::Suspend),
+                Err(error) => Err(error),
+            };
+        }
         let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-        let declared = resolve_method_blocks(self.types, &method_owner, name, span)
+        let declared = resolve_method_blocks(self.types, self.names, &method_owner, name, span)
             .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static));
         if !declared {
             self.call_method_on_type(receiver, &method_owner, name, args, span)?;
@@ -7624,7 +11177,7 @@ impl<'a> Interp<'a> {
         self.depth += 1;
         let result = (|| {
             let types = self.types;
-            resolve_method_blocks(types, &call.method_owner, &call.name, call.span)?;
+            resolve_method_blocks(types, self.names, &call.method_owner, &call.name, call.span)?;
             let program = crate::methods::Program::instance(
                 types,
                 self.method_layers,
@@ -7690,7 +11243,14 @@ impl<'a> Interp<'a> {
                 let mut frame = if resume.is_some() {
                     call.frame.clone()
                 } else {
-                    self.method_execution_frame(method, &program, &call.progress, kind, call.span)?
+                    self.method_execution_frame(
+                        method,
+                        &program,
+                        &call.progress,
+                        kind,
+                        call.span,
+                        Some(call.receiver),
+                    )?
                 };
                 call.frame = frame.clone();
                 self.exec_context[call_level].child = Some(Child::Call(Box::new(call.clone())));
@@ -7757,7 +11317,7 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let types: &[crate::elab::ElaboratedType] = self.types;
-        let blocks = match resolve_method_blocks(types, type_name, name, span) {
+        let blocks = match resolve_method_blocks(types, self.names, type_name, name, span) {
             Ok(blocks) => blocks,
             Err(diagnostic) => {
                 // No user method of the name: the predefined any_unit
@@ -7775,6 +11335,8 @@ impl<'a> Interp<'a> {
                     ("get_ports_recursively", []) => {
                         return Ok(self.instance_ports_recursively(object_index));
                     }
+                    ("rerun", _) => return self.request_rerun(object_index, &args, span),
+                    ("do_bind_unit", _) => return self.do_bind_unit(&args, span),
                     _ => {}
                 }
                 // The recognised-but-unimplemented 2019 surface (E0419)
@@ -7824,15 +11386,10 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let blocks: Vec<&MethodDecl> = self
-            .static_methods
-            .get(type_name)
-            .map(|methods| {
-                methods
-                    .iter()
-                    .filter(|method| method.name == name)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .static_methods_from(type_name, name)
+            .iter()
+            .filter(|method| method.name == name)
+            .collect();
         if blocks.is_empty() {
             return Err(self.error(
                 "E0401",
@@ -7899,16 +11456,10 @@ impl<'a> Interp<'a> {
         // The chain is bounded (elaboration rejects cycles); the cap
         // keeps a pathological type list from looping here.
         for _ in 0..64 {
-            if let Some(fields) = self.static_fields.get(&current)
-                && fields.iter().any(|field| field.name == name)
-            {
+            if self.static_field_of(&current, name).is_some() {
                 return Some(current);
             }
-            let base = self
-                .types
-                .iter()
-                .find(|ty| ty.name == current)
-                .and_then(|ty| ty.base.clone())?;
+            let base = self.type_named(&current).and_then(|ty| ty.base.clone())?;
             current = base;
         }
         None
@@ -7928,32 +11479,81 @@ impl<'a> Interp<'a> {
             return Ok(Value::Void);
         }
         if name == "outf" {
-            return self.call_outf(values, span);
-        }
-        if name == "dut_error" || name == "error" {
-            self.dut_errors += 1;
-            let text = self.format_values_checked(&values, span)?;
-            self.output.push_str(&format!("{name}: {text}\n"));
+            let text = self.format_outf(&values, "outf", span)?;
+            self.output.push_str(&text);
             return Ok(Value::Void);
         }
-        if name == "message" {
+        if name == "dut_error" || name == "error" {
+            let text = self.format_values_checked(&values, span)?;
+            // Inside a failing check's else body the call reports that
+            // check (its name selects set_check_by_name rules).
+            let check_name = match self.active_check.as_mut() {
+                Some(check) => {
+                    check.reported = true;
+                    check.name.clone()
+                }
+                None => None,
+            };
+            self.report_check_failure(check_name.as_deref(), Some(&text), name, me);
+            return Ok(Value::Void);
+        }
+        if name == "message" || name == "messagef" {
             // 24.9.2.14: the message path first calls the receiving
             // instance's user_message_handler() when its type defines
             // one (an empty hook by default; `extend any_unit` refines
-            // it for every unit), then the message text prints — the
-            // severity argument is skipped in this subset (verbosity
-            // filtering is not modeled).
+            // it for every unit), then the message text prints. The
+            // first argument is the level: `set_config(message, ...)`
+            // (STD-03) filters by it, labels, records or silences the
+            // message; a filtered message calls no hook. `messagef`
+            // takes a printf-style format string after the level and
+            // otherwise behaves the same (STD-07). A first argument
+            // that is not LOW, MEDIUM or HIGH is an E0402 error.
+            if values.is_empty() {
+                return Err(ExecError::new(
+                    "E0402",
+                    format!("{name} requires a level argument"),
+                    span.0,
+                    span.1,
+                ));
+            }
+            let level = match values.first() {
+                Some(Value::Int(level)) if crate::messages::level_name(*level).is_some() => {
+                    Some(*level)
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("the first argument of '{name}' must be LOW, MEDIUM or HIGH"),
+                        span,
+                    ));
+                }
+            };
+            if !self.message_config.admit(level) {
+                return Ok(Value::Void);
+            }
             if let Some(index) = me {
                 let type_name = self.instances[index].type_name.clone();
-                if resolve_method_blocks(self.types, &type_name, "user_message_handler", span)
-                    .is_ok()
+                if resolve_method_blocks(
+                    self.types,
+                    self.names,
+                    &type_name,
+                    "user_message_handler",
+                    span,
+                )
+                .is_ok()
                 {
                     self.call_method(index, "user_message_handler", Vec::new(), span)?;
                 }
             }
-            let text = self.format_values_checked(&values[1..], span)?;
-            self.output.push_str(&text);
-            self.output.push('\n');
+            let text = if name == "messagef" {
+                self.format_outf(&values[1..], "messagef", span)?
+            } else {
+                self.format_values_checked(&values[1..], span)?
+            };
+            if let Some(line) = self.message_config.emit(level, &text) {
+                self.output.push_str(&line);
+                self.output.push('\n');
+            }
             return Ok(Value::Void);
         }
         if name == "append" {
@@ -7966,9 +11566,7 @@ impl<'a> Interp<'a> {
             return Ok(Value::Void);
         }
         if name == "raise_objection" || name == "drop_objection" {
-            // Objections coordinate end-of-test across TCMs; the inline
-            // subset has nothing to wait on, so they are no-ops.
-            return Ok(Value::Void);
+            return self.call_objection(name, &values, span);
         }
         if name == "pack" {
             // pack(NULL, item) packs the item's physical fields,
@@ -7985,27 +11583,8 @@ impl<'a> Interp<'a> {
         if name.starts_with("hdl_") {
             return self.call_hdl(name, values, span);
         }
-        if name == "set_check" {
-            // 16.3.6: `set_check(name, severity|effect [, root_unit])`
-            // sets a named check's reporting effect. The check-effect
-            // model is a later milestone; the call is accepted (the
-            // name carries, the root unit is ignored) and has no
-            // effect in this stage.
-            if values.len() < 2 || values.len() > 3 {
-                return Err(self.error(
-                    "E0402",
-                    format!("'set_check' expects 2 or 3 arguments, got {}", values.len()),
-                    span,
-                ));
-            }
-            if !matches!(&values[0], Value::Str(_)) {
-                return Err(self.error(
-                    "E0402",
-                    "'set_check' expects the check name as a string first",
-                    span,
-                ));
-            }
-            return Ok(Value::Void);
+        if name == "set_check" || name == "set_check_by_name" {
+            return self.call_set_check(name, &values, span);
         }
         if name == "do_bind" {
             // 9.13.3.2: perform the declarative port bindings — legal
@@ -8040,6 +11619,9 @@ impl<'a> Interp<'a> {
             };
             return self.deep_copy_value(value, 0, span);
         }
+        if let Some(diagnostic) = self.bare_annotation_api_call(name, span) {
+            return Err(diagnostic);
+        }
         // The recognised-but-unimplemented 2019 surface (E0419) sits
         // between the implemented builtins and the unknown-routine error.
         if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
@@ -8048,16 +11630,30 @@ impl<'a> Interp<'a> {
         Err(self.error("E0405", format!("routine '{name}' is not supported"), span))
     }
 
-    /// The clause 35.4 annotation API on `@T` (T10.3). `@T.
-    /// get_all_annotations()` is implemented for real: the list of the
-    /// type's recorded attachments (clause 35.3), each rendered
-    /// source-like with its attribute values as written — a
-    /// `list of string`. The element-taking calls
-    /// (`get_attached_annotation`, `get_attached_annotations_list`) and
-    /// the definition-element surface (`get_definition_element`,
-    /// `is_applicable`) are recognised, arity-checked stubs reporting
-    /// `E0419` at run time: there is no `rf_definition_element` model
-    /// in this stage (the reflection catalogue is a later phase).
+    /// The clause 35.4 annotation API on `@T` (T10.3, LANG-17).
+    ///
+    /// - `@T.get_all_annotations()` is implemented for real: the list of
+    ///   the type's recorded attachments (clause 35.3), each rendered
+    ///   source-like with its attribute values as written — a
+    ///   `list of string`.
+    /// - `@T.is_applicable(element)` returns the default hook result,
+    ///   TRUE: the default hook does not inspect its element, and an
+    ///   annotation type cannot be extended (clause 35.2, E0320) nor
+    ///   declare methods (E0137), so no restricting extension exists.
+    /// - `@T.get_attached_annotation(element)` (non-repeatable types
+    ///   only) and `@T.get_attached_annotations_list(element)` look up
+    ///   the attachments of one definition element. This stage has no
+    ///   `rf_definition_element` model (reflection, clause 32.1.3), so
+    ///   the only `rf_definition_element` value a program can hold is
+    ///   NULL: a NULL element and any non-reflection value are precise
+    ///   E0402 argument diagnostics, and `get_attached_annotation()` on
+    ///   a repeatable type is an E0402 type diagnostic.
+    /// - `get_definition_element()` is an instance method of an
+    ///   annotation; on the annotation type it is an E0402 receiver
+    ///   diagnostic (annotations are recorded metadata here, never
+    ///   instance values).
+    ///
+    /// The argument-element check is [`Self::annotation_element_argument`].
     fn call_annotation_type_method(
         &self,
         type_name: &str,
@@ -8065,7 +11661,7 @@ impl<'a> Interp<'a> {
         values: &[Value],
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
-        let Some(_repeatable) = self.annotation_types.get(type_name) else {
+        let Some(&repeatable) = self.annotation_types.get(type_name) else {
             return Err(self.error(
                 "E0401",
                 format!("unknown annotation type '@{type_name}'"),
@@ -8099,68 +11695,109 @@ impl<'a> Interp<'a> {
                     element: Some("string".to_owned()),
                 }))
             }
-            // The recognised-but-unimplemented clause 35.4 surface: the
-            // same E0419 shape the UNIMPLEMENTED_2019 table produces
-            // (the table itself answers the call form first — these
-            // arms serve the bare member-access spellings).
             "get_attached_annotation" | "get_attached_annotations_list" => {
-                if values.len() != 1 {
+                if name == "get_attached_annotation" && repeatable {
                     return Err(self.error(
                         "E0402",
-                        format!("'{name}()' expects one argument, got {}", values.len()),
+                        format!(
+                            "'get_attached_annotation()' is defined only for non-repeatable annotation types (clause 35.4); '@{type_name}' is repeatable; use 'get_attached_annotations_list()'"
+                        ),
                         span,
                     ));
                 }
+                self.annotation_element_argument(type_name, name, values, span)?;
                 Err(self.error(
-                    "E0419",
+                    "E0402",
                     format!(
-                        "'{name}()' is recognised (clause 35.4) but not implemented in this stage"
+                        "'@{type_name}.{name}()' got a NULL element: there is no definition element to look up (clause 35.4)"
                     ),
                     span,
                 ))
             }
-            "get_definition_element" => {
-                if !values.is_empty() {
-                    return Err(self.error(
-                        "E0402",
-                        format!(
-                            "'get_definition_element()' expects no arguments, got {}",
-                            values.len()
-                        ),
-                        span,
-                    ));
-                }
-                Err(self.error(
-                    "E0419",
-                    "'get_definition_element()' is recognised (clause 35.4) but not implemented in this stage"
-                        .to_owned(),
-                    span,
-                ))
-            }
             "is_applicable" => {
-                if values.len() != 1 {
-                    return Err(self.error(
-                        "E0402",
-                        format!(
-                            "'is_applicable()' expects one argument, got {}",
-                            values.len()
-                        ),
-                        span,
-                    ));
-                }
-                Err(self.error(
-                    "E0419",
-                    "'is_applicable()' is recognised (clause 35.4) but not implemented in this stage"
-                        .to_owned(),
-                    span,
-                ))
+                self.annotation_element_argument(type_name, name, values, span)?;
+                Ok(Value::Bool(true))
             }
+            "get_definition_element" => Err(self.error(
+                "E0402",
+                format!(
+                    "'get_definition_element()' is an instance method of an annotation (clause 35.4) and cannot be called on the annotation type '@{type_name}'; this stage records annotations as metadata, not instance values"
+                ),
+                span,
+            )),
             _ => Err(self.error(
                 "E0405",
                 format!("annotation type '@{type_name}' has no method '{name}'"),
                 span,
             )),
         }
+    }
+
+    /// The element argument of the clause 35.4 element-taking calls:
+    /// exactly one argument, an `rf_definition_element`. Without a
+    /// reflection model the only such value is NULL (an
+    /// `rf_definition_element`-typed variable defaults to it), so `Ok`
+    /// means the element is NULL; any other value is an E0402 argument
+    /// type diagnostic.
+    fn annotation_element_argument(
+        &self,
+        type_name: &str,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let [element] = values else {
+            return Err(self.error(
+                "E0402",
+                format!("'{name}()' expects one argument, got {}", values.len()),
+                span,
+            ));
+        };
+        if matches!(element, Value::Void) {
+            return Ok(());
+        }
+        Err(self.error(
+            "E0402",
+            format!(
+                "'@{type_name}.{name}()' expects an rf_definition_element argument, got {}",
+                self.value_kind(element)
+            ),
+            span,
+        ))
+    }
+
+    /// A clause 35.4 annotation-API name called without the `@T`
+    /// receiver (LANG-17): the static methods and the hook belong to an
+    /// annotation type, and `get_definition_element()` to an annotation
+    /// instance — neither is in scope for a bare call in this stage
+    /// (annotation types declare no methods, E0137). `None` for other
+    /// names.
+    fn bare_annotation_api_call(&self, name: &str, span: crate::ast::Span) -> Option<ExecError> {
+        let message = match name {
+            "get_attached_annotation" | "get_attached_annotations_list" | "is_applicable" => {
+                format!(
+                    "'{name}()' is a method of an annotation type (clause 35.4); call it on the type, as '@name.{name}(element)'"
+                )
+            }
+            "get_definition_element" => "'get_definition_element()' is an instance method of an annotation (clause 35.4) and needs an annotation receiver; this stage records annotations as metadata, not instance values".to_owned(),
+            _ => return None,
+        };
+        Some(self.error("E0402", message, span))
+    }
+
+    /// Whether a bare call of a clause 35.4 annotation-API name resolves
+    /// to a method the enclosing instance's type declares: such a user
+    /// method wins over the [`Self::bare_annotation_api_call`]
+    /// diagnostic (`is_applicable` is an ordinary method name too).
+    fn bare_annotation_api_name_is_user_method(&self, name: &str, me: Option<usize>) -> bool {
+        if !is_annotation_api_name(name) {
+            return false;
+        }
+        let Some(index) = me else {
+            return false;
+        };
+        let type_name = self.instances[index].type_name.as_str();
+        self.has_instance_method(type_name, name)
     }
 
     /// The E0419 stub dispatch ([`UNIMPLEMENTED_2019`]): a recognised
@@ -8204,8 +11841,7 @@ impl<'a> Interp<'a> {
     /// declarations; non-physical and `!` fields are excluded).
     fn pack_object(&mut self, index: usize, span: crate::ast::Span) -> Result<Value, ExecError> {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let Some(ty) = types.iter().find(|t| t.name == type_name) else {
+        let Some(ty) = self.type_named(&type_name) else {
             return Err(self.error("E0401", format!("unknown type '{type_name}'"), span));
         };
         let mut packed: i128 = 0;
@@ -8234,37 +11870,73 @@ impl<'a> Interp<'a> {
     /// lookup, not the instance's HDL-bound subset — every declared
     /// port is a member, bound or not.
     fn instance_has_port(&self, index: usize, name: &str) -> bool {
-        self.instance_port_declarations(index)
-            .any(|(_, port)| port.name == name)
+        self.instance_ports_named(index, name).next().is_some()
     }
 
+    /// The composed types whose ports instance `index` carries (its
+    /// nominal type and each active `when` view), each with the number of
+    /// leading ports a view inherits from its parent.
+    fn instance_port_views(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, usize)> + '_ {
+        let nominal = &self.instances[index].type_name;
+        self.types.iter().filter_map(move |view| {
+            let start = if &view.name == nominal {
+                0
+            } else if self.active_when_view(index, view) {
+                self.when_parent(view)
+                    .map_or(0, |parent| parent.ports.len())
+            } else {
+                return None;
+            };
+            Some((view, start))
+        })
+    }
+
+    /// Every port instance `index` carries, with the type declaring it.
     fn instance_port_declarations(
         &self,
         index: usize,
     ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, &'a crate::elab::PortInfo)> + '_
     {
-        let nominal = &self.instances[index].type_name;
-        self.types
-            .iter()
-            .filter_map(move |view| {
-                let start = if &view.name == nominal {
-                    0
-                } else if self.active_when_view(index, view) {
-                    self.when_parent(view)
-                        .map_or(0, |parent| parent.ports.len())
-                } else {
-                    return None;
-                };
-                Some((view, &view.ports[start..]))
-            })
-            .flat_map(|(view, ports)| ports.iter().map(move |port| (view, port)))
+        self.instance_port_views(index)
+            .flat_map(|(view, start)| view.ports[start..].iter().map(move |port| (view, port)))
+    }
+
+    /// The declarations of port `name` that instance `index` carries, in
+    /// type order, located through the shared binding model.
+    fn instance_ports_named<'n>(
+        &'n self,
+        index: usize,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n {
+        self.instance_port_views(index)
+            .flat_map(move |(view, start)| self.ports_from(view, name, start))
+    }
+
+    /// The ports of `ty` named `name` at or after position `start`.
+    fn ports_from<'n>(
+        &self,
+        ty: &'a crate::elab::ElaboratedType,
+        name: &'n str,
+        start: usize,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n
+    where
+        'a: 'n,
+    {
+        let ports = self
+            .names
+            .composed_port_index(&ty.name, name)
+            .map_or(&[][..], |first| &ty.ports[first.max(start)..]);
+        ports.iter().filter(move |port| port.name == name)
     }
 
     fn instance_hdl_path(&self, index: usize, name: &str) -> Option<&str> {
         self.instances[index].port_path(name).or_else(|| {
-            self.instance_port_declarations(index)
-                .find(|(_, port)| port.name == name)
-                .and_then(|(_, port)| port.hdl_path.as_deref())
+            self.instance_ports_named(index, name)
+                .next()
+                .and_then(|port| port.hdl_path.as_deref())
         })
     }
 
@@ -8330,9 +12002,8 @@ impl<'a> Interp<'a> {
     /// TRUE, the unit's own ports (the `any_port` children).
     fn instance_children(&self, index: usize, with_ports: bool) -> Value {
         let type_name = self.instances[index].type_name.clone();
-        let types: &[crate::elab::ElaboratedType] = self.types;
         let mut children: Vec<Value> = Vec::new();
-        if let Some(ty) = types.iter().find(|t| t.name == type_name) {
+        if let Some(ty) = self.type_named(&type_name) {
             for field in &ty.fields {
                 let Some(value) = self.instances[index].get(&field.name) else {
                     continue;
@@ -8416,21 +12087,23 @@ impl<'a> Interp<'a> {
     /// Whether the type expression names a unit type (directly or
     /// through a when-qualified spelling).
     fn field_type_is_unit(&self, ty: &TypeExpr) -> bool {
-        let types: &[crate::elab::ElaboratedType] = self.types;
         match ty {
-            TypeExpr::Named { name, .. } => types
-                .iter()
-                .any(|t| t.name == *name && t.kind == DeclarationKind::Unit),
+            TypeExpr::Named { name, .. } => self
+                .type_named(name)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit),
             TypeExpr::WhenQualified { base, .. } => self.field_type_is_unit(base),
             _ => false,
         }
     }
 
     /// The 9.13 port binding methods over the `keep bind` simple_port
-    /// model: `get_bound_set()` (9.13.9), `is_connected()` (9.13.10),
-    /// `disconnect()` (9.13.11) and `disconnect_bound_set()`
-    /// (9.13.12) are implemented; `connect()` and `remap_hdl_path()`
-    /// fall to the E0419 table (no method-port model).
+    /// model plus the `do_bind_unit()` edges: `get_bound_set()`
+    /// (9.13.9), `is_connected()` (9.13.10), `disconnect()` (9.13.11),
+    /// `disconnect_bound_set()` (9.13.12) and `remap_hdl_path()` are
+    /// implemented. `connect()` is the directed method-port connection;
+    /// only simple and event ports exist in this stage (method ports
+    /// are not parsed), so on those receivers it is an E0402 operand
+    /// error that names the binding forms that do apply.
     fn call_port_method(
         &mut self,
         owner: usize,
@@ -8463,14 +12136,26 @@ impl<'a> Interp<'a> {
             ("disconnect", []) => {
                 // 9.13.11: remove every connection of the port; its
                 // bound set becomes the port itself.
-                self.disconnected_ports.insert((owner, port.to_owned()));
+                let node = (owner, port.to_owned());
+                self.unit_port_binds
+                    .retain(|(first, second)| *first != node && *second != node);
+                self.disconnected_ports.insert(node);
                 Ok(Value::Void)
             }
+            ("connect", [target]) => self.connect_method_ports(owner, port, target, span),
+            ("connect", _) => Err(self.error(
+                "E0402",
+                format!("'connect' expects 1 argument(s), got {}", values.len()),
+                span,
+            )),
+            ("remap_hdl_path", _) => self.remap_port_hdl_path(owner, port, &values, span),
             ("disconnect_bound_set", []) => {
                 // 9.13.12: disconnect every port of the bound set.
                 let members = self.port_bound_set(owner, port);
-                for (member_owner, member_name) in members {
-                    self.disconnected_ports.insert((member_owner, member_name));
+                for member in members {
+                    self.unit_port_binds
+                        .retain(|(first, second)| *first != member && *second != member);
+                    self.disconnected_ports.insert(member);
                 }
                 Ok(Value::Void)
             }
@@ -8493,36 +12178,545 @@ impl<'a> Interp<'a> {
     /// binds are intra-instance). Edges touching a port disconnected
     /// since run start drop out.
     fn port_bound_set(&self, owner: usize, port: &str) -> Vec<(usize, String)> {
-        if self.disconnected_ports.contains(&(owner, port.to_owned())) {
-            return vec![(owner, port.to_owned())];
-        }
-        let type_name = self.instances[owner].type_name.clone();
-        let Some(edges) = self.type_port_binds.get(&type_name) else {
-            return vec![(owner, port.to_owned())];
-        };
-        let mut visited: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::from([port.to_owned()]);
-        let mut queue = vec![port.to_owned()];
+        let start = (owner, port.to_owned());
+        let mut visited: BTreeSet<(usize, String)> = BTreeSet::from([start.clone()]);
+        let mut queue = vec![start];
         while let Some(current) = queue.pop() {
-            for (first, second) in edges {
-                let partner = if *first == current {
-                    second
-                } else if *second == current {
-                    first
-                } else {
-                    continue;
-                };
-                // An edge to (or from) a port disconnected on this
-                // instance no longer connects.
-                if self.disconnected_ports.contains(&(owner, partner.clone())) {
-                    continue;
+            let mut partners: Vec<(usize, String)> = Vec::new();
+            // The type's `keep bind` edges between the instance's own
+            // ports; an edge to (or from) a port disconnected on this
+            // instance no longer connects.
+            if !self.disconnected_ports.contains(&current)
+                && let Some(edges) = self
+                    .type_port_binds
+                    .get(&self.instances[current.0].type_name)
+            {
+                for (first, second) in edges {
+                    let partner = if *first == current.1 {
+                        second
+                    } else if *second == current.1 {
+                        first
+                    } else {
+                        continue;
+                    };
+                    let partner = (current.0, partner.clone());
+                    if !self.disconnected_ports.contains(&partner) {
+                        partners.push(partner);
+                    }
                 }
+            }
+            // The procedural `do_bind_unit()` edges, across instances.
+            // `disconnect()` removes these outright, so an edge present
+            // here was made after any disconnect of its ports.
+            for (first, second) in &self.unit_port_binds {
+                if *first == current {
+                    partners.push(second.clone());
+                } else if *second == current {
+                    partners.push(first.clone());
+                }
+            }
+            for partner in partners {
                 if visited.insert(partner.clone()) {
-                    queue.push(partner.clone());
+                    queue.push(partner);
                 }
             }
         }
-        visited.into_iter().map(|name| (owner, name)).collect()
+        visited.into_iter().collect()
+    }
+
+    /// The port's declared kind, for diagnostics.
+    fn port_kind_name(&self, owner: usize, port: &str) -> &'static str {
+        let info = self.instance_ports_named(owner, port).next();
+        if info.is_some_and(|info| info.method.is_some()) {
+            "a method_port"
+        } else if info.is_some_and(|info| info.is_event) {
+            "an event_port"
+        } else {
+            "a simple_port"
+        }
+    }
+
+    /// The method-port declaration of `port` on `owner`: its
+    /// `method_type` name and whether it is an `in` port.
+    fn method_port_info(&self, owner: usize, port: &str) -> Option<(String, bool)> {
+        self.instance_ports_named(owner, port)
+            .next()
+            .and_then(|info| info.method.as_ref())
+            .map(|method| (method.type_name.clone(), method.is_in))
+    }
+
+    /// `out_port.connect(in_port)` (9.13): the directed method-port
+    /// connection. Implementation decisions (no public source states
+    /// them):
+    /// - the receiver must be an `out` method port and the argument an
+    ///   `in` method port of the identical `method_type` (`E0431`
+    ///   otherwise); a non-method receiver or a non-port argument is an
+    ///   operand error (`E0402`);
+    /// - legal only in the connect_ports() sub-phase (`E0420`);
+    /// - an `out` port connects to at most one `in` port (a second,
+    ///   different target is `E0431`; repeating the same connection is
+    ///   a no-op), while an `in` port accepts any number of `out`
+    ///   ports;
+    /// - a port declared `keep bind(p, empty)` cannot be connected.
+    ///
+    /// The connection is a directed edge in `unit_port_binds` (out
+    /// first), so `get_bound_set()`, `is_connected()` and the
+    /// `disconnect*()` routines see it.
+    fn connect_method_ports(
+        &mut self,
+        owner: usize,
+        port: &str,
+        target: &Value,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let Some((type_name, is_in)) = self.method_port_info(owner, port) else {
+            let kind = self.port_kind_name(owner, port);
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'connect()' connects method ports (9.13); '{port}' is {kind}, which binds \
+                     through keep bind() or do_bind_unit()"
+                ),
+                span,
+            ));
+        };
+        let Value::Port {
+            owner: target_owner,
+            name: target_name,
+        } = target
+        else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'connect()' expects a method port argument, got {}",
+                    self.value_kind(target)
+                ),
+                span,
+            ));
+        };
+        let Some((target_type, target_is_in)) = self.method_port_info(*target_owner, target_name)
+        else {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' cannot connect to '{target_name}', which is {}",
+                    self.port_kind_name(*target_owner, target_name)
+                ),
+                span,
+            ));
+        };
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "connect() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        if is_in || !target_is_in {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "connect() joins an out method port to an in method port; '{port}' is {} and \
+                     '{target_name}' is {}",
+                    if is_in { "in" } else { "out" },
+                    if target_is_in { "in" } else { "out" },
+                ),
+                span,
+            ));
+        }
+        if type_name != target_type {
+            return Err(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' is of method_type '{type_name}' but '{target_name}' is \
+                     of method_type '{target_type}'"
+                ),
+                span,
+            ));
+        }
+        for (node_owner, node_port) in [(owner, port), (*target_owner, target_name.as_str())] {
+            let node_type = &self.instances[node_owner].type_name;
+            if self
+                .type_port_unbound
+                .get(node_type)
+                .is_some_and(|ports| ports.iter().any(|name| name == node_port))
+            {
+                return Err(self.error(
+                    "E0431",
+                    format!(
+                        "method port '{node_port}' of '{node_type}' is declared \
+                         keep bind({node_port}, empty)"
+                    ),
+                    span,
+                ));
+            }
+        }
+        let source = (owner, port.to_owned());
+        let sink = (*target_owner, target_name.clone());
+        match self
+            .unit_port_binds
+            .iter()
+            .find(|(first, _)| *first == source)
+        {
+            Some((_, existing)) if *existing == sink => {}
+            Some((_, existing)) => {
+                return Err(self.error(
+                    "E0431",
+                    format!(
+                        "out method port '{port}' of '{}' is already connected to '{}' of '{}'; \
+                         disconnect() it before connecting it to '{target_name}' of '{}'",
+                        self.instances[owner].type_name,
+                        existing.1,
+                        self.instances[existing.0].type_name,
+                        self.instances[*target_owner].type_name
+                    ),
+                    span,
+                ));
+            }
+            None => self.unit_port_binds.push((source, sink)),
+        }
+        Ok(Value::Void)
+    }
+
+    /// Whether `name` (`port$`) on `owner` is a call through an `out`
+    /// method port. A call to an `in` port's `port$` is the ordinary
+    /// call of its implementing method.
+    fn is_out_method_port_call(&self, owner: usize, name: &str) -> bool {
+        name.strip_suffix('$')
+            .and_then(|port| self.method_port_info(owner, port))
+            .is_some_and(|(_, is_in)| !is_in)
+    }
+
+    /// `port$(args)` on an `out` method port (9.13): call the
+    /// implementing method of the `in` port it is connected to, with the
+    /// arguments as written, and yield its result. An unconnected port
+    /// is `E0431`; the argument count is checked against the
+    /// `method_type` (`E0402`).
+    fn call_method_port(
+        &mut self,
+        owner: usize,
+        name: &str,
+        args: Vec<Value>,
+        span: crate::ast::Span,
+        caller: &Frame,
+    ) -> Result<Value, ExecError> {
+        let port = name.strip_suffix('$').unwrap_or(name);
+        let (type_name, _) = self
+            .method_port_info(owner, port)
+            .expect("caller checked the method port");
+        if let Some(signature) = self.method_types.get(&type_name)
+            && signature.params.len() != args.len()
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "method port '{port}' (method_type '{type_name}') expects {} argument(s), got {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
+        let source = (owner, port.to_owned());
+        let Some((_, (target_owner, target_port))) = self
+            .unit_port_binds
+            .iter()
+            .find(|(first, _)| *first == source)
+            .cloned()
+        else {
+            return Err(self.error(
+                "E0431",
+                format!("call through method port '{port}', which is not connected"),
+                span,
+            ));
+        };
+        self.call_value_method(target_owner, &format!("{target_port}$"), args, span, caller)
+    }
+
+    /// `rerun()` (28.3.5.1) on any struct: deactivate it at the end of
+    /// the current tick (its coroutines removed, `quit()` run) and
+    /// reactivate it at the start of the next cycle (`run()` run again).
+    /// Legal only while the run-phase scheduler runs (`E0420`
+    /// elsewhere); a second request in the same tick is one rerun.
+    fn request_rerun(
+        &mut self,
+        index: usize,
+        args: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !args.is_empty() {
+            return Err(self.error(
+                "E0402",
+                format!("'rerun' expects 0 argument(s), got {}", args.len()),
+                span,
+            ));
+        }
+        if !self.in_run_phase {
+            return Err(self.error(
+                "E0420",
+                "rerun() may only be called during the run phase (28.3.5.1)",
+                span,
+            ));
+        }
+        if !self.pending_reruns.contains(&index) {
+            self.pending_reruns.push(index);
+        }
+        Ok(Value::Void)
+    }
+
+    /// `do_bind_unit(unit1, unit2)` (9.13.5): bind every port of
+    /// `unit1` to the port of the same name in `unit2`. The call is
+    /// directed (not symmetric): every `unit1` port needs a same-named
+    /// port of the same kind (simple or event) in `unit2`, while
+    /// `unit2`'s other ports stay as they are. Legal only in the
+    /// connect_ports() sub-phase (`E0420` elsewhere). The arguments are
+    /// validated before any edge is recorded, so a failing call binds
+    /// nothing. Port directions and element types are not compared:
+    /// the elaborated port model does not keep them.
+    fn do_bind_unit(&mut self, args: &[Value], span: crate::ast::Span) -> Result<Value, ExecError> {
+        let [first, second] = args else {
+            return Err(self.error(
+                "E0402",
+                format!("'do_bind_unit' expects 2 argument(s), got {}", args.len()),
+                span,
+            ));
+        };
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "do_bind_unit() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        let mut units = [0usize; 2];
+        for (slot, value) in units.iter_mut().zip([first, second]) {
+            let Value::Object(index) = value else {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit' expects two unit instances, got {}",
+                        self.value_kind(value)
+                    ),
+                    span,
+                ));
+            };
+            let type_name = &self.instances[*index].type_name;
+            let base = type_name.rsplit(' ').next().unwrap_or(type_name);
+            let is_unit = self
+                .type_named(base)
+                .is_some_and(|t| t.kind == DeclarationKind::Unit);
+            if !is_unit {
+                return Err(self.error(
+                    "E0402",
+                    format!("'do_bind_unit' expects two unit instances, got struct '{type_name}'"),
+                    span,
+                ));
+            }
+            *slot = *index;
+        }
+        let [source, target] = units;
+        if source == target {
+            return Err(self.error(
+                "E0402",
+                "'do_bind_unit' cannot bind a unit instance to itself",
+                span,
+            ));
+        }
+        let target_ports: Vec<(String, bool)> = self
+            .instance_port_declarations(target)
+            .map(|(_, port)| (port.name.clone(), port.is_event))
+            .collect();
+        let source_ports: Vec<(String, bool)> = self
+            .instance_port_declarations(source)
+            .map(|(_, port)| (port.name.clone(), port.is_event))
+            .collect();
+        let mut edges = Vec::new();
+        for (name, is_event) in source_ports {
+            let Some((_, target_event)) = target_ports.iter().find(|(other, _)| *other == name)
+            else {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' of '{}' has no port of the same name in '{}'",
+                        self.instances[source].type_name, self.instances[target].type_name
+                    ),
+                    span,
+                ));
+            };
+            if self.method_port_info(source, &name).is_some()
+                || self.method_port_info(target, &name).is_some()
+            {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' is a method port; method ports connect \
+                         through connect()"
+                    ),
+                    span,
+                ));
+            }
+            if *target_event != is_event {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'do_bind_unit': port '{name}' is {} in '{}' but {} in '{}'",
+                        self.port_kind_name(source, &name),
+                        self.instances[source].type_name,
+                        self.port_kind_name(target, &name),
+                        self.instances[target].type_name
+                    ),
+                    span,
+                ));
+            }
+            if is_event {
+                // LANG-26: the driver rule also covers event ports.
+                let direction = |owner: usize| {
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| info.direction)
+                };
+                if direction(source) == Some(crate::ast::PortDirection::Out)
+                    && direction(target) == Some(crate::ast::PortDirection::Out)
+                {
+                    return Err(self.error(
+                        "E0428",
+                        format!(
+                            "'do_bind_unit': event port '{name}' is an 'out' port in both '{}' \
+                             and '{}'; at most one port of a bound set may drive it (9.13)",
+                            self.instances[source].type_name, self.instances[target].type_name
+                        ),
+                        span,
+                    ));
+                }
+            }
+            if !is_event {
+                let describe = |owner: usize| {
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| (info.direction, info.element_name()))
+                };
+                if let (Some((source_dir, source_element)), Some((target_dir, target_element))) =
+                    (describe(source), describe(target))
+                {
+                    if let (Some(first), Some(second)) = (&source_element, &target_element)
+                        && first != second
+                    {
+                        return Err(self.error(
+                            "E0429",
+                            format!(
+                                "'do_bind_unit': port '{name}' is {first} in '{}' but {second} in \
+                                 '{}'; bound ports must have the same element type (9.13)",
+                                self.instances[source].type_name, self.instances[target].type_name
+                            ),
+                            span,
+                        ));
+                    }
+                    if source_dir == crate::ast::PortDirection::Out
+                        && target_dir == crate::ast::PortDirection::Out
+                    {
+                        return Err(self.error(
+                            "E0428",
+                            format!(
+                                "'do_bind_unit': port '{name}' is an 'out' port in both '{}' and \
+                                 '{}'; at most one port of a bound set may drive it (9.13)",
+                                self.instances[source].type_name, self.instances[target].type_name
+                            ),
+                            span,
+                        ));
+                    }
+                }
+            }
+            for (owner, port) in [(source, &name), (target, &name)] {
+                let type_name = &self.instances[owner].type_name;
+                if self
+                    .type_port_unbound
+                    .get(type_name)
+                    .is_some_and(|ports| ports.contains(port))
+                {
+                    return Err(self.error(
+                        "E0402",
+                        format!(
+                            "'do_bind_unit': port '{port}' of '{type_name}' is declared \
+                             keep bind({port}, empty)"
+                        ),
+                        span,
+                    ));
+                }
+            }
+            edges.push(((source, name.clone()), (target, name)));
+        }
+        let before = self.unit_port_binds.len();
+        let touched: Vec<(usize, String)> = edges
+            .iter()
+            .flat_map(|(first, second)| [first.clone(), second.clone()])
+            .collect();
+        for edge in edges {
+            let reversed = (edge.1.clone(), edge.0.clone());
+            if !self.unit_port_binds.contains(&edge) && !self.unit_port_binds.contains(&reversed) {
+                self.unit_port_binds.push(edge);
+            }
+        }
+        // LANG-28: the pairwise checks above miss sets that the new edges
+        // join with `keep bind` edges or earlier `do_bind_unit()` edges.
+        // Check each whole set now; a violation undoes this call's edges.
+        for (owner, name) in &touched {
+            let members = self.port_bound_set(*owner, name);
+            if let Err(error) = self.check_whole_bound_set(*owner, name, &members, span) {
+                self.unit_port_binds.truncate(before);
+                return Err(error);
+            }
+        }
+        Ok(Value::Void)
+    }
+
+    /// `port.remap_hdl_path(path)` (9.13): replace the port's HDL path
+    /// on this instance (a `keep <port>.hdl_path() == ..` binding
+    /// included) with `path`. Legal only in the connect_ports()
+    /// sub-phase, before any port value is accessed (`E0420`
+    /// elsewhere); the path must be a non-empty string.
+    fn remap_port_hdl_path(
+        &mut self,
+        owner: usize,
+        port: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let [value] = values else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'remap_hdl_path' expects 1 argument(s), got {}",
+                    values.len()
+                ),
+                span,
+            ));
+        };
+        let Value::Str(path) = value else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'remap_hdl_path' expects a string path, got {}",
+                    self.value_kind(value)
+                ),
+                span,
+            ));
+        };
+        if path.is_empty() {
+            return Err(self.error("E0402", "'remap_hdl_path' expects a non-empty path", span));
+        }
+        if !self.in_connect_ports {
+            return Err(self.error(
+                "E0420",
+                "remap_hdl_path() may only be called in the connect_ports() sub-phase (9.13.3)",
+                span,
+            ));
+        }
+        let ports = &mut self.instances[owner].ports;
+        match ports.iter_mut().find(|(name, _)| name == port) {
+            Some((_, slot)) => *slot = path.clone(),
+            None => ports.push((port.to_owned(), path.clone())),
+        }
+        Ok(Value::Void)
     }
 
     /// 9.13.10: TRUE when the port is connected — a bound set larger
@@ -8573,12 +12767,18 @@ impl<'a> Interp<'a> {
                 span,
             ));
         };
-        if category != "cover" {
-            return Err(self.error(
-                "E0419",
-                format!("{routine} category '{category}' is not implemented (29.9)"),
-                span,
-            ));
+        match category.as_str() {
+            "cover" => {}
+            "print" | "memory" | "message" => {
+                return self.set_auxiliary_config(routine, category, args, frame, me);
+            }
+            _ => {
+                return Err(self.error(
+                    "E0419",
+                    format!("{routine} category '{category}' is not implemented (29.9)"),
+                    span,
+                ));
+            }
         }
         let mut config = self.coverage_config.clone();
         for pair in args[1..].as_chunks::<2>().0 {
@@ -8713,11 +12913,163 @@ impl<'a> Interp<'a> {
                 ..config.clone()
             };
             self.coverage = crate::coverage::build_types(self.types, &schema_config);
+            self.apply_per_inst_for_struct();
             self.overall_grade = None;
         }
         self.coverage_was_enabled |= config.mode;
         self.coverage_config = config;
         Ok(Value::Void)
+    }
+
+    /// The `print` and `memory` configuration categories (29.9). Every
+    /// pair is validated before any value commits, as for `cover`.
+    /// `print radix` takes `dec`, `hex` or `bin` and affects `print`
+    /// actions executed after the call. `memory gc_threshold` takes a
+    /// nonnegative integer; with no garbage collector it is recorded only.
+    fn set_auxiliary_config(
+        &mut self,
+        routine: &str,
+        category: &str,
+        args: &[Expr],
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Value, ExecError> {
+        let maximum = routine == "set_config_max";
+        let mut radix = self.print_radix;
+        let mut gc_threshold = self.memory_gc_threshold;
+        let mut messages = self.message_config.clone();
+        for pair in args[1..].as_chunks::<2>().0 {
+            let Expr::Ident { name: option, .. } = &pair[0] else {
+                return Err(self.error(
+                    "E0402",
+                    format!("{routine} option must be a keyword"),
+                    pair[0].span(),
+                ));
+            };
+            match (category, option.as_str()) {
+                ("print", "radix") if maximum => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("set_config_max expects a numeric option, got '{option}'"),
+                        pair[0].span(),
+                    ));
+                }
+                ("print", "radix") => {
+                    radix = match &pair[1] {
+                        Expr::Ident { name, .. } if name == "dec" => PrintRadix::Dec,
+                        Expr::Ident { name, .. } if name == "hex" => PrintRadix::Hex,
+                        Expr::Ident { name, .. } if name == "bin" => PrintRadix::Bin,
+                        expr => {
+                            return Err(self.error(
+                                "E0402",
+                                "print radix expects dec, hex or bin",
+                                expr.span(),
+                            ));
+                        }
+                    };
+                }
+                ("message", "max_count") => {
+                    let Value::Int(count) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            "max_count expects an integer",
+                            pair[1].span(),
+                        ));
+                    };
+                    let count = u64::try_from(count).map_err(|_| {
+                        self.error(
+                            "E0402",
+                            "max_count must be a nonnegative u64 value",
+                            pair[1].span(),
+                        )
+                    })?;
+                    messages.max_count = Some(match messages.max_count {
+                        Some(current) if maximum => current.max(count),
+                        _ => count,
+                    });
+                }
+                ("message", "verbosity" | "show_level" | "log" | "record") if maximum => {
+                    return Err(self.error(
+                        "E0402",
+                        format!("set_config_max expects a numeric option, got '{option}'"),
+                        pair[0].span(),
+                    ));
+                }
+                ("message", "verbosity") => {
+                    let keyword = match &pair[1] {
+                        Expr::Ident { name, .. } => {
+                            crate::messages::MessageVerbosity::from_keyword(name)
+                        }
+                        _ => None,
+                    };
+                    messages.verbosity = keyword.ok_or_else(|| {
+                        self.error(
+                            "E0402",
+                            "message verbosity expects none, low, medium or high",
+                            pair[1].span(),
+                        )
+                    })?;
+                }
+                ("message", flag @ ("show_level" | "log" | "record")) => {
+                    let Value::Bool(enabled) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            format!("message {flag} expects a Boolean value"),
+                            pair[1].span(),
+                        ));
+                    };
+                    match flag {
+                        "show_level" => messages.show_level = enabled,
+                        "log" => messages.log = enabled,
+                        _ => messages.record = enabled,
+                    }
+                }
+                ("memory", "gc_threshold") => {
+                    let Value::Int(bytes) = self.eval(&pair[1], frame, me)? else {
+                        return Err(self.error(
+                            "E0402",
+                            "gc_threshold expects an integer",
+                            pair[1].span(),
+                        ));
+                    };
+                    let bytes = u64::try_from(bytes).map_err(|_| {
+                        self.error(
+                            "E0402",
+                            "gc_threshold must be a nonnegative u64 value",
+                            pair[1].span(),
+                        )
+                    })?;
+                    gc_threshold = Some(match gc_threshold {
+                        Some(current) if maximum => current.max(bytes),
+                        _ => bytes,
+                    });
+                }
+                _ => {
+                    return Err(self.error(
+                        "E0419",
+                        format!(
+                            "{category} configuration option '{option}' is not implemented (29.9)"
+                        ),
+                        pair[0].span(),
+                    ));
+                }
+            }
+        }
+        self.print_radix = radix;
+        self.memory_gc_threshold = gc_threshold;
+        self.message_config = messages;
+        Ok(Value::Void)
+    }
+
+    /// The accepted configuration reported in [`RunResult`].
+    fn runtime_config(&self) -> RuntimeConfig {
+        RuntimeConfig {
+            cover: self.coverage_config.clone(),
+            print_radix: self.print_radix,
+            memory_gc_threshold: self.memory_gc_threshold,
+            coverage_hierarchy: self.coverage_hierarchy.clone(),
+            messages: self.message_config.clone(),
+        }
     }
 
     /// The `covers` singleton methods (14.9): the procedural cover
@@ -8762,12 +13114,101 @@ impl<'a> Interp<'a> {
                 Ok(Value::Real(self.overall_grade.unwrap_or(0.0)))
             }
             ("get_ucd_path", []) => {
-                // 14.9.15-14.9.17: the coverage-database file path —
-                // coverage-database files are out of scope for this
-                // stage (no coverage database is written), so the path
-                // is the empty string.
-                Ok(Value::Str(String::new()))
+                // 14.9.15-14.9.17: the coverage database path. The
+                // database is this project's own `.ucd` format
+                // (docs/COVERAGE_DATABASE.md); the path is empty until
+                // `covers.set_ucd_path()` sets it.
+                Ok(Value::Str(self.ucd_path.clone()))
             }
+            ("set_ucd_path", [Value::Str(path)]) => {
+                self.ucd_path = path.clone();
+                Ok(Value::Void)
+            }
+            ("set_ucd_path", _) => Err(self.error(
+                "E0402",
+                "'covers.set_ucd_path' expects the database path string",
+                span,
+            )),
+            ("write_ucd", []) => {
+                self.require_ucd_path("write_ucd", span)?;
+                self.prepare_coverage_instances(true);
+                self.refresh_coverage_effects();
+                if let Err(error) = crate::coverage::ucd::write_file(&self.ucd_path, &self.coverage)
+                {
+                    return Err(self.error(error.code, &error.message, span));
+                }
+                Ok(Value::Void)
+            }
+            ("read_ucd", []) => {
+                self.require_ucd_path("read_ucd", span)?;
+                self.prepare_coverage_instances(true);
+                self.refresh_coverage_effects();
+                // Groups of per-unit instances that do not exist yet stay
+                // pending and merge when the instance is created.
+                let merged = crate::coverage::ucd::read_file(&self.ucd_path).and_then(|database| {
+                    crate::coverage::ucd::merge_available(&mut self.coverage, &database)
+                });
+                match merged {
+                    Ok(deferred) if !deferred.is_empty() => self.pending_ucd.push(deferred),
+                    Ok(_) => {}
+                    Err(error) => return Err(self.error(error.code, &error.message, span)),
+                }
+                self.overall_grade = None;
+                Ok(Value::Void)
+            }
+            ("write_ucd" | "read_ucd", _) => Err(self.error(
+                "E0402",
+                format!("'covers.{name}' takes no arguments"),
+                span,
+            )),
+            // 14.9.15-14.9.17 hierarchy configuration (LANG-16). The
+            // argument shapes and effects are this implementation's
+            // choices; docs/RUNTIME_CONFIG.md is the catalog.
+            ("set_per_inst_for_struct", [Value::Str(type_name), Value::Str(unit_type)]) => {
+                self.set_per_inst_for_struct(type_name, unit_type, span)?;
+                Ok(Value::Void)
+            }
+            ("set_per_inst_for_struct", _) => Err(self.error(
+                "E0402",
+                "'covers.set_per_inst_for_struct' expects the struct type name and the unit type name strings",
+                span,
+            )),
+            ("set_unicov_hier", [Value::Object(unit), Value::Str(path)]) => {
+                self.set_unicov_hier(*unit, path, span)?;
+                Ok(Value::Void)
+            }
+            ("set_unicov_hier", _) => Err(self.error(
+                "E0402",
+                "'covers.set_unicov_hier' expects a unit instance and a hierarchy path string",
+                span,
+            )),
+            (
+                "set_cross_instance_collection",
+                [Value::Str(item), Value::Str(pattern), Value::Bool(enable)],
+            ) => {
+                self.set_cross_instance_collection(item, pattern, *enable, span)?;
+                Ok(Value::Void)
+            }
+            ("set_cross_instance_collection", _) => Err(self.error(
+                "E0402",
+                "'covers.set_cross_instance_collection' expects the \"type.group.item\" string, an instance pattern string and a bool",
+                span,
+            )),
+            ("get_top_size_items", [Value::Int(count)]) => {
+                if *count < 0 {
+                    return Err(self.error(
+                        "E0402",
+                        "'covers.get_top_size_items' expects a nonnegative item count",
+                        span,
+                    ));
+                }
+                Ok(self.top_size_items(usize::try_from(*count).unwrap_or(usize::MAX)))
+            }
+            ("get_top_size_items", _) => Err(self.error(
+                "E0402",
+                "'covers.get_top_size_items' expects a nonnegative integer item count",
+                span,
+            )),
             _ => {
                 if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
                     return Err(diagnostic);
@@ -8786,6 +13227,26 @@ impl<'a> Interp<'a> {
     /// model is the covered-bucket fraction; the 1M-100M raw scale the
     /// prose normalises is Specman-internal). Stores the value for
     /// `get_overall_grade()`.
+    /// `covers.write_ucd()`/`read_ucd()` need collection enabled and a
+    /// path set by `covers.set_ucd_path()` (E0665 otherwise).
+    fn require_ucd_path(&self, routine: &str, span: crate::ast::Span) -> Result<(), ExecError> {
+        if !self.coverage_was_enabled {
+            return Err(self.error(
+                "E0665",
+                format!("covers.{routine}() needs coverage collection enabled with set_config(cover, mode, normal)"),
+                span,
+            ));
+        }
+        if self.ucd_path.is_empty() {
+            return Err(self.error(
+                "E0665",
+                format!("covers.{routine}() needs a database path set with covers.set_ucd_path()"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
     fn compute_overall_grade_value(&mut self) -> f64 {
         self.prepare_coverage_instances(true);
         self.refresh_coverage_effects();
@@ -8806,6 +13267,316 @@ impl<'a> Interp<'a> {
         let grade = if count == 0 { 0.0 } else { sum / count as f64 };
         self.overall_grade = Some(grade);
         grade
+    }
+
+    /// The coverage a run returns: the report view plus the enabled
+    /// cross-instance aggregates. Empty when collection never ran.
+    fn coverage_report(&self) -> Vec<crate::coverage::TypeCoverage> {
+        if !self.coverage_was_enabled {
+            return Vec::new();
+        }
+        crate::coverage::for_report(
+            &self.coverage,
+            &self.coverage_hierarchy.cross_instance,
+            check_message_matches,
+        )
+    }
+
+    /// `covers.set_per_inst_for_struct("type", "unit_type")`: the
+    /// type's cover groups that declare no `per_unit_instance` collect
+    /// per instance of the nearest containing `unit_type` unit, as if
+    /// they declared `per_unit_instance = unit_type`. A later call for
+    /// the same type replaces the unit type. Only before the type's
+    /// first coverage sample, since the split changes where counts go.
+    fn set_per_inst_for_struct(
+        &mut self,
+        type_name: &str,
+        unit_type: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if self.type_named(type_name).is_none() {
+            return Err(self.error(
+                "E0401",
+                format!("covers.set_per_inst_for_struct: unknown type '{type_name}'"),
+                span,
+            ));
+        }
+        if !self
+            .type_named(unit_type)
+            .is_some_and(|ty| ty.kind == DeclarationKind::Unit)
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_per_inst_for_struct: '{unit_type}' is not a declared unit type"
+                ),
+                span,
+            ));
+        }
+        let Some(entry) = self
+            .coverage
+            .iter()
+            .find(|entry| entry.type_name == type_name)
+        else {
+            return Err(self.error(
+                "E0402",
+                format!("covers.set_per_inst_for_struct: type '{type_name}' has no cover groups"),
+                span,
+            ));
+        };
+        if self.evaluating_coverage {
+            return Err(self.error(
+                "E0402",
+                "coverage schema options cannot change during coverage expression evaluation",
+                span,
+            ));
+        }
+        if entry.groups.iter().any(|group| group.samples != 0) {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_per_inst_for_struct cannot change '{type_name}' after its coverage sampling starts"
+                ),
+                span,
+            ));
+        }
+        self.coverage_hierarchy
+            .per_inst_for_struct
+            .insert(type_name.to_owned(), unit_type.to_owned());
+        self.apply_per_inst_for_struct();
+        self.overall_grade = None;
+        Ok(())
+    }
+
+    /// Apply the recorded `set_per_inst_for_struct` scopes to the
+    /// type-level schemas (also after a schema rebuild). A configured
+    /// group drops its not-yet-sampled instance copies so they rebuild
+    /// under the new scope.
+    fn apply_per_inst_for_struct(&mut self) {
+        for entry in &mut self.coverage {
+            let Some(unit_type) = self
+                .coverage_hierarchy
+                .per_inst_for_struct
+                .get(&entry.type_name)
+            else {
+                continue;
+            };
+            let mut changed = BTreeSet::new();
+            for group in entry
+                .groups
+                .iter_mut()
+                .filter(|group| group.unit_owner.is_none())
+            {
+                if group.options.unit_scope.is_none() || group.options.per_inst_configured {
+                    group.options.unit_scope = Some(unit_type.clone());
+                    group.options.per_inst_configured = true;
+                    changed.insert(group.name.clone());
+                }
+            }
+            entry
+                .groups
+                .retain(|group| group.unit_owner.is_none() || !changed.contains(&group.name));
+        }
+    }
+
+    /// `covers.set_unicov_hier(unit, "path")`: the unit's
+    /// per-unit-instance coverage is labelled with the given hierarchy
+    /// path in reports and illegal-value messages, in place of its e
+    /// path. Two units cannot share a path.
+    fn set_unicov_hier(
+        &mut self,
+        unit: usize,
+        path: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if !self.instance_is_unit(unit) {
+            return Err(self.error(
+                "E0402",
+                "covers.set_unicov_hier expects a unit instance",
+                span,
+            ));
+        }
+        if path.is_empty() || path.chars().any(char::is_whitespace) {
+            return Err(self.error(
+                "E0402",
+                format!("covers.set_unicov_hier: invalid hierarchy path \"{path}\" (nonempty, no whitespace)"),
+                span,
+            ));
+        }
+        if self
+            .unicov_units
+            .iter()
+            .any(|(other, label)| *other != unit && label == path)
+        {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_unicov_hier: hierarchy path \"{path}\" already labels another unit"
+                ),
+                span,
+            ));
+        }
+        let Some(e_path) = self
+            .instances
+            .iter()
+            .position(|instance| instance.type_name == "sys")
+            .and_then(|root| {
+                self.walk_instance_tree(root)
+                    .into_iter()
+                    .find(|path| path.last().is_some_and(|item| item.instance == unit))
+                    .map(|path| render_iterator_path(&path, "sys"))
+            })
+        else {
+            return Err(self.error(
+                "E0402",
+                "covers.set_unicov_hier: the unit is not in the sys instance tree",
+                span,
+            ));
+        };
+        if let Some(previous) = self.unicov_units.insert(unit, path.to_owned()) {
+            self.coverage_hierarchy
+                .unicov_hier
+                .retain(|_, label| *label != previous);
+        }
+        self.coverage_hierarchy
+            .unicov_hier
+            .insert(e_path, path.to_owned());
+        for group in self
+            .coverage
+            .iter_mut()
+            .flat_map(|entry| &mut entry.groups)
+            .filter(|group| group.unit_owner == Some(unit))
+        {
+            group.unit_instance = Some(path.to_owned());
+        }
+        Ok(())
+    }
+
+    /// `covers.set_cross_instance_collection("type.group.item",
+    /// "pattern", enable)`: TRUE adds a report aggregate of the basic
+    /// item summed over the group's unit instances whose report label
+    /// matches the pattern (`set_check` wildcards); FALSE removes it.
+    fn set_cross_instance_collection(
+        &mut self,
+        spec: &str,
+        pattern: &str,
+        enable: bool,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let Some((type_name, group_name, item_name)) = crate::coverage::split_item_spec(spec)
+        else {
+            return Err(self.error(
+                "E0402",
+                "covers.set_cross_instance_collection expects \"type.group.item\"",
+                span,
+            ));
+        };
+        let Some(group) = self
+            .coverage
+            .iter()
+            .find(|entry| entry.type_name == type_name)
+            .and_then(|entry| {
+                entry
+                    .groups
+                    .iter()
+                    .find(|group| group.name == group_name && group.unit_owner.is_none())
+            })
+        else {
+            return Err(self.error(
+                "E0401",
+                format!("no cover group '{type_name}.{group_name}'"),
+                span,
+            ));
+        };
+        if !group.items.iter().any(|item| item.name == item_name) {
+            return Err(if group.derived.iter().any(|item| item.name == item_name) {
+                self.error(
+                        "E0402",
+                        format!("covers.set_cross_instance_collection supports basic items; '{item_name}' is a derived item"),
+                        span,
+                    )
+            } else {
+                self.error(
+                    "E0401",
+                    format!(
+                        "no basic item '{item_name}' in cover group '{type_name}.{group_name}'"
+                    ),
+                    span,
+                )
+            });
+        }
+        if group.options.unit_scope.is_none() {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "covers.set_cross_instance_collection requires a per-unit-instance group; '{type_name}.{group_name}' collects per type"
+                ),
+                span,
+            ));
+        }
+        if pattern.is_empty() {
+            return Err(self.error(
+                "E0402",
+                "covers.set_cross_instance_collection expects a nonempty instance pattern",
+                span,
+            ));
+        }
+        let key = (spec.to_owned(), pattern.to_owned());
+        let cross = &mut self.coverage_hierarchy.cross_instance;
+        if enable {
+            if !cross.contains(&key) {
+                cross.push(key);
+            }
+        } else {
+            cross.retain(|existing| *existing != key);
+        }
+        Ok(())
+    }
+
+    /// `covers.get_top_size_items(n)`: the `"type.group.item"` names of
+    /// the n largest presented items of the type-level schemas, largest
+    /// first, ties in declaration order. The size of a basic item is its
+    /// bucket count after exclusions; of a derived item its combination
+    /// count (the observed count when the item is unbucketed).
+    fn top_size_items(&self, count: usize) -> Value {
+        let mut sized: Vec<(u64, String)> = Vec::new();
+        for entry in &self.coverage {
+            for group in entry
+                .groups
+                .iter()
+                .filter(|group| group.unit_owner.is_none() && !group.options.hidden)
+            {
+                for item in group.items.iter().filter(|item| !item.options.hidden) {
+                    let size = item
+                        .buckets
+                        .iter()
+                        .filter(|bucket| !bucket.excluded)
+                        .count();
+                    sized.push((
+                        size as u64,
+                        format!("{}.{}.{}", entry.type_name, group.name, item.name),
+                    ));
+                }
+                for item in group.derived.iter().filter(|item| !item.options.hidden) {
+                    let size = item.total_combos.unwrap_or(item.combos.len() as u64);
+                    sized.push((
+                        size,
+                        format!("{}.{}.{}", entry.type_name, group.name, item.name),
+                    ));
+                }
+            }
+        }
+        // A stable sort keeps declaration order among equal sizes.
+        sized.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
+        let names = sized
+            .into_iter()
+            .take(count)
+            .map(|(_, name)| Value::Str(name))
+            .collect();
+        Value::List(ListValue {
+            items: Rc::new(RefCell::new(names)),
+            element: Some("string".to_owned()),
+        })
     }
 
     /// `covers.sample_cg("type.group")` (14.8.2.10): sample every live
@@ -8851,9 +13622,7 @@ impl<'a> Interp<'a> {
             .iter()
             .enumerate()
             .filter(|(owner, _)| {
-                self.types
-                    .iter()
-                    .find(|ty| ty.name == type_name)
+                self.type_named(type_name)
                     .is_some_and(|ty| self.instance_carries_type(*owner, ty))
             })
             .map(|(index, _)| index)
@@ -8866,14 +13635,61 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// The `files` singleton methods (30.5): `flush_log_file()` falls
-    /// to the E0419 table; every other member is unsupported.
+    /// The `files` singleton methods (30.5): `flush_log_file()` (30.5.16)
+    /// commits the log written so far. The run's log is its captured
+    /// output (there is no separate log-file sink in this stage), so
+    /// the flush records the output length at the call in
+    /// [`RunResult::log_flushes`]. The read-only queries of
+    /// [`crate::builtins::files_query`] take one string path; the
+    /// mutating names of [`crate::builtins::FILES_NON_GOAL`] report
+    /// `E0540`; every other member is unsupported.
     fn call_files_method(
         &mut self,
         name: &str,
         values: Vec<Value>,
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
+        if name == "flush_log_file" {
+            if !values.is_empty() {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'flush_log_file' expects 0 argument(s), got {}",
+                        values.len()
+                    ),
+                    span,
+                ));
+            }
+            self.log_flushes.push(self.output.len());
+            return Ok(Value::Void);
+        }
+        if crate::builtins::files_query(name, "").is_some() {
+            let [Value::Str(path)] = values.as_slice() else {
+                return Err(self.error(
+                    "E0402",
+                    format!("'files.{name}' expects one string path argument"),
+                    span,
+                ));
+            };
+            return match crate::builtins::files_query(name, path) {
+                Some(Ok(crate::builtins::FilesResult::Bool(flag))) => Ok(Value::Bool(flag)),
+                Some(Ok(crate::builtins::FilesResult::Int(number))) => Ok(Value::Int(number)),
+                Some(Ok(crate::builtins::FilesResult::Str(text))) => Ok(Value::Str(text)),
+                Some(Err(message)) => {
+                    Err(self.error("E0401", format!("files.{name}: {message}"), span))
+                }
+                None => unreachable!("files_query accepted the name above"),
+            };
+        }
+        if crate::builtins::FILES_NON_GOAL.contains(&name) {
+            return Err(self.error(
+                "E0540",
+                format!(
+                    "'files.{name}' mutates the host file system or keeps file handles, which is a documented non-goal of this implementation"
+                ),
+                span,
+            ));
+        }
         if let Some(diagnostic) = self.unimplemented_2019(name, &values, span) {
             return Err(diagnostic);
         }
@@ -8882,6 +13698,248 @@ impl<'a> Interp<'a> {
             format!("method 'files.{name}' is not supported"),
             span,
         ))
+    }
+
+    // -----------------------------------------------------------------
+    // Check effects (16.3.6, 16.3.7) and objections. The modeled
+    // subset, documented rather than guessed:
+    // - A check failure is a failing `check [name] that` action or a
+    //   `dut_error()`/`error()` call. A failing check counts once: the
+    //   first `dut_error` of its else body reports it with that
+    //   message; a body that reports nothing reports it silently with an
+    //   empty message.
+    // - `set_check(match, effect [, root_unit])` installs a rule matched
+    //   against the failure's message text: case-insensitive, whole
+    //   string, `...` matches any characters and `*` any run of
+    //   non-whitespace characters; an AWK-style `/.../` pattern reports
+    //   E0410. `set_check_by_name(name, effect [, root_unit])` matches
+    //   the check's name exactly; unnamed checks and bare `dut_error`
+    //   calls never match it.
+    // - With a root unit, a rule applies only to failures raised by an
+    //   instance in that unit's field tree. Rules apply to failures after
+    //   the call; the last matching rule wins.
+    // - Effects: ERROR and ERROR_CONTINUE count a DUT error, print the
+    //   message and continue (the stage default when no rule matches;
+    //   whether ERROR should halt the run is not modeled);
+    //   ERROR_BREAK_RUN counts, prints and then stops the run as
+    //   `stop_run()` does; WARNING counts a DUT warning and prints the
+    //   message as a warning; IGNORE drops the failure. ERROR_AUTOMATIC
+    //   is recognised and reports E0419; other values report E0402.
+    // - Objections: only the TEST_DONE kind, one run-wide count. The
+    //   drop that returns it to zero stops scheduling TCMs; the post-run
+    //   phases still run. Dropping below zero reports E0402. Per-unit
+    //   counters, drain time and the objection query/hook methods are
+    //   not modeled.
+    // Expect-rule failures and coverage `illegal` reports keep their own
+    // counting paths and are not subject to check-effect rules.
+    // -----------------------------------------------------------------
+
+    /// `set_check` / `set_check_by_name`: validate and record one rule.
+    fn call_set_check(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        let by_name = name == "set_check_by_name";
+        if values.len() < 2 || values.len() > 3 {
+            return Err(self.error(
+                "E0402",
+                format!("'{name}' expects 2 or 3 arguments, got {}", values.len()),
+                span,
+            ));
+        }
+        let Value::Str(pattern) = &values[0] else {
+            let what = if by_name {
+                "the check name"
+            } else {
+                "the match string"
+            };
+            return Err(self.error(
+                "E0402",
+                format!("'{name}' expects {what} as a string first"),
+                span,
+            ));
+        };
+        if by_name {
+            if pattern.contains('*') || pattern.contains("...") {
+                return Err(self.error(
+                    "E0410",
+                    "'set_check_by_name' matches a check name exactly; wildcard patterns are not supported",
+                    span,
+                ));
+            }
+        } else if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+            return Err(self.error(
+                "E0410",
+                "AWK-style regular expression string matching is not supported",
+                span,
+            ));
+        }
+        let effect = match &values[1] {
+            Value::Enum { name: effect, .. } => match effect.as_str() {
+                "ERROR" => Some(CheckEffect::Error),
+                "ERROR_CONTINUE" => Some(CheckEffect::ErrorContinue),
+                "ERROR_BREAK_RUN" => Some(CheckEffect::ErrorBreakRun),
+                "WARNING" => Some(CheckEffect::Warning),
+                "IGNORE" => Some(CheckEffect::Ignore),
+                "ERROR_AUTOMATIC" => {
+                    return Err(self.error(
+                        "E0419",
+                        "check effect 'ERROR_AUTOMATIC' is recognised (clause 16.3.6) but not implemented in this stage",
+                        span,
+                    ));
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(effect) = effect else {
+            return Err(self.error(
+                "E0402",
+                format!(
+                    "'{name}' expects a check effect (ERROR, ERROR_CONTINUE, ERROR_BREAK_RUN, WARNING or IGNORE) second"
+                ),
+                span,
+            ));
+        };
+        let root = match values.get(2) {
+            None => None,
+            Some(Value::Object(index)) if self.instance_is_unit(*index) => Some(*index),
+            Some(_) => {
+                return Err(self.error(
+                    "E0402",
+                    format!("'{name}' expects a unit instance as the root unit"),
+                    span,
+                ));
+            }
+        };
+        self.check_rules.push(CheckRule {
+            by_name,
+            pattern: pattern.clone(),
+            effect,
+            root,
+        });
+        Ok(Value::Void)
+    }
+
+    fn instance_is_unit(&self, index: usize) -> bool {
+        let type_name = &self.instances[index].type_name;
+        self.type_named(type_name)
+            .is_some_and(|t| t.kind == DeclarationKind::Unit)
+    }
+
+    /// The effect of a check failure: the last matching rule's, or the
+    /// stage default (ERROR).
+    fn check_effect(
+        &self,
+        check_name: Option<&str>,
+        message: &str,
+        me: Option<usize>,
+    ) -> CheckEffect {
+        let mut trees: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut effect = CheckEffect::Error;
+        for rule in &self.check_rules {
+            let matched = if rule.by_name {
+                check_name == Some(rule.pattern.as_str())
+            } else {
+                check_message_matches(&rule.pattern, message)
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(root) = rule.root {
+                let inside = *trees
+                    .entry(root)
+                    .or_insert_with(|| me.is_some_and(|me| self.field_tree(root).contains(&me)));
+                if !inside {
+                    continue;
+                }
+            }
+            effect = rule.effect;
+        }
+        effect
+    }
+
+    /// Report one check failure under its effect. `message` is the
+    /// formatted `dut_error` text (`None` for a check whose else body
+    /// reported nothing); `label` prefixes the printed error line.
+    fn report_check_failure(
+        &mut self,
+        check_name: Option<&str>,
+        message: Option<&str>,
+        label: &str,
+        me: Option<usize>,
+    ) {
+        let effect = self.check_effect(check_name, message.unwrap_or(""), me);
+        match effect {
+            CheckEffect::Error | CheckEffect::ErrorContinue | CheckEffect::ErrorBreakRun => {
+                self.dut_errors += 1;
+                if let Some(text) = message {
+                    self.output.push_str(&format!("{label}: {text}\n"));
+                }
+                if effect == CheckEffect::ErrorBreakRun {
+                    self.stop_requested = true;
+                }
+            }
+            CheckEffect::Warning => {
+                self.dut_warnings += 1;
+                if let Some(text) = message {
+                    self.output.push_str(&format!("warning: {text}\n"));
+                }
+            }
+            CheckEffect::Ignore => {}
+        }
+    }
+
+    /// `raise_objection(TEST_DONE)` / `drop_objection(TEST_DONE)`.
+    fn call_objection(
+        &mut self,
+        name: &str,
+        values: &[Value],
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        match values {
+            [
+                Value::Enum {
+                    type_name,
+                    name: kind,
+                },
+            ] if type_name == OBJECTION_KIND && kind == "TEST_DONE" => {}
+            [_] => {
+                return Err(self.error(
+                    "E0402",
+                    format!("'{name}' supports only the TEST_DONE objection kind"),
+                    span,
+                ));
+            }
+            _ => {
+                return Err(self.error(
+                    "E0402",
+                    format!(
+                        "'{name}' expects 1 argument (the objection kind), got {}",
+                        values.len()
+                    ),
+                    span,
+                ));
+            }
+        }
+        if name == "raise_objection" {
+            self.test_done_objections += 1;
+            return Ok(Value::Void);
+        }
+        if self.test_done_objections == 0 {
+            return Err(self.error(
+                "E0402",
+                "drop_objection(TEST_DONE) without an outstanding raised objection",
+                span,
+            ));
+        }
+        self.test_done_objections -= 1;
+        if self.test_done_objections == 0 {
+            self.objections_ended = true;
+        }
+        Ok(Value::Void)
     }
 
     // -----------------------------------------------------------------
@@ -9547,11 +14605,7 @@ impl<'a> Interp<'a> {
             }
             // The down() half follows one round later.
             if !(statement_position && self.suspend_eligible()) {
-                return Err(self.error(
-                    "E0421",
-                    "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)",
-                    span,
-                ));
+                return Err(self.blocking_call_error(span));
             }
             self.suspend_here(frame, span, true, self.cycle + 1, false, None)?;
             Ok(SyncOutcome::Yield)
@@ -9643,11 +14697,7 @@ impl<'a> Interp<'a> {
         statement_position: bool,
     ) -> Result<SyncOutcome, ExecError> {
         if !(statement_position && self.suspend_eligible()) {
-            return Err(self.error(
-                "E0421",
-                "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)",
-                span,
-            ));
+            return Err(self.blocking_call_error(span));
         }
         let serial = {
             let mut state = sync.borrow_mut();
@@ -9983,7 +15033,7 @@ impl<'a> Interp<'a> {
                     Some(Value::Bool(flag)) => *flag,
                     _ => true,
                 };
-                self.read_table_from_csv_cached(file, tag, error_if_none, span)
+                self.read_table_cached(file, None, tag, error_if_none, span)
             }
             ("read_table_from_csv", _) => Err(self.error(
                 "E0402",
@@ -9995,25 +15045,38 @@ impl<'a> Interp<'a> {
                 let tables = crate::tables::read_csv_tables(&key).map_err(|err| {
                     self.error("E0401", format!("read_all_tables_from_csv: {err}"), span)
                 })?;
-                let items: Vec<Value> = tables
-                    .into_iter()
-                    .map(|entry| Value::Table(Rc::new(RefCell::new(entry.table))))
-                    .collect();
-                Ok(Value::List(ListValue {
-                    items: Rc::new(RefCell::new(items)),
-                    element: Some("table".to_owned()),
-                }))
+                Ok(Self::table_list(tables))
             }
             ("read_all_tables_from_csv", _) => Err(self.error(
                 "E0402",
                 "'table_manager.read_all_tables_from_csv' expects the file name",
                 span,
             )),
-            // The excel readers are the honest 32.3 stubs: no Excel
-            // reader exists in this stage.
-            ("read_table_from_excel", _) | ("read_all_tables_from_excel", _) => Err(self.error(
-                "E0419",
-                format!("'{name}()' is recognised (clause 32.3) but not implemented in this stage"),
+            ("read_table_from_excel", [Value::Str(file), Value::Str(sheet), Value::Str(tag)])
+            | (
+                "read_table_from_excel",
+                [Value::Str(file), Value::Str(sheet), Value::Str(tag), Value::Bool(_)],
+            ) => {
+                let error_if_none = match values.last() {
+                    Some(Value::Bool(flag)) => *flag,
+                    _ => true,
+                };
+                self.read_table_cached(file, Some(sheet), tag, error_if_none, span)
+            }
+            ("read_table_from_excel", _) => Err(self.error(
+                "E0402",
+                "'table_manager.read_table_from_excel' expects (file-name, sheet, tag [, error_if_none])",
+                span,
+            )),
+            ("read_all_tables_from_excel", [Value::Str(file), Value::Str(sheet)]) => {
+                let tables = crate::tables::read_excel_tables(file, sheet).map_err(|err| {
+                    self.error("E0401", format!("read_all_tables_from_excel: {err}"), span)
+                })?;
+                Ok(Self::table_list(tables))
+            }
+            ("read_all_tables_from_excel", _) => Err(self.error(
+                "E0402",
+                "'table_manager.read_all_tables_from_excel' expects (file-name, sheet)",
                 span,
             )),
             ("is_empty_line", [Value::Str(line)]) | ("is_table_end", [Value::Str(line)]) => {
@@ -10054,29 +15117,53 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// `table_manager.read_table_from_csv(file, tag [, error_if_none])`
-    /// (32.3): the file-read table is cached per run and read-only —
-    /// one shared value per (resolved path, tag). With
-    /// `error_if_none` FALSE a missing table reads as NULL.
-    fn read_table_from_csv_cached(
+    fn table_list(tables: Vec<crate::tables::CsvTable>) -> Value {
+        let items: Vec<Value> = tables
+            .into_iter()
+            .map(|entry| Value::Table(Rc::new(RefCell::new(entry.table))))
+            .collect();
+        Value::List(ListValue {
+            items: Rc::new(RefCell::new(items)),
+            element: Some("table".to_owned()),
+        })
+    }
+
+    /// `table_manager.read_table_from_csv` and `read_table_from_excel`
+    /// (32.3): the file-read table is cached per run and read-only, one
+    /// shared value per (resolved path, sheet, tag). With `error_if_none`
+    /// FALSE a missing table reads as NULL.
+    fn read_table_cached(
         &mut self,
         file: &str,
+        sheet: Option<&str>,
         tag: &str,
         error_if_none: bool,
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
-        let key = crate::tables::with_csv_extension(file);
-        let cache_key = (key.clone(), tag.to_owned());
+        let (routine, key) = match sheet {
+            Some(_) => (
+                "read_table_from_excel",
+                crate::tables::with_xlsx_extension(file),
+            ),
+            None => (
+                "read_table_from_csv",
+                crate::tables::with_csv_extension(file),
+            ),
+        };
+        let cache_key = (key.clone(), sheet.map(str::to_owned), tag.to_owned());
         if let Some(cached) = self.table_cache.get(&cache_key) {
             return Ok(Value::Table(cached.clone()));
         }
-        let tables = crate::tables::read_csv_tables(&key)
-            .map_err(|err| self.error("E0401", format!("read_table_from_csv: {err}"), span))?;
+        let tables = match sheet {
+            Some(sheet) => crate::tables::read_excel_tables(&key, sheet),
+            None => crate::tables::read_csv_tables(&key),
+        }
+        .map_err(|err| self.error("E0401", format!("{routine}: {err}"), span))?;
         let Some(entry) = tables.into_iter().find(|entry| entry.tag == tag) else {
             if error_if_none {
                 return Err(self.error(
                     "E0401",
-                    format!("read_table_from_csv: no table '{tag}' in '{key}'"),
+                    format!("{routine}: no table '{tag}' in '{key}'"),
                     span,
                 ));
             }
@@ -10116,13 +15203,15 @@ impl<'a> Interp<'a> {
             Ok(())
         };
         match (name, values.as_slice()) {
-            ("get_csv_file_name", []) => Ok(Value::Str(
-                table.borrow().file_name.clone().unwrap_or_default(),
-            )),
-            ("get_excel_file_name", []) | ("get_excel_sheet_name", []) => {
-                // No Excel source exists in this stage: the empty
-                // answers (the csv readers never set one).
-                Ok(Value::Str(String::new()))
+            // A table comes from a csv file or from a worksheet; the
+            // other source's getters answer "".
+            ("get_csv_file_name" | "get_excel_file_name" | "get_excel_sheet_name", []) => {
+                let source = table.borrow();
+                Ok(Value::Str(table_source_name(
+                    name,
+                    source.file_name.as_deref(),
+                    source.sheet_name.as_deref(),
+                )))
             }
             ("get_columns_num", []) => Ok(Value::Int(table.borrow().columns.len() as i128)),
             ("get_column_name", [Value::Int(column)]) => {
@@ -10414,12 +15503,15 @@ impl<'a> Interp<'a> {
                 Ok(Value::Void)
             }
             ("get_csv_line_num", []) => Ok(Value::Int(row.borrow().line.unwrap_or(0) as i128)),
-            ("get_csv_file_name", []) => Ok(Value::Str(
-                row.borrow().file_name.clone().unwrap_or_default(),
-            )),
-            ("get_excel_file_name", []) | ("get_excel_sheet_name", []) => {
-                // No Excel source exists in this stage: the empty answers.
-                Ok(Value::Str(String::new()))
+            // A table comes from a csv file or from a worksheet; the
+            // other source's getters answer "".
+            ("get_csv_file_name" | "get_excel_file_name" | "get_excel_sheet_name", []) => {
+                let source = row.borrow();
+                Ok(Value::Str(table_source_name(
+                    name,
+                    source.file_name.as_deref(),
+                    source.sheet_name.as_deref(),
+                )))
             }
             ("copy_source_info_from", [Value::TableRow { row: other, .. }]) => {
                 let other = other.borrow().clone();
@@ -10456,6 +15548,7 @@ impl<'a> Interp<'a> {
         }
         match value {
             Value::Int(_)
+            | Value::Mvl(_)
             | Value::Real(_)
             | Value::Bool(_)
             | Value::Str(_)
@@ -10517,7 +15610,7 @@ impl<'a> Interp<'a> {
                         .subtype_fields
                         .insert(slot, copied);
                 }
-                if resolve_method_blocks(self.types, &type_name, "copy", span).is_ok() {
+                if resolve_method_blocks(self.types, self.names, &type_name, "copy", span).is_ok() {
                     self.call_method(new_index, "copy", Vec::new(), span)?;
                 }
                 Ok(Value::Object(new_index))
@@ -10535,18 +15628,16 @@ impl<'a> Interp<'a> {
     /// name take their behavior from the implementing struct's
     /// `numeric_i` methods, not from a plain struct's.
     fn is_custom_numeric_type(&self, name: &str) -> bool {
-        self.types
-            .iter()
-            .any(|t| t.name == name && t.kind == DeclarationKind::NumericType)
+        self.type_named(name)
+            .is_some_and(|t| t.kind == DeclarationKind::NumericType)
     }
 
     /// The implementing struct of custom numeric type `name` — the
     /// `numeric_type` declaration's underlying reference (5.8.4).
     fn numeric_impl_struct(&self, name: &str) -> Option<String> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        let declared = types
-            .iter()
-            .find(|t| t.name == name && t.kind == DeclarationKind::NumericType)?;
+        let declared = self
+            .type_named(name)
+            .filter(|t| t.kind == DeclarationKind::NumericType)?;
         declared
             .underlying
             .as_ref()
@@ -10580,7 +15671,7 @@ impl<'a> Interp<'a> {
     ) -> Result<Option<Value>, ExecError> {
         let type_name = self.instances[instance].type_name.clone();
         let types: &[crate::elab::ElaboratedType] = self.types;
-        if resolve_method_blocks(types, &type_name, method, span).is_err() {
+        if resolve_method_blocks(types, self.names, &type_name, method, span).is_err() {
             return Ok(None);
         }
         let value = self.call_method(instance, method, args, span)?;
@@ -10770,7 +15861,143 @@ impl<'a> Interp<'a> {
         if matches!(value, Value::Custom { .. }) {
             return self.copy_custom_numeric(&value, span);
         }
-        Ok(value)
+        // An MVL vector (LANG-01) bound into a typed slot: an integer
+        // slot takes the unsigned integer of a vector whose bits are all
+        // known levels; an unknown bit or any other slot type is E0506.
+        // An untyped (inferred) slot keeps the vector. A list bound into
+        // a typed list slot applies the same rule to its items.
+        let Some(ty) = ty else {
+            return Ok(value);
+        };
+        if !matches!(value, Value::Mvl(_) | Value::List(_)) {
+            return Ok(value);
+        }
+        let Some(resolved) = self.resolved_hint_type(ty, 0) else {
+            return Ok(value);
+        };
+        match (value, &resolved) {
+            (Value::Mvl(vector), _) => self.store_vector(vector, &resolved, span),
+            (Value::List(mut list), TypeExpr::List { element, .. }) => {
+                self.bind_list_items(&list, element, span)?;
+                if list.element.is_none() {
+                    list.element = Some(element.render());
+                }
+                Ok(Value::List(list))
+            }
+            (value, _) => Ok(value),
+        }
+    }
+
+    /// LANG-29: a bit or slice of a vector can be read but not assigned.
+    fn vector_part_assignment(&self, span: crate::ast::Span) -> ExecError {
+        self.error(
+            "E0863",
+            "assignment into a bit or slice of an MVL vector is not supported",
+            span,
+        )
+    }
+
+    /// Width on store (LANG-29) for one vector bound into a slot of the
+    /// alias-free type `ty`; the rules are in the `numeral` module header.
+    fn store_vector(
+        &mut self,
+        vector: crate::numeral::MvlVector,
+        ty: &TypeExpr,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if let TypeExpr::Named { name, .. } = ty
+            && self.is_custom_numeric_type(name)
+        {
+            let known = self.mvl_operand_to_int(Value::Mvl(vector), span)?;
+            return self.convert_scalar_to_custom(&known, name, span);
+        }
+        let slot = match ty {
+            TypeExpr::Scalar { base, width, .. } => {
+                crate::numeral::slot_bits(*base, width.as_deref(), self.define_expressions)
+            }
+            _ => None,
+        };
+        match slot {
+            Some(SlotBits::NotConstant) => {
+                return Err(self.error(
+                    "E0861",
+                    format!(
+                        "MVL value {} cannot be width-checked: the slot's 'bits:' size is not \
+                         a constant expression",
+                        vector.render()
+                    ),
+                    span,
+                ));
+            }
+            Some(SlotBits::Bits(bits)) if vector.significant_width() > bits => {
+                return Err(self.error(
+                    "E0781",
+                    format!(
+                        "MVL value {} needs {} bits but the slot holds {bits}; \
+                         truncation is not performed",
+                        vector.render(),
+                        vector.significant_width()
+                    ),
+                    span,
+                ));
+            }
+            _ => {}
+        }
+        if slot.is_some()
+            && let crate::numeral::IntegerRead::Value(known) = vector.integer_value()
+        {
+            return Ok(Value::Int(known));
+        }
+        Err(self.error(
+            "E0506",
+            format!(
+                "MVL value {} cannot be stored in this slot: only an integer slot \
+                 accepts a vector whose bits are all known levels",
+                vector.render()
+            ),
+            span,
+        ))
+    }
+
+    /// Apply the element type's store rule to every vector (or nested list)
+    /// already in `list`. Nothing is written when an item is rejected.
+    fn bind_list_items(
+        &mut self,
+        list: &ListValue,
+        element: &TypeExpr,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if !list
+            .items
+            .borrow()
+            .iter()
+            .any(|item| matches!(item, Value::Mvl(_) | Value::List(_)))
+        {
+            return Ok(());
+        }
+        let mut items = list.items.borrow().clone();
+        for item in &mut items {
+            if matches!(item, Value::Mvl(_) | Value::List(_)) {
+                *item = self.bind_slot_value(item.clone(), Some(element), span)?;
+            }
+        }
+        *list.items.borrow_mut() = items;
+        Ok(())
+    }
+
+    /// The value to store as an item of a list whose recorded element type
+    /// is `element`.
+    fn bind_list_item(
+        &mut self,
+        element: Option<&str>,
+        item: Value,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !matches!(item, Value::Mvl(_) | Value::List(_)) {
+            return Ok(item);
+        }
+        let element = element.and_then(crate::parser::parse_type_text);
+        self.bind_slot_value(item, element.as_ref(), span)
     }
 
     /// The source symbol of a binary operator, for the `E0418` message.
@@ -11222,19 +16449,35 @@ impl<'a> Interp<'a> {
             },
         );
         let result = self.eval(expr, frame, me);
+        // A suspension captured the frame with this item's bindings; the
+        // statement re-executes, so save the outer bindings instead.
+        let mut suspended = match result {
+            Err(ExecError::Suspend) => self.pending_suspension.as_mut(),
+            _ => None,
+        };
         for (name, value, ty) in previous {
-            if let Some(value) = value {
-                frame.locals.insert(name.to_owned(), value);
-            } else {
-                frame.locals.remove(name);
+            if let Some(pending) = suspended.as_deref_mut() {
+                restore_binding(&mut pending.frame, name, value.clone(), ty.clone());
             }
-            if let Some(ty) = ty {
-                frame.local_types.insert(name.to_owned(), ty);
-            } else {
-                frame.local_types.remove(name);
-            }
+            restore_binding(frame, name, value, ty);
         }
         result
+    }
+
+    /// The list traversal's snapshot (clause 27), taken once per statement
+    /// evaluation: a callback that suspends resumes over the same items,
+    /// whatever happened to the list meanwhile (EX-03).
+    fn list_snapshot(&mut self, list: &ListValue) -> Result<Vec<Value>, ExecError> {
+        let copy = self.eval_action(|_| {
+            Ok(Value::List(ListValue {
+                items: Rc::new(RefCell::new(list.items.borrow().clone())),
+                element: list.element.clone(),
+            }))
+        })?;
+        let Value::List(copy) = copy else {
+            unreachable!("the snapshot node holds a list");
+        };
+        Ok(copy.items.borrow().clone())
     }
 
     /// Clause 27.4.2: map an expression over a snapshot into a fresh list.
@@ -11257,7 +16500,7 @@ impl<'a> Interp<'a> {
             frame,
             me,
         );
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut mapped = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let value = self.eval_list_item(expr, item, index, frame, me)?;
@@ -11270,6 +16513,11 @@ impl<'a> Interp<'a> {
                     expr.span(),
                 ));
             }
+            let value = if matches!(value, Value::Mvl(_)) {
+                self.bind_slot_value(value, element.as_ref(), expr.span())?
+            } else {
+                value
+            };
             mapped.push(value);
         }
         Ok(Value::List(ListValue {
@@ -11290,7 +16538,7 @@ impl<'a> Interp<'a> {
         let [expr] = args else {
             return Err(self.error("E0402", "split() expects one item expression", span));
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut groups: Vec<Vec<Value>> = Vec::new();
         let mut previous_key = None;
         for (index, item) in items.into_iter().enumerate() {
@@ -11360,7 +16608,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let Some(expr) = args.first() else {
             return self.list_extreme(&items, name, span);
         };
@@ -11406,7 +16654,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let item_count = items.len() as i128;
         let from_end = matches!(name, "last" | "last_index");
         let mut matches = Vec::new();
@@ -11506,11 +16754,12 @@ impl<'a> Interp<'a> {
             }
             None => true,
         };
-        let old_size = if keep_old {
-            list.items.borrow().len()
+        let kept = if keep_old {
+            self.list_snapshot(list)?
         } else {
-            0
+            Vec::new()
         };
+        let old_size = kept.len();
         if size_value <= old_size {
             list.items.borrow_mut().truncate(size_value);
             return Ok(Value::Void);
@@ -11546,9 +16795,7 @@ impl<'a> Interp<'a> {
                 size.span(),
             )
         })?;
-        if keep_old {
-            resized.extend_from_slice(&list.items.borrow());
-        }
+        resized.extend(kept);
         for _ in old_size..size_value {
             let value = match filler {
                 Some(expr) => self.eval_with_hint(element_type.clone(), expr, frame, me)?,
@@ -11557,6 +16804,11 @@ impl<'a> Interp<'a> {
                         .as_ref()
                         .expect("default filler has an element type"),
                 ),
+            };
+            let value = if matches!(value, Value::Mvl(_) | Value::List(_)) {
+                self.bind_slot_value(value, element_type.as_ref(), span)?
+            } else {
+                value
             };
             resized.push(value);
         }
@@ -11583,7 +16835,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut distinct: Vec<(Value, Option<Value>)> = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
             let (key, original) = match args.first() {
@@ -11654,7 +16906,7 @@ impl<'a> Interp<'a> {
         } else {
             args.first()
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut keyed = Vec::with_capacity(items.len());
         let mut key_kind = None;
         for (index, item) in items.into_iter().enumerate() {
@@ -11804,7 +17056,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         if items.is_empty() && matches!(name, "max_value" | "min_value") {
             let element = list
                 .element
@@ -12013,9 +17265,19 @@ impl<'a> Interp<'a> {
                 }
             }
             crate::ast::InSetExpr::Range(low, high) => {
-                let low = self.set_literal_bound(low, frame, me, span)?;
-                let high = self.set_literal_bound(high, frame, me, span)?;
+                let low = self.set_literal_bound(None, low, frame, me, span)?;
+                let high = self.set_literal_bound(None, high, frame, me, span)?;
                 intervals.push((low, high));
+            }
+            // A mixed literal (`[3, 7 .. 9]`): the union of its parts.
+            crate::ast::InSetExpr::Union(parts) => {
+                for part in parts {
+                    if let Value::Set(part_intervals) =
+                        self.eval_set_literal(part, span, frame, me)?
+                    {
+                        intervals.extend(part_intervals);
+                    }
+                }
             }
             // A general set expression (clause 4.11.6's set-exp) records
             // no literal bounds: it evaluates to a set value whose
@@ -12041,12 +17303,13 @@ impl<'a> Interp<'a> {
     /// One set-literal bound: an integer, boolean or enumerand index.
     fn set_literal_bound(
         &mut self,
+        hint: Option<TypeExpr>,
         expr: &Expr,
         frame: &mut Frame,
         me: Option<usize>,
         span: crate::ast::Span,
     ) -> Result<i128, ExecError> {
-        let value = self.eval_with_hint(None, expr, frame, me)?;
+        let value = self.eval_with_hint(hint, expr, frame, me)?;
         match &value {
             Value::Int(v) => Ok(*v),
             Value::Bool(b) => Ok(*b as i128),
@@ -12087,8 +17350,10 @@ impl<'a> Interp<'a> {
                 Ok(values)
             }
             crate::ast::InSetExpr::Range(low, high) => {
-                let low_value = self.eval(low, frame, me)?;
-                let high_value = self.eval(high, frame, me)?;
+                let mut low_value = self.eval(low, frame, me)?;
+                let mut high_value = self.eval(high, frame, me)?;
+                self.retype_bare_enumeral(low, &mut low_value, &high_value);
+                self.retype_bare_enumeral(high, &mut high_value, &low_value);
                 if let (
                     Value::Enum {
                         type_name: low_type,
@@ -12143,6 +17408,14 @@ impl<'a> Interp<'a> {
                 }
                 Ok((low..=high).map(Value::Int).collect())
             }
+            // A mixed literal iterates its parts in source order.
+            crate::ast::InSetExpr::Union(parts) => {
+                let mut values = Vec::new();
+                for part in parts {
+                    values.extend(self.set_literal_iteration_items(part, frame, me, span)?);
+                }
+                Ok(values)
+            }
             // A general set expression: its set value's elements in order
             // (intervals expanded; the iteration cap of the range arm
             // does not apply — the set is already materialized).
@@ -12166,22 +17439,15 @@ impl<'a> Interp<'a> {
     /// The index of an enumerand within its declared type, by
     /// declaration order (the set model's enumerand numbering).
     fn enumeral_index(&self, type_name: &str, name: &str) -> Option<i128> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        types
-            .iter()
-            .find(|t| t.name == type_name && t.kind == DeclarationKind::Type)?
-            .enumerals
-            .iter()
-            .position(|enumeral| enumeral.name == name)
+        self.names
+            .enumerand_ordinal(type_name, name)
             .map(|position| position as i128)
     }
 
     /// The enumerand names of a declared type, in declaration order.
     fn enumeral_values(&self, type_name: &str) -> Vec<String> {
-        let types: &[crate::elab::ElaboratedType] = self.types;
-        types
-            .iter()
-            .find(|t| t.name == type_name && t.kind == DeclarationKind::Type)
+        self.type_named(type_name)
+            .filter(|t| t.kind == DeclarationKind::Type)
             .map(|ty| ty.enumerals.iter().map(|e| e.name.clone()).collect())
             .unwrap_or_default()
     }
@@ -12189,20 +17455,25 @@ impl<'a> Interp<'a> {
     /// `outf("format %x", args)` — printf-style output; specs `%x`/`%X`
     /// (hex), `%d` (decimal) and `%s` (value as text) consume arguments in
     /// order; `%%` is a literal percent.
-    fn call_outf(
+    fn format_outf(
         &mut self,
-        values: Vec<Value>,
+        values: &[Value],
+        who: &str,
         span: crate::ast::Span,
-    ) -> Result<Value, ExecError> {
+    ) -> Result<String, ExecError> {
         let Some((format, arguments)) = values.split_first() else {
             return Err(self.error(
                 "E0402",
-                "'outf' expects a format string and arguments",
+                format!("'{who}' expects a format string and arguments"),
                 span,
             ));
         };
         let Value::Str(format) = format else {
-            return Err(self.error("E0402", "'outf' expects a format string first", span));
+            return Err(self.error(
+                "E0402",
+                format!("'{who}' expects a format string first"),
+                span,
+            ));
         };
         let mut argument_index = 0usize;
         let mut rendered = String::new();
@@ -12218,7 +17489,7 @@ impl<'a> Interp<'a> {
                     let Some(value) = arguments.get(argument_index) else {
                         return Err(self.error(
                             "E0402",
-                            format!("'outf': no argument for '%{spec}'"),
+                            format!("'{who}': no argument for '%{spec}'"),
                             span,
                         ));
                     };
@@ -12235,12 +17506,11 @@ impl<'a> Interp<'a> {
                 None => rendered.push('%'),
             }
         }
-        self.output.push_str(&rendered);
-        Ok(Value::Void)
+        Ok(rendered)
     }
 
     fn entry_event_key(
-        &self,
+        &mut self,
         program: &crate::methods::Program<'_>,
         args: &[Value],
         owner: usize,
@@ -12264,7 +17534,6 @@ impl<'a> Interp<'a> {
         let Some(event) = &prototype.tcm_event else {
             return Ok(None);
         };
-        let path = self.event_path(event)?;
         // Entry synchronization precedes the body frame. Object parameters
         // already have evaluated values; binding their names here is pure.
         let mut frame = Frame {
@@ -12274,6 +17543,12 @@ impl<'a> Interp<'a> {
         for (parameter, value) in prototype.params.iter().zip(args) {
             frame.locals.insert(parameter.name.clone(), value.clone());
         }
+        if has_index(event) {
+            let key =
+                self.atomic_value(|this| this.receiver_event_key(event, &mut frame, Some(owner)))?;
+            return Ok(Some(key));
+        }
+        let path = self.event_path(event)?;
         Ok(Some(self.scoped_event_key(&path, &frame, Some(owner))))
     }
 
@@ -12337,6 +17612,22 @@ impl<'a> Interp<'a> {
         )
     }
 
+    /// The physical event a receiver path names: the receiver (including
+    /// its list indexes) is evaluated now.
+    fn receiver_event_key(
+        &mut self,
+        target: &Expr,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<String, ExecError> {
+        let (path, owner) = self.resolve_emitted_event(target, frame, me)?;
+        let name = path.rsplit('.').next().unwrap_or(&path);
+        Ok(owner.map_or(path.clone(), |owner| {
+            let view = frame.method_owner.as_deref().filter(|_| me == Some(owner));
+            self.registered_event_key(owner, name, view)
+        }))
+    }
+
     fn bind_temporal_events(
         &mut self,
         te: &crate::ast::TemporalExpr,
@@ -12361,12 +17652,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 TemporalExpr::IndexedEventRef { target } => {
-                    let (path, owner) = interp.resolve_emitted_event(target, frame, me)?;
-                    let name = path.rsplit('.').next().unwrap_or(&path);
-                    let key = owner.map_or(path.clone(), |owner| {
-                        let view = frame.method_owner.as_deref().filter(|_| me == Some(owner));
-                        interp.registered_event_key(owner, name, view)
-                    });
+                    let key = interp.receiver_event_key(target, frame, me)?;
                     *te = TemporalExpr::EventRef { path: vec![key] };
                 }
                 TemporalExpr::Sequence { items } => {
@@ -12383,8 +17669,10 @@ impl<'a> Interp<'a> {
                 TemporalExpr::Not(te)
                 | TemporalExpr::Fail(te)
                 | TemporalExpr::Eventually(te)
+                | TemporalExpr::Detach(te)
                 | TemporalExpr::Repeat { te, .. }
-                | TemporalExpr::Group(te) => bind(interp, te, frame, me)?,
+                | TemporalExpr::Group(te)
+                | TemporalExpr::Exec { te, .. } => bind(interp, te, frame, me)?,
                 TemporalExpr::Sampled { te, event } => {
                     bind(interp, te, frame, me)?;
                     bind(interp, event, frame, me)?;
@@ -12396,7 +17684,7 @@ impl<'a> Interp<'a> {
             Ok(())
         }
         self.atomic_value(|this| bind(this, &mut bound, frame, me))?;
-        Ok(bound)
+        Ok(crate::temporal::push_clocks(&bound))
     }
 
     /// Render a target spelling before binding it to a physical event key.
@@ -12419,22 +17707,27 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// The temporal log has one state per cycle up to the current one;
-    /// cycles where nothing was emitted carry empty states.
-    fn pad_log(&mut self) {
-        while self.temporal_log.len() <= self.cycle as usize {
-            self.temporal_log.push(crate::temporal::State::default());
-        }
-    }
-
     /// Freeze rule expressions before closing each global sampling
     /// period, including cycles advanced inside inline waits.
     fn advance_temporal_cycles(&mut self, cycles: u64) {
         for _ in 0..cycles {
             self.sample_rule_values();
             self.sample_wait_edge_values();
+            self.run_synchronized_hdl();
             self.cycle = self.cycle.saturating_add(1);
-            self.pad_log();
+        }
+    }
+
+    /// Advance a synchronized simulator across one cycle boundary (HDL-02).
+    /// A failure is reported once and ends the synchronization.
+    fn run_synchronized_hdl(&mut self) {
+        let (Some(ticks), Some(hdl)) = (self.hdl_sync, self.hdl.as_mut()) else {
+            return;
+        };
+        if let Err(message) = hdl.run(ticks) {
+            self.hdl_sync = None;
+            let diagnostic = self.error("E0408", message, origin_span());
+            self.pending_diagnostics.push(diagnostic);
         }
     }
 
@@ -12445,11 +17738,7 @@ impl<'a> Interp<'a> {
         while self.next_rule_instance < self.instances.len() {
             let owner = self.next_rule_instance;
             self.next_rule_instance += 1;
-            let Some(ty) = self
-                .types
-                .iter()
-                .find(|ty| ty.name == self.instances[owner].type_name)
-            else {
+            let Some(ty) = self.type_named(&self.instances[owner].type_name) else {
                 continue;
             };
             for declaration in &ty.expects {
@@ -12489,11 +17778,15 @@ impl<'a> Interp<'a> {
             if active.contains(key) {
                 return true;
             }
-            let rule = &mut self.instance_rules[*context];
+            let rule = &self.instance_rules[*context];
             let end = rule.last_sampled.map_or(self.cycle as usize, |last| {
                 (self.cycle as usize).max(last + 1)
             });
-            rule.end = Some(end);
+            for member in &mut self.instance_rules {
+                if member.family == *context {
+                    member.end = Some(end);
+                }
+            }
             false
         });
     }
@@ -12516,6 +17809,8 @@ impl<'a> Interp<'a> {
                     (crate::ast::TemporalExpr::Cycle, true)
                 }
             };
+        let path =
+            crate::timeline::PathCursor::scoped(path_scope(&te, self.instance_rules.len() as u64));
         self.instance_rules.push(InstanceRule {
             monitor: crate::temporal::RuleMonitor::new(&te),
             declaration: declaration.clone(),
@@ -12526,7 +17821,111 @@ impl<'a> Interp<'a> {
             end: None,
             last_sampled: None,
             retired,
+            path,
+            family: self.instance_rules.len(),
+            windows: vec![(0, None)],
+            rebind_failed: false,
+            exec_seen: 0,
         });
+    }
+
+    /// An attempt binds its event references where it starts: re-bind each
+    /// live rule whose references can change, and direct new attempts to
+    /// the monitor of that binding.
+    fn rebind_rules(&mut self, subtype_only: bool) {
+        for context in 0..self.instance_rules.len() {
+            let rule = &self.instance_rules[context];
+            if rule.retired
+                || rule.end.is_some()
+                || !rule.current()
+                || (subtype_only && rule.view.is_none())
+                || !has_rebindable_event(&rule.declaration.te)
+            {
+                continue;
+            }
+            let (declared, owner, family) = (rule.declaration.clone(), rule.owner, rule.family);
+            let mut frame = Frame {
+                method_owner: rule.view.clone(),
+                ..Frame::default()
+            };
+            match self.bind_temporal_events(&declared.te, &mut frame, Some(owner)) {
+                Ok(te) => self.rebind_rule(context, family, te),
+                Err(error) => self.report_rebind(context, error),
+            }
+        }
+    }
+
+    fn report_rebind(&mut self, context: usize, error: ExecError) {
+        if !self.instance_rules[context].rebind_failed {
+            self.instance_rules[context].rebind_failed = true;
+            self.pending_diagnostics.push(error);
+        }
+    }
+
+    fn rebind_rule(&mut self, context: usize, family: usize, te: crate::ast::TemporalExpr) {
+        if self.instance_rules[context].te == te {
+            return;
+        }
+        let cycle = self.cycle;
+        let members = self
+            .instance_rules
+            .iter()
+            .filter(|rule| rule.family == family);
+        let count = members.count();
+        let existing = self
+            .instance_rules
+            .iter()
+            .position(|rule| rule.family == family && rule.te == te);
+        if existing.is_none() && count >= RULE_BINDING_LIMIT {
+            let span = self.instance_rules[context].declaration.span;
+            let error = self.error(
+                "E0900",
+                format!(
+                    "a temporal rule was bound to more than {RULE_BINDING_LIMIT} distinct event sets; new attempts keep the previous binding"
+                ),
+                span,
+            );
+            self.report_rebind(context, error);
+            return;
+        }
+        if let Some((_, until)) = self.instance_rules[context].windows.last_mut() {
+            *until = Some(cycle);
+        }
+        if let Some(existing) = existing {
+            self.instance_rules[existing].windows.push((cycle, None));
+            return;
+        }
+        let next = self.instance_rules.len();
+        let previous = &self.instance_rules[context];
+        let member = InstanceRule {
+            view: previous.view.clone(),
+            end: None,
+            last_sampled: None,
+            declaration: previous.declaration.clone(),
+            owner: previous.owner,
+            monitor: crate::temporal::RuleMonitor::new(&te),
+            start: cycle as usize,
+            retired: false,
+            path: crate::timeline::PathCursor::scoped(path_scope(&te, next as u64)),
+            te,
+            family,
+            windows: vec![(cycle, None)],
+            rebind_failed: previous.rebind_failed,
+            exec_seen: 0,
+        };
+        self.instance_rules.push(member);
+        // Edge samples compare with the previous cycle's value, which the
+        // new binding does not change.
+        let histories: Vec<_> = self
+            .temporal_edges
+            .iter()
+            .filter(|history| history.context == context as u64)
+            .cloned()
+            .collect();
+        for mut history in histories {
+            history.context = next as u64;
+            self.temporal_edges.push(history);
+        }
     }
 
     fn sample_rule_values(&mut self) {
@@ -12541,6 +17940,7 @@ impl<'a> Interp<'a> {
             self.refresh_instance_rules();
         }
         self.sampling_temporal = true;
+        self.rebind_rules(subtype_only);
         for context in 0..self.instance_rules.len() {
             let rule = &mut self.instance_rules[context];
             if rule.retired || rule.end.is_some() || (subtype_only && rule.view.is_none()) {
@@ -12565,15 +17965,139 @@ impl<'a> Interp<'a> {
         context: u64,
     ) {
         let (booleans, numerics) = self.evaluate_temporal_exprs(te, frame, me);
-        self.pad_log();
-        let state = &mut self.temporal_log[self.cycle as usize];
         for (expr, value) in booleans {
-            state.record_boolean(context, expr, value);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Boolean(value),
+                None,
+                None,
+            );
         }
         for (expr, value) in numerics {
-            state.record_numeric(context, expr, value);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Numeric(value),
+                None,
+                None,
+            );
         }
+        self.sample_clocked_propositions(te, frame, me, context, None);
         self.sample_temporal_edges(te, frame, me, context, false);
+    }
+
+    /// Read the propositions under an explicit sampling event. With
+    /// `occurred` set, that event is occurring now and they are read at the
+    /// cycle's first occurrence the monitor sees. Otherwise a monitor that
+    /// was created after the occurrence fills in a missing sample.
+    fn sample_clocked_propositions(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        frame: &mut Frame,
+        me: Option<usize>,
+        context: u64,
+        occurred: Option<&str>,
+    ) {
+        let mut propositions = Vec::new();
+        crate::temporal::collect_clocked_propositions(te, &mut propositions);
+        for (event, expr) in propositions {
+            let kind = crate::timeline::ProbeKind::Boolean(None);
+            let Some(clock) = self.clocked_sample_due(context, expr, &kind, &event, occurred)
+            else {
+                continue;
+            };
+            let value = match self.eval_sampled_operand(expr, frame, me) {
+                Ok(Value::Bool(value)) => Some(value),
+                Ok(Value::Int(value)) => Some(value != 0),
+                _ => None,
+            };
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Boolean(value),
+                clock,
+                Some(event),
+            );
+        }
+    }
+
+    /// Whether the clocked operand is to be read now; if so, the occurrence
+    /// of its clock it is read at (`None` for a fill after the fact).
+    fn clocked_sample_due(
+        &self,
+        context: u64,
+        expr: &Expr,
+        kind: &crate::timeline::ProbeKind,
+        event: &str,
+        occurred: Option<&str>,
+    ) -> Option<Option<crate::timeline::SampleId>> {
+        use crate::timeline::ProbeKind;
+        if occurred.is_some_and(|occurred| occurred != event) {
+            return None;
+        }
+        let latest = self
+            .shadow_event_timelines
+            .get(event)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .and_then(|timeline| timeline.samples().last())
+            .filter(|sample| sample.id.cycle == self.cycle)?
+            .id;
+        let held = self
+            .sample_timelines
+            .get(&context)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .and_then(|timeline| timeline.samples().last())
+            .filter(|sample| sample.id.cycle == self.cycle)
+            .and_then(|sample| {
+                sample.probes.iter().find(|held| {
+                    held.event.as_deref() == Some(event)
+                        && held.expr == *expr
+                        && match (&held.kind, kind) {
+                            (ProbeKind::Boolean(_), ProbeKind::Boolean(_)) => true,
+                            (ProbeKind::Edge(a, _), ProbeKind::Edge(b, _)) => a == b,
+                            _ => false,
+                        }
+                })
+            });
+        match (occurred, held) {
+            (Some(_), Some(held)) if held.clock.is_some() => None,
+            (Some(_), _) => Some(Some(latest)),
+            (None, None) => Some(None),
+            (None, Some(_)) => None,
+        }
+    }
+
+    /// An explicit sampling event is occurring: read the operands it clocks
+    /// for every live rule and pending wait, before anything runs on it.
+    fn sample_clocked_monitors(&mut self, key: &str) {
+        if self.sampling_temporal {
+            return;
+        }
+        self.sampling_temporal = true;
+        let mut monitors: Vec<_> = self
+            .instance_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !rule.retired && rule.end.is_none())
+            .map(|(context, rule)| {
+                let frame = Frame {
+                    method_owner: rule.view.clone(),
+                    ..Frame::default()
+                };
+                (context as u64, rule.te.clone(), frame, Some(rule.owner))
+            })
+            .collect();
+        monitors.extend(
+            self.temporal_wait_sampling
+                .iter()
+                .map(|(context, wait)| (*context, wait.te.clone(), wait.frame.clone(), wait.me)),
+        );
+        for (context, te, mut frame, me) in monitors {
+            self.sample_clocked_propositions(&te, &mut frame, me, context, Some(key));
+            self.sample_clocked_edges(&te, &mut frame, me, context, key);
+        }
+        self.sampling_temporal = false;
     }
 
     fn sample_wait_edge_values(&mut self) {
@@ -12613,40 +18137,103 @@ impl<'a> Interp<'a> {
             if event_clocks_only && temporal_sampling_is_global(sampling) {
                 continue;
             }
-            let active = self.temporal_sampling_occurs(sampling);
-            let value = match active {
-                Some(false) => Some(false),
-                Some(true) => self.sample_temporal_edge(context, routine, expr, frame, me),
-                None => None,
+            let event = sampling.and_then(sampling_event_key);
+            let (value, clock) = match (self.temporal_clock(sampling), &event) {
+                // Unsupported clock expression: no sample.
+                (None, _) => (None, None),
+                // The clock stream has no sample in this cycle.
+                (Some(TemporalClock::Stream(None)), _) => (Some(false), None),
+                (Some(TemporalClock::Stream(Some(_))), Some(event)) => {
+                    let kind = crate::timeline::ProbeKind::Edge(routine, None);
+                    let Some(clock) = self.clocked_sample_due(context, expr, &kind, event, None)
+                    else {
+                        continue;
+                    };
+                    let value =
+                        self.sample_temporal_edge((context, Some(event)), routine, expr, frame, me);
+                    (value, clock)
+                }
+                (Some(_), _) => (
+                    self.sample_temporal_edge((context, None), routine, expr, frame, me),
+                    None,
+                ),
             };
-            self.temporal_log[self.cycle as usize].record_edge(context, routine, expr, value);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Edge(routine, value),
+                clock,
+                event,
+            );
         }
     }
 
-    fn temporal_sampling_occurs(
-        &self,
-        sampling: Option<&crate::ast::TemporalExpr>,
-    ) -> Option<bool> {
+    /// [`Interp::sample_temporal_edges`] at an occurrence of `key`.
+    fn sample_clocked_edges(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        frame: &mut Frame,
+        me: Option<usize>,
+        context: u64,
+        key: &str,
+    ) {
+        let mut edges = Vec::new();
+        crate::temporal::collect_edges(te, None, &mut edges);
+        for (routine, expr, sampling) in edges {
+            let Some(event) = sampling.and_then(sampling_event_key) else {
+                continue;
+            };
+            let kind = crate::timeline::ProbeKind::Edge(routine, None);
+            let Some(clock) = self.clocked_sample_due(context, expr, &kind, &event, Some(key))
+            else {
+                continue;
+            };
+            let value =
+                self.sample_temporal_edge((context, Some(&event)), routine, expr, frame, me);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Edge(routine, value),
+                clock,
+                Some(event),
+            );
+        }
+    }
+
+    /// The sampling clock of an edge sample (12.2.6). The global cycle
+    /// clock (no clock, `cycle`, or an every-cycle event) samples once per
+    /// cycle. An explicit event clock is a sample stream of its own: the
+    /// edge is sampled at the first occurrence of the clock in the current
+    /// cycle on the clock's event timeline, and carries that sample's id.
+    fn temporal_clock(&self, sampling: Option<&crate::ast::TemporalExpr>) -> Option<TemporalClock> {
         match sampling {
-            None | Some(crate::ast::TemporalExpr::Cycle) => Some(true),
-            Some(crate::ast::TemporalExpr::Group(te)) => self.temporal_sampling_occurs(Some(te)),
-            Some(crate::ast::TemporalExpr::EventRef { path }) => Some(
-                is_every_cycle_event(&path.join("."))
-                    || self.temporal_log[self.cycle as usize].occurs(path),
-            ),
+            None | Some(crate::ast::TemporalExpr::Cycle) => Some(TemporalClock::Global),
+            Some(crate::ast::TemporalExpr::Group(te)) => self.temporal_clock(Some(te)),
+            Some(crate::ast::TemporalExpr::EventRef { path }) => {
+                let key = path.join(".");
+                if is_every_cycle_event(&key) {
+                    return Some(TemporalClock::Global);
+                }
+                Some(TemporalClock::Stream(
+                    self.shadow_event_timelines
+                        .get(&key)
+                        .and_then(|id| self.shadow_timelines.get(*id))
+                        .and_then(|timeline| timeline.first_in_cycle(self.cycle)),
+                ))
+            }
             _ => None,
         }
     }
 
     fn sample_temporal_edge(
         &mut self,
-        context: u64,
+        (context, event): (u64, Option<&str>),
         routine: crate::ast::EdgeRoutine,
         expr: &Expr,
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Option<bool> {
-        let value = self.eval(expr, frame, me).ok()?;
+        let value = self.eval_sampled_operand(expr, frame, me).ok()?;
         let current = match value {
             Value::Int(value) => TemporalEdgeValue::Integer(value),
             Value::Bool(value) => TemporalEdgeValue::Integer(i128::from(value)),
@@ -12657,7 +18244,10 @@ impl<'a> Interp<'a> {
             _ => return None,
         };
         let previous = if let Some(history) = self.temporal_edges.iter_mut().find(|history| {
-            history.context == context && history.routine == routine && history.expr == *expr
+            history.context == context
+                && history.event.as_deref() == event
+                && history.routine == routine
+                && history.expr == *expr
         }) {
             // Rechecking in the same virtual cycle updates the current
             // sample, without changing which prior sample it compares to.
@@ -12670,6 +18260,7 @@ impl<'a> Interp<'a> {
         } else {
             self.temporal_edges.push(TemporalEdgeHistory {
                 context,
+                event: event.map(str::to_owned),
                 routine,
                 expr: expr.clone(),
                 cycle: self.cycle,
@@ -12704,6 +18295,185 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
         view: Option<&str>,
     ) -> Result<(), ExecError> {
+        self.fire_event_occurrence(path, owner, span, view)?;
+        if let Some(owner) = owner {
+            self.fire_bound_event_ports(path, owner, span)?;
+        }
+        Ok(())
+    }
+
+    /// Bound event ports share their occurrences (9.13): when `path` is
+    /// the event of an event port of `owner`, every other event port of
+    /// the port's bound set (`keep bind(p, q)` between the unit's own
+    /// ports and the `do_bind_unit()` edges across instances, transitive,
+    /// less the ports `disconnect()`ed since) occurs too, once each, in
+    /// the same cycle. The model keeps no port directions, so an
+    /// occurrence on any member reaches all the others; an `hdl_path()`
+    /// sampled edge propagates the same way as an `emit`.
+    fn fire_bound_event_ports(
+        &mut self,
+        path: &str,
+        owner: usize,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        if is_every_cycle_event(path) {
+            return Ok(());
+        }
+        let event = path.rsplit('.').next().unwrap_or(path);
+        let Some(port) = self
+            .instance_port_declarations(owner)
+            .find(|(_, port)| port.is_event && event_port_event_name(&port.name) == event)
+            .map(|(_, port)| port.name.clone())
+        else {
+            return Ok(());
+        };
+        for (partner, name) in self.bound_event_partners(owner, &port) {
+            self.fire_event_occurrence(&event_port_event_name(&name), Some(partner), span, None)?;
+        }
+        Ok(())
+    }
+
+    /// The other event ports of the bound set of event port `port` on
+    /// `owner` (see [`Interp::port_bound_set`]), the port itself
+    /// excluded.
+    fn bound_event_partners(&self, owner: usize, port: &str) -> Vec<(usize, String)> {
+        let origin = (owner, port.to_owned());
+        self.port_bound_set(owner, port)
+            .into_iter()
+            .filter(|member| *member != origin)
+            .filter(|(partner, name)| {
+                self.instance_ports_named(*partner, name)
+                    .any(|port| port.is_event)
+            })
+            .collect()
+    }
+
+    /// Append one event occurrence to the global cycle timeline and to
+    /// the event's own timeline.
+    fn append_shadow_occurrence(&mut self, key: &str, owner: Option<usize>) {
+        let occurrence = crate::timeline::OccurrenceId(self.shadow_occurrences);
+        self.shadow_occurrences += 1;
+        let values = || {
+            vec![
+                (
+                    "event".to_owned(),
+                    crate::timeline::SampleValue::Text(key.to_owned()),
+                ),
+                (
+                    "occurrence".to_owned(),
+                    crate::timeline::SampleValue::Int(i128::from(occurrence.0)),
+                ),
+            ]
+        };
+        self.shadow_timelines
+            .append(crate::timeline::TimelineId(0), self.cycle, values());
+        let timeline = match self.shadow_event_timelines.get(key) {
+            Some(id) => *id,
+            None => {
+                let id =
+                    self.shadow_timelines
+                        .create(crate::timeline::TimelineKind::InstanceEvent {
+                            instance: owner.unwrap_or(usize::MAX) as u64,
+                            event: occurrence,
+                        });
+                self.shadow_event_timelines.insert(key.to_owned(), id);
+                id
+            }
+        };
+        self.shadow_timelines.append(timeline, self.cycle, values());
+    }
+
+    /// A finished monitor releases the context sample timeline it owned
+    /// (TMP-01): the samples are dropped and later reads find nothing.
+    fn release_sample_timeline(&mut self, context: u64) {
+        if let Some(id) = self.sample_timelines.remove(&context)
+            && let Some(timeline) = self.shadow_timelines.get_mut(id)
+        {
+            timeline.release();
+        }
+    }
+
+    /// Record one expression sample on the context's sample timeline.
+    fn record_probe(
+        &mut self,
+        context: u64,
+        expr: &crate::ast::Expr,
+        kind: crate::timeline::ProbeKind,
+        clock: Option<crate::timeline::SampleId>,
+        event: Option<String>,
+    ) {
+        let timeline = match self.sample_timelines.get(&context) {
+            Some(id) => *id,
+            None => {
+                let id = self
+                    .shadow_timelines
+                    .create(crate::timeline::TimelineKind::ContextSamples(context));
+                self.sample_timelines.insert(context, id);
+                id
+            }
+        };
+        let probe = crate::timeline::Probe {
+            expr: expr.clone(),
+            kind,
+            clock,
+            event,
+        };
+        self.shadow_timelines
+            .upsert_probe(timeline, self.cycle, probe);
+    }
+
+    /// How many times `key` occurred in `cycle`, read from the event's
+    /// timeline.
+    fn timeline_occurrences(&self, key: &str, cycle: u64) -> usize {
+        self.shadow_event_timelines
+            .get(key)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .map_or(0, |timeline| timeline.count_in_cycle(cycle))
+    }
+
+    /// End-of-run consistency check: in every cycle, the global cycle
+    /// timeline holds exactly the occurrences the event timelines hold.
+    fn final_shadow_divergences(&self) -> u64 {
+        let mut divergences = self.shadow_divergences.get();
+        let global = self
+            .shadow_timelines
+            .get(crate::timeline::TimelineId(0))
+            .map_or(0, |timeline| timeline.samples().len());
+        let events: usize = self
+            .shadow_event_timelines
+            .values()
+            .filter_map(|id| self.shadow_timelines.get(*id))
+            .map(|timeline| timeline.samples().len())
+            .sum();
+        if global != events {
+            divergences += 1;
+        }
+        for cycle in 0..=self.cycle {
+            let in_global = self
+                .shadow_timelines
+                .get(crate::timeline::TimelineId(0))
+                .map_or(0, |timeline| timeline.count_in_cycle(cycle));
+            let in_events: usize = self
+                .shadow_event_timelines
+                .keys()
+                .map(|key| self.timeline_occurrences(key, cycle))
+                .sum();
+            if in_global != in_events {
+                divergences += 1;
+            }
+        }
+        divergences
+    }
+
+    /// One occurrence of `path` (see [`Interp::fire_event`]), without the
+    /// bound-port propagation.
+    fn fire_event_occurrence(
+        &mut self,
+        path: &str,
+        owner: Option<usize>,
+        span: crate::ast::Span,
+        view: Option<&str>,
+    ) -> Result<(), ExecError> {
         let key = if is_every_cycle_event(path) {
             path.to_owned()
         } else {
@@ -12716,12 +18486,17 @@ impl<'a> Interp<'a> {
         };
         self.refresh_instance_rules();
         self.emitted.insert(key.clone());
-        self.pad_log();
-        self.temporal_log[self.cycle as usize].record(&key);
+        self.append_shadow_occurrence(&key, owner);
+        self.sample_clocked_monitors(&key);
         if !self.active_subtype_rules.is_empty() {
             self.sample_active_rules(true);
         }
         self.wake_tcm_listeners(&key);
+        if let Some(owner) = owner
+            && path.rsplit('.').next() == Some("item_done")
+        {
+            self.complete_item(owner);
+        }
         let coverage = owner.map(|owner| self.event_cover_groups(owner, &key));
         self.run_on_blocks(path, owner, span)?;
         if let (Some(owner), Some(groups)) = (owner, coverage) {
@@ -12745,6 +18520,8 @@ impl<'a> Interp<'a> {
             if co.wake_event.as_deref() == Some(path) {
                 co.wake_event = None;
                 co.eligible_at_cycle = cycle;
+            } else if co.clock.as_deref() == Some(path) {
+                co.eligible_at_cycle = cycle;
             }
         }
     }
@@ -12753,31 +18530,33 @@ impl<'a> Interp<'a> {
     /// temporal log (17.2.1's "already been emitted for the current
     /// tick").
     fn event_occurred_this_cycle(&self, path: &str) -> bool {
-        self.temporal_log
-            .get(self.cycle as usize)
-            .is_some_and(|state| {
-                state.occurs(&path.split('.').map(str::to_owned).collect::<Vec<_>>())
-            })
+        self.timeline_occurrences(path, self.cycle) != 0
     }
 
     /// The simulator-side sampling point (11.1.4.2): every virtual
-    /// cycle, sample each `rise/fall/change(HDL expression) @sim` event
-    /// trigger and each bound event port's HDL object, and fire the ones
-    /// whose monitored value crossed their edge. A fire uses the same
+    /// cycle, sample each `@sim` event trigger and each bound event
+    /// port's HDL object, and fire the ones that hold. A trigger item
+    /// holds when its monitored value crossed its `rise`/`fall`/`change`
+    /// edge, when its `true(exp)` expression is true at this sampling
+    /// point, or always for a bare `@sim`/`cycle @sim` item; an `or`
+    /// trigger (list or group) occurs once when any item holds, a grouped
+    /// `and` guard when all of them hold. A fire uses the same
     /// machinery as `emit` — the temporal log, the `on` blocks, coverage,
     /// and the wake of TCMs parked on the event.
     ///
     /// Approximations, documented: without an HDL source there is nothing
     /// to sample (the events never fire — HDL signals without a
-    /// simulator); the first sample only establishes the baseline (no X
-    /// initial state, so no edge on it); values are plain integers (the
+    /// simulator); the first (`baseline`) pass, before the run phase's
+    /// first turn, only establishes edge baselines and fires nothing,
+    /// level and bare items included (no X initial state, so no edge on
+    /// it); values are plain integers (the
     /// MVL transitions of 9.7.3 are not modeled — `any_change`
     /// degrades to `change`); sampling happens at the scheduler's cycle
     /// boundaries only (the inline spins of atomic contexts do not
     /// advance the HDL, the existing v1 limitation); a firing's on-block
     /// errors surface in the output like a TCM's, since no turn owns the
     /// firing.
-    fn sample_sim_events(&mut self) {
+    fn sample_sim_events(&mut self, baseline: bool) {
         if self.hdl.is_none() {
             return;
         }
@@ -12788,7 +18567,7 @@ impl<'a> Interp<'a> {
             // (11.1.2), and each samples the monitored expression in its
             // own context (a port read resolves through that instance's
             // binding).
-            let Some(view) = self.types.iter().find(|ty| ty.name == trigger.type_name) else {
+            let Some(view) = self.type_named(&trigger.type_name) else {
                 continue;
             };
             let owners: Vec<usize> = self
@@ -12801,32 +18580,63 @@ impl<'a> Interp<'a> {
                 })
                 .map(|(index, _)| index)
                 .collect();
-            self.sim_trigger_prev.retain(|(owner, ty, event), _| {
+            self.sim_trigger_prev.retain(|(owner, ty, event, _), _| {
                 ty != &trigger.type_name || event != &trigger.event_name || owners.contains(owner)
             });
             for owner in owners {
-                let sampled = self
-                    .eval(
-                        &trigger.condition,
-                        &mut Frame {
-                            method_owner: Some(trigger.type_name.clone()),
-                            ..Frame::default()
-                        },
-                        Some(owner),
-                    )
-                    .ok()
-                    .and_then(|value| match value {
-                        Value::Int(value) => Some(value),
-                        Value::Bool(value) => Some(i128::from(value)),
-                        _ => None,
-                    });
-                // An unsampleable expression never produces an edge.
-                let Some(value) = sampled else {
-                    continue;
-                };
-                let key = (owner, trigger.type_name.clone(), trigger.event_name.clone());
-                let previous = self.sim_trigger_prev.insert(key, value);
-                if edge_fires(&trigger.routine, previous, value)
+                // Every item is sampled at the same sampling point, so an
+                // edge item's baseline advances even when another item
+                // already decided the occurrence.
+                let mut holds = Vec::with_capacity(trigger.items.len());
+                for (index, item) in trigger.items.iter().enumerate() {
+                    let Some(condition) = &item.condition else {
+                        // Bare `@sim` / `cycle @sim`: every sampling point.
+                        holds.push(!baseline);
+                        continue;
+                    };
+                    let sampled = self
+                        .eval(
+                            condition,
+                            &mut Frame {
+                                method_owner: Some(trigger.type_name.clone()),
+                                ..Frame::default()
+                            },
+                            Some(owner),
+                        )
+                        .ok()
+                        .and_then(|value| match value {
+                            Value::Int(value) => Some(value),
+                            Value::Bool(value) => Some(i128::from(value)),
+                            _ => None,
+                        });
+                    // An unsampleable expression never holds.
+                    let Some(value) = sampled else {
+                        holds.push(false);
+                        continue;
+                    };
+                    let routine = item.routine.as_deref().unwrap_or("change");
+                    if routine == "true" {
+                        // `true(exp)` is a level sample: it holds at each
+                        // sampling point at which the expression is true.
+                        holds.push(!baseline && value != 0);
+                        continue;
+                    }
+                    let key = (
+                        owner,
+                        trigger.type_name.clone(),
+                        trigger.event_name.clone(),
+                        index,
+                    );
+                    let previous = self.sim_trigger_prev.insert(key, value);
+                    holds.push(edge_fires(routine, previous, value));
+                }
+                let occurs = trigger
+                    .alternatives
+                    .iter()
+                    .any(|range| holds[range.clone()].iter().all(|held| *held));
+                // One occurrence per sampling point, however many
+                // alternatives hold there.
+                if occurs
                     && let Err(diagnostic) = self.fire_event(
                         &trigger.event_name,
                         Some(owner),
@@ -12849,28 +18659,48 @@ impl<'a> Interp<'a> {
         // name already carries the `$` access operator (the lexer folds
         // `p$` into one identifier), which is the event path `emit p$`
         // and `on p$` use.
+        //
+        // LANG-20: a sampled edge occurs once on every port of the
+        // sampled port's bound set, and each port occurs at most once
+        // per sampling pass. Two bound ports that both have an
+        // `hdl_path()` therefore occur once per edge, not once for their
+        // own sample plus once for the partner's propagated one; with
+        // two different paths the set occurs once in a cycle in which
+        // either (or both) of the signals has an edge.
         let port_samples = self.collect_bound_event_ports();
         let active: BTreeSet<_> = port_samples.iter().map(|port| port.key.clone()).collect();
         self.sim_prev.retain(|key, _| active.contains(key));
+        let mut occurred: BTreeSet<(usize, String)> = BTreeSet::new();
         for port in port_samples {
-            let value = match self.hdl.as_mut().unwrap().get(&port.path, cycle) {
+            let value = match self.hdl.as_mut().unwrap().sample(&port.path, cycle) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
             let previous = self.sim_prev.insert(port.key, value);
-            if edge_fires(&port.edge, previous, value)
-                && let Err(diagnostic) = self.fire_event(
-                    &port.name,
-                    Some(port.owner),
+            if !sample_edge_fires(&port.edge, previous, value) {
+                continue;
+            }
+            let origin = (port.owner, port.name.clone());
+            let mut targets = Vec::new();
+            if !occurred.contains(&origin) {
+                targets.push((origin, Some(port.view.clone())));
+            }
+            for partner in self.bound_event_partners(port.owner, &port.name) {
+                if !occurred.contains(&partner) {
+                    targets.push((partner, None));
+                }
+            }
+            for ((owner, name), view) in targets {
+                occurred.insert((owner, name.clone()));
+                if let Err(diagnostic) = self.fire_event_occurrence(
+                    &event_port_event_name(&name),
+                    Some(owner),
                     origin_span(),
-                    Some(&port.view),
-                )
-            {
-                self.output.push_str(&format!(
-                    "event port {}: {}\n",
-                    port.name,
-                    diagnostic.render()
-                ));
+                    view.as_deref(),
+                ) {
+                    self.output
+                        .push_str(&format!("event port {name}: {}\n", diagnostic.render()));
+                }
             }
         }
     }
@@ -12887,12 +18717,15 @@ impl<'a> Interp<'a> {
                 if !port.is_event {
                     continue;
                 }
-                let Some(path) = port.hdl_path.as_ref() else {
+                // LANG-23: the effective path, so a `remap_hdl_path()`
+                // in connect_ports() (9.13) replaces the declared one.
+                let Some(path) = self.instance_hdl_path(owner, &port.name) else {
                     continue;
                 };
                 if path.is_empty() {
                     continue;
                 }
+                let path = path.to_owned();
                 let edge = self
                     .port_edges
                     .get(&(view.name.clone(), port.name.clone()))
@@ -12926,7 +18759,7 @@ impl<'a> Interp<'a> {
     fn event_cover_groups(&self, owner: usize, key: &str) -> Vec<(usize, usize)> {
         let mut samples = Vec::new();
         for (entry, coverage) in self.coverage.iter().enumerate() {
-            let Some(ty) = self.types.iter().find(|ty| ty.name == coverage.type_name) else {
+            let Some(ty) = self.type_named(&coverage.type_name) else {
                 continue;
             };
             if !self.instance_carries_type(owner, ty) {
@@ -12994,14 +18827,12 @@ impl<'a> Interp<'a> {
             let unit = path[position].instance;
             let name = &self.instances[unit].type_name;
             if self
-                .types
-                .iter()
-                .any(|ty| ty.name == *name && ty.kind == DeclarationKind::Unit)
+                .type_named(name)
+                .is_some_and(|ty| ty.kind == DeclarationKind::Unit)
                 && (self.type_is_a(name, scope)
                     || self
-                        .types
-                        .iter()
-                        .any(|ty| ty.name == scope && self.active_when_view(unit, ty)))
+                        .type_named(scope)
+                        .is_some_and(|ty| self.active_when_view(unit, ty)))
             {
                 return Some((unit, render_iterator_path(&path[..=position], "sys")));
             }
@@ -13102,9 +18933,7 @@ impl<'a> Interp<'a> {
             } => None,
             TypeExpr::Scalar { .. } => Some(Value::Int(0)),
             TypeExpr::Named { name, .. } => self
-                .types
-                .iter()
-                .find(|ty| ty.name == *name)
+                .type_named(name)
                 .and_then(|ty| ty.underlying.as_ref())
                 .and_then(|ty| self.coverage_prototype(ty, depth + 1)),
             _ => None,
@@ -13144,9 +18973,7 @@ impl<'a> Interp<'a> {
         group: usize,
         name: &str,
     ) -> Option<&crate::ast::CoverItemDecl> {
-        self.types
-            .iter()
-            .find(|ty| ty.name == self.coverage[entry].type_name)?
+        self.type_named(&self.coverage[entry].type_name)?
             .covers
             .iter()
             .filter(|decl| decl.name == self.coverage[entry].groups[group].name)
@@ -13158,26 +18985,21 @@ impl<'a> Interp<'a> {
     }
 
     fn coverage_basic_prototype(&self, entry: usize, group: usize, name: &str) -> Option<Value> {
-        let ty = self
-            .types
-            .iter()
-            .find(|ty| ty.name == self.coverage[entry].type_name)?;
+        let ty = self.type_named(&self.coverage[entry].type_name)?;
         let item = self.coverage_basic_declaration(entry, group, name);
-        let ty = item.and_then(|item| item.ty.as_ref()).or_else(|| {
-            ty.fields
-                .iter()
-                .find(|field| field.name == name)
-                .map(|field| &field.ty)
-        })?;
+        let ty = item
+            .and_then(|item| item.ty.as_ref())
+            .or_else(|| self.field_of(ty, name).map(|field| &field.ty))?;
         self.coverage_prototype(ty, 0)
     }
 
     fn coverage_domain_variable(&self, name: &str, unit: Option<usize>) -> bool {
-        !matches!(name, "me" | "self" | "NULL" | "TEST_DONE")
-            && !name.ends_with('$')
-            && !self.defines.contains_key(name)
-            && predefined_constant(name).is_none()
-            && !(name == "inst" && unit.is_some())
+        let predefined = matches!(name, "me" | "self" | "NULL" | "TEST_DONE")
+            || name.ends_with('$')
+            || self.defines.contains_key(name)
+            || predefined_constant(name).is_some();
+        let unit_inst = name == "inst" && unit.is_some();
+        !predefined && !unit_inst
     }
 
     fn coverage_region_proof(
@@ -13435,9 +19257,12 @@ impl<'a> Interp<'a> {
                         .copied()
                         .unwrap_or(data.excluded)
                 })
-                .map(|(bucket, data)| {
-                    let (lo, hi) = data.effect_bounds();
-                    (bucket, lo, hi)
+                // A multi-interval bucket contributes one region per part;
+                // any allowed part keeps the bucket identity allowed.
+                .flat_map(|(bucket, data)| {
+                    data.effect_intervals()
+                        .into_iter()
+                        .map(move |(lo, hi)| (bucket, lo, hi))
                 })
                 .collect();
             axes.push(CoverageAxis {
@@ -13518,7 +19343,7 @@ impl<'a> Interp<'a> {
                     item.options.clone(),
                     item.buckets
                         .iter()
-                        .map(crate::coverage::CoverBucket::effect_bounds)
+                        .map(crate::coverage::CoverBucket::effect_intervals)
                         .collect::<Vec<_>>(),
                 )
             })
@@ -13544,9 +19369,9 @@ impl<'a> Interp<'a> {
                 .enum_domain
                 .clone()
             {
-                for (bucket, (low, high)) in domains.into_iter().enumerate() {
+                for (bucket, parts) in domains.into_iter().enumerate() {
                     let mut excluded = true;
-                    for ordinal in low..=high {
+                    for ordinal in parts.into_iter().flat_map(|(low, high)| low..=high) {
                         budget = budget.checked_sub(1).ok_or_else(|| {
                             self.error(
                             "E0402",
@@ -13582,32 +19407,33 @@ impl<'a> Interp<'a> {
                     span,
                 ));
             };
-            for (bucket, domain) in domains.into_iter().enumerate() {
-                let mut excluded = Vec::new();
-                for expr in effects.iter().flatten() {
-                    // Match the observation path's short circuit: later
-                    // predicates are irrelevant for already excluded values.
-                    for remaining in complement_interval_set(&excluded, domain) {
-                        let mut evaluate = |expr: &Expr, candidate| {
-                            self.coverage_effect_value(expr, &name, &prototype, candidate, unit)
-                                .map_err(ExecError::into_diagnostic)
-                        };
-                        let matching = crate::coverage::effect_intervals(
-                            expr,
-                            &name,
-                            remaining,
-                            &prototype,
-                            &mut budget,
-                            &mut evaluate,
-                        )?;
-                        excluded = union_interval_sets(&excluded, &matching);
+            for (bucket, parts) in domains.into_iter().enumerate() {
+                // A multi-interval bucket is excluded only when every part is.
+                let mut bucket_excluded = true;
+                for domain in parts {
+                    let mut excluded = Vec::new();
+                    for expr in effects.iter().flatten() {
+                        // Match the observation path's short circuit: later
+                        // predicates are irrelevant for already excluded values.
+                        for remaining in complement_interval_set(&excluded, domain) {
+                            let mut evaluate = |expr: &Expr, candidate| {
+                                self.coverage_effect_value(expr, &name, &prototype, candidate, unit)
+                                    .map_err(ExecError::into_diagnostic)
+                            };
+                            let matching = crate::coverage::effect_intervals(
+                                expr,
+                                &name,
+                                remaining,
+                                &prototype,
+                                &mut budget,
+                                &mut evaluate,
+                            )?;
+                            excluded = union_interval_sets(&excluded, &matching);
+                        }
                     }
+                    bucket_excluded &= complement_interval_set(&excluded, domain).is_empty();
                 }
-                masks.push((
-                    item_index,
-                    bucket,
-                    complement_interval_set(&excluded, domain).is_empty(),
-                ));
+                masks.push((item_index, bucket, bucket_excluded));
             }
         }
         let prospective: BTreeMap<_, _> = masks
@@ -13674,6 +19500,74 @@ impl<'a> Interp<'a> {
     }
 
     fn prepare_coverage_instances(&mut self, refresh_visibility: bool) {
+        self.prepare_instance_groups(refresh_visibility);
+        self.apply_pending_ucd();
+    }
+
+    /// Merge database groups read before their per-unit instance existed
+    /// (COV-14) now that the instance groups were prepared. A group whose
+    /// instance still does not exist stays pending; any other mismatch is
+    /// an E0662 diagnostic and drops that database.
+    fn apply_pending_ucd(&mut self) {
+        if self.pending_ucd.is_empty() || !self.coverage_was_enabled {
+            return;
+        }
+        for database in std::mem::take(&mut self.pending_ucd) {
+            match crate::coverage::ucd::merge_available(&mut self.coverage, &database) {
+                Ok(deferred) => {
+                    if !deferred.is_empty() {
+                        self.pending_ucd.push(deferred);
+                    }
+                }
+                Err(error) => self.pending_diagnostics.push(ExecError::new(
+                    error.code,
+                    error.message,
+                    origin(),
+                    origin(),
+                )),
+            }
+        }
+        self.overall_grade = None;
+    }
+
+    /// The end-of-run coverage database work (COV-14): report database
+    /// groups whose per-unit instance never existed, then write the
+    /// `--ucd-save` file from the raw coverage state.
+    fn finish_ucd(&mut self, save: Option<&str>, requested_load: bool) {
+        if !self.coverage_was_enabled {
+            if save.is_some() || requested_load {
+                self.pending_diagnostics.push(ExecError::new(
+                    "E0665",
+                    "a coverage database load or save needs collection enabled with set_config(cover, mode, normal)",
+                    origin(),
+                    origin(),
+                ));
+            }
+            return;
+        }
+        for database in std::mem::take(&mut self.pending_ucd) {
+            for name in database.group_names() {
+                self.pending_diagnostics.push(ExecError::new(
+                    "E0662",
+                    format!("group '{name}' from the coverage database is not in this run"),
+                    origin(),
+                    origin(),
+                ));
+            }
+        }
+        if let Some(path) = save
+            && let Err(error) = crate::coverage::ucd::write_file(path, &self.coverage)
+        {
+            self.pending_diagnostics.push(ExecError::new(
+                error.code,
+                error.message,
+                origin(),
+                origin(),
+            ));
+        }
+    }
+
+    fn prepare_instance_groups(&mut self, refresh_visibility: bool) {
         if !self.coverage_was_enabled {
             return;
         }
@@ -13700,9 +19594,7 @@ impl<'a> Interp<'a> {
                         .expect("instance walk path is nonempty")
                         .instance;
                     if self
-                        .types
-                        .iter()
-                        .find(|ty| ty.name == entry.type_name)
+                        .type_named(&entry.type_name)
                         .is_some_and(|ty| self.instance_carries_type(owner, ty))
                         && let Some((unit, label)) = self.coverage_unit_on_path(path, scope)
                     {
@@ -13796,7 +19688,9 @@ impl<'a> Interp<'a> {
             self.coverage[entry].groups.len() - 1
         };
         // Counts follow the physical unit. The path is its current
-        // display label and may change after rebinding an alias.
+        // display label and may change after rebinding an alias; a
+        // `covers.set_unicov_hier()` label replaces it.
+        let path = self.unicov_units.get(&unit).cloned().unwrap_or(path);
         self.coverage[entry].groups[index].unit_instance = Some(path);
         index
     }
@@ -13925,9 +19819,7 @@ impl<'a> Interp<'a> {
         let type_name = self.coverage[entry_index].type_name.clone();
         let group_name = self.coverage[entry_index].groups[group_index].name.clone();
         let sources: Vec<_> = self
-            .types
-            .iter()
-            .find(|ty| ty.name == type_name)
+            .type_named(&type_name)
             .into_iter()
             .flat_map(|ty| &ty.covers)
             .filter(|group| group.name == group_name)
@@ -14035,7 +19927,8 @@ impl<'a> Interp<'a> {
 
     /// Whether the running statement may suspend to the scheduler: a
     /// coroutine turn, not inside an atomic callback/observation region
-    /// (`on` blocks and check failure actions included — 13.2.2
+    /// (`on` blocks and check failure actions included; the
+    /// [`AtomicBoundary`] regions reject waits outright with `E0425` — 13.2.2
     /// delimits atomic fragments at the synchronization actions, and
     /// these regions keep the conservative run-to-completion model of
     /// v1; `on` bodies may not contain time-consuming actions at all,
@@ -14073,10 +19966,12 @@ impl<'a> Interp<'a> {
             frame: frame.clone(),
             eligible_at_cycle,
             wake_event: None,
+            clock: None,
             temporal,
             span,
             wait_start,
             wake_sync: self.pending_wake_sync.take(),
+            handshake: self.pending_handshake.take(),
         });
         Ok(Flow::Suspend)
     }
@@ -14098,6 +19993,8 @@ impl<'a> Interp<'a> {
         frame: &mut Frame,
         me: Option<usize>,
     ) -> Result<Flow, ExecError> {
+        self.reject_boundary_suspension("a temporal 'wait'/'sync'", span)?;
+        let clock = self.default_clock(frame);
         let start = self.resume_wait_start.take().unwrap_or(self.cycle as usize);
         let key = (self.current_coroutine_id, span.0.byte, start, me);
         let context = *self.temporal_wait_contexts.entry(key).or_insert_with(|| {
@@ -14108,7 +20005,17 @@ impl<'a> Interp<'a> {
         let bound = if let Some(sampling) = self.temporal_wait_sampling.get(&context) {
             sampling.te.clone()
         } else {
-            match self.bind_temporal_events(te, frame, me) {
+            // The TCM's sampling event samples every atom without an
+            // explicit `@event` (12.1.4).
+            let clocked = clock
+                .as_ref()
+                .map(|clock| crate::ast::TemporalExpr::Sampled {
+                    te: Box::new(te.clone()),
+                    event: Box::new(crate::ast::TemporalExpr::EventRef {
+                        path: vec![clock.clone()],
+                    }),
+                });
+            match self.bind_temporal_events(clocked.as_ref().unwrap_or(te), frame, me) {
                 Ok(te) => te,
                 Err(error) => {
                     self.temporal_wait_contexts.remove(&key);
@@ -14116,6 +20023,20 @@ impl<'a> Interp<'a> {
                 }
             }
         };
+        let mut scope = path_scope(&bound, context);
+        // Under a default clock the attempt starts after the clock
+        // occurrence the TCM is at.
+        scope.after = clock.as_deref().and_then(|clock| {
+            let last = self.clock_samples(clock).last()?;
+            Some(crate::timeline::emission_order(last))
+        });
+        let emitted = scope
+            .events
+            .iter()
+            .filter_map(|key| self.clock_samples(key).last())
+            .map(crate::timeline::emission_order)
+            .max();
+        scope.started = Some((start as u64, emitted));
         self.temporal_wait_sampling
             .entry(context)
             .and_modify(|sampling| {
@@ -14126,42 +20047,210 @@ impl<'a> Interp<'a> {
                 frame: frame.clone(),
                 me,
                 observed: 0,
+                fired: BTreeSet::new(),
+                path: crate::timeline::PathCursor::scoped(scope),
             });
-        let result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        let mut result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        if clock.is_some() && matches!(result, Ok(Flow::Normal)) {
+            result = self.charge_zero_time(start, span).map(|()| Flow::Normal);
+        }
+        if matches!(result, Ok(Flow::Suspend))
+            && let Some(pending) = &mut self.pending_suspension
+        {
+            // Time passes every cycle, whatever the clock: a `delay` must
+            // be checked then.
+            pending.clock = clock.filter(|_| !crate::temporal::contains_delay(&bound));
+        }
         if !matches!(result, Ok(Flow::Suspend)) {
             self.temporal_wait_contexts.remove(&key);
             self.temporal_wait_sampling.remove(&context);
+            self.release_sample_timeline(context);
             self.temporal_edges
                 .retain(|history| history.context != context);
         }
         result
     }
 
+    /// The default sampling clock of a temporal action in `frame`. Only
+    /// a scheduled TCM can suspend for it: inline bodies keep counting
+    /// cycles, since nothing could emit the event while they spin.
+    fn default_clock(&self, frame: &Frame) -> Option<String> {
+        frame.clock.clone().filter(|_| self.suspend_eligible())
+    }
+
+    /// An action under a default clock can complete in the cycle it
+    /// started, on a later occurrence of the clock. Charge the cycle
+    /// budget for it, so TCMs that keep emitting each other's clock end
+    /// with `E0409` instead of looping within one cycle.
+    fn charge_zero_time(&mut self, start: usize, span: crate::ast::Span) -> Result<(), ExecError> {
+        if self.cycle as usize != start {
+            return Ok(());
+        }
+        if self.wait_budget == 0 {
+            return Err(self.error(
+                "E0409",
+                format!("cycle budget exceeded at cycle {}", self.cycle),
+                span,
+            ));
+        }
+        self.wait_budget -= 1;
+        Ok(())
+    }
+
+    /// Every occurrence so far of the event `key`, in emission order.
+    fn clock_samples(&self, key: &str) -> &[crate::timeline::Sample] {
+        self.shadow_event_timelines
+            .get(key)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .map_or(&[], |timeline| timeline.samples())
+    }
+
+    /// `wait [n]*cycle` (`sync` when `cycles` is `None`) in a TCM with a
+    /// sampling event: resume at the n-th later occurrence of `clock`.
+    fn clocked_wait(
+        &mut self,
+        cycles: Option<&Expr>,
+        clock: &str,
+        span: crate::ast::Span,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Flow, ExecError> {
+        self.reject_boundary_suspension("'wait'", span)?;
+        let coroutine = self.current_coroutine_id;
+        let resumed = self.resume_wait_start.take().and_then(|start| {
+            let key = (coroutine, span.0.byte, start, me);
+            Some((start, *self.clocked_waits.get(&key)?))
+        });
+        let (start, target) = match resumed {
+            Some(wait) => wait,
+            None => {
+                let count = match cycles {
+                    Some(cycles) => match self.eval(cycles, frame, me)? {
+                        Value::Int(n) if n >= 0 => n as u64,
+                        Value::Int(_) => {
+                            return Err(self.error(
+                                "E0402",
+                                "wait count must be non-negative",
+                                span,
+                            ));
+                        }
+                        _ => {
+                            return Err(self.error("E0402", "wait count must be an integer", span));
+                        }
+                    },
+                    None => 1,
+                };
+                if count == 0 {
+                    return Ok(Flow::Normal);
+                }
+                let seen = self.clock_samples(clock).len() as u64;
+                (self.cycle as usize, seen.saturating_add(count))
+            }
+        };
+        let key = (coroutine, span.0.byte, start, me);
+        if self.clock_samples(clock).len() as u64 >= target {
+            self.clocked_waits.remove(&key);
+            self.charge_zero_time(start, span)?;
+            return Ok(Flow::Normal);
+        }
+        self.clocked_waits.insert(key, target);
+        let flow = self.suspend_here(frame, span, false, self.cycle + 1, true, Some(start))?;
+        if let Some(pending) = &mut self.pending_suspension {
+            pending.clock = Some(clock.to_owned());
+        }
+        Ok(flow)
+    }
+
     /// Only the previous in-progress state and newly appended states
     /// can have gained a match since the last check. Preserve a match
     /// that occurred after the waiter's turn, without rescanning every
     /// old prefix on every scheduler turn.
+    /// Whether the wait's expression has succeeded, with the `exec` blocks
+    /// to run for the points examined, up to the success.
     fn temporal_wait_succeeded(
         &mut self,
         te: &crate::ast::TemporalExpr,
         start: usize,
         context: u64,
-    ) -> Result<bool, crate::temporal::EvalError> {
+    ) -> Result<(bool, Vec<Vec<Stmt>>), crate::temporal::EvalError> {
         let observed = self
             .temporal_wait_sampling
             .get(&context)
             .map_or(0, |sampling| sampling.observed);
-        let states = &self.temporal_log[start..];
         let callbacks = historical_temporal_callbacks(context);
-        for end in observed.saturating_sub(1)..states.len() {
+        let sources = crate::timeline::PathSources {
+            timelines: &self.shadow_timelines,
+            events: &self.shadow_event_timelines,
+            contexts: &self.sample_timelines,
+        };
+        let mut local = crate::timeline::PathCursor::scoped(path_scope(te, context));
+        let cursor = match self.temporal_wait_sampling.get_mut(&context) {
+            Some(sampling) => &mut sampling.path,
+            None => &mut local,
+        };
+        let states = cursor.sync(&sources, start as u64, self.cycle + 1, self.cycle);
+        // Re-check every point of the last observed cycle: it may have
+        // been open then, and its samples or points may have changed.
+        let first = states.partition_point(|state| state.point().0 < observed);
+        let latest = states.last().map_or(0, |state| state.point().0);
+        let has_exec = !te.exec_bodies().is_empty();
+        let mut succeeded = false;
+        let mut fired = Vec::new();
+        for end in first..states.len() {
+            if has_exec {
+                let point = states[end].point();
+                let found =
+                    crate::temporal::exec_successes(te, &states[..=end], &|_| true, &callbacks)?;
+                fired.extend(found.into_iter().map(|(at, body)| ((at, point), body)));
+            }
             if crate::temporal::succeeds(te, &states[..=end], &callbacks)? {
-                return Ok(true);
+                succeeded = true;
+                break;
             }
         }
+        let mut actions = Vec::new();
         if let Some(sampling) = self.temporal_wait_sampling.get_mut(&context) {
-            sampling.observed = states.len();
+            if !succeeded {
+                sampling.observed = latest;
+            }
+            // A point of the open cycle is examined again: run once each.
+            for (key, body) in fired {
+                if sampling.fired.insert(key) {
+                    actions.push(body);
+                }
+            }
         }
-        Ok(false)
+        Ok((succeeded, actions))
+    }
+
+    /// Check a wait and run its due `exec` blocks in the waiting frame.
+    fn check_temporal_wait(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        span: crate::ast::Span,
+        frame: &mut Frame,
+        me: Option<usize>,
+        sampling: (usize, u64),
+    ) -> Result<bool, ExecError> {
+        let (start, context) = sampling;
+        let (succeeded, actions) =
+            self.temporal_wait_succeeded(te, start, context)
+                .map_err(|err| {
+                    self.error(
+                        "E0402",
+                        format!("temporal wait cannot be evaluated: {err:?}"),
+                        span,
+                    )
+                })?;
+        for body in actions {
+            let flow = self.within_boundary(AtomicBoundary::TemporalExec, |this| {
+                this.exec_block(&body, frame, me)
+            })?;
+            if matches!(flow, Flow::Stop) {
+                self.stop_requested = true;
+            }
+        }
+        Ok(succeeded)
     }
 
     fn retire_temporal_waits(&mut self, coroutine: u64) {
@@ -14173,8 +20262,10 @@ impl<'a> Interp<'a> {
             .collect();
         self.temporal_wait_contexts
             .retain(|key, _| key.0 != Some(coroutine));
+        self.clocked_waits.retain(|key, _| key.0 != Some(coroutine));
         for context in contexts {
             self.temporal_wait_sampling.remove(&context);
+            self.release_sample_timeline(context);
             self.temporal_edges
                 .retain(|history| history.context != context);
         }
@@ -14189,43 +20280,18 @@ impl<'a> Interp<'a> {
         sampling: (usize, u64),
     ) -> Result<Flow, ExecError> {
         let (start, context) = sampling;
-        self.pad_log();
         if self.suspend_eligible() {
             self.sample_temporal_values(te, frame, me, context);
-            match self.temporal_wait_succeeded(te, start, context) {
-                Ok(true) => return Ok(Flow::Normal),
-                Ok(false) => {
-                    return self.suspend_here(
-                        frame,
-                        span,
-                        false,
-                        self.cycle + 1,
-                        true,
-                        Some(start),
-                    );
-                }
-                Err(err) => {
-                    return Err(self.error(
-                        "E0402",
-                        format!("temporal wait cannot be evaluated: {err:?}"),
-                        span,
-                    ));
-                }
+            if self.check_temporal_wait(te, span, frame, me, sampling)? {
+                return Ok(Flow::Normal);
             }
+            return self.suspend_here(frame, span, false, self.cycle + 1, true, Some(start));
         }
         let mut waited = 0u64;
         loop {
             self.sample_temporal_values(te, frame, me, context);
-            match self.temporal_wait_succeeded(te, start, context) {
-                Ok(true) => return Ok(Flow::Normal),
-                Ok(false) => {}
-                Err(err) => {
-                    return Err(self.error(
-                        "E0402",
-                        format!("temporal wait cannot be evaluated: {err:?}"),
-                        span,
-                    ));
-                }
+            if self.check_temporal_wait(te, span, frame, me, sampling)? {
+                return Ok(Flow::Normal);
             }
             if self.wait_budget == 0 || waited >= TEMPORAL_WAIT_CYCLES {
                 return Err(self.error(
@@ -14265,8 +20331,7 @@ impl<'a> Interp<'a> {
         match ty {
             TypeExpr::Scalar { base, width, .. } => scalar_range(*base, width),
             TypeExpr::Named { name, .. } => {
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                let declared = types.iter().find(|t| t.name == *name)?;
+                let declared = self.type_named(name)?;
                 if !declared.enumerals.is_empty() {
                     // An enumeral type's legal values are the
                     // enumerands' indices.
@@ -14722,26 +20787,38 @@ impl<'a> Interp<'a> {
                 // simultaneous mutable borrow of the same cell would
                 // panic.
                 let added_items = added.items.borrow().clone();
+                let added_items = match self.bind_new_items(list, added_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 list.items.borrow_mut().extend(added_items);
                 Ok(Value::Void)
             }
-            ("push" | "add", [item]) => {
-                list.items.borrow_mut().push(item.clone());
-                Ok(Value::Void)
-            }
+            ("push" | "add", [item]) => self
+                .bind_list_item(list.element.as_deref(), item.clone(), span)
+                .map(|item| {
+                    list.items.borrow_mut().push(item);
+                    Value::Void
+                }),
             // 27.3.3 add0(item) / 27.3.13 push0(item): the item becomes
             // the first position (index 0); later items reindex by +1.
             // 27.3.4 add0(list) / 27.3.15 push0(list): the argument list
             // is placed at the head (same list-form reading as above).
             ("push0" | "add0", [Value::List(added)]) if !self.list_argument_is_row(list, added) => {
                 let added_items = added.items.borrow().clone();
-                let mut grown = added_items;
+                let mut grown = match self.bind_new_items(list, added_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 grown.extend(items.iter().cloned());
                 return Some(self.store_list(list, grown, Value::Void));
             }
             ("push0" | "add0", [item]) => {
                 let mut grown = Vec::with_capacity(items.len() + 1);
-                grown.push(item.clone());
+                match self.bind_list_item(list.element.as_deref(), item.clone(), span) {
+                    Ok(item) => grown.push(item),
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                }
                 grown.extend(items.iter().cloned());
                 return Some(self.store_list(list, grown, Value::Void));
             }
@@ -14764,6 +20841,10 @@ impl<'a> Interp<'a> {
                     Err(diagnostic) => return Some(Err(diagnostic)),
                 };
                 let inserted_items = inserted.items.borrow().clone();
+                let inserted_items = match self.bind_new_items(list, inserted_items, span) {
+                    Ok(items) => items,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 let mut grown = Vec::with_capacity(items.len() + inserted_items.len());
                 grown.extend_from_slice(&items[..at]);
                 grown.extend(inserted_items);
@@ -14775,8 +20856,12 @@ impl<'a> Interp<'a> {
                     Ok(at) => at,
                     Err(diagnostic) => return Some(Err(diagnostic)),
                 };
+                let item = match self.bind_list_item(list.element.as_deref(), item.clone(), span) {
+                    Ok(item) => item,
+                    Err(diagnostic) => return Some(Err(diagnostic)),
+                };
                 let mut grown = items.to_vec();
-                grown.insert(at, item.clone());
+                grown.insert(at, item);
                 return Some(self.store_list(list, grown, Value::Void));
             }
             ("insert", _) => {
@@ -14933,6 +21018,18 @@ impl<'a> Interp<'a> {
     /// modifying pseudo-methods' in-place write: the object keeps its
     /// identity, so aliases see the change) and return the pseudo-method's
     /// own result.
+    fn bind_new_items(
+        &mut self,
+        list: &ListValue,
+        items: Vec<Value>,
+        span: crate::ast::Span,
+    ) -> Result<Vec<Value>, ExecError> {
+        items
+            .into_iter()
+            .map(|item| self.bind_list_item(list.element.as_deref(), item, span))
+            .collect()
+    }
+
     fn store_list(
         &mut self,
         list: &ListValue,
@@ -15034,6 +21131,28 @@ impl<'a> Interp<'a> {
         Ok(best)
     }
 
+    /// Evaluate one sampled operand inside the permanently atomic temporal
+    /// sampling boundary (EX-12). Sampling has no continuation, so a
+    /// synchronization action reached through a call is `E0425` (a
+    /// blocking clause 33 call `E0421`). The sample itself stays unknown,
+    /// and the diagnostic is kept for the run's report.
+    fn eval_sampled_operand(
+        &mut self,
+        expr: &Expr,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Value, ExecError> {
+        let result = self.within_boundary(AtomicBoundary::TemporalSampling, |this| {
+            this.eval(expr, frame, me)
+        });
+        if let Err(diagnostic @ ExecError::Diagnostic(_)) = &result
+            && !self.pending_diagnostics.contains(diagnostic)
+        {
+            self.pending_diagnostics.push(diagnostic.clone());
+        }
+        result
+    }
+
     /// Evaluate a temporal expression's propositions (`true(exp)` —
     /// `TRUE` or non-zero numeric, 12.1.1.1) and numeric repeat bounds
     /// once at this sampling point. The results are stored in the
@@ -15050,7 +21169,7 @@ impl<'a> Interp<'a> {
         let booleans = propositions
             .into_iter()
             .map(|expr| {
-                let value = match self.eval(expr, frame, me) {
+                let value = match self.eval_sampled_operand(expr, frame, me) {
                     Ok(Value::Bool(value)) => Some(value),
                     Ok(Value::Int(value)) => Some(value != 0),
                     _ => None,
@@ -15061,7 +21180,7 @@ impl<'a> Interp<'a> {
         let numerics = bounds
             .into_iter()
             .map(|expr| {
-                let value = match self.eval(expr, frame, me) {
+                let value = match self.eval_sampled_operand(expr, frame, me) {
                     Ok(Value::Int(value)) => Some(value),
                     _ => None,
                 };
@@ -15189,10 +21308,9 @@ impl<'a> Interp<'a> {
         // check is the backstop for the documented gaps (statics inside
         // template bodies).
         let declared = self
-            .static_events
-            .get(type_name)
-            .is_some_and(|events| events.iter().any(|event| event.name == event_name));
-        if !declared {
+            .names
+            .composed_static_index(type_name, Namespace::Event, event_name);
+        if declared.is_none() {
             return Err(self.error(
                 "E0401",
                 format!("unknown static event '{type_name}::{event_name}'"),
@@ -15201,8 +21319,8 @@ impl<'a> Interp<'a> {
         }
         let path = format!("{type_name}::{event_name}");
         self.emitted.insert(path.clone());
-        self.pad_log();
-        self.temporal_log[self.cycle as usize].record(&path);
+        self.append_shadow_occurrence(&path, None);
+        self.sample_clocked_monitors(&path);
         self.wake_tcm_listeners(&path);
         // The static on blocks: `static on <event>` of the declaring
         // type, plus every `on Type::event` block regardless of its
@@ -15305,6 +21423,7 @@ impl<'a> Interp<'a> {
                 };
                 match session {
                     Ok(session) => {
+                        self.hdl_sync = None;
                         self.hdl = Some(crate::hdl::SignalSource::Real(session));
                         Ok(Value::Void)
                     }
@@ -15312,55 +21431,56 @@ impl<'a> Interp<'a> {
                 }
             }
             "hdl_set" => {
-                if values.len() != 2 {
+                let [path, value] = values.as_slice() else {
                     return Err(self.error(
                         "E0402",
                         format!("'hdl_set' expects 2 arguments, got {}", values.len()),
                         span,
                     ));
-                }
-                let [path, value] = values.as_slice() else {
-                    unreachable!("checked the count");
                 };
                 let Value::Str(path) = path else {
                     return Err(self.error("E0402", "hdl_set expects a signal path string", span));
                 };
-                let Some(value) = as_i64(value) else {
+                if !matches!(value, Value::Mvl(_)) && as_i128(value).is_none() {
                     return Err(self.error(
                         "E0402",
-                        "hdl_set expects an integer (or boolean) value",
+                        "hdl_set expects an integer (or boolean) or MVL vector value",
                         span,
                     ));
-                };
-                if self.hdl.is_none() {
-                    return Err(not_loaded());
                 }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().set(path, value, cycle) {
+                let Some(signals) = self.hdl.as_mut() else {
+                    return Err(not_loaded());
+                };
+                // The same transport as a `'path'` assignment (HDL-09).
+                let written = match value {
+                    Value::Mvl(vector) => signals.set_vector(path, vector, cycle),
+                    _ => signals.write_integer(path, as_i128(value).unwrap_or(0), None, cycle),
+                };
+                match written {
                     Ok(()) => Ok(Value::Void),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
             }
             "hdl_get" => {
-                if values.len() != 1 {
+                let [path] = values.as_slice() else {
                     return Err(self.error(
                         "E0402",
                         format!("'hdl_get' expects 1 argument, got {}", values.len()),
                         span,
                     ));
-                }
-                let [path] = values.as_slice() else {
-                    unreachable!("checked the count");
                 };
                 let Value::Str(path) = path else {
                     return Err(self.error("E0402", "hdl_get expects a signal path string", span));
                 };
-                if self.hdl.is_none() {
-                    return Err(not_loaded());
-                }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().get(path, cycle) {
-                    Ok(value) => Ok(Value::Int(value)),
+                let Some(signals) = self.hdl.as_mut() else {
+                    return Err(not_loaded());
+                };
+                // The same transport as a `'path'` read (HDL-09).
+                match signals.read(path, cycle) {
+                    Ok(crate::hdl::PortValue::Int(value)) => Ok(Value::Int(value)),
+                    Ok(crate::hdl::PortValue::Vector(vector)) => Ok(Value::Mvl(vector)),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
             }
@@ -15384,10 +21504,38 @@ impl<'a> Interp<'a> {
                 if self.hdl.is_none() {
                     return Err(not_loaded());
                 }
+                if self.hdl_sync.is_some() {
+                    return Err(self.error(
+                        "E0920",
+                        "'hdl_run' cannot be called while 'hdl_sync' advances the simulator",
+                        span,
+                    ));
+                }
                 match self.hdl.as_mut().unwrap().run(delay as u64) {
                     Ok(()) => Ok(Value::Void),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
+            }
+            "hdl_sync" => {
+                let [ticks] = values.as_slice() else {
+                    return Err(self.error(
+                        "E0402",
+                        format!("'hdl_sync' expects 1 argument, got {}", values.len()),
+                        span,
+                    ));
+                };
+                let Some(ticks) = as_i64(ticks).filter(|&ticks| ticks > 0) else {
+                    return Err(self.error(
+                        "E0402",
+                        "hdl_sync expects a positive number of ticks per cycle",
+                        span,
+                    ));
+                };
+                if self.hdl.is_none() {
+                    return Err(not_loaded());
+                }
+                self.hdl_sync = Some(ticks as u64);
+                Ok(Value::Void)
             }
             "hdl_finish" => {
                 if !values.is_empty() {
@@ -15397,6 +21545,7 @@ impl<'a> Interp<'a> {
                         span,
                     ));
                 }
+                self.hdl_sync = None;
                 if let Some(mut session) = self.hdl.take() {
                     session
                         .finish_checked()
@@ -15453,7 +21602,9 @@ impl<'a> Interp<'a> {
         owner: Option<usize>,
     ) -> Result<Value, ExecError> {
         let previous = std::mem::replace(&mut self.evaluating_coverage, true);
-        let result = self.atomic_value(|this| this.eval(expr, frame, owner));
+        let result = self.within_boundary(AtomicBoundary::CoverageObservation, |this| {
+            this.eval(expr, frame, owner)
+        });
         self.evaluating_coverage = previous;
         result
     }
@@ -15466,6 +21617,56 @@ impl<'a> Interp<'a> {
         let result = execute(self);
         self.atomic_depth -= 1;
         result
+    }
+
+    /// Run `execute` inside a permanently atomic boundary (EX-04): the
+    /// region is atomic and any synchronization action reached inside it
+    /// reports `E0425`.
+    fn within_boundary<T>(
+        &mut self,
+        boundary: AtomicBoundary,
+        execute: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.atomic_depth += 1;
+        self.atomic_boundaries.push(boundary);
+        let result = execute(self);
+        self.atomic_boundaries.pop();
+        self.atomic_depth -= 1;
+        result
+    }
+
+    /// `E0421` for a clause 33 blocking call that cannot suspend here.
+    /// Inside a permanently atomic boundary the message names it.
+    fn blocking_call_error(&self, span: crate::ast::Span) -> ExecError {
+        let message = match self.atomic_boundaries.last() {
+            Some(boundary) => format!(
+                "the blocking call suspends this coroutine until the resource is available, which {} cannot do: the region is atomic (clause 33)",
+                boundary.describe()
+            ),
+            None => "the blocking call suspends this coroutine until the resource is available — it needs a TCM context (clause 33)".to_owned(),
+        };
+        self.error("E0421", message, span)
+    }
+
+    /// `E0425` when a synchronization action (`action` names it) runs
+    /// inside a permanently atomic boundary. The innermost boundary is
+    /// the one that could not yield.
+    fn reject_boundary_suspension(
+        &self,
+        action: &str,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let Some(boundary) = self.atomic_boundaries.last() else {
+            return Ok(());
+        };
+        Err(self.error(
+            "E0425",
+            format!(
+                "{action} cannot run inside {}: the region is atomic and has no continuation, so it cannot suspend or advance time",
+                boundary.describe()
+            ),
+            span,
+        ))
     }
 
     fn eval(
@@ -15499,6 +21700,12 @@ impl<'a> Interp<'a> {
                 .evaluations
                 .last()
                 .is_some_and(|state| state.level + 1 == self.exec_context.len());
+        if self.is_get_next_item(receiver, name, args.len()) {
+            if !active {
+                return Err(self.no_item_context(span));
+            }
+            return self.get_next_item(receiver, caller, span);
+        }
         if !active {
             let owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
             return self.call_method_on_type(receiver, &owner, name, args, span);
@@ -15527,7 +21734,7 @@ impl<'a> Interp<'a> {
             }
             None => {
                 let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
-                if !resolve_method_blocks(self.types, &method_owner, name, span)
+                if !resolve_method_blocks(self.types, self.names, &method_owner, name, span)
                     .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static))
                 {
                     return self.call_method_on_type(receiver, &method_owner, name, args, span);
@@ -15593,22 +21800,22 @@ impl<'a> Interp<'a> {
                         expr.span(),
                     )
                 }),
-            Expr::BitLiteral { text, .. } => {
-                if based_value_is_mvl(text) {
-                    return Err(self.error(
-                        "E0402",
-                        format!("MVL literal '{text}' is not evaluated yet"),
-                        expr.span(),
-                    ));
-                }
+            Expr::BitLiteral { text, .. } if text.starts_with("0c") || text.starts_with("0C") => {
                 parse_int_literal(text).map(Value::Int).ok_or_else(|| {
                     self.error(
                         "E0402",
-                        format!("invalid based literal '{text}'"),
+                        format!("invalid character literal '{text}'"),
                         expr.span(),
                     )
                 })
             }
+            Expr::BitLiteral { text, .. } => match crate::numeral::parse_based(text) {
+                Ok(crate::numeral::Based::Mvl(vector)) => Ok(Value::Mvl(vector)),
+                Ok(crate::numeral::Based::Int(value)) => i128::try_from(value)
+                    .map(Value::Int)
+                    .map_err(|_| self.error("E0505", "based literal exceeds 127 bits", expr.span())),
+                Err(error) => Err(self.error(error.code(), error.message(text), expr.span())),
+            },
             Expr::BoolLiteral { value, .. } => Ok(Value::Bool(*value)),
             Expr::StringLiteral { value, .. } => Ok(Value::Str(unescape(value))),
             // A template value formal substitutes to a constant at
@@ -15630,6 +21837,12 @@ impl<'a> Interp<'a> {
                 if let Some(port) = name.strip_suffix('$') {
                     return self.read_port_value(port, me, *span);
                 }
+                // `$0`-`$N` — the last successful string match's captures
+                // (clause 4.12); see `match_captures`.
+                if let Some(index) = crate::string_match::capture_variable(name) {
+                    let text = self.match_captures.get(index).cloned();
+                    return Ok(Value::Str(text.unwrap_or_default()));
+                }
                 // `define` constants.
                 if let Some(value) = self.defines.get(name) {
                     return Ok(value.clone());
@@ -15638,10 +21851,12 @@ impl<'a> Interp<'a> {
                 if name == "NULL" {
                     return Ok(Value::Void);
                 }
-                // Objection identifiers: values are irrelevant to the
-                // inline subset.
+                // The objection kind raise/drop_objection count.
                 if name == "TEST_DONE" {
-                    return Ok(Value::Int(0));
+                    return Ok(Value::Enum {
+                        type_name: OBJECTION_KIND.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // The predefined named numeric constants are also
                 // available to the select-choice evaluator.
@@ -15691,26 +21906,30 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let types: &[crate::elab::ElaboratedType] = self.types;
-                for t in types.iter().filter(|t| t.kind == DeclarationKind::Type) {
-                    if t.enumerals.iter().any(|e| e.name == *name) {
-                        return Ok(Value::Enum {
-                            type_name: t.name.clone(),
-                            name: name.clone(),
-                        });
-                    }
+                // The declared type the context asks for picks among
+                // several declaring types, as in the type pass.
+                let expected = self
+                    .expected_type
+                    .as_ref()
+                    .and_then(|ty| self.resolved_hint_type(ty, 0));
+                let expected = match &expected {
+                    Some(TypeExpr::Named { name, .. }) => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(owner) = self.names.bind_enumerand(name, expected) {
+                    return Ok(Value::Enum {
+                        type_name: owner.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // Inline enumeral lists on fields: `[imm, reg]` etc.
-                for t in types {
-                    for field in &t.fields {
-                        if let TypeExpr::InlineEnum { names, .. } = &field.ty
-                            && names.iter().any(|n| n == name)
-                        {
-                            return Ok(Value::Enum {
-                                type_name: inline_enum_key(names),
-                                name: name.clone(),
-                            });
-                        }
-                    }
+                if let Some((ty, field)) = self.names.inline_enumerand_field(name)
+                    && let TypeExpr::InlineEnum { names, .. } = &types[ty].fields[field].ty
+                {
+                    return Ok(Value::Enum {
+                        type_name: inline_enum_key(names),
+                        name: name.clone(),
+                    });
                 }
                 // Message-verbosity levels — the fallback when nothing in
                 // the program declares a same-named enumerand (a declared
@@ -15723,6 +21942,14 @@ impl<'a> Interp<'a> {
                         _ => 2,
                     };
                     return Ok(Value::Int(level));
+                }
+                // The predefined check effects (16.3.6), shadowed the
+                // same way by a declared enumerand of the same name.
+                if CHECK_EFFECT_NAMES.contains(&name.as_str()) {
+                    return Ok(Value::Enum {
+                        type_name: CHECK_EFFECT.to_owned(),
+                        name: name.clone(),
+                    });
                 }
                 // Clause 4.4.5.3 name resolution: for a path-less name,
                 // the resolver checks the literal name `global` (which
@@ -15832,13 +22059,11 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| {
-                            if name == "apply" {
-                                this.call_list_apply(&list, args, frame, me, *span)
-                            } else {
-                                this.call_list_split(&list, args, frame, me, *span)
-                            }
-                        });
+                        return if name == "apply" {
+ self.call_list_apply(&list, args, frame, me, *span)
+ } else {
+ self.call_list_split(&list, args, frame, me, *span)
+ };
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15847,7 +22072,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_resize(&list, object, args, frame, me, *span));
+                        return self.call_list_resize(&list, object, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15857,7 +22082,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_query(&list, name, args, frame, me, *span));
+                        return self.call_list_query(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15867,12 +22092,12 @@ impl<'a> Interp<'a> {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
                         if matches!(name.as_str(), "all_different" | "unique") {
-                            return self.atomic_value(|this| this.call_list_distinct(&list, name, args, frame, me, *span));
+                            return self.call_list_distinct(&list, name, args, frame, me, *span);
                         }
                         if matches!(name.as_str(), "sort" | "sort_by_field") {
-                            return self.atomic_value(|this| this.call_list_sort(&list, name, args, frame, me, *span));
+                            return self.call_list_sort(&list, name, args, frame, me, *span);
                         }
-                        return self.atomic_value(|this| this.call_list_extreme(&list, name, args, frame, me, *span));
+                        return self.call_list_extreme(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15886,7 +22111,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.atomic_value(|this| this.call_list_aggregate(&list, name, args, frame, me, *span));
+                        return self.call_list_aggregate(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -15896,9 +22121,10 @@ impl<'a> Interp<'a> {
                 // use it, and best-effort: a builtin or unknown callee
                 // contributes no hints (the call itself reports its own
                 // error).
-                let hints = if args.iter().any(expr_needs_context) {
+                let mut hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else { Vec::new() };
+                self.hint_list_items(&mut hints, callee, args, frame, me);
                 let mut values = Vec::with_capacity(args.len());
                 for (position, arg) in args.iter().enumerate() {
                     let hint = hints.get(position).cloned().unwrap_or(None);
@@ -15906,7 +22132,9 @@ impl<'a> Interp<'a> {
                 }
                 match callee.as_ref() {
                     Expr::Ident { name, .. } => {
-                        if crate::builtins::is_builtin_routine(name) {
+                        if crate::builtins::is_builtin_routine(name)
+                            && !self.bare_annotation_api_name_is_user_method(name, me)
+                        {
                             return self.call_builtin(name, values, *span, me);
                         }
                         if me.is_none()
@@ -15921,24 +22149,32 @@ impl<'a> Interp<'a> {
                                 *span,
                             ));
                         };
+                        if self.is_out_method_port_call(index, name) {
+                            return self.call_method_port(index, name, values, *span, frame);
+                        }
                         self.call_value_method(index, name, values, *span, frame)
                     }
                     Expr::MemberAccess { object, name, .. } => {
-                        // Objection/other builtins called through an
-                        // instance (`driver.raise_objection(...)`) route
-                        // to the builtin table first.
-                        if crate::builtins::is_builtin_routine(name) {
-                            return self.call_builtin(name, values, *span, me);
-                        }
                         // `@T.method(args)` — the clause 35.4
                         // annotation API on the annotation type:
                         // dispatched on the name, no receiver value.
+                        // Ahead of the builtin table: the API names are
+                        // builtins too (for their bare-call diagnostics).
                         if let Expr::AnnotationTypeRef {
                             name: type_name, ..
                         } = object.as_ref()
                         {
                             return self
                                 .call_annotation_type_method(type_name, name, &values, *span);
+                        }
+                        // Objection/other builtins called through an
+                        // instance (`driver.raise_objection(...)`) route
+                        // to the builtin table first. The clause 35.4
+                        // API names are builtins only for their bare
+                        // spelling: on an ordinary receiver they are
+                        // ordinary method calls.
+                        if crate::builtins::is_builtin_routine(name) && !is_annotation_api_name(name) {
+                            return self.call_builtin(name, values, *span, me);
                         }
                         // The predefined `covers` (14.9), `files` (30.5)
                         // and `table_manager` (32.3) singletons are
@@ -15953,8 +22189,8 @@ impl<'a> Interp<'a> {
                                 || singleton == "files"
                                 || singleton == "table_manager")
                             && !frame.locals.contains_key(singleton)
-                            && !me
-                                .is_some_and(|index| self.instances[index].get(singleton).is_some())
+                            && me
+                                .is_none_or(|index| self.instances[index].get(singleton).is_none())
                         {
                             return match singleton.as_str() {
                                 "covers" => self.call_covers_method(name, values, *span),
@@ -15992,20 +22228,13 @@ impl<'a> Interp<'a> {
                                         _ => None,
                                     });
                                 if let Some(interface_name) = interface_name {
-                                    let declares = self
-                                        .types
-                                        .iter()
-                                        .find(|t| {
-                                            t.name == interface_name
-                                                && t.kind == DeclarationKind::Interface
-                                        })
-                                        .is_some_and(|t| t.methods.iter().any(|m| m.name == *name));
+                                    let declares = self.type_named(&interface_name).filter(|t| t.kind == DeclarationKind::Interface)
+                                        .is_some_and(|t| self.method_of(t, name).is_some());
                                     if declares {
                                         let type_name = self.instances[index].type_name.clone();
-                                        let types: &[crate::elab::ElaboratedType] = self.types;
                                         let provides =
-                                            types.iter().find(|t| t.name == type_name).is_some_and(
-                                                |t| t.methods.iter().any(|m| m.name == *name),
+                                            self.type_named(&type_name).is_some_and(
+                                                |t| self.method_of(t, name).is_some(),
                                             );
                                         if !provides {
                                             return Err(self.error(
@@ -16017,6 +22246,9 @@ impl<'a> Interp<'a> {
                                             ));
                                         }
                                     }
+                                }
+                                if self.is_out_method_port_call(index, name) {
+                                    return self.call_method_port(index, name, values, *span, frame);
                                 }
                                 self.call_value_method(index, name, values, *span, frame)
                             }
@@ -16145,6 +22377,22 @@ impl<'a> Interp<'a> {
                             Some(TypeExpr::Scalar { base: ScalarBase::Int, width: None, span: index.span() }),
                             index, frame, me,
                         )?;
+                if let (Value::Mvl(vector), Value::Int(i)) = (&base_value, &index_value) {
+                    return usize::try_from(*i)
+                        .ok()
+                        .and_then(|bit| vector.bit(bit))
+                        .map(Value::Mvl)
+                        .ok_or_else(|| {
+                            self.error(
+                                "E0780",
+                                format!(
+                                    "bit index {i} is outside the {}-bit MVL vector",
+                                    vector.width()
+                                ),
+                                *span,
+                            )
+                        });
+                }
                 let (Value::List(list), Value::Int(i)) = (&base_value, &index_value) else {
                     return Err(self.error(
                         "E0402",
@@ -16172,7 +22420,7 @@ impl<'a> Interp<'a> {
                     .is_some_and(|ty| matches!(ty, TypeExpr::List { .. }));
                 let mut values = Vec::new();
                 for item in items {
-                    let value = if nested {
+                    let value = if nested || self.is_shared_enumerand(item) {
                         self.eval_with_hint(element.clone(), item, frame, me)?
                     } else {
                         self.eval(item, frame, me)?
@@ -16234,8 +22482,30 @@ impl<'a> Interp<'a> {
                     let lhs_ty = self.static_type_of(lhs, frame, me);
                     let rhs_ty = self.static_type_of(rhs, frame, me);
                     let precision = precision_context(lhs_ty.as_ref(), rhs_ty.as_ref());
-                    let l = self.eval(lhs, frame, me)?;
-                    let r = self.eval(rhs, frame, me)?;
+                    let mut l = self.eval(lhs, frame, me)?;
+                    let mut r = self.eval(rhs, frame, me)?;
+                    // A sized literal beside a vector in a bitwise operator
+                    // is read at its declared width (LANG-29), so a mask
+                    // such as `8'hF0` combines with an 8-bit vector.
+                    if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+                        if matches!(l, Value::Mvl(_)) && matches!(r, Value::Int(_)) {
+                            r = sized_literal_vector(rhs).map_or(r, Value::Mvl);
+                        } else if matches!(r, Value::Mvl(_)) && matches!(l, Value::Int(_)) {
+                            l = sized_literal_vector(lhs).map_or(l, Value::Mvl);
+                        }
+                    }
+                    if matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                    ) {
+                        self.retype_bare_enumeral(lhs, &mut l, &r);
+                        self.retype_bare_enumeral(rhs, &mut r, &l);
+                    }
                     self.apply_binary(*op, l, r, *span, &precision)
                 }
             },
@@ -16244,13 +22514,19 @@ impl<'a> Interp<'a> {
                 expr: inner,
                 span,
             } => {
-                let value = self.eval(inner, frame, me)?;
+                let mut value = self.eval(inner, frame, me)?;
+                // A sign makes a vector an integer (LANG-29), like any
+                // other arithmetic.
+                if matches!(op, UnaryOp::Negate | UnaryOp::Plus) && matches!(value, Value::Mvl(_)) {
+                    value = self.mvl_operand_to_int(value, *span)?;
+                }
                 match (op, value) {
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
                     (UnaryOp::Negate, Value::Int(i)) => i.checked_neg().map(Value::Int).ok_or_else(|| self.error("E0402", "integer negation overflow", *span)),
                     (UnaryOp::Negate, Value::Real(r)) => Ok(Value::Real(-r)),
                     (UnaryOp::Plus, value @ (Value::Int(_) | Value::Real(_))) => Ok(value),
                     (UnaryOp::BitNot, Value::Int(i)) => Ok(Value::Int(!i)),
+                    (UnaryOp::BitNot, Value::Mvl(vector)) => Ok(Value::Mvl(vector.complement())),
                     // The clause 31 unary shapes on a custom numeric
                     // value (T7.3): numeric_unary_minus/plus/bit_not
                     // write into a fresh result instance. A logical
@@ -16290,17 +22566,35 @@ impl<'a> Interp<'a> {
                 if matches!(value, Value::Custom { .. }) {
                     return self.custom_numeric_as_a(value, ty, *span);
                 }
-                if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty) {
-                    let types: &[crate::elab::ElaboratedType] = self.types;
-                    if let Ok(index) = usize::try_from(*index)
-                        && let Some(declared) = types.iter().find(|t| t.name == *name)
-                        && let Some(enumeral) = declared.enumerals.get(index)
-                    {
-                        return Ok(Value::Enum {
-                            type_name: name.clone(),
-                            name: enumeral.name.clone(),
-                        });
-                    }
+                // An MVL vector (LANG-29) is never truncated by a cast:
+                // the target applies the width-on-store rule. A list is
+                // cast into a new list, so the source keeps its vectors.
+                if matches!(value, Value::Mvl(_)) {
+                    return self.bind_slot_value(value, Some(ty), *span);
+                }
+                if let Value::List(list) = &value
+                    && list
+                        .items
+                        .borrow()
+                        .iter()
+                        .any(|item| matches!(item, Value::Mvl(_) | Value::List(_)))
+                {
+                    let items = list.items.borrow().clone();
+                    let copy = ListValue {
+                        items: Rc::new(RefCell::new(items)),
+                        element: list.element.clone(),
+                    };
+                    return self.bind_slot_value(Value::List(copy), Some(ty), *span);
+                }
+                if let (Value::Int(index), TypeExpr::Named { name, .. }) = (&value, ty)
+                    && let Ok(index) = usize::try_from(*index)
+                    && let Some(declared) = self.type_named(name)
+                    && let Some(enumeral) = declared.enumerals.get(index)
+                {
+                    return Ok(Value::Enum {
+                        type_name: name.clone(),
+                        name: enumeral.name.clone(),
+                    });
                 }
                 if let (Value::Int(index), TypeExpr::InlineEnum { names, .. }) = (&value, ty)
                     && let Ok(index) = usize::try_from(*index)
@@ -16358,6 +22652,61 @@ impl<'a> Interp<'a> {
                 }
                 Ok(value)
             }
+            Expr::BitConcat { items, span } => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut inner = item;
+                    while let Expr::Paren { expr, .. } = inner {
+                        inner = expr;
+                    }
+                    // A sized based literal contributes its declared width
+                    // even when it has no logic letter.
+                    if let Expr::BitLiteral { text, .. } = inner
+                        && !text.starts_with("0c")
+                        && !text.starts_with("0C")
+                    {
+                        match crate::numeral::parse_based_vector(text) {
+                            Ok(vector) => parts.push(vector),
+                            Err(error) => {
+                                return Err(self.error(error.code(), error.message(text), inner.span()));
+                            }
+                        }
+                        continue;
+                    }
+                    match self.eval_with_hint(None, item, frame, me)? {
+                        Value::Mvl(vector) => parts.push(vector),
+                        Value::Bool(bit) => parts.push(crate::numeral::MvlVector {
+                            bits: vec![if bit {
+                                crate::hdl::Mvl::One
+                            } else {
+                                crate::hdl::Mvl::Zero
+                            }],
+                        }),
+                        other => {
+                            return Err(self.error(
+                                "E0783",
+                                format!(
+                                    "a bit concatenation operand needs a known width, but this is {}",
+                                    self.value_kind(&other)
+                                ),
+                                item.span(),
+                            ));
+                        }
+                    }
+                }
+                crate::numeral::MvlVector::concat(&parts)
+                    .map(Value::Mvl)
+                    .ok_or_else(|| {
+                        self.error(
+                            "E0784",
+                            format!(
+                                "the bit concatenation is wider than {} bits",
+                                crate::numeral::MAX_WIDTH
+                            ),
+                            *span,
+                        )
+                    })
+            }
             Expr::SetOfValues { ty, full, .. } => {
                 Ok(Value::Set(vec![self.reflected_type_range(ty, *full)?]))
             }
@@ -16367,14 +22716,34 @@ impl<'a> Interp<'a> {
                 low,
                 span,
             } => {
-                let Value::Int(value) = self.eval(base, frame, me)? else {
-                    return Err(self.error("E0402", "bit slice expects an integer", *span));
-                };
+                let base_value = self.eval(base, frame, me)?;
                 let Value::Int(h) = self.eval(high, frame, me)? else {
                     return Err(self.error("E0402", "slice bound must be an integer", *span));
                 };
                 let Value::Int(l) = self.eval(low, frame, me)? else {
                     return Err(self.error("E0402", "slice bound must be an integer", *span));
+                };
+                // A vector slice keeps the nine states (LANG-29); bit 0 is
+                // the least significant bit.
+                if let Value::Mvl(vector) = &base_value {
+                    return match (usize::try_from(h), usize::try_from(l)) {
+                        (Ok(h), Ok(l)) => vector.slice(h, l),
+                        _ => None,
+                    }
+                    .map(Value::Mvl)
+                    .ok_or_else(|| {
+                        self.error(
+                            "E0780",
+                            format!(
+                                "bit slice [{h}:{l}] is outside the {}-bit MVL vector",
+                                vector.width()
+                            ),
+                            *span,
+                        )
+                    });
+                }
+                let Value::Int(value) = base_value else {
+                    return Err(self.error("E0402", "bit slice expects an integer", *span));
                 };
                 if l < 0 || h < l || h >= 127 {
                     return Err(self.error("E0402", "bit slice range invalid", *span));
@@ -16396,14 +22765,14 @@ impl<'a> Interp<'a> {
                             // the left does not consume a distinct set member.
                             let mut candidates = Vec::with_capacity(items.len());
                             for item in items {
-                                candidates.push(self.eval_with_hint(None, item, frame, me)?);
+                                candidates.push(self.eval_with_hint(value_enum_hint(&value), item, frame, me)?);
                             }
                             let values = list.items.borrow().clone();
                             self.list_membership(&values, &candidates, false, *span)?
                         } else {
                             let mut found = false;
                             for item in items {
-                                let item_value = self.eval_with_hint(None, item, frame, me)?;
+                                let item_value = self.eval_with_hint(value_enum_hint(&value), item, frame, me)?;
                                 if self.membership_equal(&value, &item_value, *span)? {
                                     found = true;
                                     break;
@@ -16413,9 +22782,20 @@ impl<'a> Interp<'a> {
                         }
                     }
                     crate::ast::InSetExpr::Range(low, high) => {
-                        let low = self.set_literal_bound(low, frame, me, *span)?;
-                        let high = self.set_literal_bound(high, frame, me, *span)?;
+                        let hint = value_enum_hint(&value);
+                        let low = self.set_literal_bound(hint.clone(), low, frame, me, *span)?;
+                        let high = self.set_literal_bound(hint, high, frame, me, *span)?;
                         self.set_membership(&value, &[(low, high)], *span)?
+                    }
+                    // A mixed literal (`[3, 7 .. 9]`): membership in the
+                    // union of its parts' intervals (a list on the left
+                    // is contained when each of its values is).
+                    crate::ast::InSetExpr::Union(_) => {
+                        let Value::Set(intervals) = self.eval_set_literal(set, *span, frame, me)?
+                        else {
+                            unreachable!("a set literal evaluates to a set");
+                        };
+                        self.set_membership(&value, &intervals, *span)?
                     }
                     crate::ast::InSetExpr::Expr(set_expr) => {
                         let container = self.eval_with_hint(None, set_expr, frame, me)?;
@@ -16550,11 +22930,7 @@ impl<'a> Interp<'a> {
                 flow?;
                 Ok(value.unwrap_or(Value::Void))
             }
-            Expr::Select { span, .. } => Err(self.error(
-                "E0402",
-                "select distribution expressions are not evaluated yet",
-                *span,
-            )),
+            Expr::Select { arms, span } => self.eval_action_select(arms, frame, me, *span),
             Expr::AnnotationTypeRef { name, span } => {
                 // A bare `@name` has no value (clause 35.4): the
                 // annotation type exists as the receiver of its API
@@ -16682,8 +23058,9 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().get(path, cycle) {
-                    Ok(value) => Ok(Value::Int(value)),
+                match self.hdl.as_mut().unwrap().read(path, cycle) {
+                    Ok(crate::hdl::PortValue::Int(value)) => Ok(Value::Int(value)),
+                    Ok(crate::hdl::PortValue::Vector(vector)) => Ok(Value::Mvl(vector)),
                     Err(msg) => Err(self.error("E0408", msg, *span)),
                 }
             }
@@ -16893,13 +23270,10 @@ impl<'a> Interp<'a> {
                     Value::Object(index) => {
                         let declared_view =
                             self.type_is_a(&self.instances[*index].type_name, &view_name);
-                        self.types.iter().find(|ty| ty.name == view_name).map_or(
-                            declared_view,
-                            |view| {
-                                self.instance_in_view_family(*index, view)
-                                    && self.instance_matches_view(*index, view, declared_view)
-                            },
-                        )
+                        self.type_named(&view_name).map_or(declared_view, |view| {
+                            self.instance_in_view_family(*index, view)
+                                && self.instance_matches_view(*index, view, declared_view)
+                        })
                     }
                     _ => false,
                 })
@@ -16941,7 +23315,7 @@ impl<'a> Interp<'a> {
             if current == target {
                 return true;
             }
-            let Some(declared) = self.types.iter().find(|t| t.name == current) else {
+            let Some(declared) = self.type_named(current) else {
                 return false;
             };
             match &declared.base {
@@ -16954,9 +23328,8 @@ impl<'a> Interp<'a> {
 
     /// Whether `name` declares an interface (clause 6.13).
     fn is_interface(&self, name: &str) -> bool {
-        self.types
-            .iter()
-            .any(|t| t.name == name && t.kind == DeclarationKind::Interface)
+        self.type_named(name)
+            .is_some_and(|t| t.kind == DeclarationKind::Interface)
     }
 
     /// Whether interface `name` is `target` or inherits from it (clause
@@ -16972,9 +23345,8 @@ impl<'a> Interp<'a> {
                 return true;
             }
             if let Some(declared) = self
-                .types
-                .iter()
-                .find(|t| t.name == current && t.kind == DeclarationKind::Interface)
+                .type_named(&current)
+                .filter(|t| t.kind == DeclarationKind::Interface)
             {
                 for base in &declared.interface_bases {
                     stack.push(base.clone());
@@ -16990,7 +23362,7 @@ impl<'a> Interp<'a> {
     /// carries the like-chain bases' and the extend blocks' interfaces,
     /// so subtypes implement their base's interfaces.
     fn implements_interface(&self, type_name: &str, iface: &str) -> bool {
-        let Some(declared) = self.types.iter().find(|t| t.name == type_name) else {
+        let Some(declared) = self.type_named(type_name) else {
             return false;
         };
         declared
@@ -17023,9 +23395,8 @@ impl<'a> Interp<'a> {
         }
         if let TypeExpr::Named { name, .. } = ty
             && let Some(declared) = self
-                .types
-                .iter()
-                .find(|entry| entry.name == *name && entry.kind == DeclarationKind::Type)
+                .type_named(name)
+                .filter(|entry| entry.kind == DeclarationKind::Type)
             && let Some(underlying) = &declared.underlying
         {
             return self.resolved_hint_type(underlying, depth + 1);
@@ -17067,7 +23438,7 @@ impl<'a> Interp<'a> {
                 name: self.instances.get(*index)?.type_name.clone(),
                 span,
             },
-            Value::Enum { type_name, .. } if self.types.iter().any(|ty| ty.name == *type_name) => {
+            Value::Enum { type_name, .. } if self.type_named(type_name).is_some() => {
                 TypeExpr::Named {
                     name: type_name.clone(),
                     span,
@@ -17137,11 +23508,9 @@ impl<'a> Interp<'a> {
                         return Some(resolve(owner, &field.ty));
                     }
                     let type_name = &self.instances[index].type_name;
-                    let types: &[crate::elab::ElaboratedType] = self.types;
-                    return types
-                        .iter()
-                        .find(|t| t.name == *type_name)
-                        .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                    return self
+                        .type_named(type_name)
+                        .and_then(|t| self.field_of(t, name))
                         .map(|f| resolve(type_name, &f.ty));
                 }
                 None
@@ -17160,22 +23529,15 @@ impl<'a> Interp<'a> {
                     TypeExpr::WhenQualified { value, base, .. } => when_view_name(&value, &base)?,
                     _ => return None,
                 };
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                types
-                    .iter()
-                    .find(|t| t.name == type_name)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                self.type_named(&type_name)
+                    .and_then(|t| self.field_of(t, name))
                     .map(|f| resolve(&type_name, &f.ty))
             }
             Expr::StaticAccess {
                 type_name, member, ..
             } => {
                 let owner = self.static_field_owner_from(type_name, member)?;
-                let field = self
-                    .static_fields
-                    .get(&owner)?
-                    .iter()
-                    .find(|field| field.name == *member)?;
+                let field = self.static_field_of(&owner, member)?;
                 Some(resolve(&owner, &field.ty))
             }
             _ => None,
@@ -17219,20 +23581,15 @@ impl<'a> Interp<'a> {
                     }
                     let owner = &self.instances[index].type_name;
                     if let Some(field) = self
-                        .types
-                        .iter()
-                        .find(|ty| ty.name == *owner)
-                        .and_then(|ty| ty.fields.iter().find(|field| field.name == *name))
+                        .type_named(owner)
+                        .and_then(|ty| self.field_of(ty, name))
                     {
                         return Some(field.ty.clone());
                     }
                 }
                 if let Some(owner) = self.bare_static_field_owner(me, name) {
                     return self
-                        .static_fields
-                        .get(&owner)?
-                        .iter()
-                        .find(|field| field.name == *name)
+                        .static_field_of(&owner, name)
                         .map(|field| field.ty.clone());
                 }
                 None
@@ -17245,21 +23602,13 @@ impl<'a> Interp<'a> {
             } => {
                 let base = self.context_type_of(object, frame, me, depth + 1)?;
                 let owner = self.creation_type_name(&base)?;
-                self.types
-                    .iter()
-                    .find(|ty| ty.name == owner)?
-                    .fields
-                    .iter()
-                    .find(|field| field.name == *name)
+                self.field_of(self.type_named(&owner)?, name)
                     .map(|field| field.ty.clone())
             }
             Expr::StaticAccess {
                 type_name, member, ..
             } => self
-                .static_fields
-                .get(type_name)?
-                .iter()
-                .find(|field| field.name == *member)
+                .static_field_of(type_name, member)
                 .map(|field| field.ty.clone()),
             Expr::Index { base, .. } => match self
                 .resolved_hint_type(&self.context_type_of(base, frame, me, depth + 1)?, 0)?
@@ -17337,7 +23686,7 @@ impl<'a> Interp<'a> {
     fn bare_static_method_owner(&self, name: &str) -> Option<&str> {
         crate::elab::inherited_static_method_owner(
             self.types,
-            self.static_methods,
+            self.names,
             self.static_context.as_deref()?,
             name,
         )
@@ -17384,10 +23733,10 @@ impl<'a> Interp<'a> {
         name: &str,
         is_static: bool,
     ) -> Option<&'a MethodDecl> {
-        let methods = if is_static {
-            self.static_methods.get(owner)?
+        let methods: &'a [MethodDecl] = if is_static {
+            self.static_methods_from(owner, name)
         } else {
-            &self.types.iter().find(|ty| ty.name == owner)?.methods
+            self.methods_from(owner, name)
         };
         methods
             .iter()
@@ -17400,6 +23749,67 @@ impl<'a> Interp<'a> {
     /// or the callee cannot be resolved — the call itself reports its
     /// own error in those cases). The inference context for an untyped
     /// `evaluate { ... }` in an argument (4.17.7).
+    /// Whether evaluating a call's arguments can use the parameter types:
+    /// an untyped `evaluate`/`new`, or a bare enumerand several types declare.
+    fn args_need_context(&self, args: &[Expr]) -> bool {
+        args.iter()
+            .any(|arg| expr_needs_context(arg) || self.is_shared_enumerand(arg))
+    }
+
+    /// Whether `expr` is a bare enumerand several types declare, so the
+    /// context has to pick its type.
+    fn is_shared_enumerand(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
+    }
+
+    /// The types `list.add(item)` and its siblings (27.3) read an argument
+    /// holding a shared enumerand in: the element type for a bare item,
+    /// and for a list literal the row type of a nested receiver or the
+    /// receiver's own type when the literal is spliced.
+    fn hint_list_items(
+        &self,
+        hints: &mut Vec<Option<TypeExpr>>,
+        callee: &Expr,
+        args: &[Expr],
+        frame: &Frame,
+        me: Option<usize>,
+    ) {
+        let shared = |arg: &Expr| {
+            self.is_shared_enumerand(arg)
+                || matches!(arg, Expr::ListConcat { items, .. }
+                    if items.iter().any(|item| self.is_shared_enumerand(item)))
+        };
+        let Expr::MemberAccess { object, name, .. } = callee else {
+            return;
+        };
+        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+            || !args.iter().any(shared)
+        {
+            return;
+        }
+        let Some(receiver) = self
+            .contextual_type_of(object, frame, me)
+            .and_then(|ty| self.resolved_hint_type(&ty, 0))
+        else {
+            return;
+        };
+        let TypeExpr::List { element, .. } = &receiver else {
+            return;
+        };
+        let nested = matches!(
+            self.resolved_hint_type(element, 0),
+            Some(TypeExpr::List { .. })
+        );
+        hints.resize(args.len(), None);
+        for (hint, arg) in hints.iter_mut().zip(args) {
+            if self.is_shared_enumerand(arg) || nested && shared(arg) {
+                *hint = Some((**element).clone());
+            } else if shared(arg) {
+                *hint = Some(receiver.clone());
+            }
+        }
+    }
+
     fn call_arg_hints(
         &self,
         callee: &Expr,
@@ -17479,6 +23889,16 @@ impl<'a> Interp<'a> {
                 };
                 Ok(low <= *v && *v <= high)
             }
+            // A mixed literal matches when any of its parts does.
+            crate::ast::TableElem::Set(crate::ast::InSetExpr::Union(parts)) => {
+                for part in parts {
+                    let part = crate::ast::TableElem::Set(part.clone());
+                    if self.row_element_matches(&part, value, frame, me, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             // A general set expression: evaluate it to a set and test the
             // membership over its intervals (the item-wise shape's set
             // counterpart).
@@ -17524,11 +23944,10 @@ impl<'a> Interp<'a> {
                 if type_set_key(ty).as_deref() != Some(type_name.as_str()) {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 }
-                let types: &[crate::elab::ElaboratedType] = self.types;
-                let Some(declared) = types.iter().find(|t| t.name == *type_name) else {
+                if self.type_named(type_name).is_none() {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
-                };
-                match declared.enumerals.iter().position(|e| e.name == *name) {
+                }
+                match self.names.enumerand_ordinal(type_name, name) {
                     Some(index) => index as i128,
                     None => return Ok(false),
                 }
@@ -17536,6 +23955,36 @@ impl<'a> Interp<'a> {
             _ => return Err(self.error("E0412", "in_table element type mismatch", span)),
         };
         Ok(range.0 <= index && index <= range.1)
+    }
+
+    /// A bare enumeral that several types declare (every sequence kind
+    /// type declares `MAIN`) takes the type of the value it is compared
+    /// with (EX-14).
+    fn retype_bare_enumeral(&self, expr: &Expr, value: &mut Value, other: &Value) {
+        let Expr::Ident { name, .. } = expr else {
+            return;
+        };
+        let (
+            Value::Enum {
+                type_name,
+                name: held,
+            },
+            Value::Enum {
+                type_name: wanted, ..
+            },
+        ) = (value, other)
+        else {
+            return;
+        };
+        if held == name
+            && type_name != wanted
+            && self
+                .names
+                .composed_enumerand_owners(name)
+                .any(|owner| owner == wanted)
+        {
+            type_name.clone_from(wanted);
+        }
     }
 
     fn apply_binary(
@@ -17547,6 +23996,34 @@ impl<'a> Interp<'a> {
         precision: &Precision,
     ) -> Result<Value, ExecError> {
         self.eval_action(|this| this.apply_binary_inner(op, lhs, rhs, span, precision))
+    }
+
+    /// An MVL vector operand of a general operator: the integer its known
+    /// levels spell, or `E0507` when a bit is unknown.
+    fn mvl_operand_to_int(&self, value: Value, span: crate::ast::Span) -> Result<Value, ExecError> {
+        let Value::Mvl(vector) = value else {
+            return Ok(value);
+        };
+        match vector.integer_value() {
+            crate::numeral::IntegerRead::Value(known) => Ok(Value::Int(known)),
+            crate::numeral::IntegerRead::TooWide => Err(self.error(
+                "E0507",
+                format!(
+                    "MVL value {} is wider than a 127-bit integer",
+                    vector.render()
+                ),
+                span,
+            )),
+            crate::numeral::IntegerRead::Unknown(_) => Err(self.error(
+                "E0507",
+                format!(
+                    "MVL value {} has unknown bits; only ==, !=, the bitwise operators, shifts, \
+                     slices and concatenation accept an MVL value with unknown bits",
+                    vector.render()
+                ),
+                span,
+            )),
+        }
     }
 
     fn apply_binary_inner(
@@ -17571,6 +24048,61 @@ impl<'a> Interp<'a> {
         if matches!(lhs, Value::Custom { .. }) || matches!(rhs, Value::Custom { .. }) {
             return self.apply_custom_binary(op, lhs, rhs, span);
         }
+        // MVL operands (LANG-01): equality between two vectors compares
+        // the nine states exactly; anything else needs every bit to be a
+        // known level and then reads the vector as that unsigned integer.
+        let (lhs, rhs) = if matches!(lhs, Value::Mvl(_)) || matches!(rhs, Value::Mvl(_)) {
+            // Vector bitwise operators and shifts (LANG-29): bit by bit
+            // through the nine-state tables; the operand widths agree.
+            if let (Value::Mvl(a), Value::Mvl(b), BitAnd | BitOr | BitXor) = (&lhs, &rhs, op) {
+                let which = match op {
+                    BitAnd => crate::numeral::BitwiseOp::And,
+                    BitOr => crate::numeral::BitwiseOp::Or,
+                    _ => crate::numeral::BitwiseOp::Xor,
+                };
+                return a.bitwise(b, which).map(Value::Mvl).ok_or_else(|| {
+                    self.error(
+                        "E0782",
+                        format!(
+                            "the operands of a bitwise operator on MVL vectors must have the same \
+                             width, found {} and {} bits",
+                            a.width(),
+                            b.width()
+                        ),
+                        span,
+                    )
+                });
+            }
+            if let (Value::Mvl(a), Value::Int(count), ShiftLeft | ShiftRight) = (&lhs, &rhs, op) {
+                let Ok(count) = usize::try_from(*count) else {
+                    return Err(self.error(
+                        "E0780",
+                        format!("shift count {count} of an MVL vector is negative"),
+                        span,
+                    ));
+                };
+                return Ok(Value::Mvl(if op == ShiftLeft {
+                    a.shift_left(count)
+                } else {
+                    a.shift_right(count)
+                }));
+            }
+            if let (Value::Mvl(a), Value::Mvl(b), Eq | NotEq | IdentityEq | IdentityNe) =
+                (&lhs, &rhs, op)
+            {
+                let equal = a == b;
+                return Ok(Value::Bool(match op {
+                    Eq | IdentityEq => equal,
+                    _ => !equal,
+                }));
+            }
+            (
+                self.mvl_operand_to_int(lhs, span)?,
+                self.mvl_operand_to_int(rhs, span)?,
+            )
+        } else {
+            (lhs, rhs)
+        };
         match op {
             Eq | NotEq | IdentityEq | IdentityNe => {
                 let equal = match (&lhs, &rhs) {
@@ -17639,12 +24171,18 @@ impl<'a> Interp<'a> {
                         span,
                     ));
                 };
-                if let (Some(ta), Some(tb)) = (&a.element, &b.element)
-                    && ta != tb
-                {
+                if let (Some(ta), Some(tb)) = (&a.element, &b.element) {
+                    if ta != tb {
+                        return Err(self.error(
+                            "E0411",
+                            "list_ptr== operands must be lists of the same type",
+                            span,
+                        ));
+                    }
+                } else {
                     return Err(self.error(
                         "E0411",
-                        "list_ptr== operands must be lists of the same type",
+                        "list_ptr== operands must have known list types",
                         span,
                     ));
                 }
@@ -17776,41 +24314,148 @@ impl<'a> Interp<'a> {
                 let (Value::Str(text), Value::Str(pattern)) = (&lhs, &rhs) else {
                     return Err(err("string match"));
                 };
-                // `/.../` selects AWK-style regular expression matching
-                // (clause 4.12.3) — not implemented.
-                if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
-                    return Err(self.error(
-                        "E0410",
-                        "AWK-style regular expression string matching is not supported",
-                        span,
-                    ));
-                }
-                // Native matching (clause 4.12.2) is case insensitive and
-                // always matches the full string. Only a literal pattern —
-                // letters, digits, underscore and space — is evaluated;
-                // the meta-characters of the native pattern language are
-                // not implemented.
-                if !pattern
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ')
-                {
-                    return Err(self.error(
-                        "E0410",
-                        "native string matching with meta-characters is not supported",
-                        span,
-                    ));
-                }
-                let matched = text.to_lowercase() == pattern.to_lowercase();
+                // Native patterns (clause 4.12.2) and `/.../` AWK-style
+                // expressions (clause 4.12.3); see `crate::string_match`.
+                let matched = match crate::string_match::string_match(text, pattern) {
+                    Ok(matched) => matched,
+                    Err(crate::string_match::PatternError::Invalid(message)) => {
+                        return Err(self.error(
+                            "E0410",
+                            format!("invalid string-match pattern \"{pattern}\": {message}"),
+                            span,
+                        ));
+                    }
+                    Err(crate::string_match::PatternError::Unsupported(message)) => {
+                        return Err(self.error(
+                            "E0410",
+                            format!("unsupported string-match pattern \"{pattern}\": {message}"),
+                            span,
+                        ));
+                    }
+                };
+                // A successful match (of `~` or `!~`) replaces the `$0`-`$N`
+                // captures; a failed match leaves them as they were.
+                let matched = match matched {
+                    Some(captures) => {
+                        self.match_captures = captures;
+                        true
+                    }
+                    None => false,
+                };
                 Ok(Value::Bool(if op == Match { matched } else { !matched }))
             }
             LogicalAnd | LogicalOr | Imply => unreachable!("handled with short-circuiting"),
         }
     }
 
+    /// Whether a field a `when` view adds lives in a per-view slot of
+    /// the instance. A unit instance (`is instance`) does (GEN-17): it
+    /// is created when the slot is filled and generated as a child of
+    /// the unit tree. A unit reference also has a slot (GEN-18): it
+    /// holds the default unit object and is never generated.
     fn is_dynamic_subtype_field(&self, field: &crate::ast::Field) -> bool {
-        !field.is_static
-            && !self.is_unit_typed(&field.ty)
-            && !self.is_non_generatable_builtin(&field.ty)
+        !field.is_static && !self.is_non_generatable_builtin(&field.ty)
+    }
+
+    /// GEN-18: a `when` view that is no longer active releases the unit
+    /// objects (instances and references) held in its slots, so a later
+    /// activation of the view creates them anew.
+    fn release_inactive_view_units(&mut self, index: usize) {
+        let released: Vec<(usize, usize)> = self.instances[index]
+            .subtype_fields
+            .keys()
+            .copied()
+            .filter(|&(ty, slot)| {
+                let view = &self.types[ty];
+                self.is_unit_typed(&view.fields[slot].ty) && !self.active_when_view(index, view)
+            })
+            .collect();
+        for slot in released {
+            self.instances[index].subtype_fields.remove(&slot);
+        }
+    }
+
+    /// GEN-23: runs at every point a `when` view can change (a field
+    /// store, a qualified store, a `chosen_from` pick). Inactive views
+    /// release their units; once generation is over, a view that has
+    /// become active generates the unit instances it declares, so a
+    /// reactivated view's children are regenerated under their own
+    /// constraints. During generation `gen_unit_tree` does this work.
+    fn refresh_view_units(&mut self, index: usize) -> Result<(), ExecError> {
+        self.release_inactive_view_units(index);
+        if !self.post_generate_done {
+            return Ok(());
+        }
+        let types: &'a [crate::elab::ElaboratedType] = self.types;
+        let mut fresh = Vec::new();
+        for view in types
+            .iter()
+            .filter(|view| self.active_when_view(index, view))
+        {
+            for field in &view.fields {
+                if !field.is_instance || !self.is_unit_typed(&field.ty) {
+                    continue;
+                }
+                let Some((slot, _)) = self.subtype_field_slot(index, Some(&view.name), &field.name)
+                else {
+                    continue;
+                };
+                if !self.instances[index].subtype_fields.contains_key(&slot)
+                    && !fresh.iter().any(|(known, _)| *known == slot)
+                {
+                    fresh.push((slot, field));
+                }
+            }
+        }
+        for (slot, field) in fresh {
+            let value = self.initial_field_value(field)?;
+            self.instances[index]
+                .subtype_fields
+                .insert(slot, value.clone());
+            if let Value::Object(child) = value {
+                let keeps = self.reactivation_keeps(index, &field.name);
+                self.gen_object(child, &keeps)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// GEN-24: the constraints of the parent `index` that reach into the
+    /// reactivated child unit field `child`, rebased onto the child the
+    /// way `gen_unit_tree` does, so a child generated after the fact
+    /// meets the same constraints as one generated with its parent. Only
+    /// the parent's own and active-view constraints are read; the ones
+    /// an enclosing unit passes down are not known here (documented
+    /// limit), and a constraint that cannot be rebased is not enforced
+    /// on the late child (the post-generation check of a full
+    /// `gen_unit_tree` is not rerun).
+    fn reactivation_keeps(&mut self, index: usize, child: &str) -> Vec<KeepConstraint> {
+        let names = self.unit_instance_field_names(index);
+        let path = [child.to_owned()];
+        let directed: Vec<(KeepConstraint, Option<String>)> = self
+            .instance_constraints(index, None, |_, _| true)
+            .into_iter()
+            .map(|keep| (keep, self.declaring_active_view(index, keep)))
+            .filter(|(keep, _)| {
+                !keep.is_bind
+                    && expr_touches_paths(&keep.expr, &names)
+                    && expr_extends_path(&keep.expr, &path)
+            })
+            .map(|(keep, view)| (keep.clone(), view))
+            .collect();
+        let mut keeps = Vec::new();
+        for (keep, view) in directed {
+            let scope = UnitRebase {
+                parent: index,
+                view: view.as_deref(),
+                child,
+                children: &names,
+            };
+            if let Some(expr) = self.rebase_unit_constraint(&scope, &keep.expr) {
+                keeps.push(KeepConstraint { expr, ..keep });
+            }
+        }
+        keeps
     }
 
     fn subtype_field_slot(
@@ -17826,23 +24471,15 @@ impl<'a> Interp<'a> {
         }
         let types = self.types;
         let mut owner = types.iter().position(|ty| ty.name == view)?;
-        let mut slot = types[owner]
-            .fields
-            .iter()
-            .position(|field| field.name == name)?;
+        let mut slot = self.field_position(&types[owner], name)?;
         let declaration = &types[owner].fields[slot];
         if !self.is_dynamic_subtype_field(declaration) {
             return None;
         }
-        if types
-            .iter()
-            .find(|ty| ty.name == *nominal)
-            .is_some_and(|ty| {
-                ty.fields
-                    .iter()
-                    .any(|field| field.name == name && field.name_span == declaration.name_span)
-            })
-        {
+        if self.type_named(nominal).is_some_and(|ty| {
+            self.field_declared_at(ty, name, declaration.name_span)
+                .is_some()
+        }) {
             return None;
         }
         // Inherited copies of one declaration share a slot. Sibling views
@@ -17855,10 +24492,8 @@ impl<'a> Interp<'a> {
             else {
                 break;
             };
-            let Some(parent_slot) = types[parent]
-                .fields
-                .iter()
-                .position(|field| field.name == name && field.name_span == declaration.name_span)
+            let Some(parent_slot) =
+                self.field_declared_at(&types[parent], name, declaration.name_span)
             else {
                 break;
             };
@@ -17880,7 +24515,7 @@ impl<'a> Interp<'a> {
         if let Some(value) = self.instances[index].subtype_fields.get(&slot) {
             return Ok(Some(value.clone()));
         }
-        if field.no_gen || field.is_const || field.range_gen {
+        if field.no_gen || field.is_const || field.range_gen || self.is_unit_typed(&field.ty) {
             let value = self.initial_field_value(field)?;
             self.instances[index].subtype_fields.insert(slot, value);
         } else {
@@ -17888,7 +24523,7 @@ impl<'a> Interp<'a> {
             let parent = declaring_view
                 .base
                 .as_deref()
-                .and_then(|base| self.types.iter().find(|ty| ty.name == base));
+                .and_then(|base| self.type_named(base));
             let field_start = parent.map_or(0, |ty| ty.fields.len());
             let constraint_start = parent.map_or(0, |ty| ty.constraints.len());
             let checkpoint = (self.instances.len(), self.instances[index].clone());
@@ -18001,7 +24636,7 @@ impl<'a> Interp<'a> {
             if view.when_of.is_empty() {
                 continue;
             }
-            if !view.fields.iter().any(|f| f.name == field) {
+            if self.field_of(view, field).is_none() {
                 continue;
             }
             if !view_matches_qualifiers(view, qualifiers) {
@@ -18052,9 +24687,116 @@ impl<'a> Interp<'a> {
                 return Some(current.name.clone());
             }
             let base_name = current.base.as_deref()?;
-            current = self.types.iter().find(|t| t.name == base_name)?;
+            current = self.type_named(base_name)?;
         }
         None
+    }
+
+    /// The composed type named `name`, through the shared binding model
+    /// (TS-01 slice 5; the first type of that name).
+    fn type_named(&self, name: &str) -> Option<&'a crate::elab::ElaboratedType> {
+        self.types.get(self.names.composed_type_index(name)?)
+    }
+
+    /// The composed methods of `type_name` from the first one named
+    /// `name`, located through the shared binding model; empty when the
+    /// type declares none. Later layers of the same name follow it.
+    fn methods_from(&self, type_name: &str, name: &str) -> &'a [MethodDecl] {
+        let Some(ty) = self.type_named(type_name) else {
+            return &[];
+        };
+        self.names
+            .composed_member_index(type_name, Namespace::Method, name)
+            .map_or(&[], |first| &ty.methods[first..])
+    }
+
+    /// Whether the composed type `type_name` has a non-static method
+    /// `name`.
+    fn has_instance_method(&self, type_name: &str, name: &str) -> bool {
+        self.methods_from(type_name, name)
+            .iter()
+            .any(|method| method.name == name && !method.is_static)
+    }
+
+    /// Whether `ty` declares an instance event or event port `name` at
+    /// or after the `(events, ports)` positions given (a `when` view
+    /// skips the members it inherits).
+    fn declares_event_from(
+        &self,
+        ty: &crate::elab::ElaboratedType,
+        name: &str,
+        (events, ports): (usize, usize),
+    ) -> bool {
+        let first_event = self
+            .names
+            .composed_member_index(&ty.name, Namespace::Event, name);
+        first_event.is_some_and(|first| {
+            ty.events[first.max(events)..]
+                .iter()
+                .any(|event| !event.is_static && event.name == name)
+        }) || ty.ports[ports..]
+            .iter()
+            .any(|port| port.is_event && port.name == name)
+    }
+
+    /// Position of the field `name` in a composed type's field list,
+    /// through the shared binding model.
+    fn field_position(&self, ty: &crate::elab::ElaboratedType, name: &str) -> Option<usize> {
+        self.names
+            .composed_member_index(&ty.name, Namespace::Value, name)
+    }
+
+    /// Position of the copy of the field `name` declared at `span`, which
+    /// is at or after the first field of that name.
+    fn field_declared_at(
+        &self,
+        ty: &crate::elab::ElaboratedType,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Option<usize> {
+        let first = self.field_position(ty, name)?;
+        ty.fields[first..]
+            .iter()
+            .position(|field| field.name == name && field.name_span == span)
+            .map(|offset| first + offset)
+    }
+
+    /// The field `name` of a composed type, through the binding model.
+    fn field_of<'t>(&self, ty: &'t crate::elab::ElaboratedType, name: &str) -> Option<&'t Field> {
+        ty.fields.get(self.field_position(ty, name)?)
+    }
+
+    /// The static field `name` declared by `owner` itself, through the
+    /// binding model.
+    fn static_field_of(&self, owner: &str, name: &str) -> Option<&'a Field> {
+        let position = self
+            .names
+            .composed_static_index(owner, Namespace::Value, name)?;
+        self.static_fields.get(owner)?.get(position)
+    }
+
+    /// The static methods `owner` declares from the first one named
+    /// `name`, through the binding model; empty when it declares none.
+    fn static_methods_from(&self, owner: &str, name: &str) -> &'a [MethodDecl] {
+        let first = self
+            .names
+            .composed_static_index(owner, Namespace::Method, name);
+        match (first, self.static_methods.get(owner)) {
+            (Some(first), Some(methods)) => &methods[first..],
+            _ => &[],
+        }
+    }
+
+    /// The method `name` of a composed type, through the binding model.
+    fn method_of<'t>(
+        &self,
+        ty: &'t crate::elab::ElaboratedType,
+        name: &str,
+    ) -> Option<&'t MethodDecl> {
+        let position = self
+            .names
+            .composed_member_index(&ty.name, Namespace::Method, name)?;
+        ty.methods.get(position)
     }
 
     fn when_parent(
@@ -18062,7 +24804,7 @@ impl<'a> Interp<'a> {
         view: &crate::elab::ElaboratedType,
     ) -> Option<&'a crate::elab::ElaboratedType> {
         let name = view.base.as_deref()?;
-        self.types.iter().find(|ty| ty.name == name)
+        self.type_named(name)
     }
 
     fn active_when_view(&self, owner: usize, view: &crate::elab::ElaboratedType) -> bool {
@@ -18071,6 +24813,85 @@ impl<'a> Interp<'a> {
             && &view.name != nominal
             && self.type_is_a(&view.name, nominal)
             && self.instance_matches_view(owner, view, false)
+    }
+
+    /// The `keep` constraints that govern an instance outside a
+    /// whole-object `gen` (GEN-10): its nominal type's constraints,
+    /// followed by the constraints each active `when` view adds over its
+    /// parent view, in type order. A view whose determinants (which
+    /// include its enclosing views' determinants) name `excluded` is
+    /// skipped: regenerating a determinant may leave the view, so its
+    /// constraints are conditional on the old value.
+    ///
+    /// A view constraint that names a field introduced by a `when` view
+    /// below the nominal type is kept only when `scoped` admits it: such a
+    /// name resolves to a per-view slot (sibling views may each declare
+    /// it), so the caller must confirm the slot it means. The names the
+    /// constraint uses from that set are passed to `scoped`.
+    fn instance_constraints(
+        &self,
+        owner: usize,
+        excluded: Option<&str>,
+        scoped: impl Fn(&crate::elab::ElaboratedType, &[String]) -> bool,
+    ) -> Vec<&'a KeepConstraint> {
+        let types: &'a [crate::elab::ElaboratedType] = self.types;
+        let nominal = &self.instances[owner].type_name;
+        let Some(ty) = self.type_named(nominal) else {
+            return Vec::new();
+        };
+        let mut constraints: Vec<_> = ty.constraints.iter().collect();
+        let views: Vec<_> = types
+            .iter()
+            .filter(|view| {
+                !view.when_of.is_empty()
+                    && &view.name != nominal
+                    && self.type_is_a(&view.name, nominal)
+            })
+            .filter_map(|view| Some((view, self.when_parent(view)?)))
+            .collect();
+        let view_fields: BTreeSet<String> = views
+            .iter()
+            .flat_map(|(view, parent)| view.fields.get(parent.fields.len()..).unwrap_or_default())
+            .map(|field| field.name.clone())
+            .collect();
+        for (view, parent) in views {
+            if !self.instance_matches_view(owner, view, false)
+                || view
+                    .when_of
+                    .iter()
+                    .any(|(name, _)| Some(name.as_str()) == excluded)
+            {
+                continue;
+            }
+            let own = view
+                .constraints
+                .get(parent.constraints.len()..)
+                .unwrap_or_default();
+            constraints.extend(own.iter().filter(|keep| {
+                let names = rgf_field_refs(&keep.expr, &view_fields);
+                names.is_empty() || scoped(view, &names)
+            }));
+        }
+        constraints
+    }
+
+    /// Whether a view constraint naming the view fields `names` is about
+    /// the struct `target` held in the view's slot of `field`: rebasing
+    /// onto `field` keeps only `field.x` paths, so `field` must be the
+    /// only view field it names.
+    fn view_field_holds_object(
+        &self,
+        owner: usize,
+        view: &crate::elab::ElaboratedType,
+        field: &str,
+        names: &[String],
+        target: usize,
+    ) -> bool {
+        names.iter().all(|name| name == field)
+            && self
+                .subtype_field_slot(owner, Some(&view.name), field)
+                .and_then(|(slot, _)| self.instances[owner].subtype_fields.get(&slot))
+                .is_some_and(|value| matches!(value, Value::Object(held) if *held == target))
     }
 
     fn instance_carries_type(&self, owner: usize, ty: &crate::elab::ElaboratedType) -> bool {
@@ -18101,15 +24922,8 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let name = path.rsplit('.').next().unwrap_or(path);
         let nominal = &self.instances[owner].type_name;
-        let has_event = |ty: &crate::elab::ElaboratedType| {
-            ty.events
-                .iter()
-                .any(|event| !event.is_static && event.name == name)
-                || ty
-                    .ports
-                    .iter()
-                    .any(|port| port.is_event && port.name == name)
-        };
+        let has_event =
+            |ty: &crate::elab::ElaboratedType| self.declares_event_from(ty, name, (0, 0));
         let mut inactive = false;
         for ty in self.types.iter().filter(|ty| has_event(ty)) {
             if &ty.name == nominal || self.active_when_view(owner, ty) {
@@ -18129,25 +24943,18 @@ impl<'a> Interp<'a> {
 
     fn registered_event_key(&self, owner: usize, name: &str, scope: Option<&str>) -> String {
         let nominal = &self.instances[owner].type_name;
-        let declares = |event: &crate::ast::EventDecl| !event.is_static && event.name == name;
-        if self.types.iter().any(|ty| {
-            &ty.name == nominal
-                && (ty.events.iter().any(declares)
-                    || ty
-                        .ports
-                        .iter()
-                        .any(|port| port.is_event && port.name == name))
-        }) {
+        if self
+            .type_named(nominal)
+            .is_some_and(|ty| self.declares_event_from(ty, name, (0, 0)))
+        {
             return instance_event_key(owner, name);
         }
         let declarations = self.types.iter().enumerate().filter(|(_, ty)| {
             !ty.when_of.is_empty()
                 && self.type_is_a(&ty.name, nominal)
                 && self.when_parent(ty).is_some_and(|parent| {
-                    ty.events[parent.events.len()..].iter().any(declares)
-                        || ty.ports[parent.ports.len()..]
-                            .iter()
-                            .any(|port| port.is_event && port.name == name)
+                    let added = (parent.events.len(), parent.ports.len());
+                    self.declares_event_from(ty, name, added)
                 })
         });
         let view = scope
@@ -18204,7 +25011,7 @@ impl<'a> Interp<'a> {
         field: &str,
         span: crate::ast::Span,
     ) -> Result<(), ExecError> {
-        let Some(declaration) = view.fields.iter().find(|f| f.name == field) else {
+        let Some(declaration) = self.field_of(view, field) else {
             return Err(self.error("E0401", format!("unknown field '{field}'"), span));
         };
         if declaration.no_gen || declaration.is_const {
@@ -18242,9 +25049,10 @@ impl<'a> Interp<'a> {
         let field_types = [(field.to_owned(), ty)];
         let ty = &field_types[0].1;
         for (_, constraints) in generation_constraint_passes(&constraints) {
-            let domains = self.constraint_domains(&constraints, &field_types)?;
+            let base_domains = self.constraint_domains(&constraints, &field_types)?;
             let predicates = generation_predicates(&constraints);
             for _ in 0..1000 {
+                let domains = self.draw_selects(&base_domains);
                 let value = self.sample_generation_field(field, ty, &domains)?;
                 self.instances[index].set(field, value);
                 let mut pass = true;
@@ -18397,15 +25205,13 @@ impl<'a> Interp<'a> {
                     let declared = self.declared_type_of(name, false, frame, index);
                     let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                     self.instances[index].set(name, value);
-                    return Ok(());
+                    return self.refresh_view_units(index);
                 }
                 // Static methods/on blocks have no instance receiver. Use
                 // the same declaring-owner walk as reads, including parents.
                 if let Some(owner) = self.bare_static_field_owner(me, name) {
                     let declared = self
-                        .static_fields
-                        .get(&owner)
-                        .and_then(|fields| fields.iter().find(|field| field.name == *name))
+                        .static_field_of(&owner, name)
                         .map(|field| field.ty.clone());
                     let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                     self.statics
@@ -18448,14 +25254,12 @@ impl<'a> Interp<'a> {
                 }
                 let owner_type = self.instances[index].type_name.clone();
                 let declared: Option<TypeExpr> = self
-                    .types
-                    .iter()
-                    .find(|t| t.name == owner_type)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *name))
+                    .type_named(&owner_type)
+                    .and_then(|t| self.field_of(t, name))
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 if self.instances[index].set(name, value) {
-                    Ok(())
+                    self.refresh_view_units(index)
                 } else {
                     Err(self.error("E0401", format!("unknown field '{name}'"), span))
                 }
@@ -18498,20 +25302,16 @@ impl<'a> Interp<'a> {
                     ));
                 }
                 if self.store_subtype_field(index, Some(&view.name), field, &value, span)? {
-                    return Ok(());
+                    return self.refresh_view_units(index);
                 }
                 if self.instances[index].get(field).is_none() {
                     let field_span = *field_span;
                     self.materialize_qualified_field(index, view, field, field_span)?;
                 }
-                let declared: Option<TypeExpr> = view
-                    .fields
-                    .iter()
-                    .find(|f| f.name == *field)
-                    .map(|f| f.ty.clone());
+                let declared: Option<TypeExpr> = self.field_of(view, field).map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 self.instances[index].set(field, value);
-                Ok(())
+                self.refresh_view_units(index)
             }
             Expr::StaticAccess {
                 type_name, member, ..
@@ -18521,10 +25321,8 @@ impl<'a> Interp<'a> {
                 // occurrence, visible to every instance. The member's
                 // declared type still binds the value (T7.1).
                 let declared: Option<TypeExpr> = self
-                    .types
-                    .iter()
-                    .find(|t| t.name == *type_name)
-                    .and_then(|t| t.fields.iter().find(|f| f.name == *member))
+                    .type_named(type_name)
+                    .and_then(|t| self.field_of(t, member))
                     .map(|f| f.ty.clone());
                 let value = self.bind_slot_value(value, declared.as_ref(), span)?;
                 if let Some(fields) = self.statics.get_mut(type_name) {
@@ -18552,17 +25350,57 @@ impl<'a> Interp<'a> {
         let Some(index) = me else {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
-        let Some(path) = self.instance_hdl_path(index, port).map(str::to_owned) else {
-            return Err(self.error("E0401", format!("unknown port '{port}'"), span));
+        let path = match self.simple_port_source(index, port, span)? {
+            SimplePortSource::Hdl(path) => path,
+            SimplePortSource::Shared(_) => {
+                let element = self.simple_port_element(index, port);
+                let stored = self.port_values.get(&(index, port.to_owned())).cloned();
+                return Ok(match (stored, element) {
+                    (Some(value), Some(element)) => convert_port_element(element, value),
+                    (Some(value), None) => value,
+                    (None, Some(element)) => port_element_default(element),
+                    (None, None) => Value::Int(0),
+                });
+            }
         };
         if self.hdl.is_none() {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
         }
         let cycle = self.cycle;
-        match self.hdl.as_mut().unwrap().get(&path, cycle) {
-            Ok(value) => Ok(Value::Int(value)),
+        let element = self.simple_port_element(index, port);
+        match self.hdl.as_mut().unwrap().read(&path, cycle) {
+            Ok(crate::hdl::PortValue::Int(value)) => Ok(match element {
+                Some(element) => convert_port_element(element, Value::Int(value)),
+                None => Value::Int(value),
+            }),
+            // HDL-03: a wide or X/Z signal is an MVL vector.
+            Ok(crate::hdl::PortValue::Vector(vector)) => {
+                if let Some(bits) = element.and_then(port_element_bits)
+                    && bits != vector.width()
+                {
+                    return Err(self.error(
+                        "E0800",
+                        format!(
+                            "port '{port}' of '{}' is {bits} bits wide but signal '{path}' \
+                             is {} bits wide",
+                            self.instances[index].type_name,
+                            vector.width()
+                        ),
+                        span,
+                    ));
+                }
+                Ok(Value::Mvl(vector))
+            }
             Err(msg) => Err(self.error("E0408", msg, span)),
         }
+    }
+
+    /// The element type of a simple port declared on instance `index`
+    /// (`None` for an event port or an unknown name).
+    fn simple_port_element(&self, index: usize, port: &str) -> Option<&'a TypeExpr> {
+        self.instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| &info.element)
     }
 
     /// `port$ = value` write through the simulator bridge.
@@ -18576,10 +25414,78 @@ impl<'a> Interp<'a> {
         let Some(index) = me else {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
-        let Some(path) = self.instance_hdl_path(index, port).map(str::to_owned) else {
-            return Err(self.error("E0401", format!("unknown port '{port}'"), span));
+        let declared = self
+            .instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| (info.direction, &info.element));
+        let declared_bits = declared.and_then(|(_, element)| port_signal_bits(element));
+        let value = match declared {
+            Some((direction, element)) => {
+                // 9.4: an `in` port is read by e code and driven by the
+                // HDL side, so e code may not write it.
+                if direction == crate::ast::PortDirection::In {
+                    return Err(self.error(
+                        "E0428",
+                        format!(
+                            "port '{port}' of '{}' is an 'in' port; e code may read it but not \
+                             write it (9.4)",
+                            self.instances[index].type_name
+                        ),
+                        span,
+                    ));
+                }
+                if !port_element_accepts(element, &value) {
+                    return Err(self.error(
+                        "E0429",
+                        format!(
+                            "cannot write {} to port '{port}' of '{}': its element type is {}",
+                            port_value_kind(&value),
+                            self.instances[index].type_name,
+                            render_port_element(element)
+                        ),
+                        span,
+                    ));
+                }
+                if let (Value::Mvl(vector), Some(bits)) = (&value, port_element_bits(element))
+                    && bits != vector.width()
+                {
+                    return Err(self.error(
+                        "E0800",
+                        format!(
+                            "cannot write {} bits to port '{port}' of '{}': its element \
+                             type is {bits} bits wide",
+                            vector.width(),
+                            self.instances[index].type_name
+                        ),
+                        span,
+                    ));
+                }
+                convert_port_element(element, value)
+            }
+            None => value,
         };
-        let Some(int_value) = as_i64(&value) else {
+        let path = match self.simple_port_source(index, port, span)? {
+            SimplePortSource::Hdl(path) => path,
+            SimplePortSource::Shared(members) => {
+                for member in members {
+                    self.port_values.insert(member, value.clone());
+                }
+                return Ok(());
+            }
+        };
+        if let Value::Mvl(vector) = &value {
+            if self.hdl.is_none() {
+                return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
+            }
+            let cycle = self.cycle;
+            return self
+                .hdl
+                .as_mut()
+                .unwrap()
+                .set_vector(&path, vector, cycle)
+                .map_err(|msg| self.error("E0408", msg, span));
+        }
+        let Some(int_value) = as_i128(&value) else {
             return Err(self.error(
                 "E0402",
                 "port assignment expects an integer (or boolean) value",
@@ -18590,9 +25496,230 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0408", "no simulator loaded — call hdl_load first", span));
         }
         let cycle = self.cycle;
-        match self.hdl.as_mut().unwrap().set(&path, int_value, cycle) {
+        let signals = self.hdl.as_mut().unwrap();
+        match signals.write_integer(&path, int_value, declared_bits, cycle) {
             Ok(()) => Ok(()),
             Err(msg) => Err(self.error("E0408", msg, span)),
+        }
+    }
+
+    /// The LANG-22 rules for a bound set of simple ports, checked when a
+    /// member is accessed (the same point as the `E0427` checks):
+    ///
+    /// - every member with a comparable element type has the same one
+    ///   (`E0429`); `uint` and `uint(bits: 8)` are different types;
+    /// - at most one member is an `out` port (`E0428`): two `out` ports
+    ///   would both drive the shared value. `in` and `inout` members
+    ///   place no limit.
+    ///
+    /// These are implementation decisions, not rules quoted from a
+    /// reference simulator.
+    fn check_bound_set_rules(
+        &self,
+        index: usize,
+        port: &str,
+        members: &[(usize, String)],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut drivers: Vec<String> = Vec::new();
+        for (owner, name) in members {
+            let Some(info) = self.instance_ports_named(*owner, name).next() else {
+                continue;
+            };
+            let label = format!("'{name}' of '{}'", self.instances[*owner].type_name);
+            if info.direction == crate::ast::PortDirection::Out {
+                drivers.push(label.clone());
+            }
+            if let Some(element) = info.element_name() {
+                elements.entry(element).or_default().push(label);
+            }
+        }
+        if elements.len() > 1 {
+            let listed: Vec<String> = elements
+                .iter()
+                .map(|(element, owners)| format!("{} is {element}", owners.join(", ")))
+                .collect();
+            return Err(self.error(
+                "E0429",
+                format!(
+                    "the bound set of simple port '{port}' of '{}' mixes element types ({}); \
+                     bound ports share one value, so their element types must match (9.13)",
+                    self.instances[index].type_name,
+                    listed.join("; ")
+                ),
+                span,
+            ));
+        }
+        if drivers.len() > 1 {
+            let kind = if members.iter().any(|(owner, name)| {
+                self.instance_ports_named(*owner, name)
+                    .any(|info| info.is_event)
+            }) {
+                "event port"
+            } else {
+                "simple port"
+            };
+            return Err(self.error(
+                "E0428",
+                format!(
+                    "the bound set of {kind} '{port}' of '{}' has {} 'out' ports ({}); \
+                     at most one port of a bound set may drive it (9.13)",
+                    self.instances[index].type_name,
+                    drivers.len(),
+                    drivers.join(", ")
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// The whole-set rules of a bound set, for `do_bind_unit()` (LANG-28):
+    /// simple and event ports may not share a set (`E0427`), then the
+    /// element-type and driver rules of [`Interp::check_bound_set_rules`].
+    fn check_whole_bound_set(
+        &self,
+        index: usize,
+        port: &str,
+        members: &[(usize, String)],
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        let is_event = |owner: usize, name: &str| {
+            self.instance_ports_named(owner, name)
+                .next()
+                .map(|info| info.is_event)
+        };
+        let events = members
+            .iter()
+            .filter(|(owner, name)| is_event(*owner, name) == Some(true))
+            .count();
+        let simples = members
+            .iter()
+            .filter(|(owner, name)| is_event(*owner, name) == Some(false))
+            .count();
+        if events > 0 && simples > 0 {
+            return Err(self.error(
+                "E0427",
+                format!(
+                    "the bound set of port '{port}' of '{}' mixes simple and event ports; \
+                     a bound set mixing simple and event ports has no shared value (9.13)",
+                    self.instances[index].type_name
+                ),
+                span,
+            ));
+        }
+        self.check_bound_set_rules(index, port, members, span)
+    }
+
+    /// Where `port$` on instance `index` reads and writes (LANG-20).
+    /// Simple ports joined by `keep bind(p, q)` or `do_bind_unit()`
+    /// share one value across their bound set ([`Interp::port_bound_set`],
+    /// so the transitive closure less any `disconnect()`ed ports):
+    ///
+    /// - exactly one HDL path among the set's members (the same path
+    ///   on several members counts once): every member reads and writes
+    ///   that HDL object, so a port without its own `hdl_path()` reaches
+    ///   the signal through its bound partner;
+    /// - no HDL path, and the set has another member: the interpreter
+    ///   holds the value. A write stores it on every member of the
+    ///   writer's current bound set; a member that was never written
+    ///   reads the element type's default (0 for integers);
+    /// - two or more different HDL paths: `E0427`, naming the members
+    ///   and their paths, because the set has no single value source.
+    ///   Each member's path is its effective one: a `remap_hdl_path()`
+    ///   in connect_ports() replaces its `keep hdl_path()` (LANG-23);
+    /// - an event port in the set of a simple port (`keep bind` does not
+    ///   compare kinds): `E0427`;
+    /// - a port `disconnect()`ed from its set keeps the last value it
+    ///   held and from then on holds its own writes;
+    /// - a lone, never-disconnected port with no HDL path: `E0401`
+    ///   (nothing supplies a value).
+    ///
+    /// The members must also satisfy [`Interp::check_bound_set_rules`]
+    /// (matching element types, at most one `out` port). Values are
+    /// converted to the accessed port's element type on read and write
+    /// (LANG-22). These are implementation decisions, not checked
+    /// against a reference simulator. An event port's `$` value access
+    /// keeps the older rule: its own HDL path, else `E0401`.
+    fn simple_port_source(
+        &self,
+        index: usize,
+        port: &str,
+        span: crate::ast::Span,
+    ) -> Result<SimplePortSource, ExecError> {
+        let declaration = self
+            .instance_ports_named(index, port)
+            .next()
+            .map(|info| info.is_event);
+        let lone = || {
+            self.instance_hdl_path(index, port)
+                .map(|path| SimplePortSource::Hdl(path.to_owned()))
+        };
+        match declaration {
+            None | Some(true) => {
+                return lone()
+                    .ok_or_else(|| self.error("E0401", format!("unknown port '{port}'"), span));
+            }
+            Some(false) => {}
+        }
+        let members = self.port_bound_set(index, port);
+        if let Some((owner, name)) = members.iter().find(|(owner, name)| {
+            self.instance_ports_named(*owner, name)
+                .any(|info| info.is_event)
+        }) {
+            return Err(self.error(
+                "E0427",
+                format!(
+                    "simple port '{port}' of '{}' is bound to event port '{name}' of '{}' (9.13); \
+                     a bound set mixing simple and event ports has no shared value",
+                    self.instances[index].type_name, self.instances[*owner].type_name
+                ),
+                span,
+            ));
+        }
+        self.check_bound_set_rules(index, port, &members, span)?;
+        let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (owner, name) in &members {
+            if let Some(path) = self.instance_hdl_path(*owner, name) {
+                paths.entry(path.to_owned()).or_default().push(format!(
+                    "'{name}' of '{}'",
+                    self.instances[*owner].type_name
+                ));
+            }
+        }
+        match paths.len() {
+            0 if members.len() > 1
+                || self.disconnected_ports.contains(&(index, port.to_owned())) =>
+            {
+                Ok(SimplePortSource::Shared(members))
+            }
+            0 => Err(self.error(
+                "E0401",
+                format!(
+                    "simple port '{port}' has no hdl_path() and is not bound to another port \
+                     (9.13), so nothing supplies its value"
+                ),
+                span,
+            )),
+            1 => Ok(SimplePortSource::Hdl(paths.into_keys().next().unwrap())),
+            _ => {
+                let listed: Vec<String> = paths
+                    .iter()
+                    .map(|(path, owners)| format!("{} -> \"{path}\"", owners.join(", ")))
+                    .collect();
+                Err(self.error(
+                    "E0427",
+                    format!(
+                        "the bound set of simple port '{port}' has {} different hdl_path() \
+                         bindings ({}); a bound set shares one value, so at most one HDL \
+                         object may back it (9.13)",
+                        paths.len(),
+                        listed.join("; ")
+                    ),
+                    span,
+                ))
+            }
         }
     }
 
@@ -18609,7 +25736,15 @@ impl<'a> Interp<'a> {
             return "...".to_owned();
         }
         match value {
-            Value::Int(i) => i.to_string(),
+            Value::Int(i) => {
+                let sign = if *i < 0 { "-" } else { "" };
+                match self.active_print_radix {
+                    Some(PrintRadix::Hex) => format!("{sign}0x{:x}", i.unsigned_abs()),
+                    Some(PrintRadix::Bin) => format!("{sign}0b{:b}", i.unsigned_abs()),
+                    Some(PrintRadix::Dec) | None => i.to_string(),
+                }
+            }
+            Value::Mvl(vector) => vector.render(),
             Value::Real(f) => {
                 if f.is_finite() && f.fract() == 0.0 {
                     format!("{f:.1}")
@@ -18714,6 +25849,7 @@ impl<'a> Interp<'a> {
     fn value_kind(&self, value: &Value) -> &'static str {
         match value {
             Value::Int(_) | Value::Real(_) => "a number",
+            Value::Mvl(_) => "an MVL vector",
             Value::Bool(_) => "a boolean",
             Value::Str(_) => "a string",
             Value::Enum { .. } => "an enumeral",
@@ -18739,6 +25875,19 @@ impl<'a> Interp<'a> {
     ) -> ExecError {
         ExecError::new(code, message, span.0, span.1)
     }
+}
+
+/// The clause 35.4 annotation-API names that are builtins for their
+/// `@T.name(...)` and bare-call diagnostics (LANG-17), not for calls on
+/// an ordinary receiver.
+fn is_annotation_api_name(name: &str) -> bool {
+    matches!(
+        name,
+        "get_attached_annotation"
+            | "get_attached_annotations_list"
+            | "get_definition_element"
+            | "is_applicable"
+    )
 }
 
 /// The `get_current_path_string()` rendering (32.2, T11.2): the root's
@@ -18799,6 +25948,18 @@ fn insert_row_at(
     Ok(())
 }
 
+/// A based literal (possibly parenthesised) as a vector of its declared
+/// width, for a bitwise operator beside an MVL vector.
+fn sized_literal_vector(expr: &Expr) -> Option<crate::numeral::MvlVector> {
+    match expr {
+        Expr::Paren { expr, .. } => sized_literal_vector(expr),
+        Expr::BitLiteral { text, .. } if !text.starts_with("0c") && !text.starts_with("0C") => {
+            crate::numeral::parse_based_vector(text).ok()
+        }
+        _ => None,
+    }
+}
+
 fn width_bits(width: &Option<Box<Expr>>, default_bits: u32) -> u32 {
     match width.as_deref() {
         Some(Expr::IntLiteral { text, .. }) => parse_int_literal(text)
@@ -18811,16 +25972,25 @@ fn width_bits(width: &Option<Box<Expr>>, default_bits: u32) -> u32 {
 /// Narrow a field's sampling domain to the intersection with one more
 /// constraint shape's bounds. Unbounded so far means the full integer
 /// range.
-fn intersect_domain(
-    domains: &mut BTreeMap<String, (i128, i128)>,
-    name: &str,
-    bounds: (i128, i128),
-) {
-    let entry = domains
-        .entry(name.to_owned())
-        .or_insert((i128::MIN, i128::MAX));
-    entry.0 = entry.0.max(bounds.0);
-    entry.1 = entry.1.min(bounds.1);
+/// The lengths a generated list may take within its allowed interval
+/// set: an unbounded low end caps the top at the default maximum, an
+/// unbounded high end extends the last interval up to that default, and
+/// every length stays within the generation cap.
+fn list_length_candidates(allowed: &[(i128, i128)]) -> Vec<(i128, i128)> {
+    let (Some(&(minimum, _)), Some(&(last_low, maximum))) = (allowed.first(), allowed.last())
+    else {
+        return Vec::new();
+    };
+    let low = minimum.max(0);
+    let high = if minimum == i128::MIN {
+        maximum.min(DEFAULT_GENERATED_LIST_MAX)
+    } else if maximum == i128::MAX {
+        last_low.max(low).max(DEFAULT_GENERATED_LIST_MAX)
+    } else {
+        maximum
+    }
+    .min(MAX_GENERATED_LIST_LENGTH);
+    intersect_interval_sets(allowed, &[(low, high)])
 }
 
 fn narrow_integer_domain(domains: &mut IntegerDomains, name: &str, allowed: Vec<(i128, i128)>) {
@@ -18851,10 +26021,33 @@ fn generation_target(expr: &Expr) -> Option<GenerationTarget<'_>> {
     if name != "size" || !args.is_empty() {
         return None;
     }
-    match object.as_ref() {
-        Expr::Ident { name, .. } => Some(GenerationTarget::ListLength(name)),
+    own_field_name(object).map(GenerationTarget::ListLength)
+}
+
+/// The list field of `<list>.sum(it)` (the key may be omitted).
+fn summed_list(expr: &Expr) -> Option<&str> {
+    let Expr::Call { callee, args, .. } = expr else {
+        return None;
+    };
+    let Expr::MemberAccess { object, name, .. } = callee.as_ref() else {
+        return None;
+    };
+    let plain_key = match args.as_slice() {
+        [] => true,
+        [Expr::Ident { name, .. }] => name == "it",
+        _ => false,
+    };
+    (name == "sum" && plain_key)
+        .then_some(object)
+        .and_then(|object| own_field_name(object))
+}
+
+/// The field named by `field`, `me.field` or `self.field`.
+fn own_field_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident { name, .. } => Some(name),
         Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            Some(GenerationTarget::ListLength(name))
+            Some(name)
         }
         _ => None,
     }
@@ -18884,6 +26077,132 @@ fn render_attached_annotation(annotation: &crate::elab::AttachedAnnotation) -> S
         .collect::<Vec<_>>()
         .join(", ");
     format!("@{}({})", annotation.type_name, attrs)
+}
+
+/// Whether a value may be written to a simple port of this element
+/// type (LANG-22): numeric element types take integers and booleans,
+/// `real` also takes reals, `string` takes strings. Other element
+/// types (enums, lists, named types) are not checked.
+fn port_element_accepts(element: &TypeExpr, value: &Value) -> bool {
+    let TypeExpr::Scalar { base, .. } = element else {
+        return true;
+    };
+    match base {
+        ScalarBase::String => matches!(value, Value::Str(_)),
+        ScalarBase::Real => matches!(value, Value::Int(_) | Value::Bool(_) | Value::Real(_)),
+        // An MVL vector (HDL-03) goes to an integer-like port; `bool` and
+        // `real` ports take no vector.
+        ScalarBase::Bool => matches!(value, Value::Int(_) | Value::Bool(_)),
+        _ => matches!(value, Value::Int(_) | Value::Bool(_) | Value::Mvl(_)),
+    }
+}
+
+/// The explicit bit width of an integer-like port element, when it has
+/// one (`bit`, `byte`, `nibble`, `uint(bits: N)`, `int(bits: N)`); a plain
+/// `uint` or `int` names no vector width, so a vector of any width fits.
+fn port_element_bits(element: &TypeExpr) -> Option<usize> {
+    let TypeExpr::Scalar { base, width, .. } = element else {
+        return None;
+    };
+    match base {
+        ScalarBase::Bit => Some(1),
+        ScalarBase::Byte => Some(8),
+        ScalarBase::Nibble => Some(4),
+        ScalarBase::Int | ScalarBase::Uint => match width.as_deref() {
+            Some(Expr::IntLiteral { text, .. }) => {
+                parse_int_literal(text).and_then(|bits| usize::try_from(bits).ok())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The signal width a port's element type states, for integer writes into
+/// an injected history: the explicit width, or 64 for `longint` and
+/// `longuint`. A plain `int` or `uint` states none.
+fn port_signal_bits(element: &TypeExpr) -> Option<usize> {
+    match element {
+        TypeExpr::Scalar {
+            base: ScalarBase::Longint | ScalarBase::Longuint,
+            width: None,
+            ..
+        } => Some(64),
+        _ => port_element_bits(element),
+    }
+}
+
+/// Convert a value to a simple port's element type on access: integer
+/// types wrap to their width and signedness (5.6.3), `bool` is
+/// non-zero, `real` widens an integer. Other types pass unchanged.
+fn convert_port_element(element: &TypeExpr, value: Value) -> Value {
+    let TypeExpr::Scalar { base, .. } = element else {
+        return value;
+    };
+    let integer = match &value {
+        Value::Int(i) => Some(*i),
+        Value::Bool(b) => Some(i128::from(*b)),
+        _ => None,
+    };
+    match (base, integer) {
+        (ScalarBase::Bool, Some(i)) => Value::Bool(i != 0),
+        (ScalarBase::Real, Some(i)) => Value::Real(i as f64),
+        (ScalarBase::String | ScalarBase::Real | ScalarBase::Bool, _) => value,
+        (_, Some(i)) => Value::Int(match operand_class(Some(element)) {
+            OperandClass::Int { bits, signed } => wrap_to_width(i, bits, !signed),
+            OperandClass::Long { signed } => wrap_to_width(i, 64, !signed),
+            _ => i,
+        }),
+        (_, None) => value,
+    }
+}
+
+/// The value of a never-written shared port: the element type's default.
+fn port_element_default(element: &TypeExpr) -> Value {
+    match element {
+        TypeExpr::Scalar {
+            base: ScalarBase::Bool,
+            ..
+        } => Value::Bool(false),
+        TypeExpr::Scalar {
+            base: ScalarBase::Real,
+            ..
+        } => Value::Real(0.0),
+        TypeExpr::Scalar {
+            base: ScalarBase::String,
+            ..
+        } => Value::Str(String::new()),
+        _ => Value::Int(0),
+    }
+}
+
+fn port_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Int(_) => "an integer",
+        Value::Mvl(_) => "an MVL vector",
+        Value::Real(_) => "a real",
+        Value::Bool(_) => "a boolean",
+        Value::Str(_) => "a string",
+        Value::Enum { .. } => "an enumeral",
+        Value::List(_) => "a list",
+        _ => "a value of another type",
+    }
+}
+
+fn render_port_element(element: &TypeExpr) -> String {
+    match element {
+        TypeExpr::Scalar { base, .. } => base.name().to_owned(),
+        TypeExpr::Named { name, .. } => name.clone(),
+        _ => "a compound type".to_owned(),
+    }
+}
+
+fn as_i128(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(i) => Some(*i),
+        Value::Bool(b) => Some(i128::from(*b)),
+        _ => None,
+    }
 }
 
 fn as_i64(value: &Value) -> Option<i64> {
@@ -19159,9 +26478,12 @@ fn operand_class(ty: Option<&TypeExpr>) -> OperandClass {
             bits: 1,
             signed: false,
         },
+        // `byte` is an unsigned 8-bit scalar: the generation range, the
+        // method-signature shape and the solver's `int_bounds` all use
+        // 0..255 (GEN-25).
         ScalarBase::Byte => OperandClass::Int {
             bits: 8,
-            signed: true,
+            signed: false,
         },
         ScalarBase::Nibble => OperandClass::Int {
             bits: 4,
@@ -19369,7 +26691,7 @@ fn rgf_field_refs(expr: &Expr, rgf: &BTreeSet<String>) -> Vec<String> {
             refs.extend(rgf_field_refs(low, rgf));
             refs
         }
-        Expr::ListConcat { items, .. } => {
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
             let mut refs = Vec::new();
             for item in items {
                 refs.extend(rgf_field_refs(item, rgf));
@@ -19384,21 +26706,10 @@ fn rgf_field_refs(expr: &Expr, rgf: &BTreeSet<String>) -> Vec<String> {
 /// The rgf references of an `in` right side (bounds, items or a general
 /// set expression).
 fn rgf_inset_refs(set: &crate::ast::InSetExpr, rgf: &BTreeSet<String>) -> Vec<String> {
-    match set {
-        crate::ast::InSetExpr::Items(items) => {
-            let mut refs = Vec::new();
-            for item in items {
-                refs.extend(rgf_field_refs(item, rgf));
-            }
-            refs
-        }
-        crate::ast::InSetExpr::Range(low, high) => {
-            let mut refs = rgf_field_refs(low, rgf);
-            refs.extend(rgf_field_refs(high, rgf));
-            refs
-        }
-        crate::ast::InSetExpr::Expr(expr) => rgf_field_refs(expr, rgf),
-    }
+    set.sub_exprs()
+        .into_iter()
+        .flat_map(|expr| rgf_field_refs(expr, rgf))
+        .collect()
 }
 
 /// Whether the expression is a bare reference to rgf field `field`: the
@@ -19467,14 +26778,7 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
                 || rgf_exp_generative(else_expr)
         }
         Expr::InSet { element, set, .. } => {
-            rgf_exp_generative(element)
-                || match set {
-                    crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-                    crate::ast::InSetExpr::Range(low, high) => {
-                        rgf_exp_generative(low) || rgf_exp_generative(high)
-                    }
-                    crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-                }
+            rgf_exp_generative(element) || set.sub_exprs().into_iter().any(rgf_exp_generative)
         }
         Expr::Call { callee, args, .. } => {
             rgf_exp_generative(callee) || args.iter().any(rgf_exp_generative)
@@ -19484,15 +26788,85 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
         Expr::BitSlice {
             base, high, low, ..
         } => rgf_exp_generative(base) || rgf_exp_generative(high) || rgf_exp_generative(low),
-        Expr::ListConcat { items, .. } => items.iter().any(rgf_exp_generative),
-        Expr::SetLiteral { items, .. } => match items {
-            crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-            crate::ast::InSetExpr::Range(low, high) => {
-                rgf_exp_generative(low) || rgf_exp_generative(high)
-            }
-            crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-        },
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(rgf_exp_generative)
+        }
+        Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(rgf_exp_generative),
         _ => false,
+    }
+}
+
+/// How many values of a range-generated field's type a constraint outside
+/// the interval algebra is evaluated over (GEN-09).
+const RGF_ENUMERATION_LIMIT: i128 = 1 << 16;
+
+/// The range-generated field being reduced.
+struct RgfTarget<'s> {
+    index: usize,
+    view: &'s str,
+    name: &'s str,
+    ty: &'s TypeExpr,
+}
+
+/// The constraints whose conjunction `expr` is: `a && b` splits, an
+/// implication distributes over its consequent's conjuncts, and `not (a ||
+/// b)` is `not a && not b`.
+fn rgf_conjuncts(expr: &Expr) -> Vec<Expr> {
+    match expr {
+        Expr::Paren { expr, .. } => rgf_conjuncts(expr),
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let mut conjuncts = rgf_conjuncts(lhs);
+            conjuncts.extend(rgf_conjuncts(rhs));
+            conjuncts
+        }
+        Expr::Binary {
+            op: BinaryOp::Imply,
+            lhs,
+            rhs,
+            span,
+        } => rgf_conjuncts(rhs)
+            .into_iter()
+            .map(|rhs| Expr::Binary {
+                op: BinaryOp::Imply,
+                lhs: lhs.clone(),
+                rhs: Box::new(rhs),
+                span: *span,
+            })
+            .collect(),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+            span,
+        } => {
+            let mut inner = inner.as_ref();
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let negate = |expr: &Expr| Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr.clone()),
+                span: *span,
+            };
+            match inner {
+                Expr::Binary {
+                    op: BinaryOp::LogicalOr,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let mut conjuncts = rgf_conjuncts(&negate(lhs));
+                    conjuncts.extend(rgf_conjuncts(&negate(rhs)));
+                    conjuncts
+                }
+                _ => vec![expr.clone()],
+            }
+        }
+        _ => vec![expr.clone()],
     }
 }
 
@@ -19506,28 +26880,15 @@ fn rgf_first_in(order: &[String], refs: &[String]) -> String {
         .unwrap_or_else(|| refs.first().cloned().unwrap_or_default())
 }
 
-/// The supported reduced-set constraint shapes (10.3.13), checked before
-/// generation: `keep [soft] [bool-exp bool-op] rgf-exp rel-op exp
-/// [bool-op bool-exp]` with `bool-op ∈ {&&, ||, =>}` and `rel-op ∈
-/// {==, !=, in, not in, >, >=, <, <=}`, where the rgf side is a bare
-/// field reference, the other side contains no rgf references, no
-/// `select` and no generative bitwise operators. At most one rgf atom
-/// appears in the whole constraint: two atoms naming different fields
-/// would couple the fields' sets, which the per-field pass cannot
-/// split (`a > 3 && b < 10` is E0317; two atoms for the same field
-/// intersect or union soundly and stay supported). `Err` carries the
-/// first involved rgf field in declaration order, for the E0317
-/// message.
-fn rgf_constraint_shape(
-    constraint: &Expr,
-    rgf: &BTreeSet<String>,
-    order: &[String],
-) -> Result<(), String> {
-    rgf_shape_node(constraint, rgf, order).map(|_| ())
-}
-
-/// The field whose single rgf atom the (already shape-checked)
-/// constraint carries, or `None` when it is rgf-free.
+/// The one field whose set the constraint reduces within the interval
+/// algebra (10.3.13), `None` when it is rgf-free: `keep [soft] [bool-exp
+/// bool-op] rgf-exp rel-op exp [bool-op bool-exp]` with `bool-op` in `&&`,
+/// `||` and `=>`, `rel-op` in `==`, `!=`, `in`, `not in`, `>`, `>=`, `<` and
+/// `<=`, and `not` of such a shape. The rgf side is a bare field reference;
+/// the other side contains no rgf references, no `select` and no
+/// generative bitwise operators. Atoms of one field intersect, union and
+/// complement soundly. `Err` carries the first involved rgf field in
+/// declaration order, for the E0317 message.
 fn rgf_constraint_atom_field(
     constraint: &Expr,
     rgf: &BTreeSet<String>,
@@ -19566,18 +26927,21 @@ fn rgf_shape_node(
                 }
             }
         }
-        // The guard of an implication is a bool-exp: rgf-free.
+        // Both sides of an implication may constrain the same field.
         Expr::Binary {
             op: BinaryOp::Imply,
             lhs,
             rhs,
             ..
         } => {
-            let guard_refs = rgf_field_refs(lhs, rgf);
-            if !guard_refs.is_empty() {
-                return Err(rgf_first_in(order, &guard_refs));
+            let left = rgf_shape_node(lhs, rgf, order)?;
+            let right = rgf_shape_node(rhs, rgf, order)?;
+            match (left, right) {
+                (Some(left), Some(right)) if left != right => {
+                    Err(rgf_first_in(order, &[left, right]))
+                }
+                (left, right) => Ok(left.or(right)),
             }
-            rgf_shape_node(rhs, rgf, order)
         }
         Expr::Binary {
             op:
@@ -19634,12 +26998,7 @@ fn rgf_shape_node(
                     _ => Err(rgf_first_in(order, &element_refs)),
                 }
             } else {
-                let refs = rgf_field_refs(inner, rgf);
-                if refs.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(rgf_first_in(order, &refs))
-                }
+                rgf_shape_node(inner, rgf, order)
             }
         }
         Expr::InSet { element, set, .. } => {
@@ -19679,13 +27038,7 @@ fn rgf_shape_node(
 /// The generative check over an `in` right side (bounds, items or a
 /// general set expression).
 fn rgf_exp_generative_expr(set: &crate::ast::InSetExpr) -> bool {
-    match set {
-        crate::ast::InSetExpr::Items(items) => items.iter().any(rgf_exp_generative),
-        crate::ast::InSetExpr::Range(low, high) => {
-            rgf_exp_generative(low) || rgf_exp_generative(high)
-        }
-        crate::ast::InSetExpr::Expr(expr) => rgf_exp_generative(expr),
-    }
+    set.sub_exprs().into_iter().any(rgf_exp_generative)
 }
 
 /// One comparison atom of the shape walk: the rgf side must be a single
@@ -19857,62 +27210,18 @@ fn expr_extends_path(expr: &Expr, prefix: &[String]) -> bool {
         }
         Expr::CastAs { expr: inner, .. } => expr_extends_path(inner, prefix),
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    items.iter().any(|item| expr_extends_path(item, prefix))
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_extends_path(low, prefix) || expr_extends_path(high, prefix)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_extends_path(expr, prefix),
-            };
+            let set_has = set
+                .sub_exprs()
+                .into_iter()
+                .any(|sub| expr_extends_path(sub, prefix));
             expr_extends_path(element, prefix) || set_has
         }
         Expr::IsA { expr: inner, .. } => expr_extends_path(inner, prefix),
         Expr::QualifiedField { base, .. } => expr_extends_path(base, prefix),
-        Expr::ListConcat { items, .. } => items.iter().any(|item| expr_extends_path(item, prefix)),
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(|item| expr_extends_path(item, prefix))
+        }
         _ => false,
-    }
-}
-
-/// Whether the constraint compares the chosen_from target as a whole
-/// object — either operand of an equality, identity or list-identity
-/// comparison, or the tested expression of an `is a` — a
-/// pointer-equality or like-narrowing constraint on the target, which
-/// the 10.5.8 protocol of this stage does not support (E0402). Returns
-/// the unsupported family's name for the diagnostic; `None` when the
-/// constraint does not touch the target whole (paths *through* it,
-/// `p.x == q.y`, are ordinary constraints).
-fn constraint_compares_target_whole(expr: &Expr, target: &[String]) -> Option<&'static str> {
-    let whole_path =
-        |expr: &Expr| constraint_path_segments(expr).is_some_and(|segments| segments == target);
-    match expr {
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::IdentityEq
-                    | BinaryOp::IdentityNe
-                    | BinaryOp::ListPtrEq
-                    | BinaryOp::ListPtrNe
-            ) && (whole_path(lhs) || whole_path(rhs))
-            {
-                return Some("pointer-equality");
-            }
-            constraint_compares_target_whole(lhs, target)
-                .or_else(|| constraint_compares_target_whole(rhs, target))
-        }
-        Expr::IsA { expr: inner, .. } => {
-            if whole_path(inner) {
-                return Some("type-narrowing");
-            }
-            constraint_compares_target_whole(inner, target)
-        }
-        Expr::Unary { expr: inner, .. } | Expr::Paren { expr: inner, .. } => {
-            constraint_compares_target_whole(inner, target)
-        }
-        _ => None,
     }
 }
 
@@ -19944,29 +27253,112 @@ fn expr_text(expr: &Expr) -> String {
     }
 }
 
-/// A constraint rebases only when every path it references is rooted
-/// at the generated object (depth two — `prefix.field`); anything else
-/// (other roots, deeper paths, whole-object equalities) drops, because
-/// it cannot evaluate against the generated instance's frame. Full
-/// CFS scoping is a later milestone.
-fn rebase_constraints(
-    constraints: &[KeepConstraint],
-    prefix: &str,
-    is_constant: impl Fn(&str) -> bool,
-) -> Vec<KeepConstraint> {
-    let path = [prefix.to_owned()];
-    constraints
-        .iter()
-        .filter(|constraint| !constraint.is_bind && expr_extends_path(&constraint.expr, &path))
-        .filter_map(|constraint| {
-            Some(KeepConstraint {
-                expr: rebase_expr(&constraint.expr, prefix, &is_constant)?,
-                ..constraint.clone()
-            })
-        })
-        .collect()
+/// The frame a parent constraint is rebased from (GEN-13/GEN-17): the
+/// parent unit, the active `when` view declaring the constraint (its
+/// fields resolve there), the child-unit field rebased onto, and every
+/// child-unit field of the parent.
+#[derive(Clone, Copy)]
+struct UnitRebase<'s> {
+    parent: usize,
+    view: Option<&'s str>,
+    child: &'s str,
+    children: &'s [String],
 }
 
+/// How many times a unit and the unit instances below it are generated
+/// before a failed child generation or post-check reports E0407 (GEN-13).
+const UNIT_TREE_ATTEMPTS: usize = 32;
+
+/// Whether the expression contains a path through one of `fields`.
+fn expr_touches_paths(expr: &Expr, fields: &[String]) -> bool {
+    fields
+        .iter()
+        .any(|field| expr_extends_path(expr, std::slice::from_ref(field)))
+}
+
+/// The conjuncts of `expr` that do not touch a path through `fields`,
+/// rebuilt as one conjunction; `None` when every conjunct touches one.
+fn strip_path_conjuncts(expr: &Expr, fields: &[String]) -> Option<Expr> {
+    match expr {
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd,
+            lhs,
+            rhs,
+            span,
+        } => match (
+            strip_path_conjuncts(lhs, fields),
+            strip_path_conjuncts(rhs, fields),
+        ) {
+            (Some(lhs), Some(rhs)) => Some(Expr::Binary {
+                op: BinaryOp::LogicalAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span: *span,
+            }),
+            (Some(side), None) | (None, Some(side)) => Some(side),
+            (None, None) => None,
+        },
+        Expr::Paren { expr: inner, span } => Some(Expr::Paren {
+            expr: Box::new(strip_path_conjuncts(inner, fields)?),
+            span: *span,
+        }),
+        _ if expr_touches_paths(expr, fields) => None,
+        _ => Some(expr.clone()),
+    }
+}
+
+/// `keep kind == MAIN` for a sequence the run starts.
+fn main_kind_keep() -> KeepConstraint {
+    let span = origin_span();
+    let ident = |name: &str| {
+        Box::new(Expr::Ident {
+            name: name.to_owned(),
+            span,
+        })
+    };
+    KeepConstraint {
+        expr: Expr::Binary {
+            op: BinaryOp::Eq,
+            lhs: ident("kind"),
+            rhs: ident("MAIN"),
+            span,
+        },
+        is_soft: false,
+        is_bind: false,
+        annotations: Vec::new(),
+        span,
+    }
+}
+
+/// The literal expression of a generated integer or Boolean value.
+fn value_literal(value: &Value, span: crate::ast::Span) -> Option<Expr> {
+    match value {
+        Value::Bool(value) => Some(Expr::BoolLiteral {
+            value: *value,
+            span,
+        }),
+        Value::Int(value) if *value >= 0 => Some(Expr::IntLiteral {
+            text: value.to_string(),
+            span,
+        }),
+        Value::Int(value) => Some(Expr::Paren {
+            expr: Box::new(Expr::Unary {
+                op: crate::ast::UnaryOp::Negate,
+                expr: Box::new(Expr::IntLiteral {
+                    text: value.checked_neg()?.to_string(),
+                    span,
+                }),
+                span,
+            }),
+            span,
+        }),
+        _ => None,
+    }
+}
+
+/// Rebase a constraint over `prefix.field` onto the object in `prefix`;
+/// `None` when it reads anything else (see [`Interp::rebase_unit_constraint`]
+/// for that case).
 fn rebase_expr(expr: &Expr, prefix: &str, is_constant: &impl Fn(&str) -> bool) -> Option<Expr> {
     match expr {
         Expr::Binary { op, lhs, rhs, span } => Some(Expr::Binary {
@@ -20047,22 +27439,204 @@ fn natural_range(ty: &TypeExpr) -> Option<(i128, i128)> {
     scalar_range(*base, width)
 }
 
-/// Try the preferences together first. If that pass finds no solution,
-/// generation can retry with the required constraints alone.
+/// The number of independently ranked soft groups one generation site
+/// enumerates. With `n` ranked soft constraints, `n <= SOFT_RANK_GROUPS`
+/// gives each constraint its own group. Otherwise the
+/// `SOFT_RANK_GROUPS - 1` highest-priority constraints keep their own
+/// groups and the remaining lower-priority constraints form one group that
+/// is kept or dropped together. A site therefore tries at most
+/// `2^SOFT_RANK_GROUPS` (32) soft subsets, plus one final hard-only pass.
+const SOFT_RANK_GROUPS: usize = 5;
+
+/// The `keep soft` constraints one generation pass honours.
+///
+/// Soft policy (GEN-05). This follows the common reading of e soft
+/// constraints; no reference text in this repository states it, so it
+/// still needs reference-simulator confirmation:
+///
+/// - A later-declared soft constraint has higher priority than an earlier
+///   one. Declaration order is the order of the type's elaborated
+///   constraint list (base type, then extensions in load order), followed
+///   by enclosing (`keeping` or parent) constraints.
+/// - Soft constraints are dropped individually. The kept set is the
+///   lexicographically greatest satisfiable subset by priority: a
+///   higher-priority soft constraint is kept in preference to any number of
+///   lower-priority ones, which matches considering the soft constraints
+///   from highest priority down and keeping each one that is still
+///   compatible with the hard constraints and the soft constraints already
+///   kept.
+/// - A soft `select` distribution (GEN-06) ranks below every ordinary soft
+///   constraint: it biases within the range the kept constraints leave, so
+///   it never displaces a value preference. Among themselves, later
+///   selects win (see [`Interp::draw_selects`]).
+///
+/// Generation sites commit to the first pass that succeeds, so the subsets
+/// are tried in descending lexicographic priority order (see
+/// [`soft_subsets`]), bounded by [`SOFT_RANK_GROUPS`].
+///
+/// A selection only ranks the soft constraints of the site that built it.
+/// Soft constraints outside that list (for example those added by an
+/// active `when` subtype, or declared on another struct along a
+/// `chosen_from` path) stay in force until the site's final hard-only pass.
+#[derive(Debug, Clone, Default)]
+struct SoftSelection {
+    /// Ranked soft constraints this pass leaves out.
+    dropped: Vec<KeepConstraint>,
+    /// Leave out every soft constraint.
+    hard_only: bool,
+}
+
+impl SoftSelection {
+    fn hard_only() -> Self {
+        Self {
+            dropped: Vec::new(),
+            hard_only: true,
+        }
+    }
+
+    fn admits(&self, keep: &KeepConstraint) -> bool {
+        !keep.is_soft || (!self.hard_only && !self.dropped.contains(keep))
+    }
+
+    /// This selection with the soft constraints `inner` leaves out also
+    /// left out.
+    fn narrowed(&self, inner: &SoftSelection) -> Self {
+        Self {
+            dropped: self.dropped.iter().chain(&inner.dropped).cloned().collect(),
+            hard_only: self.hard_only || inner.hard_only,
+        }
+    }
+}
+
+/// The soft subsets of `constraints` in the order generation tries them:
+/// every subset of the ranked groups in descending lexicographic priority
+/// order, the highest-priority group being the most significant. The first
+/// satisfiable subset in this order is the greatest one by priority. The
+/// last entry drops every ranked soft constraint. Without soft constraints
+/// the only entry keeps everything.
+fn soft_subsets(constraints: &[&KeepConstraint]) -> Vec<SoftSelection> {
+    let mut ranked: Vec<&KeepConstraint> = Vec::new();
+    for keep in constraints {
+        if keep.is_soft && !keep.is_bind && !ranked.contains(keep) {
+            ranked.push(keep);
+        }
+    }
+    // GEN-06: a select distribution biases within the range the other
+    // constraints leave, so it ranks below every ordinary soft
+    // constraint (keeping declaration order among the selects): when a
+    // pass fails, the selects are dropped before any value preference.
+    ranked.sort_by_key(|keep| first_select_span(&keep.expr).is_none());
+    if ranked.is_empty() {
+        return vec![SoftSelection::default()];
+    }
+    // Lowest priority first: `groups[bit]` is kept when `bit` is set.
+    let groups: Vec<&[&KeepConstraint]> = if ranked.len() <= SOFT_RANK_GROUPS {
+        ranked.chunks(1).collect()
+    } else {
+        let tail = ranked.len() - (SOFT_RANK_GROUPS - 1);
+        std::iter::once(&ranked[..tail])
+            .chain(ranked[tail..].chunks(1))
+            .collect()
+    };
+    (0..1u32 << groups.len())
+        .rev()
+        .map(|kept| SoftSelection {
+            dropped: groups
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| kept & (1 << bit) == 0)
+                .flat_map(|(_, group)| group.iter().map(|keep| (*keep).clone()))
+                .collect(),
+            hard_only: false,
+        })
+        .collect()
+}
+
+/// The declared types of the integer bindings of a joint sibling problem.
+fn joint_field_types(
+    fields: &BTreeMap<String, (usize, &crate::ast::Field, JointFieldKind)>,
+) -> Vec<(String, TypeExpr)> {
+    fields
+        .iter()
+        .filter(|(_, (_, _, kind))| matches!(kind, JointFieldKind::Integer))
+        .map(|(binding, (_, field, _))| (binding.clone(), field.ty.clone()))
+        .collect()
+}
+
+/// What a solver `Unsat` means over the variables' whole types (GEN-01):
+/// `Unsat` when it may be reported, `Solved` when the types hold a solution
+/// the narrowed solver domains do not, `Unsupported` when unknown.
+fn unsat_verdict(
+    problem: &crate::solve::Problem,
+    constraints: &[Expr],
+    bounds: &BTreeMap<String, (i64, i64)>,
+    field_types: &[(String, TypeExpr)],
+) -> crate::solve::SolveOutcome {
+    let mut full = bounds.clone();
+    let mut narrowed = false;
+    for (name, ty) in field_types {
+        if let Some(range) = crate::solve::narrowed_full_bounds(ty)
+            && problem.vars.iter().any(|var| &var.name == name)
+        {
+            full.insert(name.clone(), range);
+            narrowed = true;
+        }
+    }
+    if narrowed {
+        let verdict = crate::solve::solve_over_full_ranges(constraints, &full, &BTreeSet::new());
+        if matches!(verdict, crate::solve::SolveOutcome::Solved(_)) {
+            return verdict;
+        }
+        if verdict != crate::solve::SolveOutcome::Unsat {
+            return crate::solve::SolveOutcome::Unsupported;
+        }
+    }
+    if crate::solve::precision_safe(problem) {
+        crate::solve::SolveOutcome::Unsat
+    } else {
+        crate::solve::SolveOutcome::Unsupported
+    }
+}
+
+/// Whether the constraint has a quotient or remainder by something other
+/// than a literal, so that another candidate may avoid a zero divisor.
+fn has_variable_divisor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } | Expr::Unary { expr, .. } => has_variable_divisor(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let mut divisor = rhs.as_ref();
+            while let Expr::Paren { expr, .. } | Expr::Unary { expr, .. } = divisor {
+                divisor = expr;
+            }
+            (matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                && !matches!(divisor, Expr::IntLiteral { .. } | Expr::BitLiteral { .. }))
+                || has_variable_divisor(lhs)
+                || has_variable_divisor(rhs)
+        }
+        Expr::InSet { element, .. } => has_variable_divisor(element),
+        _ => false,
+    }
+}
+
+/// The generation passes over `constraints`: the soft subsets of
+/// [`soft_subsets`], then (when there are soft constraints) one pass with
+/// the hard constraints alone. Each pass carries its selection and the
+/// admitted constraint expressions.
 fn generation_constraint_passes<'a>(
     constraints: &'a [&KeepConstraint],
-) -> impl Iterator<Item = (bool, Vec<Expr>)> + 'a {
-    let has_soft = constraints.iter().any(|keep| keep.is_soft && !keep.is_bind);
-    std::iter::once(true)
-        .chain(has_soft.then_some(false))
-        .map(|include_soft| {
-            let expressions = constraints
-                .iter()
-                .filter(|keep| !keep.is_bind && (include_soft || !keep.is_soft))
-                .map(|keep| keep.expr.clone())
-                .collect();
-            (include_soft, expressions)
-        })
+) -> impl Iterator<Item = (SoftSelection, Vec<Expr>)> + 'a {
+    let mut selections = soft_subsets(constraints);
+    if constraints.iter().any(|keep| keep.is_soft && !keep.is_bind) {
+        selections.push(SoftSelection::hard_only());
+    }
+    selections.into_iter().map(move |selection| {
+        let expressions = constraints
+            .iter()
+            .filter(|keep| !keep.is_bind && selection.admits(keep))
+            .map(|keep| keep.expr.clone())
+            .collect();
+        (selection, expressions)
+    })
 }
 
 /// Keep value predicates in source order. Distributions and binding
@@ -20284,6 +27858,11 @@ fn scope_generation_expr(
                     crate::ast::InSetExpr::Items(items) => items
                         .iter_mut()
                         .all(|item| scope_generation_expr(item, false, required, bind)),
+                    // A mixed literal's parts are value runs and ranges.
+                    crate::ast::InSetExpr::Union(_) => set
+                        .sub_exprs_mut()
+                        .into_iter()
+                        .all(|item| scope_generation_expr(item, false, required, bind)),
                     crate::ast::InSetExpr::Expr(_) => false,
                 };
         }
@@ -20410,9 +27989,6 @@ fn generated_index<'a>(
                 (name, None)
             }
         };
-        if index.fields.len() == MAX_JOINT_INDEX_FIELDS {
-            return false;
-        }
         index
             .fields
             .push(GeneratedIndexField { name, sign, stride });
@@ -20503,6 +28079,11 @@ fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<
                         fold_generation_integers(item, constant);
                     }
                 }
+                crate::ast::InSetExpr::Union(_) => {
+                    for item in set.sub_exprs_mut() {
+                        fold_generation_integers(item, constant);
+                    }
+                }
                 crate::ast::InSetExpr::Expr(_) => {}
             }
         }
@@ -20514,10 +28095,10 @@ fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<
 fn shared_generation_predicate(expr: &Expr, fields: &BTreeSet<String>) -> bool {
     match expr {
         Expr::Ident { name, .. } => fields.contains(name) || predefined_constant(name).is_some(),
-        Expr::MemberAccess { object, name, .. } => {
-            matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self")
-                && fields.contains(name)
-        }
+        // A parent field, or a path into one (GEN-04).
+        Expr::MemberAccess { .. } => constraint_path_segments(expr)
+            .and_then(|path| path.into_iter().next())
+            .is_some_and(|root| fields.contains(&root)),
         Expr::IntLiteral { .. } | Expr::BoolLiteral { .. } => true,
         Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
             shared_generation_predicate(expr, fields)
@@ -20544,9 +28125,20 @@ fn generation_metadata(expr: &Expr) -> bool {
     )
 }
 
-/// The `field == select { .. }` leaves of a constraint conjunction, as
-/// (field name, arms) pairs — either operand may carry the select.
-fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
+/// One `<path> == select { .. }` leaf of a constraint conjunction
+/// (GEN-06): the constrained path (`me`/`self`-normalized), the arms and
+/// the select's span. Either operand may carry the select.
+struct SelectLeaf<'a> {
+    path: Vec<String>,
+    arms: &'a [crate::ast::SelectArm],
+    span: crate::ast::Span,
+}
+
+/// The select leaves of one constraint, or the span of a `select` in a
+/// position no generation rule gives a meaning (under `or`, `=>`, `not`,
+/// a comparison other than `==`, arithmetic, or compared with something
+/// other than a field path).
+fn select_leaves(expr: &Expr) -> Result<Vec<SelectLeaf<'_>>, crate::ast::Span> {
     match expr {
         Expr::Binary {
             op: BinaryOp::LogicalAnd,
@@ -20554,9 +28146,9 @@ fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
             rhs,
             ..
         } => {
-            let mut leaves = select_leaves(lhs);
-            leaves.extend(select_leaves(rhs));
-            leaves
+            let mut leaves = select_leaves(lhs)?;
+            leaves.extend(select_leaves(rhs)?);
+            Ok(leaves)
         }
         Expr::Paren { expr: inner, .. } => select_leaves(inner),
         Expr::Binary {
@@ -20564,78 +28156,274 @@ fn select_leaves(expr: &Expr) -> Vec<(String, &[crate::ast::SelectArm])> {
             lhs,
             rhs,
             ..
-        } => {
-            for (side, other) in [(lhs, rhs), (rhs, lhs)] {
-                if let (Expr::Ident { name, .. }, Expr::Select { arms, .. }) =
-                    (side.as_ref(), other.as_ref())
-                {
-                    return vec![(name.clone(), arms)];
+        } if let Some(leaf) = [(lhs, rhs), (rhs, lhs)]
+            .into_iter()
+            .find_map(|(side, other)| {
+                let mut other = other.as_ref();
+                while let Expr::Paren { expr: inner, .. } = other {
+                    other = inner;
                 }
-            }
-            Vec::new()
+                let Expr::Select { arms, span } = other else {
+                    return None;
+                };
+                let path = constraint_path_segments(side)?;
+                (!path.is_empty() && first_select_span(side).is_none()).then(|| SelectLeaf {
+                    path,
+                    arms,
+                    span: *span,
+                })
+            }) =>
+        {
+            Ok(vec![leaf])
         }
-        _ => Vec::new(),
+        _ => match first_select_span(expr) {
+            Some(span) => Err(span),
+            None => Ok(Vec::new()),
+        },
     }
 }
 
-/// The choice keyword of a select arm's recorded tokens and, for
-/// `normal(center, stddev)`, its two evaluated arguments.
-fn select_choice(
+/// The span of the first `select` distribution anywhere in `expr`.
+fn first_select_span(expr: &Expr) -> Option<crate::ast::Span> {
+    let mut found = None;
+    crate::check::for_each_sub_expr(expr, &mut |sub| {
+        if found.is_none()
+            && let Expr::Select { span, .. } = sub
+        {
+            found = Some(*span);
+        }
+    });
+    found
+}
+
+/// The syntactic form of one select arm's choice (GEN-06), parsed from
+/// the arm's recorded tokens:
+///
+/// - `min`, `max`, `edges`, `others` and `pass` (a single keyword);
+/// - `normal(center, stddev)`;
+/// - a bracketed range list `[a, b .. c, ..]`, whose items are single
+///   values or inclusive `low .. high` ranges;
+/// - any other expression, read as a single value.
+enum SelectChoiceSyntax {
+    Keyword(&'static str),
+    Normal(Expr, Expr),
+    Set(Vec<(Expr, Option<Expr>)>),
+    Value(Expr),
+}
+
+fn parse_select_choice(tokens: &[Token]) -> Result<SelectChoiceSyntax, String> {
+    parse_select_choice_with(tokens, &mut |operand| {
+        crate::parser::parse_expression_tokens(operand).ok()
+    })
+}
+
+/// [`parse_select_choice`] with each operand's tokens parsed by
+/// `parse_operand` (`None` when the operand is not an expression).
+fn parse_select_choice_with(
     tokens: &[Token],
-    defines: &BTreeMap<String, Expr>,
-) -> Option<(&'static str, Option<(i128, i128)>)> {
-    let word = match &tokens.first()?.kind {
-        TokenKind::Identifier(word) | TokenKind::Keyword(word) => word.as_str(),
-        _ => return None,
+    parse_operand: &mut dyn FnMut(&[Token]) -> Option<Expr>,
+) -> Result<SelectChoiceSyntax, String> {
+    let mut parse = |tokens: &[Token]| {
+        if tokens.is_empty() {
+            return Err("an empty operand".to_owned());
+        }
+        parse_operand(tokens).ok_or_else(|| {
+            format!(
+                "'{}' is not an expression",
+                crate::macros::render_tokens_text(tokens)
+            )
+        })
     };
-    // The literals keep the return kind 'static (no borrow of tokens).
-    let kind: &'static str = match word {
-        "min" => "min",
-        "max" => "max",
-        "others" => "others",
-        "edges" => "edges",
-        "normal" => "normal",
-        _ => return None,
-    };
-    if kind != "normal" {
-        return Some((kind, None));
+    if let [token] = tokens
+        && let TokenKind::Identifier(word) | TokenKind::Keyword(word) = &token.kind
+    {
+        // The literals keep the keyword 'static (no borrow of tokens).
+        let keyword = match word.as_str() {
+            "min" => Some("min"),
+            "max" => Some("max"),
+            "edges" => Some("edges"),
+            "others" => Some("others"),
+            "pass" => Some("pass"),
+            _ => None,
+        };
+        if let Some(keyword) = keyword {
+            return Ok(SelectChoiceSyntax::Keyword(keyword));
+        }
     }
-    // `normal(center, stddev)` — two comma-separated constant integer
-    // expressions over the recorded tokens.
-    if !token_kind_is_punct(tokens.get(1), "(") || !token_kind_is_punct(tokens.last(), ")") {
-        return None;
+    if let Some(TokenKind::Identifier(word) | TokenKind::Keyword(word)) =
+        tokens.first().map(|token| &token.kind)
+        && word == "normal"
+        && token_kind_is_punct(tokens.get(1), "(")
+    {
+        if tokens.len() < 3
+            || !token_kind_is_punct(tokens.last(), ")")
+            || closing_bracket(tokens, 1) != Some(tokens.len() - 1)
+        {
+            return Err("normal() takes '(center, stddev)'".to_owned());
+        }
+        let parts = split_top_level(&tokens[2..tokens.len() - 1], ",");
+        let [center, stddev] = parts.as_slice() else {
+            return Err("normal() takes two arguments, center and stddev".to_owned());
+        };
+        return Ok(SelectChoiceSyntax::Normal(parse(center)?, parse(stddev)?));
     }
-    let mut parts: Vec<&[Token]> = Vec::new();
-    let mut start = 2;
+    if token_kind_is_punct(tokens.first(), "[")
+        && closing_bracket(tokens, 0) == Some(tokens.len() - 1)
+    {
+        let mut items = Vec::new();
+        for item in split_top_level(&tokens[1..tokens.len() - 1], ",") {
+            match split_top_level(item, "..").as_slice() {
+                [value] => items.push((parse(value)?, None)),
+                [low, high] => items.push((parse(low)?, Some(parse(high)?))),
+                _ => {
+                    return Err(format!(
+                        "'{}' is not a value or a 'low .. high' range",
+                        crate::macros::render_tokens_text(item)
+                    ));
+                }
+            }
+        }
+        if items.is_empty() {
+            return Err("an empty range list".to_owned());
+        }
+        return Ok(SelectChoiceSyntax::Set(items));
+    }
+    Ok(SelectChoiceSyntax::Value(parse(tokens)?))
+}
+
+/// The operand expressions of a recorded select choice, as the run
+/// parses them: none for a keyword choice, the center and stddev of
+/// `normal()`, every bound of a range list, or the single value. A
+/// choice that does not parse has none; the run rejects it (`E0426`)
+/// before evaluating anything in it.
+pub(crate) fn select_choice_operands(tokens: &[Token]) -> Vec<Expr> {
+    match parse_select_choice(tokens) {
+        Ok(SelectChoiceSyntax::Keyword(_)) | Err(_) => Vec::new(),
+        Ok(SelectChoiceSyntax::Normal(center, stddev)) => vec![center, stddev],
+        Ok(SelectChoiceSyntax::Set(items)) => items
+            .into_iter()
+            .flat_map(|(low, high)| std::iter::once(low).chain(high))
+            .collect(),
+        Ok(SelectChoiceSyntax::Value(value)) => vec![value],
+    }
+}
+
+/// The `E0123` diagnostics of a recorded select choice: a `return`,
+/// `wait` or `sync` in an `evaluate` body of one of its operands
+/// (clause 4.17.7). Such a choice does not parse, so the run rejects it
+/// (`E0426`) only when it is drawn; the check reports it statically
+/// (EX-11). Every operand is parsed despite its errors, so each
+/// offending action reports; the parsed operands are returned with the
+/// errors so the nested choices in them can be checked the same way.
+pub(crate) fn select_choice_evaluate_errors(tokens: &[Token]) -> (Vec<Expr>, Vec<Diagnostic>) {
+    let mut operands = Vec::new();
+    let mut errors = Vec::new();
+    // The choice's form is all that matters here; its other errors stay
+    // with the run's E0426.
+    let _ = parse_select_choice_with(tokens, &mut |operand| {
+        let (expr, diagnostics) = crate::parser::parse_expression_tokens_lenient(operand);
+        errors.extend(
+            diagnostics
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == "E0123"),
+        );
+        operands.extend(expr.clone());
+        expr
+    });
+    (operands, errors)
+}
+
+/// The index of the bracket closing the one at `open` (`(`/`[`/`{`).
+fn closing_bracket(tokens: &[Token], open: usize) -> Option<usize> {
     let mut depth = 0usize;
-    for (index, token) in tokens[2..tokens.len() - 1].iter().enumerate() {
+    for (index, token) in tokens.iter().enumerate().skip(open) {
         match &token.kind {
-            TokenKind::Punctuation(p) if p == "(" => depth += 1,
-            TokenKind::Punctuation(p) if p == ")" => depth = depth.saturating_sub(1),
-            TokenKind::Punctuation(p) if p == "," && depth == 0 => {
-                parts.push(&tokens[start..2 + index]);
-                start = 3 + index;
+            TokenKind::Punctuation(p) if matches!(p.as_str(), "(" | "[" | "{") => depth += 1,
+            TokenKind::Punctuation(p) if matches!(p.as_str(), ")" | "]" | "}") => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
             }
             _ => {}
         }
     }
-    parts.push(&tokens[start..tokens.len() - 1]);
-    if parts.len() != 2 {
-        return None;
+    None
+}
+
+/// Split `tokens` at the `separator` punctuation outside any brackets.
+fn split_top_level<'t>(tokens: &'t [Token], separator: &str) -> Vec<&'t [Token]> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            TokenKind::Punctuation(p) if matches!(p.as_str(), "(" | "[" | "{") => depth += 1,
+            TokenKind::Punctuation(p) if matches!(p.as_str(), ")" | "]" | "}") => {
+                depth = depth.saturating_sub(1)
+            }
+            TokenKind::Punctuation(p) if p == separator && depth == 0 => {
+                parts.push(&tokens[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
     }
-    let center = eval_choice_int(parts[0], defines)?;
-    let stddev = eval_choice_int(parts[1], defines)?;
-    Some((kind, Some((center, stddev))))
+    parts.push(&tokens[start..]);
+    parts
 }
 
 /// Evaluate a select argument using the language's expression precedence
 /// and the same checked constant arithmetic as declaration bounds.
-fn eval_choice_int(tokens: &[Token], defines: &BTreeMap<String, Expr>) -> Option<i128> {
-    let expr = crate::parser::parse_expression_tokens(tokens).ok()?;
-    match crate::elab::eval_const_expr(&expr, &BTreeMap::new(), defines, 0)? {
-        crate::elab::Const::Int(value) => Some(value),
-        _ => None,
+fn eval_choice_const(expr: &Expr, defines: &BTreeMap<String, Expr>) -> Option<crate::elab::Const> {
+    crate::elab::eval_const_expr(expr, &BTreeMap::new(), defines, 0)
+}
+
+/// Whether `expr` is a predicate over `field` alone (with constants):
+/// literals, the field, named constants, operators and bracketed `in`
+/// sets — the nodes [`fold_generation_integers`] substitutes through.
+fn single_field_predicate(expr: &Expr, field: &str, is_constant: &impl Fn(&str) -> bool) -> bool {
+    fn pure(
+        expr: &Expr,
+        field: &str,
+        is_constant: &impl Fn(&str) -> bool,
+        mentions: &mut bool,
+    ) -> bool {
+        match expr {
+            Expr::IntLiteral { .. } | Expr::BoolLiteral { .. } => true,
+            Expr::Ident { name, .. } if name == field => {
+                *mentions = true;
+                true
+            }
+            Expr::Ident { name, .. } => is_constant(name),
+            Expr::Binary { lhs, rhs, .. } => {
+                pure(lhs, field, is_constant, mentions) && pure(rhs, field, is_constant, mentions)
+            }
+            Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
+                pure(expr, field, is_constant, mentions)
+            }
+            Expr::InSet { element, set, .. } => {
+                pure(element, field, is_constant, mentions)
+                    && match set {
+                        crate::ast::InSetExpr::Range(low, high) => {
+                            pure(low, field, is_constant, mentions)
+                                && pure(high, field, is_constant, mentions)
+                        }
+                        crate::ast::InSetExpr::Items(items) => items
+                            .iter()
+                            .all(|item| pure(item, field, is_constant, mentions)),
+                        crate::ast::InSetExpr::Union(_) => set
+                            .sub_exprs()
+                            .into_iter()
+                            .all(|item| pure(item, field, is_constant, mentions)),
+                        crate::ast::InSetExpr::Expr(_) => false,
+                    }
+            }
+            _ => false,
+        }
     }
+    let mut mentions = false;
+    pure(expr, field, is_constant, &mut mentions) && mentions
 }
 
 fn token_kind_is_punct(token: Option<&Token>, symbol: &str) -> bool {
@@ -20659,6 +28447,62 @@ fn edge_fires(edge: &str, previous: Option<i128>, value: i128) -> bool {
     }
 }
 
+/// [`edge_fires`] over event-port samples that may carry MVL states
+/// (9.7.3's edge kinds). Two integer samples keep the integer rule. Once
+/// either side is an MVL state, the samples compare by two-state level
+/// (`MVL_0`/`MVL_L` are 0, `MVL_1`/`MVL_H` are 1, the other states have
+/// none): `rise` is a 0-to-1 transition, `fall` a 1-to-0 transition and
+/// `change` either of them, so a transition into or out of an unknown or
+/// high-impedance state fires none of these; `any_change` fires on every
+/// change of the sampled state, those transitions included. This reading
+/// awaits reference-simulator confirmation.
+fn sample_edge_fires(
+    edge: &str,
+    previous: Option<crate::hdl::Sample>,
+    value: crate::hdl::Sample,
+) -> bool {
+    use crate::hdl::Sample;
+    let Some(previous) = previous else {
+        return false;
+    };
+    if let (Sample::Int(previous), Sample::Int(value)) = (previous, value) {
+        return edge_fires(edge, Some(previous), value);
+    }
+    let level = |sample: Sample| match sample {
+        Sample::Int(0) => Some(0),
+        Sample::Int(1) => Some(1),
+        Sample::Int(_) => None,
+        Sample::Mvl(state) => state.level(),
+    };
+    let rise = level(previous) == Some(0) && level(value) == Some(1);
+    let fall = level(previous) == Some(1) && level(value) == Some(0);
+    match edge {
+        "rise" => rise,
+        "fall" => fall,
+        "any_change" => {
+            // An integer 0 or 1 is the strong MVL state of that level.
+            let state = |sample: Sample| match sample {
+                Sample::Int(0) => Sample::Mvl(crate::hdl::Mvl::Zero),
+                Sample::Int(1) => Sample::Mvl(crate::hdl::Mvl::One),
+                other => other,
+            };
+            state(previous) != state(value)
+        }
+        _ => rise || fall,
+    }
+}
+
+/// The event an event port's occurrences use: the port name with the
+/// `$` access operator (`p` -> `p$`). A port declared with the operator
+/// already in its name (`p$: in event_port`) names its event as is.
+fn event_port_event_name(port: &str) -> String {
+    if port.ends_with('$') {
+        port.to_owned()
+    } else {
+        format!("{port}$")
+    }
+}
+
 /// The sampling events that occur every virtual cycle in this model:
 /// `sys.any` — in stand-alone operation the only event that occurs
 /// automatically, the stand-alone clock (11.1.4.1.1); `sys.new_time` —
@@ -20667,7 +28511,67 @@ fn edge_fires(edge: &str, previous: Option<i128>, value: i128) -> bool {
 /// (11.1.4.2). A TCM sampled by one of these keeps the every-cycle
 /// implicit sync; any other declared sampling event gates the entry on
 /// the event's occurrence.
-fn is_every_cycle_event(path: &str) -> bool {
+/// The timelines one temporal expression's monitor reads: its operand and
+/// sampling-clock event timelines and its own context sample timeline.
+fn path_scope(te: &crate::ast::TemporalExpr, context: u64) -> crate::timeline::PathScope {
+    let mut events = BTreeSet::new();
+    crate::temporal::collect_event_keys(te, &mut events);
+    crate::timeline::PathScope {
+        events,
+        context,
+        after: None,
+        started: None,
+    }
+}
+
+/// Whether an event receiver path indexes a list.
+fn has_index(target: &Expr) -> bool {
+    match target {
+        Expr::Index { .. } => true,
+        Expr::MemberAccess { object, .. } => has_index(object),
+        Expr::Paren { expr, .. } => has_index(expr),
+        _ => false,
+    }
+}
+
+/// Whether `te` names an event through a receiver path, which can name a
+/// different event once a field or an index changes.
+fn has_rebindable_event(te: &crate::ast::TemporalExpr) -> bool {
+    use crate::ast::TemporalExpr;
+    match te {
+        TemporalExpr::EventRef { path } => path.len() > 1,
+        TemporalExpr::IndexedEventRef { .. } => true,
+        TemporalExpr::Cycle | TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => false,
+        TemporalExpr::Sequence { items } => items.iter().any(has_rebindable_event),
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs) => has_rebindable_event(lhs) || has_rebindable_event(rhs),
+        TemporalExpr::Sampled { te, event } => {
+            has_rebindable_event(te) || has_rebindable_event(event)
+        }
+        TemporalExpr::Not(te)
+        | TemporalExpr::Fail(te)
+        | TemporalExpr::Eventually(te)
+        | TemporalExpr::Detach(te)
+        | TemporalExpr::Repeat { te, .. }
+        | TemporalExpr::Group(te)
+        | TemporalExpr::Exec { te, .. } => has_rebindable_event(te),
+    }
+}
+
+/// The event key of an explicit sampling event that has occurrences of its
+/// own; `None` for the cycle clock and unsupported forms.
+fn sampling_event_key(sampling: &crate::ast::TemporalExpr) -> Option<String> {
+    match sampling {
+        crate::ast::TemporalExpr::Group(te) => sampling_event_key(te),
+        crate::ast::TemporalExpr::EventRef { path } => {
+            Some(path.join(".")).filter(|key| !is_every_cycle_event(key))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_every_cycle_event(path: &str) -> bool {
     matches!(
         path,
         "sys.any" | "any" | "sys.new_time" | "new_time" | "sim"
@@ -20686,9 +28590,9 @@ fn temporal_sampling_is_global(sampling: Option<&crate::ast::TemporalExpr>) -> b
 /// The `keep <port>.edge() == <value>` attribute values (9.7.3) per
 /// (type name, port name), read structurally from the composed
 /// constraints (either orientation, call on either side). Values outside
-/// the modeled subset (`change`/`rise`/`fall`/`any_change` — the MVL
-/// transitions need an MVL value model) fall back to the `change`
-/// default at the sampling point.
+/// the modeled subset (`change`/`rise`/`fall`/`any_change`, compared
+/// over MVL samples by [`sample_edge_fires`]) fall back to the `change`
+/// default at the sampling point (GEN-07 reports them as E0424).
 fn collect_port_edge_attributes(elaborated: &Elaborated) -> BTreeMap<(String, String), String> {
     let mut edges = BTreeMap::new();
     for ty in &elaborated.types {
@@ -20732,6 +28636,261 @@ fn collect_port_edge_attributes(elaborated: &Elaborated) -> BTreeMap<(String, St
     edges
 }
 
+/// The attribute routines whose `keep` constraints are declarative
+/// settings rather than value constraints: generation skips any
+/// conjunct that calls one (see [`generation_metadata`]), so each such
+/// constraint must be consumed by a recorder or reported.
+const KEEP_ATTRIBUTES: &[&str] = &[
+    "hdl_path",
+    "delayed",
+    "edge",
+    "pack_options",
+    "per_inst_cover",
+];
+
+/// The `edge()` values the event-port sampler models (9.7.3); others
+/// would fall back to `change` at the sampling point.
+const MODELED_EDGES: &[&str] = &["change", "rise", "fall", "any_change"];
+
+/// The first [`KEEP_ATTRIBUTES`] routine called anywhere in `expr`.
+/// Unlike [`expr_calls_any`], a `select` distribution does not match.
+fn keep_attribute_call(expr: &Expr) -> Option<&'static str> {
+    let mut found = None;
+    let mut visit = |expr: &Expr| {
+        if found.is_some() {
+            return;
+        }
+        if let Expr::Call { callee, .. } = expr {
+            let name = match callee.as_ref() {
+                Expr::Ident { name, .. } | Expr::MemberAccess { name, .. } => name.as_str(),
+                _ => return,
+            };
+            found = KEEP_ATTRIBUTES.iter().copied().find(|attr| *attr == name);
+        }
+    };
+    walk_keep_expr(expr, &mut visit);
+    found
+}
+
+/// Visit `expr` and the sub-expressions [`expr_calls_any`] descends
+/// into, in the same shape.
+fn walk_keep_expr(expr: &Expr, visit: &mut impl FnMut(&Expr)) {
+    visit(expr);
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            walk_keep_expr(callee, visit);
+            for arg in args {
+                walk_keep_expr(arg, visit);
+            }
+        }
+        Expr::MemberAccess { object, .. } => walk_keep_expr(object, visit),
+        Expr::Unary { expr: inner, .. }
+        | Expr::Paren { expr: inner, .. }
+        | Expr::CastAs { expr: inner, .. } => walk_keep_expr(inner, visit),
+        Expr::Binary { lhs, rhs, .. } => {
+            walk_keep_expr(lhs, visit);
+            walk_keep_expr(rhs, visit);
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            walk_keep_expr(cond, visit);
+            walk_keep_expr(then_expr, visit);
+            walk_keep_expr(else_expr, visit);
+        }
+        Expr::BitSlice {
+            base, high, low, ..
+        } => {
+            walk_keep_expr(base, visit);
+            walk_keep_expr(high, visit);
+            walk_keep_expr(low, visit);
+        }
+        Expr::Index { base, index, .. } => {
+            walk_keep_expr(base, visit);
+            walk_keep_expr(index, visit);
+        }
+        Expr::InSet { element, set, .. } => {
+            walk_keep_expr(element, visit);
+            for sub in set.sub_exprs() {
+                walk_keep_expr(sub, visit);
+            }
+        }
+        Expr::ChosenFrom { target, list, .. } => {
+            walk_keep_expr(target, visit);
+            walk_keep_expr(list, visit);
+        }
+        _ => {}
+    }
+}
+
+/// A whole-constraint attribute equality `<object>.<attribute>() ==
+/// <value>` in either orientation: (object name, attribute, value).
+fn keep_attribute_equality(expr: &Expr) -> Option<(&str, &str, &Expr)> {
+    let Expr::Binary {
+        op: BinaryOp::Eq,
+        lhs,
+        rhs,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    for (call, value) in [(lhs.as_ref(), rhs.as_ref()), (rhs.as_ref(), lhs.as_ref())] {
+        let Expr::Call { callee, args, .. } = call else {
+            continue;
+        };
+        if !args.is_empty() {
+            continue;
+        }
+        let Expr::MemberAccess { object, name, .. } = callee.as_ref() else {
+            continue;
+        };
+        let Expr::Ident { name: object, .. } = object.as_ref() else {
+            continue;
+        };
+        if KEEP_ATTRIBUTES.contains(&name.as_str()) {
+            return Some((object, name, value));
+        }
+    }
+    None
+}
+
+/// GEN-07's classification of one `keep` in the type `ty` that carries
+/// it. `Ok(true)`: a declarative binding or attribute the elaborator or
+/// the port model recorded for `ty`. `Ok(false)`: a value constraint —
+/// generation enforces it (solver or rejection predicate). `Err`: a
+/// binding or attribute form nothing records, so generation would
+/// silently skip it; the message says why.
+fn classify_keep(
+    ty: &crate::elab::ElaboratedType,
+    keep: &KeepConstraint,
+    binds: &BTreeMap<String, Vec<(String, String)>>,
+    unbound: &BTreeMap<String, Vec<String>>,
+    edges: &BTreeMap<(String, String), String>,
+) -> Result<bool, String> {
+    let port = |name: &str| ty.ports.iter().find(|port| port.name == name);
+    if keep.is_bind {
+        // 9.13: the port model keeps type-level binds between two of the
+        // type's own ports, and `bind(p, empty)`.
+        if let Expr::Call { args, .. } = &keep.expr
+            && let [
+                Expr::Ident { name: first, .. },
+                Expr::Ident { name: second, .. },
+            ] = args.as_slice()
+        {
+            let pair = (first.clone(), second.clone());
+            if binds
+                .get(&ty.name)
+                .is_some_and(|edges| edges.contains(&pair))
+                || (second == "empty"
+                    && unbound
+                        .get(&ty.name)
+                        .is_some_and(|ports| ports.contains(first)))
+            {
+                return Ok(true);
+            }
+        }
+        return Err(
+            "only `keep bind(p, q)` between two ports of the declaring unit and \
+             `keep bind(p, empty)` are modeled (9.13); this binding is neither recorded \
+             nor a generation constraint"
+                .to_owned(),
+        );
+    }
+    let Some(attribute) = keep_attribute_call(&keep.expr) else {
+        return Ok(false);
+    };
+    let recorded =
+        keep_attribute_equality(&keep.expr).is_some_and(|(object, name, value)| match name {
+            "hdl_path" => {
+                matches!(value, Expr::StringLiteral { .. })
+                    && port(object).is_some_and(|port| port.hdl_path.is_some())
+            }
+            "edge" => {
+                matches!(value, Expr::Ident { name, .. } if MODELED_EDGES.contains(&name.as_str()))
+                    && port(object).is_some_and(|port| port.is_event)
+                    && edges.contains_key(&(ty.name.clone(), object.to_owned()))
+            }
+            "pack_options" | "per_inst_cover" => ty
+                .unit_attributes
+                .iter()
+                .any(|(field, attr, _)| field == object && attr == name),
+            _ => false,
+        });
+    if recorded {
+        return Ok(true);
+    }
+    if attribute != "delayed" && keep_attribute_equality(&keep.expr).is_none() {
+        return Err(format!(
+            "{attribute}() is recorded only from a whole-constraint \
+             `<name>.{attribute}() == <value>`; generation skips the conjuncts that \
+             call it, so that part of this constraint is neither recorded nor enforced"
+        ));
+    }
+    Err(match attribute {
+        "hdl_path" => "only `<port>.hdl_path() == \"<path>\"` on a port of the declaring \
+             type is recorded (as the port's HDL binding); this hdl_path() constraint is \
+             neither recorded nor a generation constraint"
+            .to_owned(),
+        "delayed" => "the delayed() port attribute is not modeled (port writes reach the \
+             simulator bridge in the cycle they are made); this constraint is neither \
+             enforced nor a generation constraint"
+            .to_owned(),
+        "edge" => "only `<event port>.edge() == change|rise|fall|any_change` is recorded \
+             for event-port sampling (9.7.3); this edge() constraint is neither recorded \
+             nor a generation constraint"
+            .to_owned(),
+        _ => format!(
+            "only `<field>.{attribute}() == <value>` naming a field of the same \
+             declaration is recorded (7.3.4/7.3.5); this {attribute}() constraint is \
+             neither recorded nor a generation constraint"
+        ),
+    })
+}
+
+/// The E0424 diagnostics of GEN-07: every `keep` that is neither a
+/// value constraint generation enforces nor a binding/attribute some
+/// type records (see [`classify_keep`]). A constraint composed into
+/// several types (a base and its `like`/`when` views) is reported once,
+/// and not at all when any carrying type records it.
+fn unconsumed_keep_forms(
+    elaborated: &Elaborated,
+    binds: &BTreeMap<String, Vec<(String, String)>>,
+    unbound: &BTreeMap<String, Vec<String>>,
+    edges: &BTreeMap<(String, String), String>,
+) -> Vec<ExecError> {
+    let mut consumed: Vec<crate::ast::Span> = Vec::new();
+    let mut rejected: Vec<(crate::ast::Span, String)> = Vec::new();
+    for ty in &elaborated.types {
+        for keep in &ty.constraints {
+            match classify_keep(ty, keep, binds, unbound, edges) {
+                Ok(true) => consumed.push(keep.span),
+                Ok(false) => {}
+                Err(reason) => {
+                    if !rejected.iter().any(|(span, _)| *span == keep.span) {
+                        rejected.push((keep.span, reason));
+                    }
+                }
+            }
+        }
+    }
+    rejected
+        .into_iter()
+        .filter(|(span, _)| !consumed.contains(span))
+        .map(|(span, reason)| {
+            ExecError::new(
+                "E0424",
+                format!("keep constraint cannot participate in generation: {reason}"),
+                span.0,
+                span.1,
+            )
+        })
+        .collect()
+}
+
 /// Whether the expression calls any of the named routines anywhere in its
 /// tree (including as a member call like `x.hdl_path()`).
 pub(crate) fn expr_calls_any(expr: &Expr, names: &[&str]) -> bool {
@@ -20772,15 +28931,10 @@ pub(crate) fn expr_calls_any(expr: &Expr, names: &[&str]) -> bool {
             expr_calls_any(base, names) || expr_calls_any(index, names)
         }
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => {
-                    items.iter().any(|item| expr_calls_any(item, names))
-                }
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_calls_any(low, names) || expr_calls_any(high, names)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_calls_any(expr, names),
-            };
+            let set_has = set
+                .sub_exprs()
+                .into_iter()
+                .any(|sub| expr_calls_any(sub, names));
             expr_calls_any(element, names) || set_has
         }
         Expr::ChosenFrom { target, list, .. } => {
@@ -20836,6 +28990,17 @@ fn type_set_key(ty: &TypeExpr) -> Option<String> {
 
 /// Context lookup is only needed for an untyped contextual expression.
 /// Typed expression bodies establish their own scopes and are barriers here.
+/// The context type an enumerated value gives the names compared with it.
+fn value_enum_hint(value: &Value) -> Option<TypeExpr> {
+    match value {
+        Value::Enum { type_name, .. } => Some(TypeExpr::Named {
+            name: type_name.clone(),
+            span: origin_span(),
+        }),
+        _ => None,
+    }
+}
+
 fn expr_needs_context(expr: &Expr) -> bool {
     match expr {
         Expr::Evaluate { ty, .. } | Expr::New { ty, .. } => ty.is_none(),
@@ -20865,13 +29030,7 @@ fn expr_needs_context(expr: &Expr) -> bool {
             expr_needs_context(callee) || args.iter().any(expr_needs_context)
         }
         Expr::InSet { element, set, .. } => {
-            let set_has = match set {
-                crate::ast::InSetExpr::Items(items) => items.iter().any(expr_needs_context),
-                crate::ast::InSetExpr::Range(low, high) => {
-                    expr_needs_context(low) || expr_needs_context(high)
-                }
-                crate::ast::InSetExpr::Expr(expr) => expr_needs_context(expr),
-            };
+            let set_has = set.sub_exprs().into_iter().any(expr_needs_context);
             expr_needs_context(element) || set_has
         }
         Expr::InTable { tuple, rows, .. } => {
@@ -20879,27 +29038,17 @@ fn expr_needs_context(expr: &Expr) -> bool {
                 || rows.iter().any(|row| {
                     row.iter().any(|element| match element {
                         crate::ast::TableElem::Scalar(expr) => expr_needs_context(expr),
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
-                            items.iter().any(expr_needs_context)
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Range(low, high)) => {
-                            expr_needs_context(low) || expr_needs_context(high)
-                        }
-                        crate::ast::TableElem::Set(crate::ast::InSetExpr::Expr(expr)) => {
-                            expr_needs_context(expr)
+                        crate::ast::TableElem::Set(set) => {
+                            set.sub_exprs().into_iter().any(expr_needs_context)
                         }
                         crate::ast::TableElem::TypeSet { .. } => false,
                     })
                 })
         }
-        Expr::ListConcat { items, .. } => items.iter().any(expr_needs_context),
-        Expr::SetLiteral { items, .. } => match items {
-            crate::ast::InSetExpr::Items(items) => items.iter().any(expr_needs_context),
-            crate::ast::InSetExpr::Range(low, high) => {
-                expr_needs_context(low) || expr_needs_context(high)
-            }
-            crate::ast::InSetExpr::Expr(expr) => expr_needs_context(expr),
-        },
+        Expr::ListConcat { items, .. } | Expr::BitConcat { items, .. } => {
+            items.iter().any(expr_needs_context)
+        }
+        Expr::SetLiteral { items, .. } => items.sub_exprs().into_iter().any(expr_needs_context),
         _ => false,
     }
 }
@@ -21143,7 +29292,7 @@ impl<'a> Interp<'a> {
                 false,
             ),
         };
-        if resolve_method_blocks(self.types, &type_name, &name, co.span).is_err() {
+        if resolve_method_blocks(self.types, self.names, &type_name, &name, co.span).is_err() {
             return if main {
                 TurnOutcome::Complete
             } else {
@@ -21172,11 +29321,12 @@ impl<'a> Interp<'a> {
                 continue;
             };
             if co.path.is_empty() {
-                co.frame =
-                    match self.method_execution_frame(method, &program, &progress, kind, co.span) {
-                        Ok(frame) => frame,
-                        Err(error) => return TurnOutcome::Error(error),
-                    };
+                co.frame = match self
+                    .method_execution_frame(method, &program, &progress, kind, co.span, co.me)
+                {
+                    Ok(frame) => frame,
+                    Err(error) => return TurnOutcome::Error(error),
+                };
             }
             match self.run_body(&method.body, co) {
                 Ok(Flow::Suspend) => {
@@ -21238,10 +29388,12 @@ impl<'a> Interp<'a> {
                 co.frame = suspension.frame;
                 co.eligible_at_cycle = suspension.eligible_at_cycle;
                 co.wake_event = suspension.wake_event;
+                co.clock = suspension.clock;
                 co.suspended_temporal = suspension.temporal;
                 co.span = suspension.span;
                 co.wait_start = suspension.wait_start;
                 co.wake_sync = suspension.wake_sync;
+                co.handshake = suspension.handshake;
                 TurnOutcome::Suspended
             }
             None => TurnOutcome::Error(self.error(
@@ -21250,6 +29402,80 @@ impl<'a> Interp<'a> {
                 origin_span(),
             )),
         }
+    }
+}
+
+fn next_assignment(current: &mut [i128], ranges: &[(i64, i64)]) -> bool {
+    for (value, (lower, upper)) in current.iter_mut().zip(ranges) {
+        if *value < i128::from(*upper) {
+            *value += 1;
+            return true;
+        }
+        *value = i128::from(*lower);
+    }
+    false
+}
+
+#[cfg(test)]
+mod port_remap_tests {
+    use super::*;
+
+    /// A test-only backend that records every path read.
+    struct RecordingReads(Rc<RefCell<Vec<String>>>);
+
+    impl crate::hdl::Simulator for RecordingReads {
+        fn load(_: &str, _: &str) -> Result<Self, String> {
+            Err("test-only backend".to_owned())
+        }
+        fn name(&self) -> &'static str {
+            "recording-reads-test"
+        }
+        fn set(&mut self, _: &str, _: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn get(&mut self, path: &str) -> Result<i128, String> {
+            self.0.borrow_mut().push(path.to_owned());
+            Ok(1)
+        }
+        fn run(&mut self, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish_checked(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remap_hdl_path_replaces_the_keep_hdl_path_binding() {
+        // LANG-14 (9.13): a port read after remap_hdl_path() in
+        // connect_ports() goes to the remapped path, not the path of
+        // the port's keep hdl_path() constraint.
+        let parsed = crate::parser::parse(
+            "extend sys {\n    \
+             p: inout simple_port of bit is instance;\n    \
+             keep p.hdl_path() == \"top.old\";\n    \
+             connect_ports() is also { p.remap_hdl_path(\"top.new\"); };\n    \
+             run() is also { out(p$, \"\\n\"); };\n};\n",
+        );
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        let result = run_inner(
+            &elaborated,
+            1,
+            &crate::solve::Solver::Auto,
+            Some(crate::hdl::SignalSource::Real(Box::new(RecordingReads(
+                Rc::clone(&reads),
+            )))),
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "1\n");
+        assert_eq!(*reads.borrow(), vec!["top.new".to_owned()]);
     }
 }
 
@@ -21275,9 +29501,6 @@ mod simulator_cleanup_tests {
         }
         fn run(&mut self, _: u64) -> Result<(), String> {
             unreachable!()
-        }
-        fn finish(&mut self) {
-            unreachable!("checked finish must dispatch")
         }
         fn finish_checked(&mut self) -> Result<(), String> {
             Err("owned finish failure".to_owned())
@@ -21320,5 +29543,325 @@ mod simulator_cleanup_tests {
             include_str!("../tests/fixtures/hdl-session/finish-error.run.expected")
         );
         assert!(dropped.get());
+    }
+
+    fn run_source(source: &str) -> RunResult {
+        let parsed = crate::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        run_inner(&elaborated, 1, &crate::solve::Solver::Auto, None)
+    }
+
+    #[test]
+    fn finished_monitors_release_their_sample_timelines() {
+        let result = run_source(
+            "extend sys {
+                !phase: uint = 0;
+                never: event;
+                expect true(phase == 1) => @never else out(\"rule failed\\n\");
+                driver() @sys.any is { phase = 1; sync; phase = 2; };
+                run() is also {
+                    start driver();
+                    wait {true(phase == 1); true(phase == 2)};
+                    out(\"waited\\n\");
+                };
+            };",
+        );
+        assert_eq!(result.output, "waited\nrule failed\n");
+        let contexts: Vec<_> = result
+            .shadow_timelines
+            .timelines()
+            .filter(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::ContextSamples(_)
+                )
+            })
+            .collect();
+        assert!(contexts.len() >= 2, "a rule and a wait recorded samples");
+        for timeline in contexts {
+            assert!(
+                timeline.samples().is_empty(),
+                "finished monitor kept {:?}",
+                timeline.kind
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_clock_edge_samples_carry_clock_stream_ids() {
+        let result = run_source(
+            "extend sys {
+                q: event;
+                !level: uint = 0;
+                expect eventually rise(level) @q else out(\"no rise\\n\");
+                run() is also {
+                    emit q;
+                    wait [1]*cycle;
+                    level = 2;
+                    emit q;
+                    emit q;
+                    wait [1]*cycle;
+                };
+            };",
+        );
+        assert_eq!(result.output, "");
+        let clock = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::InstanceEvent { .. }
+                )
+            })
+            .expect("clock timeline");
+        let samples = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    timeline.kind,
+                    crate::timeline::TimelineKind::ContextSamples(_)
+                )
+            })
+            .expect("rule sample timeline");
+        assert!(!samples.samples().is_empty());
+        for sample in samples.samples() {
+            for probe in &sample.probes {
+                let crate::timeline::ProbeKind::Edge(_, value) = probe.kind else {
+                    continue;
+                };
+                let first = clock.first_in_cycle(sample.id.cycle);
+                assert_eq!(probe.clock, first, "cycle {}", sample.id.cycle);
+                if first.is_none() {
+                    assert_eq!(value, Some(false));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_timelines_preserve_same_cycle_emissions() {
+        let parsed =
+            crate::parser::parse("extend sys { e: event; run() is also { emit e; emit e; } };");
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        assert!(
+            elaborated.diagnostics.is_empty(),
+            "{:?}",
+            elaborated.diagnostics
+        );
+        let result = run_inner(&elaborated, 1, &crate::solve::Solver::Auto, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        let global = result
+            .shadow_timelines
+            .get(crate::timeline::TimelineId(0))
+            .expect("global shadow timeline");
+        assert_eq!(global.samples().len(), 2);
+        assert_eq!(global.samples()[0].id.sequence, 0);
+        assert_eq!(global.samples()[1].id.sequence, 1);
+        let event_timeline = result
+            .shadow_timelines
+            .timelines()
+            .find(|timeline| {
+                matches!(
+                    &timeline.kind,
+                    crate::timeline::TimelineKind::InstanceEvent { .. }
+                )
+            })
+            .expect("event timeline");
+        assert_eq!(event_timeline.samples().len(), 2);
+        assert_ne!(
+            event_timeline.samples()[0].id,
+            event_timeline.samples()[1].id
+        );
+    }
+}
+
+#[cfg(test)]
+mod soft_policy_tests {
+    use super::*;
+    use crate::lexer::Position;
+
+    fn keep(text: &str, is_soft: bool) -> KeepConstraint {
+        let at = Position {
+            byte: 0,
+            line: 1,
+            column: 1,
+        };
+        KeepConstraint {
+            expr: Expr::IntLiteral {
+                text: text.to_owned(),
+                span: (at, at),
+            },
+            is_soft,
+            is_bind: false,
+            annotations: Vec::new(),
+            span: (at, at),
+        }
+    }
+
+    fn kept(selection: &SoftSelection, keeps: &[KeepConstraint]) -> String {
+        keeps
+            .iter()
+            .filter(|keep| keep.is_soft && selection.admits(keep))
+            .map(|keep| expr_text(&keep.expr))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    #[test]
+    fn soft_subsets_prefer_later_constraints_in_lexicographic_order() {
+        let keeps = [
+            keep("0", false),
+            keep("1", true),
+            keep("2", true),
+            keep("3", true),
+        ];
+        let refs: Vec<_> = keeps.iter().collect();
+        let order: Vec<_> = generation_constraint_passes(&refs)
+            .map(|(selection, _)| {
+                if selection.hard_only {
+                    "hard".to_owned()
+                } else {
+                    kept(&selection, &keeps)
+                }
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["1,2,3", "2,3", "1,3", "3", "1,2", "2", "1", "", "hard"]
+        );
+    }
+
+    #[test]
+    fn soft_subsets_group_low_priority_constraints_beyond_the_bound() {
+        let keeps: Vec<_> = (1..=8).map(|n| keep(&n.to_string(), true)).collect();
+        let refs: Vec<_> = keeps.iter().collect();
+        let subsets = soft_subsets(&refs);
+        assert_eq!(subsets.len(), 1 << SOFT_RANK_GROUPS);
+        assert_eq!(kept(&subsets[0], &keeps), "1,2,3,4,5,6,7,8");
+        // The four latest constraints are ranked individually; the four
+        // earliest are kept or dropped together.
+        assert_eq!(kept(&subsets[1], &keeps), "5,6,7,8");
+        assert_eq!(kept(&subsets[2], &keeps), "1,2,3,4,6,7,8");
+        assert_eq!(kept(subsets.last().unwrap(), &keeps), "");
+        assert_eq!(generation_constraint_passes(&refs).count(), 33);
+    }
+
+    #[test]
+    fn hard_constraints_have_a_single_pass() {
+        let keeps = [keep("1", false)];
+        let refs: Vec<_> = keeps.iter().collect();
+        assert_eq!(generation_constraint_passes(&refs).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hdl_sync_tests {
+    use super::*;
+
+    /// A test-only backend whose `count` advances with simulated time. A
+    /// run of 9 ticks fails.
+    struct Ticking(Rc<RefCell<(u64, Vec<String>)>>);
+
+    impl crate::hdl::Simulator for Ticking {
+        fn load(_: &str, _: &str) -> Result<Self, String> {
+            Err("test-only backend".to_owned())
+        }
+        fn name(&self) -> &'static str {
+            "ticking-test"
+        }
+        fn set(&mut self, path: &str, value: i64) -> Result<(), String> {
+            self.0.borrow_mut().1.push(format!("set {path} {value}"));
+            Ok(())
+        }
+        fn get(&mut self, path: &str) -> Result<i128, String> {
+            let mut state = self.0.borrow_mut();
+            state.1.push(format!("get {path}"));
+            Ok(i128::from(state.0))
+        }
+        fn run(&mut self, ticks: u64) -> Result<(), String> {
+            if ticks == 9 {
+                return Err("simulator stopped".to_owned());
+            }
+            let mut state = self.0.borrow_mut();
+            state.0 += ticks;
+            state.1.push(format!("run {ticks}"));
+            Ok(())
+        }
+        fn finish_checked(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn run_ticking(body: &str) -> (RunResult, Vec<String>) {
+        let source = format!("<'\nextend sys {{ {body} }};\n'>\n");
+        let parsed = crate::parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        let state = Rc::new(RefCell::new((0, Vec::new())));
+        let result = run_inner(
+            &elaborated,
+            1,
+            &crate::solve::Solver::Auto,
+            Some(crate::hdl::SignalSource::Real(Box::new(Ticking(
+                Rc::clone(&state),
+            )))),
+        );
+        let log = state.borrow().1.clone();
+        (result, log)
+    }
+
+    /// HDL-02: writes of a cycle reach the simulator before it runs to the
+    /// next boundary, and the next cycle reads the result.
+    #[test]
+    fn each_cycle_boundary_runs_the_simulator_once() {
+        let (result, log) = run_ticking(
+            "run() is also { hdl_sync(5); 'top.a' = 1; wait cycle; out('top.t', \"\\n\"); \
+             'top.a' = 0; wait [2]*cycle; out('top.t', \"\\n\"); };",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "5\n15\n");
+        assert_eq!(
+            log,
+            [
+                "set top.a 1",
+                "run 5",
+                "get top.t",
+                "set top.a 0",
+                "run 5",
+                "run 5",
+                "get top.t"
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_hdl_run_is_rejected_while_synchronized() {
+        let (result, log) = run_ticking("run() is also { hdl_sync(2); hdl_run(1); };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0920");
+        assert!(log.is_empty(), "{log:?}");
+    }
+
+    #[test]
+    fn a_failing_synchronized_step_is_reported_once() {
+        let (result, _) = run_ticking("run() is also { hdl_sync(9); wait [3]*cycle; };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0408");
+    }
+
+    #[test]
+    fn hdl_sync_needs_a_positive_tick_count() {
+        let (result, _) = run_ticking("run() is also { hdl_sync(0); };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0402");
     }
 }

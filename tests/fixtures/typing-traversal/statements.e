@@ -1,8 +1,8 @@
-struct child_s {
+struct child_s { event tick;
     n: uint;
     task(v: uint) @tick is { };
 };
-struct owner_s {
+struct owner_s { event tick;
     label: string;
     ~n: uint;
     obj: child_s;

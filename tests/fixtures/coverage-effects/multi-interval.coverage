@@ -1,0 +1,15 @@
+sys.cg samples=10 grade=0.833
+n buckets=2 grade=1.000 samples=6
+one_or_six [1..7] parts=1..1,6..7 goal=1 hits=2
+[2, 8] [2..8] parts=2..2,8..8 goal=1 hits=2
+flag buckets=2 grade=0.500 samples=10
+FALSE [0..0] goal=1 hits=10
+TRUE [1..1] goal=1 hits=0
+cross_n__flag samples=4 combinations=2 total=Some(4)
+transition__n samples=2 combinations=2 total=Some(4)
+(one_or_six, FALSE) hits=2
+([2, 8], FALSE) hits=2
+one_or_six→[2, 8] hits=1
+[2, 8]→one_or_six hits=1
+instance n==one_or_six goal=1 hole=false
+instance n==[2, 8] goal=1 hole=false

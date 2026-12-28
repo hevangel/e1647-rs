@@ -1,0 +1,10 @@
+x
+y
+not sequence seen (expected)
+wait sequence done
+c
+wait nested sequence done
+done
+yield never failed (expected)
+eventually x c failed (expected)
+zero repeat failed (expected)

@@ -1,0 +1,4 @@
+20:13: error[E0228]: a 'check that' failure action (16.3.2.1) contains 'sync'; failure actions run atomically and cannot contain time-consuming actions
+8:13: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+14:17: error[E0210]: 'tick' on block contains a TCM invocation; on action blocks shall not contain time-consuming actions or TCMs (11.3)
+20:13: error[E0210]: 'tick' on block contains a time-consuming action; on action blocks shall not contain time-consuming actions or TCMs (11.3)

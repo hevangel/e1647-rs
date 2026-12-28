@@ -1,0 +1,1 @@
+3:40: error[E0402]: max_count must be a nonnegative u64 value

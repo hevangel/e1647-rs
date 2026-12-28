@@ -9,8 +9,15 @@
 ```
 
 Still ahead of the code: a typed IR, and simulator bindings beyond the
-xezim bridge (VHPI among them). The library compiles for wasm32; a
-single-source browser sandbox API runs in disposable workers (see
+xezim bridge (VHPI among them). Shadow models for name resolution
+(`src/resolve.rs`) and event timelines (`src/timeline.rs`) exist with unit
+tests. One name-resolution model per program is shared by the checker,
+elaboration and interpreter and answers some of their lookups (TS-01 is
+partial). The timeline model drives temporal
+execution: the global `temporal_log` was retired in wave 38 and monitors
+read through timeline cursors. The library compiles for wasm32; a
+browser sandbox API for single sources and multi-file bundles runs in
+disposable workers (see
 [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md)).
 
 ## Principles
@@ -41,8 +48,11 @@ single-source browser sandbox API runs in disposable workers (see
   cursor remembers the previous identifier's byte end; whitespace/comments
   break adjacency, preserving separated numeric macro arguments. Escaped or
   indexed path parsing is not added. Reports the first lexical
-  error; later stages collect many. MVL literals are tokenized and not
-  evaluated. Block comments (`/* */`) are standard (clause 4.2.4):
+  error; later stages collect many. Based and MVL literals are evaluated
+  by `src/numeral.rs` into `Value::Mvl` under a documented profile
+  (E0500-E0507, LANG-01); vector operators, static vector typing and
+  store width checks (E0780-E0784, E0860-E0863) follow the rules in that
+  module's header (LANG-29). Block comments (`/* */`) are standard (clause 4.2.4):
   they span lines and code segments and do not nest.
 - `src/ast.rs` — typed AST for declarations (including `type` enumerals,
   `when` subtypes, `simple_port`, `event`, `import` and `define`), fields,
@@ -79,8 +89,9 @@ single-source browser sandbox API runs in disposable workers (see
   parsing (21.3), and `#else` flips the included side — both
   `} #else { .. };` and `}; #else { .. };` spellings (the 21.3 syntax
   examples are images in the local redline copy, so only the prose is
-  implemented; substitution is single-pass and per-file, and no
-  `#endif` is accepted). The conditional forms are rejected at module
+  implemented; substitution is rescanned with cycle/depth bounds,
+  backtick names normalize to plain rule keys, imported files share
+  replacement/flag state in include order, and no `#endif` is accepted). The conditional forms are rejected at module
   level (`E0117`). Clause 15
   macro definitions (`define <name'category> "match expression" as
   [computed] { body };`) are recorded — header, pattern string and raw
@@ -88,15 +99,19 @@ single-source browser sandbox API runs in disposable workers (see
   kinds expand before parsing: `src/macros.rs` compiles the pattern
   (15.4), matches invocation sites with backtracking (15.5.2; literals
   match one token each, non-terminals consume bounded by bracket depth
-  and separators), and either splices the matched subsequences at the
+  and separators, and each capture must satisfy its category: the
+  repository parser judges `exp`, `type`, `action`, `statement`,
+  `struct_member` and `block` items after expanding nested invocations;
+  `file`, `cmd` and unknown categories are E0821), and either splices the matched subsequences at the
   simple body's parameter references (15.6) or evaluates the computed
   body (15.3) with a restricted parse-time interpreter — `var`
   declarations and assignments, braced `if`/`else`, `return`, the
   implicit `result` variable, string parameters (their matched text),
-  string literals, `+` concatenation, `==`/`!=` comparisons and calls —
-  where `reject_match()` and any unevaluable construct (method calls,
-  `is a` checks, `else if` chains, list/number expressions, unknown
-  routines, non-string results) decline the definition so the next
+  string and integer literals, arithmetic, list literals and indexing,
+  boolean operators, `else if`, comparisons and a fixed set of
+  side-effect-free methods,
+  where `reject_match()` and any unevaluable construct (`is a` checks,
+  unknown methods or routines, sized literals, non-string results) decline the definition so the next
   lower-priority definition applies (15.5.1), the returned string
   tokenizing into the expansion; later definitions take priority, and
   the body's trailing `;` belongs to the body segment, not the
@@ -142,7 +157,8 @@ single-source browser sandbox API runs in disposable workers (see
   expressions into the clause 12 grammar (`TemporalExpr`: event atoms,
   `cycle`, propositions and edge samples, `{;}` sequences, `=>` yield,
   `and`/`or`/`not`/`fail`/`eventually`, repeats, and the binary
-  sampling `te @event`; `detach`/`delay`/`exec` report `E0120`) with
+  sampling `te @event`, `detach(te)`, `delay(exp)` and `te exec
+  { .. }`) with
   the `else` failure body parsed as actions. Clause 10
   `select { weight : choice; .. }` distributions parse — weights
   structurally, choices verbatim — and the rejection sampler applies
@@ -152,9 +168,11 @@ single-source browser sandbox API runs in disposable workers (see
   `normal(center, stddev)` map the choice to a value that narrows the
   field to a point. Choice arguments evaluate as constant integer
   expressions over the recorded tokens (literals, `MAX_UINT`/`MAX_INT`,
-  `+`/`-`/`*`/`/`, parentheses); unevaluable choices leave the field
-  unwidened. In action position the select still reports the honest
-  not-evaluated diagnostic. Predefined
+  `+`/`-`/`*`/`/`, parentheses), and choices may also be values, range
+  lists or `pass`. Draws stay within the field's legal range and repeat
+  on each attempt; a `select` ranks below the other soft constraints.
+  Unevaluable choices report `E0426`, and an action-position select is
+  evaluated by `eval_action_select` (GEN-06). Predefined
   non-scalar types `file` and `event` are accepted in type positions;
   `for each <type> (v) in list` records the element type filter.
   `package`/`private` member prefixes are recorded on fields.
@@ -173,7 +191,8 @@ single-source browser sandbox API runs in disposable workers (see
   (12.2.9), yield as a universal check over the lhs's successful
   prefixes with vacuous hold when it fails (12.2.14), fixed and
   true-match repeats (12.2.10–12.2.11), first-match repeats as sequence
-  items (12.2.12), `fail`/`not`/`eventually` (12.2.13/17/15).
+  items and at top level (12.2.12), `fail`/`not`/`eventually`
+  (12.2.13/17/15).
   Propositions and repeat bounds are evaluated through caller-supplied
   callbacks or recorded history; `change/rise/fall(exp)` read recorded
   edge results (12.2.18). Missing or unsupported edge samples report
@@ -285,8 +304,10 @@ single-source browser sandbox API runs in disposable workers (see
   now receive E0225 contract checks after composition/template substitution;
   general type equivalence stays conservative. Unregistered/template entries stay
   conservative. New initializers clear the caller's static context and restore
-  it afterward. Bare static method calls remain unsupported in the runtime
-  and unknown to this checker; qualified calls are the supported form.
+  it afterward. Bare static method calls are an explicit non-goal: when a
+  bare name resolves to a static method on another type, the runtime
+  reports E0401 with the required `Type::method` qualified form. Calls
+  inside the declaring static scope still use their declaring namespace.
   The runtime carries contextual TypeExpr hints separately from its existing
   arithmetic-precision lookup. Context lookup inspects metadata without
   evaluating receivers or indexes: it follows known members, static fields,
@@ -340,8 +361,9 @@ single-source browser sandbox API runs in disposable workers (see
 - `src/builtins.rs` — predeclared names the executed subset relies on:
   the `sys` unit, sequence bases (`any_sequence_item` and siblings), and
   routines such as `out`, `outf`, `message`, `pack`, `append`,
-  `dut_error`, `stop_run`, the objection no-ops, and the `hdl_*` bridge
-  calls; the predeclared type names `file`, `event` and `set` (5.2.12).
+  `dut_error`, `stop_run`, `set_check`/`set_check_by_name`,
+  `raise_objection`/`drop_objection` (the `TEST_DONE` objection kind) and
+  the `hdl_*` bridge calls; the predeclared type names `file`, `event` and `set` (5.2.12).
 - `src/coverage.rs` — the clause 14 coverage data model, built from
   the recorded cover groups at run start: `is also`/`empty`
   extensions merge into their base group by name (14.6, either
@@ -425,7 +447,9 @@ single-source browser sandbox API runs in disposable workers (see
   shadowing aliased source types. Integer-minimum negation reports E0402 rather
   than panicking. Constant prefixes can still exclude nodes before domain work.
   All basic and derived masks commit together after successful classification.
-  Unbucketed real/string/enumeral sources filter points only and remain ungraded.
+  Unbucketed real/string sources filter points only and remain ungraded
+  with an explicit note. Enumeral items use declaration-order buckets even
+  without an explicit ranges clause.
   Constant predicates work over nested sources; source-dependent classification
   over mixed composite inputs remains E0402. Composite-valued predicates,
   general wide-domain classification, typed-domain/precision proofs and exact
@@ -479,7 +503,11 @@ single-source browser sandbox API runs in disposable workers (see
   global defaults. Zero-goal buckets retain counts but leave the bucket-grade
   denominator; they do not report holes. Checked i128 constant arithmetic
   rejects overflow/division errors, and construction is capped at 65536
-  buckets per item. Named enumeral ranges use declaration order and
+  buckets per item. A range written as a mixed set literal keeps its
+  parts as one bucket's `intervals()` with a `lo`/`hi` envelope and a
+  bracketed label; widths split each part, and `ignore`/`illegal` apply
+  per part (COV-12, an implementation decision); real buckets keep their
+  parts too, and `interval_texts()` prints each one (COV-13). Named enumeral ranges use declaration order and
   concrete enumeral evaluation for bucket masks. Real intervals retain
   floating-point endpoints and accept supported constant arithmetic.
   Positive widths subdivide them into
@@ -497,9 +525,14 @@ single-source browser sandbox API runs in disposable workers (see
   read paths are depth-bounded. Entry: the built-in `sys` unit's `run()`
   methods, with
   and named types by declared name, walking `like` bases — subtype-aware
-  dispatch is a later milestone. String matching evaluates only the
-  case-insensitive full-string literal subset; `/.../` AWK patterns and
-  native meta-characters report `E0410`. `gen` uses the
+  dispatch is a later milestone. String matching (`src/string_match.rs`)
+  evaluates native patterns (case-insensitive, whole string, `...` and
+  `*`) and `/.../` AWK-style regular expressions with a linear-time
+  Thompson NFA; malformed and unpinned pattern forms report `E0410`. The
+  matcher records capture groups with Pike VM save slots, and a
+  successful `~` stores them as the `$0`–`$N` string captures; the lexer
+  reads `$` plus digits as an identifier and assigning to a capture
+  reports `E0402` (LANG-18). `gen` uses the
   constraint-solver backend
   when that compiles in, and rejection sampling otherwise — the sampler
   narrows each field's domain to the intersection of the type's constant
@@ -514,7 +547,14 @@ single-source browser sandbox API runs in disposable workers (see
   and `hdl_path()`-bound event ports (9.5, 9.7.3) are edge-sampled
   every virtual cycle while an HDL source is loaded — a live session or
   the injected signal-history test seam (`hdl::SignalSource::Injected`;
-  without one they never fire). The clause
+  without one they never fire). `@sim`-only triggers are parsed into a
+  `SimTrigger` of `SimTriggerItem`s and sampled by
+  `sample_sim_events(baseline)`: `or` lists, `cycle @sim`, bare `@sim`,
+  `true(exp) @sim` levels and grouped `and`/`or` guards, where a group
+  occurs once per sampling point. In a group mixing `and` and `or`, `and`
+  binds tighter and the parser records the `or` positions. A trigger that
+  combines `@sim` items with items on other events is rejected with `E0903`
+  (TMP-10). The clause
   13.2.2 scheduler runs concurrent TCMs: the `run()` bodies are the
   main coroutine and every `start`ed TCM joins the queue with the
   implicit sync cycle before it commences (a TCM declared `@event` with
@@ -539,8 +579,8 @@ single-source browser sandbox API runs in disposable workers (see
   Temporal expressions bind dotted event paths at rule registration or wait
   entry, retaining those identities through suspension; the pure core still
   accepts opaque string event keys. Static temporal paths use one
-  type-qualified segment. Indexed temporal path syntax and active event
-  reference rebinding remain unsupported. Scheduled value calls attach a
+  type-qualified segment. Indexed paths bind the selected receiver, and rules
+  re-bind for new attempts while old attempts keep their events (TMP-04). Scheduled value calls attach a
   `StatementEvaluation` tree to the statement path and descend through a
   synthetic call level. Completed evaluation nodes retain values and ordered
   child positions; replay traverses cached nodes until the pending call,
@@ -552,12 +592,14 @@ single-source browser sandbox API runs in disposable workers (see
   completed before a suspended condition. Composed calls retain their last
   return value. A private `ExecError` separates suspension/stop control from
   public diagnostics; statement boundaries translate control into `Flow`.
-  Scoped evaluate/constructor actions, list callbacks, generation/coverage
-  observation, static methods, `on` blocks and check failure bodies remain
-  atomic. Any additional legal suspension in scoped callbacks requires
-  separate handling for their locals and partially committed effects.
-  Static methods are not TCMs (17.2.2); on actions prohibit time-consuming
-  actions (11.3), and evaluate actions exclude wait/sync/return (4.17.7).
+  List callbacks resume through the same evaluation tree. Scoped
+  evaluate/constructor actions, generation/coverage observation, static
+  methods, `on` blocks and check failure bodies remain atomic. The [suspension legality matrix](#suspension-legality-matrix)
+  classifies each boundary and its follow-up. Any additional legal
+  suspension in scoped callbacks requires separate handling for their
+  locals and partially committed effects. Static methods are not TCMs
+  (17.2.2); on actions prohibit time-consuming actions (11.3), and
+  evaluate actions exclude wait/sync/return (4.17.7).
   Remaining callback work must preserve those restrictions. Temporal waits
   (`@event`, sequences, propositions, event
   repeats, with 13.2.4's readability-only `until`) re-evaluate at
@@ -571,9 +613,9 @@ single-source browser sandbox API runs in disposable workers (see
   age survives repeated checks, while the next span/start gets a fresh budget. The pure core reads these historical values,
   and numeric repeats read their bound at the path's starting state;
   callbacks remain available for external caller-supplied paths. Missing
-  history does not fall back to present-day values. This is expression
-  result history, not arbitrary variable snapshots or event-specific
-  sampling timelines. Scalar edges retain their previous sampled value
+  history does not fall back to present-day values. This is
+  expression-result history, not arbitrary variable snapshots or
+  event-specific sampling timelines. Scalar edges retain their previous sampled value
   per evaluation context and expression. Boolean/integer/enumeral values
   are supported; numeric rise/fall compare magnitude, and the first
   sample establishes a baseline. Explicit event clocks gate sampling;
@@ -581,10 +623,18 @@ single-source browser sandbox API runs in disposable workers (see
   matches since their previous check, so a clock after the waiter's turn
   is retained. No repeated whole-prefix scan is needed: only the prior
   in-progress state and newly appended states can gain matches. Finished
-  or expired wait contexts retire their sampling state. Real/MVL/custom
-  numeric edges and static edge-width legality remain gaps, and multiple
-  occurrences in one virtual cycle collapse to that cycle's sample.
-  A temporal wait
+  or expired wait contexts retire their sampling state. Finite real samples
+  are retained; non-finite reals, MVL and custom-numeric edges are not
+  sampled, and static edge-width legality remains a gap (TMP-05). Each
+  occurrence of an event in one virtual cycle is its own sampling point;
+  propositions and edges are sampled once per cycle, sampling points follow
+  emission order, and a sequence match ends at the end of its path. Atoms
+  under an explicit `@event` are sampled over that event's periods. An
+  `@event` TCM supplies that event as the default clock of its `wait` and
+  `sync` actions
+  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). History keeps operand results, never variables (TMP-02).
+  The occurrence
+  of `cycle` that precedes a wait does not complete it (TMP-13). A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
   (unsupported edge values/clocks, unresolvable bounds) report `E0402` honestly.
   `sync` (13.2.3) parses in bare and TE forms — the bare form
@@ -598,13 +648,37 @@ single-source browser sandbox API runs in disposable workers (see
   sampling. `emit` also samples the cover groups (clause 14) of the
   instance whose event fired, recording item values into the
   `src/coverage.rs` buckets; `run --coverage` prints the report.
-  `gen <obj>` gates the object with the enclosing instance's
-  constraints that reference it (10.3.6-10.3.7's connected field sets, v1):
-  depth-two paths rebase (`p.v == select { .. }` → `v == select
-  { .. }`) so when-view distribution policies drive generation;
-  constraints that do not rebase (other roots, deeper paths,
-  whole-object equalities) drop until full CFS scoping lands. The
-  reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
+  `gen` of a struct path gates the object with every enclosing instance's
+  constraints over the path (10.3.6-10.3.7's connected field sets). They
+  rebase one field at a time (`p.v == select { .. }` → `v == select
+  { .. }`), with sibling and parent values as literals, and each is then
+  checked as written in its owner. When an object's struct fields are
+  generated with it, `src/interp/connected.rs` solves the integer leaves
+  of those sub-objects, the object's integer fields and the sub-objects'
+  hard constraints as one problem, pins the values into each sub-object and
+  binds paths equated as whole objects to one object. Boolean, enumeral,
+  list and `when`-view leaves are sampled and checked. A `gen` path equated
+  with an existing object takes that object (GEN-04).
+  `instance_constraints` adds an instance's active `when` views'
+  constraints (nested views included) to explicit `gen p`, `gen o.p`,
+  scalar `gen` and `chosen_from` co-constraints, skipping views the
+  generated field determines (GEN-10). Before setup, keep-form
+  classification reports `E0424` for each `keep` that neither gates
+  generation nor is consumed as a recorded binding/attribute (GEN-07).
+  `gen_object` generates `is instance` unit fields through
+  `gen_unit_tree`: the parent first, then each child, with parent
+  constraints that reach into a child rebased by
+  `rebase_unit_constraint` and re-checked, up to `UNIT_TREE_ATTEMPTS`
+  (32) before `E0407` (GEN-13). The solve is one-way, parent to child.
+  An `is instance` unit declared only in a `when` view has a per-view
+  storage slot and is generated in the declaring view's frame
+  (`declaring_active_view`); `is inline` fields generate like struct
+  fields, and the MAIN sequence started for a driver is generated before
+  `body()` (GEN-17), between its `pre_generate()` and `post_generate()`
+  (GEN-19). `solve_active_siblings` draws one `next_solve_seed()` per
+  call (GEN-20) and strips child-unit-path conjuncts with
+  `strip_path_conjuncts`, leaving them to `gen_unit_tree` (GEN-21).
+  The reflection set (5.10.5/28.5) evaluates: `set_of_values(type)` builds
   a `Value::Set` — canonical inclusive intervals (sorted, merged,
   non-neighboring) over the type's width/signedness or enumeral
   indices — and the set pseudo-methods (`size`/`uint_size`,
@@ -673,17 +747,34 @@ single-source browser sandbox API runs in disposable workers (see
   read through `SignalSource`, which holds whichever backend loaded (or
   the injected per-cycle history).
   Native sessions use a bounded reader queue, 16-KiB lines and one deadline
-  for a complete exchange (including RUN's OK/READY). Reserved response
-  tokens match exactly; ERR/malformed/out-of-order replies close and reap
-  the child. Checked finish observes BYE and process status; the CLI reports
-  failure as E0408. Signal transfers are explicitly signed 32-bit with
-  wider/MVL values rejected. E1647_XEZIM_WAVE controls optional --wave.
+  for a complete exchange (including RUN's OK/READY). A per-session
+  `SESSION <tag>` negotiation frames replies as `E1647/1 <tag> <payload>`, so
+  untagged/wrong-tag design output cannot be mistaken for a bridge reply; the
+  tag is framing, not authentication against a design that can read simulator
+  stdin. ERR/malformed/out-of-order replies close and reap the child. Unix
+  sessions own a process group and clean descendants on timeout, transport or
+  bridge errors, drop and checked finish; non-Unix retains the
+  direct-child-only fallback. Checked finish observes BYE and process status;
+  the CLI reports failure as E0408, and the legacy error-ignoring public
+  finish path is removed. Simple ports, `'path'` expressions, `hdl_get` and
+  `hdl_set` carry integers and packed four-state
+  vectors through `CAPS`/`GETV`/`SETV` (E0800 for a port width mismatch), a
+  path the CI profile runs against live xezim. An integer write reads the
+  signal's width with `GETV` and uses `SET` or `SETV` accordingly
+  (`HdlSession::set_integer`); the injected history applies the same rules
+  (`SignalSource::write_integer`). The live fixture for integer writes passes in
+  CI (HDL-03). E1647_XEZIM_WAVE controls optional --wave.
   The concrete profile and its separate artifact-verifying runner are in
   [HDL_QUALIFICATION.md](HDL_QUALIFICATION.md); they do not prove general
   e/HDL event ordering.
+- `src/imports.rs`: the import resolver shared by the CLI and
+  `sandbox::evaluate_bundle`. Imports, including those nested in `when`
+  members, resolve through a lookup closure; each file loads once and
+  imported declarations precede the importer's. Missing modules report
+  `E0205`, cycles `E0226` and chains deeper than 64 files `E0227`.
 - `src/main.rs` — `e1647 tokens`, `e1647 parse`, `e1647 elab` and
   `e1647 run [--seed N]`. `import a.b` loads `a/b.e` or `a.b.e` next to
-  the source and splices those declarations in front. `parse`, `elab` and
+  the source through `src/imports.rs` and splices those declarations in front. `parse`, `elab` and
   `run` print diagnostics to stderr
   (`path:line:col: error[code]: message`) and their results on success.
 
@@ -724,7 +815,52 @@ run, lifecycle hooks, creation-time init and inline sequence MAIN share the
 plan. Existing atomic regions and constructor timing approximations remain;
 this does not qualify full execution semantics against a reference simulator.
 
-Remaining boundaries (the detailed behavior inventory is in STATUS.md):
+## Suspension legality matrix
+
+This is a design classification, not an implementation of continuations.
+"Legal" means permitted by the repository's documented reading of the
+cited rule; it is not reference-simulator qualification. Outside the
+ordinary scheduled TCM statement/value-call path, every boundary below
+is still atomic in the code today.
+
+| Context | Suspension form | Existing rule and current enforcement | Classification | Follow-up |
+| --- | --- | --- | --- | --- |
+| Ordinary scheduled TCM body (baseline) | `wait`, `sync`, statement calls, and the documented value-call shapes | Clause 13.2.2 synchronization actions delimit coroutine turns; saved statement/evaluation state resumes without replaying completed values. | **legal-and-implemented** (scoped to the documented shapes) | EX-07 qualifies the behavior against a reference simulator. |
+| Scoped `evaluate { ... }` | Direct `wait`, `sync` or `return` | Clause 4.17.7 excludes all three; the parser rejects them with `E0123`. No continuation may make the direct forms legal. | **forbidden-by-rule** | Keep the parser rejection; no continuation task. |
+| Scoped `evaluate { ... }` | A called method that reaches a blocking clause 33 call or another suspension | The rule above bans the direct actions, not every method call. The evaluate body currently runs at `atomic_depth > 0`, so a blocking call reports `E0421` instead of resuming in the caller's TCM. | **legal-but-missing-continuation** | EX-02 preserves the scoped result local, caller context and already-evaluated parts. |
+| `new T with { ... }` constructor actions | `wait`/`sync` or a called method that suspends | No repository rule forbids time-consuming constructor actions. The constructor currently runs atomically; a direct wait advances the inline cycle counter and a blocking resource call reports `E0421`. | **legal-but-missing-continuation** | EX-02 preserves locals and partially committed initialization exactly once. |
+| Expression-taking list routines (`apply`, `has`, `all`, `sort`, extrema, aggregates, etc.) | A callback/per-item expression that reaches a suspension | Clause 27 pseudo-methods are expression-based; a method or TCM call inside the expression can suspend the enclosing TCM. The traversal resumes at the same item over the list snapshot taken at entry: completed items are not re-evaluated, `it`/`index` are restored, and changes made to the list meanwhile do not change the traversal (EX-03, `tests/fixtures/list-callbacks/`). Inside another atomic region the region's rule applies (`E0425`/`E0421`). | **resumes** (EX-03) | None. |
+| Generation constraints and coverage observation (sampling, `when`, `ignore`/`illegal`, derived-item evaluation) | Any time-consuming observation expression | Observation is deliberately a single-state action: it must not advance the scheduler while a generation/coverage sample is being taken. A `wait`, `sync` or temporal wait reached at runtime inside `gen`, `pre_generate`/`post_generate` or coverage expression evaluation, directly or through a called method, reports `E0425`. Clause 33 blocking calls report `E0421`, naming the boundary; non-pure derived coverage predicates report `E0224`; unsupported shapes report `E0402`. | **deliberately-atomic** (permanent, EX-04) | None; observation is not a continuation target unless a rule proves a legal case. |
+| Ordinary `Type::method()` static call from a scheduled TCM | `wait`/`sync` or a called method that suspends | Clause 17.2.2 makes a static method non-TCM: it has no instance or sampling event and cannot be `start`ed/`compute`d. That rule does not itself forbid time-consuming actions in an ordinary call; the caller's coroutine is the only scheduler context. The static call currently runs atomically. | **legal-but-missing-continuation** | EX-02 includes static-context/locals preservation for ordinary calls. |
+| `start Type::method()` or `compute Type::method()` | Any static-method scheduling | Clause 17.2.2: static methods are not TCMs; the interpreter rejects both forms with `E0402`. | **forbidden-by-rule** | Keep `E0402`; no continuation task. |
+| `on` / `on port$` / static `on` action blocks | `wait`, temporal `wait`, `sync`, `start` or `compute` | Clause 11.3 prohibits time-consuming actions and TCMs in the action block. The checker rejects them recursively with `E0210`. | **forbidden-by-rule** | Keep `E0210`; no continuation task. |
+| `check that ... else` and `expect`/`assume` failure actions | Time-consuming actions in the failure body | The repository treats these bodies as permanently atomic (EX-04): they have no continuation and must not advance time. A `wait` or `sync` written directly in a check/expect/assume failure action is `E0228` at check time; one reached at runtime through a called method is `E0425`. Clause 33 blocking calls report `E0421`, naming the boundary. An `expect` failure body that aborts before its `dut_error` still counts the failure. | **deliberately-atomic** (permanent, EX-04) | None. |
+| Temporal `exec` action blocks | Time-consuming actions in the block | The blocks run at success points found while a wait or rule is checked, so they have no continuation. A `wait` or `sync` written there is `E0902`; one reached through a call is `E0425`. | **deliberately-atomic** (implementation decision, TMP-06) | None. |
+
+Two diagnostics explain most of the current boundary behavior:
+
+- `E0421` reports a clause 33 blocking call that needs a scheduler
+  context and names the atomic boundary. In the permanently atomic
+  generation, coverage and failure-action regions a
+  `wait`/`sync` reached through a method is `E0425`. In the other atomic
+  regions (scoped `evaluate`, constructors, static calls) a direct `wait`/`sync` still advances the
+  shared cycle counter inline. That inline spin is an approximation, not
+  evidence that the enclosing action is legal.
+- `E0229` rejects a `wait` or `sync` in an action body embedded in an
+  operand of an `expect`/`assume` temporal expression or an `event`
+  definition, which are sampled atomically outside any TCM (EX-11). A
+  time-consuming method called from such an operand reports `E0425` or
+  `E0421` through `AtomicBoundary::TemporalSampling` (EX-12); other
+  evaluation errors there are swallowed and `E0229` does not follow calls
+  (EX-13). `E0123` also covers `wait`, `sync` and `return` in a `select`
+  choice's `evaluate` body at check time.
+- `E0123`, `E0210`, `E0228`, `E0229`, `E0425` and the `E0402` static-scheduling
+  rejection are
+  enforced rules. They must stay even when the legal rows above gain
+  continuations. A continuation must not replay completed operands,
+  callback items, observations or failure-action effects.
+
+## Remaining boundaries (the detailed behavior inventory is in STATUS.md):
 
 - Full name resolution, signatures, flow-sensitive/bidirectional inference,
   operand narrowing and pre-elaboration type-expression checking. Explicit
@@ -732,20 +868,27 @@ Remaining boundaries (the detailed behavior inventory is in STATUS.md):
   The conservative
   checker leaves unknown/custom numeric kinds silent and set scalar domains
   untracked.
-- Dynamic subtype matching for base-typed instances. When-qualified fields,
-  chained modifiers and nested views compose, but a view's determinant pairs
-  are not fully revalidated against base fields.
-- General constraint solving: wide domains, division/modulo and temporal
-  constraints exceed the bounded linear/polynomial solvers. Full connected
-  field sets and select soft-order interactions remain incomplete.
+- Dynamic subtype matching for base-typed instances. The checker now stays
+  conservative when a subtype of the receiver declares the member, and the
+  runtime revalidates every determinant against the live instance before a
+  qualified access. Chained modifiers and nested views compose; a determinant
+  change after an earlier access invalidates the old subtype view.
+- General constraint solving: wide domains and temporal constraints exceed
+  the bounded linear/polynomial solvers; general quotients and remainders
+  are searched as expression trees within the same bounds. Soft
+  constraints relax by priority (later-declared wins; exact up to five per
+  generation site, earlier ones grouped beyond that), a policy still
+  awaiting reference confirmation. Full connected field sets remain
+  incomplete; `select` ranks below the other soft constraints, also an
+  implementation decision awaiting qualification.
 - Further scoped callback handling, preserving static/on/evaluate restrictions.
   Scheduled instance value calls now retain expression/callee continuations,
-  including runtime-resolved receivers. Temporal histories still share one global
-  timeline; per-instance/event-specific compound timelines, edge-width
-  legality, real/MVL/custom-numeric edges and distinct same-cycle samples
-  remain gaps. Dotted physical event identity is resolved; indexed temporal
-  paths and rebinding event references during active attempts remain gaps.
-  Precise e/HDL event ordering remains unfinished.
+  including runtime-resolved receivers. Temporal histories are kept per
+  event and per wait or rule. Finite real edge samples are retained;
+  non-finite real samples are not. History keeps operand
+  results rather than variable snapshots (TMP-02). MVL/custom-numeric edges plus static
+  edge-width legality (TMP-05) remain gaps. Dotted physical event identity
+  is resolved. Precise e/HDL event ordering remains unfinished.
 - The remaining coverage semantics: composite-valued predicates, mixed
   composite classification, general real predicates, full option/domain typing,
   general constant/type resolution and never behavior.
@@ -781,17 +924,32 @@ Remaining boundaries (the detailed behavior inventory is in STATUS.md):
   `set_config_max` raises its numeric options. Other configuration
   categories and options remain gaps.
 - Numeric widths beyond the implemented static precision contexts, wider
-  storage than the i128 model and evaluation of MVL literals. Real-valued set
+  integer storage than the i128 model, and MVL reduction operators and part
+  assignment (E0860, E0863). Real-valued set
   membership and full set-domain validation also remain unsupported.
-- detach/delay/exec temporal expressions; select choice grammar beyond the
-  evaluated constant-expression subset; inline sequence execution without
-  enforcing do-keeping blocks; event-port behavior beyond hdl_path-bound edge
-  sampling (MVL edge spellings and bind connections remain unmodeled).
+- simulator time units for `delay(exp)`, which counts virtual cycles;
+  port direction and element type are kept by elaboration (`PortInfo`);
+  a write to an `in` port or a second `out` port in a bound set reports
+  `E0428`, element-type mismatches and wrongly typed writes `E0429`
+  (LANG-22). Method ports report `E0430` (declaration, elaboration) and
+  `E0431` (connection and call, run time) (LANG-19), and `is inline` on a
+  unit-typed field reports `E0230` (GEN-18). Bound simple ports share one value source
+  (`simple_port_source`) and a bound event-port set occurs once per
+  sampling pass; both rules are implementation decisions (LANG-20).
+  `collect_bound_event_ports` samples through `instance_hdl_path`, so a
+  `remap_hdl_path()` applies (LANG-23). Mixed set literals are
+  `InSetExpr::Union` (LANG-21); `check_set_enum_types` reports E0223 for
+  cross-type enumerands (LANG-24), including parts typed by member paths
+  (LANG-25). Inline `do ... keeping` blocks and bound event-port occurrences are
+  enforced, and event-port edges sample 9-state MVL values whose edge rules
+  are an implementation decision (LANG-13).
 - Rescanned/repeated preprocessing substitution, backtick preprocessor names
-  and cross-import include-order visibility. Replacement rules currently apply
-  once per file. Computed macros cover only the documented body subset; method
-  calls, is-a, else-if chains and list/number bodies decline. Match repetition
-  and category validation remain incomplete.
+  and cross-import include-order visibility are implemented: replacement
+  tokens rescan with cycle/depth bounds, backtick names normalize to plain
+  rule keys, and imported files share replacement/flag state with the
+  importing file in include order. The `#else` group of a conditional whose
+  first group is included remains dead code, matching the parser's skipped
+  branch.
 - Template when-subtype instances, extension members beyond the implemented
   fields/constraints/methods/on subset and subtype propagation of applied
   extensions. Original template actual-category validation remains excluded
@@ -800,11 +958,13 @@ Remaining boundaries (the detailed behavior inventory is in STATUS.md):
   modifiers. Set literals, set_of_values/full_set_of_values and the selected
   set/list pseudo-methods already execute; their presence does not imply the
   rest of the library is implemented.
-- Simulator bindings beyond xezim (including VHPI/VHDL) and
-  browser engines beyond Chromium. The browser serializes native basic and
-  derived coverage summaries, preserving duplicate combination labels and
-  decimal-string counts; detailed bucket identities are not exposed. The single-source WASM ABI and worker runtime have real browser
-  tests; this is an experimental declared-subset API, not a security audit.
+- Simulator bindings beyond xezim (including VHPI/VHDL). The browser
+  serializes native basic and derived coverage summaries, preserving
+  duplicate combination labels and decimal-string counts; detailed bucket
+  identities and unsampled combinations are exposed where the schema
+  permits. The WASM ABI (single sources and, from revision 2, source
+  bundles) and worker runtime have real browser tests on Chromium, Firefox and WebKit; this is an experimental
+  declared-subset API, not a security audit.
 
 ## Qualification runner
 
@@ -821,10 +981,16 @@ Reports contain owned case values, fingerprints and status categories, not
 raw process output or command arguments. Native-only mode explicitly records
 reference-not-run and has a separate scope. Protocol fixture processes in the
 Python unit tests exercise failure handling; CI separately builds the real
-native executable and checks the three candidate programs. No qualified
-Specman adapter, imported dependency bundle or actual differential result for
-this new corpus is provided yet. See qualification/README.md for the adapter
-contract, timeout/cleanup boundaries and qualification limits.
+native executable and checks the nine candidate programs. Two of them are
+generation-summary cases (QUAL-07): each backend reruns them at the case
+seed and at every `summary_seeds` entry, and any differing observation
+gives `summary_unstable`. Qualification
+cases may list explicit dependency bundles: both backends receive identical
+staged files, complete-bundle hashes are checked before/after execution, and
+path escapes, symlinks, mutation, deletion and extra files fail. No qualified
+Specman adapter or actual differential result for this new corpus is provided
+yet. See qualification/README.md for the adapter contract, bundle staging,
+timeout/cleanup boundaries and qualification limits.
 
 ## The 2019 migration stages (PRs #40–#49)
 
@@ -861,13 +1027,19 @@ limits live in the PR bodies and the module headers.
   fields like `!` fields; after the other fields are concrete, each
   rgf field's reduced set is the intersection over its supported
   constraint shapes of the implied intervals (shape tree: `&&`
-  intersects, `||` unions, implications contribute per guard); the
+  intersects, `||` unions, implications contribute per guard, `not`
+  complements). Constraints outside that algebra are split into conjuncts,
+  and a single-field conjunct over a type of at most 65536 values is
+  evaluated value by value (GEN-09); the
   concrete value is the set's minimum; per-instance `RgfState`
   metadata backs `rgf=` and the 29.13 routines.
 - **chosen_from (10.5.8)** — `Expr::ChosenFrom` (the `read_only`
   wrapper unwrapped at parse); gen substitutes each list element into
   the target slot, evaluates the other constraints per candidate, and
-  picks uniformly with the seeded RNG; contradictions report E0417.
+  picks uniformly with the seeded RNG; contradictions report E0417. In a
+  whole-object `gen` the target joins the connected field set (GEN-08):
+  after 100 failed attempts, or at once under a whole-object equality, the
+  element is chosen first and the other fields are solved around it.
 - **Custom numerics (5.2.15, clause 31)** — `Value::Custom { type_name,
   instance }` with value semantics (`bind_slot_value` mints a fresh
   instance and runs `numeric_assign`); operator/conversion/output
@@ -877,8 +1049,35 @@ limits live in the PR bodies and the module headers.
   modes.
 - **Execution phases (Table 1, 9.13)** — setup → generate (pre/
   post_generate) → connect_pointers → connect_ports (E0420-gated
-  `do_bind`) → check_generation → the 13.2.2 scheduler → run DFS →
-  extract → check → expect/assume → quit/finalize; the recognized
+  `do_bind`) → check_generation → the 13.2.2 scheduler → `run()` of
+  objects not yet run → extract → check → expect/assume → quit/finalize.
+  In the scheduler `sys.run()` takes the first turn, then `run()` of every
+  other field-tree instance (its own coroutine, depth-first), then started
+  TCMs and sequence bodies declared as TCMs (`body() @event`, concurrent,
+  with `driver` as a field of the sequence). A sequence body without an
+  event still runs to completion before the scheduler. `stop_run()` ends
+  the run phase only; the post-run phases follow. **Driver handshake
+  (EX-05).** The e `sequence` statement is not part of IEEE 1647; the
+  handshake follows the `get_next_item`/`item_done` sequencer API of the
+  Apache-2.0 UVM library in the pinned `external/uvm-ml-open-architecture`
+  tree, as an implementation decision. In a scheduled body, `do item`
+  generates the item, offers it to the sequence's driver (first come, first
+  served) and blocks until that driver emits `item_done`. The driver's
+  `get_next_item()` blocks until an item is offered; calling it again before
+  `item_done` is E0960 and calling it outside a TCM is E0961. The item is
+  the object in the sequence's field, which the next `do` regenerates in
+  place. `do` of a field whose type is a sequence runs that sequence's
+  `body()` on the parent's driver and returns when it does; give the
+  sub-sequence declaration its own `created_driver` name and do not
+  instantiate it. When every remaining coroutine is a driver waiting in
+  `get_next_item()` (and there are no `@sim` triggers or pending reruns) the
+  run phase ends; a `do` that is never completed ends at the cycle budget
+  (E0409). A body without a sampling event cannot block, so its `do` only
+  generates. Each sequence has a `kind` field of its `_kind_t` type
+  (EX-14): `extend <type>: [..];` adds variants, `when KIND'kind` blocks
+  hold their members, `do s keeping { .kind == KIND }` selects one, the
+  started sequence is `MAIN` and a sub-sequence softly avoids `MAIN`. A
+  nested field of the sequence's own type starts NULL. The recognized
   2019 library surface that has no model yet reports E0419 from the
   `UNIMPLEMENTED_2019` table.
 - **Tables (26, 32.3)** — `src/tables.rs` is a token pre-pass between
@@ -886,15 +1085,30 @@ limits live in the PR bodies and the module headers.
   group per data row with `<#…>` substitution (stack depth = number of
   `#`s, string literals included); `TableValue`/`TableRowValue` shared
   handles back the procedural API; file-read tables are cached and
-  read-only until copied.
+  read-only until copied. **Workbooks (STD-02).**
+  `excel_to_table(file, sheet, tag)`, `read_table_from_excel(file, sheet,
+  tag [, error_if_none])` and `read_all_tables_from_excel(file, sheet)`
+  read `.xlsx` (the default extension) with `src/xlsx.rs`: ZIP members
+  stored or deflated, shared and inline strings, Booleans, numbers as
+  stored and cached formula values. Within a sheet a table is laid out as
+  in csv: a tag row (first cell), the header, data rows and an empty row.
+  Short rows are padded to the header; `get_csv_line_num()` returns the
+  worksheet row. Styles are not read, so dates are serial numbers. `.xls`,
+  ZIP64, encryption and XML document types are refused; files and parts
+  are limited to 64 MiB and a sheet to 4,000,000 cells. No dependency is
+  added. The argument list of `read_all_tables_from_excel` is an
+  implementation decision.
 - **Annotations (35)** — `Annotation { name, attrs, span }` records on
   the node it precedes (declarations and the nine attachable member
   structs); attachments have no semantic effect; elab collects the
   registry `@T.get_all_annotations()` reads; the same-module rule is
   enforced per file (every file is one module here).
 - **Reflection (32.1–32.2)** — the catalogue (`docs/REFLECTION_2019.md`)
-  registers 50 method names + 43 type names under E0419; a user method
-  of the same name always wins; `instance_iterator` is a
+  registers the clause 32.1/32.2 names under E0419: 61 clause 32.1
+  `UNIMPLEMENTED_2019` entries, three direct iterator-hook stubs and 43
+  reflection-type construction stubs (see
+  [../spec/UNSUPPORTED_NAMES.md](../spec/UNSUPPORTED_NAMES.md)); a user
+  method of the same name always wins; `instance_iterator` is a
   `Value::InstanceIterator` shared handle whose `start` computes the
   full walk once (pre-order DFS, lists flattened, visited-set, depth
   cap 64).

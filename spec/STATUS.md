@@ -33,9 +33,11 @@ implicit result slots and retained suspension state in the tested subset.
 
 An experimental [browser sandbox](../docs/BROWSER_SANDBOX.md) exposes
 single-source parse/check/run, diagnostics, output and basic/derived coverage
-through a local demo and versioned WASM API. Disposable workers provide
-cancellation and deadlines. Chromium runtime tests cover the shipped
-default-feature build; imports and native HDL are unavailable in the browser.
+through a local demo and versioned WASM API; the API also accepts multi-file
+source bundles. Disposable workers provide cancellation and deadlines. Chromium, Firefox and WebKit runtime tests cover
+the shipped default-feature build. Single-source requests reject imports;
+ABI revision 2 bundles resolve imports only against the bundle's own paths
+(WEB-01). Native HDL is unavailable in the browser.
 Coverage derived names and range labels support grouped/concatenated string
 literals with runtime escape decoding. Supported initialized integer/string
 const fields resolve in coverage schema options and fold to runtime
@@ -47,30 +49,81 @@ enums and dynamic constant evaluation remain gaps.
 
 Temporal rules and waits retain sampled proposition and repeat-bound values,
 so later state matching uses the recorded values. Temporal `change`/`rise`/`fall`
-also sample Boolean, integer, enumeral and finite real expressions. The event
-log retains occurrence counts within a cycle, and matching evaluates one state
-per cycle.
+also sample Boolean, integer, enumeral and finite real expressions;
+non-finite real samples are not retained. Each same-cycle occurrence of an
+event is its own sampling point, while propositions and edges are sampled
+once per cycle. Sampling points follow emission
+order, a sequence match ends at the end of its path, and temporal atoms
+under an explicit `@event` are sampled over that event's periods. In an
+`@event` TCM that event is the default clock of `wait` and `sync`. A braced
+`cycle` wait is as long as the plain spelling: the cycle a wait starts in
+never completes a `cycle` (TMP-13). History
+keeps operand results, never variables, read when the sampling event occurs
+([TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#value-history-tmp-02)). The
+remaining edge gaps are MVL/custom-numeric edges and static
+edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
-and declarations without instances create no monitors. Event paths bind when
-waits/rules begin; rebinding during an active attempt, full event-specific
-timelines and multiple distinct samples within one cycle remain gaps.
+and declarations without instances create no monitors. Event paths, indexed
+ones included, bind where an attempt starts and an attempt keeps its binding
+(TMP-04; [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#rebinding-and-indexed-paths)). `detach`, `delay`
+and `exec` execute under the rules in
+[TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#detach-delay-and-exec) (TMP-06).
+Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
+edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
+`and`/`or` guards, where `and` binds tighter than `or`. A trigger that
+combines `@sim` items with items on other events is rejected with E0903.
+The injected-history tests pass and the live-HDL fixture, including its
+mixed `and`/`or` step, passed in CI (TMP-08, TMP-10).
 
 Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
 arguments, receivers and return expressions. Completed expression values,
 operator results and formatted print parts survive resumption without replay.
-Scoped `evaluate`/constructor actions, list callbacks, generation/coverage
-observation, static methods, `on` blocks and check failure actions remain
-atomic and are outside this scheduled value-call support. Static methods are
-not TCMs, and on actions prohibit time-consuming actions. Compute arguments
+Expression-taking list routines resume at the same item over the snapshot
+taken at entry (EX-03).
+Scoped `evaluate`/constructor actions, static methods and
+`on` blocks remain atomic and are outside this scheduled value-call support.
+A scheduled sequence body's `do` blocks until its driver's
+`get_next_item()`/`item_done`, and `do` of a sequence-typed field runs that
+sub-sequence (EX-05).
+
+`extend <enum type>: [..];` adds enumerals (E0206 for a duplicate, E0981 for
+a type that is not enumerated). Sequence kinds are declared that way,
+described in `when KIND'kind` blocks and selected with
+`do s keeping { .kind == KIND }` (EX-14). The qualifier of
+`extend KIND'kind s_seq` is still ignored, so its members apply to every
+kind.
+Generation, coverage observation and check/expect failure actions are
+permanently atomic: a `wait` or `sync` reached there reports E0425, and one
+written directly in a failure action reports E0228 at check time (EX-04).
+A `wait`, `sync` or `return` in a `select` choice's `evaluate` body reports
+E0123 at check time, and a `wait` or `sync` in an action body inside an
+`expect`/`assume` temporal expression or an `event` definition reports
+E0229; a time-consuming method called from such an operand reports E0425 or
+E0421 at run time (EX-11, EX-12); other evaluation errors there are
+still swallowed and E0229 does not follow calls (EX-13). The
+[suspension legality matrix](../docs/ARCHITECTURE.md#suspension-legality-matrix)
+classifies each boundary. Static methods are not TCMs, and on actions
+prohibit time-consuming actions. Compute arguments
 now receive the same declared parameter contexts as ordinary/started calls.
 Instance events use physical owner identities: bare, dotted and object-alias
 references resolve to the same event, while same-named events on different
 instances stay separate. Emission receivers (including indexed/call receivers)
 evaluate once; hooks and coverage sample once. Static event paths also work in
 temporal expressions.
+
+## Macros
+
+Clause 15 simple and computed macros expand on tokens before parsing.
+Literals match one token each. `name`, `num` and `string` captures are one
+token; `exp`, `type`, `action`, `statement` and `struct_member` captures must
+parse in that position, and a `block` capture is one `{ ... }` action block. A
+capture holding a nested invocation is expanded before it is checked. `file`,
+`cmd` and unknown categories report E0821 and group repetition reports E0820.
+The category in the definition header does not restrict where an invocation
+is expanded. See the module documentation in `src/macros.rs`.
 
 ## Type checking and elaboration
 
@@ -80,7 +133,9 @@ bit-slice and table-test results retain known kinds. Selected list routines
 retain item and list kinds and diagnose definite argument mismatches.
 Registered `Type::field` accesses and `Type::method(...)` signatures also
 retain kinds, and static bodies use their declaring namespace without an
-instance. Bare static method calls remain unsupported; use the qualified form.
+instance. Bare static method calls are an explicit non-goal; a bare name
+that resolves to a static method on another type reports E0401 with the
+required qualified form.
 
 Explicit `is a T(name)` bindings retain their matched types along proven
 Boolean guard paths, including short-circuit operands and guarded branches.
@@ -115,6 +170,159 @@ Scalar/list/reference aliases default through their declared representation.
 Defaulting more than 64 aliases reports a bounded diagnostic; cyclic default
 chains are rejected by that bound.
 
+Wave 48: an enumerand that several types declare takes the type the context
+expects, in the type pass and at run time; `E0741` also covers casts such as
+`red.as_a(int)`, member receivers and `red == red`. A temporal `keep`
+constraint reports `E0743` (GEN-12); it is not solved.
+
+Wave 50: in a list literal and in `add`, `add0`, `push`, `push0` and
+`insert` arguments, a shared enumerand takes the list's element type.
+
+Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
+path that names no declared event (event definitions, `on`, `expect`,
+`assume`, TCM sampling events, `wait`, `sync`, `emit`); `E0741` for a bare
+enumerand that several enumerated types declare, written as an untyped `var`
+initializer or a `print`/`out`/`outf`/`append` argument; `E0742` for an
+event declared twice in one type without `is only`. `E0740` accepts events,
+event ports, `name: event` fields and coverage group names of any type on the
+same `like`/`when` base chain, and skips coverage sampling events, HDL (`$`)
+paths, `global` paths and receivers of unknown type. An ambiguous enumerand in
+another position that supplies no type is still resolved without a
+diagnostic.
+
+## String matching, checks and soft constraints
+
+`~` and `!~` evaluate native patterns (case-insensitive whole-string match,
+`...` and `*`) and `/.../` AWK-style regular expressions through a
+linear-time matcher. Malformed or unpinned pattern forms report E0410. The
+semantics are independently authored and not reference-qualified. A
+successful `~` sets the `$0`–`$N` captures, which read as strings;
+assigning to one reports E0402 (LANG-18).
+
+`check <name> that` names a check, and a failing check counts once.
+`set_check` and `set_check_by_name` install effect rules (ERROR,
+ERROR_CONTINUE, ERROR_BREAK_RUN, WARNING, IGNORE); the last matching rule
+wins. `ERROR_AUTOMATIC` reports E0419. `raise_objection`/`drop_objection`
+keep one run-wide `TEST_DONE` count; per-unit counters and drain time are
+not modelled. Expect-rule and coverage `illegal` failures are not routed
+through check-effect rules.
+
+Soft constraints relax by priority: later-declared soft constraints win and
+each generation site keeps the best satisfiable subset, exact up to five
+soft constraints. This rule awaits reference-simulator confirmation.
+
+`select` choices accept values, range lists, `min`, `max`, `edges`,
+`others`, `normal` and `pass`. Each draw stays within the field's legal
+range and repeats on every attempt, and a `select` ranks below the other
+soft constraints (an implementation decision awaiting qualification). An
+action-position `select` evaluates at runtime. Unevaluable choices, bad
+weights and unsupported field types report E0426 (GEN-06). `min`, `max`
+and `others` do not consider constraints that relate several fields.
+Mixed set literals such as `x in [3, 7 .. 9]` also parse and evaluate in
+`keep` and action expressions, in solver membership and in coverage
+filters (LANG-21). A set literal that mixes enumerands of two enumerated
+types reports E0223, and list-size constraints narrow through mixed sets
+(LANG-24). Parts typed by field, qualified, list-item and method-call
+paths such as `x.c` join that check; compound parts such as ternaries and
+`as` casts are skipped (LANG-25).
+
+An inline `do ... keeping` block constrains the item through `it.f`, `.f`
+or a bare field name and reads outer names as snapshots; a constraint on
+the whole `it` reports E0402. Event ports joined by `keep bind` share
+occurrences, and event-port edges sample 9-state MVL values; an integer
+read of an X value reports E0408 (LANG-13). The MVL edge rules are an
+implementation decision, not reference-checked. Bound simple ports share
+one value, the set's single `hdl_path()` or an interpreter-held value; two
+different HDL paths in a set, or an event port bound into a simple port's
+set, report E0427, and a bound event-port set occurs once per sampled
+edge (LANG-20). These rules are implementation decisions awaiting
+qualification. Elaboration keeps port direction and element type: a
+write to an `in` port or a second `out` port in a bound set reports
+E0428, and mismatched element types or a wrongly typed write report
+E0429 (LANG-22, implementation decisions awaiting qualification;
+elaboration-time checks are LANG-26). Method ports are modelled:
+declaration errors report E0430, connection and call conflicts E0431
+(LANG-19, implementation decisions awaiting qualification; gaps are
+LANG-27). Event-port sampling reads the path set by
+`remap_hdl_path()`, an implementation decision awaiting qualification
+(LANG-23).
+
+Every `keep` is a value constraint, a recorded binding/attribute (port
+`hdl_path()`, event-port `edge()`, `pack_options()`/`per_inst_cover()`,
+`keep bind` between the unit's own ports or to `empty`), or an unsupported
+form that reports E0424 at run start (GEN-07). `is instance` unit fields
+below `sys` are generated after their parent under their types'
+constraints. A parent constraint that reaches into a child is rebased onto
+the child and re-checked, and the tree retries up to 32 times before E0407
+(GEN-13). `is instance` units declared only in `when` subtypes, `is
+inline` fields and the MAIN sequence started for a driver are generated as
+well; an Unsat MAIN sequence reports E0407 and its body does not start
+(GEN-17). View unit fields without `is instance` get a default unit object that is
+never generated, deactivated views release their child units, and `is
+inline` on a unit-typed field reports E0230 (GEN-18; reactivated child
+regeneration is GEN-23). The MAIN sequence's `pre_generate()` and `post_generate()` run
+around its generation (GEN-19). Explicit `gen p`, `gen o.p`, scalar `gen` and `chosen_from`
+co-constraints apply the instance's active `when` views' constraints
+(GEN-10). Under `solver-pumpkin`, solves after the first in a run use
+per-solve seeds, so sub-object retries reach enclosing constraints
+(GEN-14). The joint sibling solve includes the keeps of active nested
+views (GEN-15) and draws a per-solve seed on each call (GEN-20).
+Conjuncts over child-unit paths are left out of the joint solve and
+checked after the children are generated (GEN-21). A child unit whose
+generation fails reports E0407 but keeps a violating value, and the run
+continues, an implementation decision awaiting qualification (GEN-22;
+stopping the run is GEN-23).
+
+Solver and interpreter integer semantics (GEN-01): the IR accepts only
+shapes whose signedness agrees with 5.6.3, and tests compare every
+selectable backend with the interpreter point by point over small domains.
+The solver domain of an unsized `int` or `uint` is 31 bits. Its `Unsat` is
+reported only when no operation can wrap and the constraints stay
+unsatisfiable over the 32-bit type; otherwise `gen` falls back to sampling.
+A selected `when` view's solver answer is checked by the interpreter before
+it is kept. A joint solve too large to search reports E0407 "no solution
+found ... within the search budget" rather than "unsatisfiable". The joint
+solve of active `when` views allows 64 slots and 8 generated fields per
+list index and 8 split guards; a constraint coupling the views beyond one of
+these reports E0980 (GEN-11). Shapes the joint solver cannot express still
+fall back to view-by-view generation. Different backends may pick different
+solutions for the same seed.
+
+`keep {a; b; c}.all_different(it)` and `keep <list>.all_different(it)`
+constrain generation (GEN-02). So do `keep <list>.sum(it) <op> <constant>`
+and `keep <list>.is_a_permutation({..})` over integer constants: the items
+are drawn to add up to a total in range, or shuffled from the constants, and
+then checked. A sum or permutation that depends on another field is only
+checked, so sampling may end in E0407. A constraint list too wide for exact solving
+takes checked solver candidates after 100 failed samples, within the search
+budget; beyond it `gen` reports E0407.
+
+Quotients and remainders with any divisor expression solve with truncation
+toward zero (GEN-03). A generation candidate that divides by zero is
+rejected; a constant zero divisor reports E0403.
+
+`gen` of a nested struct path applies and checks the constraints of every
+enclosing instance over that path, including those reading sibling fields
+(GEN-04). Sibling sub-objects are solved together over their integer
+leaves, after 100 failed samples at the top level, and `keep p == q` makes
+both fields refer to one object. Paths deeper than 8 fields and Boolean,
+enumeral and list leaves are only sampled and checked, so a relation that
+sampling cannot hit ends in E0407.
+
+A `chosen_from` target and the other fields of the same `gen` are solved
+together (GEN-08): the element is chosen and the rest solved around its
+integer leaves. `==` and `!=` against the whole target are evaluated. If
+the list is itself generated by that `gen`, elements are only filtered. An
+explicit `gen` of the target alone filters the list, because the other
+fields are inputs.
+
+A range-generated field's reduced set comes from interval algebra over
+comparisons, memberships, `&&`, `||`, `=>` and `not`. Conjunctions over
+several fields reduce each field (GEN-09). Other shapes of one field, such as
+arithmetic, are evaluated over every value of types with at most 65536
+values. E0317 reports a constraint relating two range-generated fields, a
+wider field under such a shape, and `select` or bitwise operators.
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional
@@ -123,7 +331,8 @@ original item or its index; the latest item wins a tie.
 
 List queries `has`, `count`, `all` and `all_indices` accept one boolean
 expression with `it` bound to each item. Filtering preserves order and
-returns a fresh list; implicit index bindings remain unsupported.
+returns a fresh list; item expressions bind both `it` and the zero-based
+`index` snapshot, including in `all_indices`, `count`, and `apply`.
 `and_all` and `or_all` also accept an expression and reduce its Boolean
 results across the list.
 `first`, `last` and their index forms stop at the first match in the
@@ -157,8 +366,24 @@ Declarative options outside the supported group or item scope report `E0224`.
 `run --coverage` reports collected data. Mode `off` pauses collection
 without clearing counts; `count_only` also collects counts. Boolean
 values can enable or disable collection. The bucket limit accepts
-0–65536 and can change before the first sampling event. Other
-configuration categories/options remain unsupported.
+0–65536 and can change before the first sampling event.
+`set_config(print, radix, dec|hex|bin)` sets the `print` action's integer
+radix; `set_config(memory, gc_threshold, N)` is validated and recorded
+without effect. Each call commits atomically. Other configuration
+categories/options report E0419 (COV-07,
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)). Item, cross and
+transition `using also` overrides in `cover ... is also` extensions
+replace the earlier item's options, with `prev` composing its filters;
+The option list may be parenthesised, `using also (...)`, an
+implementation decision. `never` remains unsupported (COV-01).
+`covers.set_per_inst_for_struct`, `covers.set_unicov_hier`,
+`covers.set_cross_instance_collection` and `covers.get_top_size_items`
+store and query a coverage hierarchy (`RunResult::runtime_config`), and
+`run --coverage` prints cross-instance aggregates of basic items. These
+semantics are implementation decisions documented in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md), not
+reference-checked; the browser JSON does not include the aggregates
+(LANG-16).
 `set_config(cover, at_least, N)` sets the default hit goal before sampling.
 `set_config_max(cover, ...)` raises `max_int_buckets` and `at_least`
 before sampling and accepts a lower or equal request as a no-op.
@@ -168,6 +393,11 @@ Integral ranges support a bucket width and per-range goal, for example
 with goal 2. A named range uses `UNDEF` for its width. Zero-goal buckets
 retain counts but do not contribute to bucket grades or show holes.
 Explicit range construction is limited to 65536 buckets per item.
+An integral `range()` written as a mixed set literal, such as
+`range([0, 3 .. 5])`, makes one bucket over the union of its parts; a
+width splits each part separately and `ignore`/`illegal` apply per part
+(COV-12, an implementation decision awaiting qualification). Real items
+take the same union form, and reports print each interval (COV-13).
 Enumeral ranges use declaration order, including aliases and inline
 field types. Real items accept finite constant bounds and positive
 widths, including supported arithmetic over initialized const fields.
@@ -227,13 +457,24 @@ Scope follows the field tree under `sys`; shared objects use their first
 visited path, with the existing bounded instance walk. A detached owner
 without the requested containing unit reports an error.
 
+Coverage state can be saved to and restored from a project-owned `.ucd`
+text file with `covers.set_ucd_path`, `write_ucd` and `read_ucd`
+([../docs/COVERAGE_DATABASE.md](../docs/COVERAGE_DATABASE.md), COV-11).
+`e1647 run --ucd-load FILE` and `--ucd-save FILE` load and save it around
+a run (COV-14; CI's check-wasm job compiles the wasm32 branch). `messagef` and
+`message` require a LOW, MEDIUM or HIGH first argument (STD-07). `set_config(message,
+...)` options are described in
+[../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md) (STD-03, partial).
+
 ## HDL bridge
 
 The native HDL bridge has an
 [explicit xezim qualification profile](../docs/HDL_QUALIFICATION.md) covering
 signed 32-bit transfers, counter edges, errors, VCD and HDL code coverage.
-Startup and command waits are bounded; wider/MVL transfers are rejected. A
-separate CI job builds the image and runs the real profile. Explicit
+Startup and command waits are bounded; simple ports also carry packed four-state vectors
+(E0800 for a width mismatch), a path the CI profile runs against live
+xezim. Integer writes to wider signals use the vector write, which the
+profile also runs against live xezim. A separate CI job builds the image and runs the real profile. Explicit
 `hdl_run` returns after due SystemVerilog nonblocking updates at the target
 tick. The e scheduler advances independently.
 

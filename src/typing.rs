@@ -17,7 +17,10 @@
 //! - indexing a definitely non-list value (E0222);
 //! - an operator applied to definitely incompatible operand kinds
 //!   (string against a number, an object in arithmetic — E0223),
-//!   including invalid list-index and membership operand kinds.
+//!   including invalid list-index and membership operand kinds;
+//! - an event path naming no declared event (E0740), a bare enumerand
+//!   that several types declare where nothing supplies a type (E0741),
+//!   and an event declared twice without `is only` (E0742).
 //!
 //! Declared parameter kinds are visible in their method bodies, and
 //! `var x := expression` keeps an inferable initializer kind (clause 18).
@@ -115,6 +118,11 @@ pub enum Ty {
     Int,
     Real,
     Str,
+    /// A nine-state vector of the given width (LANG-29): a based literal
+    /// with a logic letter, a slice or concatenation of vectors. It reads
+    /// as a number where an integer is accepted, but keeps its width for
+    /// the bitwise operators and concatenation.
+    Mvl(usize),
     /// An enumerand of the named enumeral type; numerically it
     /// coerces to an integer.
     Enum(String),
@@ -141,6 +149,7 @@ impl Ty {
             Ty::Int => "int".to_owned(),
             Ty::Real => "real".to_owned(),
             Ty::Str => "string".to_owned(),
+            Ty::Mvl(width) => format!("MVL vector ({width} bits)"),
             Ty::Enum(type_name) => type_name.clone(),
             Ty::List(element) => format!("list of {}", element.name()),
             Ty::Set => "set".to_owned(),
@@ -175,7 +184,7 @@ fn has_opinion(ty: &Ty) -> bool {
 /// The numeric family: enumerals coerce to integers, integers promote
 /// to reals (the 5.6.3 precision contexts).
 fn numeric(ty: &Ty) -> bool {
-    matches!(ty, Ty::Int | Ty::Real | Ty::Enum(_))
+    matches!(ty, Ty::Int | Ty::Real | Ty::Enum(_) | Ty::Mvl(_))
 }
 
 /// A kind shared by both alternatives. An unknown or differing kind
@@ -272,6 +281,14 @@ const PREDEFINED_MEMBERS: &[&str] = &[
     "edge",
     "pack_options",
     "per_inst_cover",
+    // The objection methods; the interpreter routes them to the builtin
+    // table whatever the receiver.
+    "raise_objection",
+    "drop_objection",
+    // `rerun()` (28.3.5.1) on any struct and `do_bind_unit()` (9.13.5),
+    // dispatched by the runtime's predefined-method fallback (LANG-14).
+    "rerun",
+    "do_bind_unit",
 ];
 
 /// The statement/expression checker for one method body.
@@ -283,10 +300,15 @@ struct TypeChecker<'a> {
     /// bodies establish their own contexts instead of inheriting this hint.
     expected_kind: Option<Ty>,
     types: &'a [ElaboratedType],
-    /// Enumerand → its enumeral type name (composed `type` kinds).
-    enumeral_table: BTreeMap<String, String>,
+    /// The program's shared binding model (TS-01): composed `type`
+    /// enumerands resolve through it. A bare enumerand declared by more
+    /// than one enumerated type is ambiguous and names no single type.
+    names: &'a crate::resolve::ResolveModel,
     /// The scoped local variables; the last scope is innermost.
     locals: Vec<BTreeMap<String, Ty>>,
+    /// Declared types of typed locals, keyed by scope depth, for the
+    /// width check on store (LANG-29).
+    declared_locals: BTreeMap<(usize, String), TypeExpr>,
     /// Append-only during traversal so nested expressions can report all
     /// possible binding writes, including repeated writes of the same name.
     binding_writes: Vec<String>,
@@ -294,6 +316,9 @@ struct TypeChecker<'a> {
     return_ty: Option<&'a TypeExpr>,
     /// The enclosing composed type (the `me`/`self` receiver).
     me_type: Option<&'a str>,
+    /// Span of the declaration or statement whose temporal expression is
+    /// being traversed: event paths carry no span of their own.
+    event_span: Option<crate::ast::Span>,
     diagnostics: Vec<Diagnostic>,
     /// Runtime lookup resolves defines before locals and fields.
     defines: &'a BTreeMap<String, Expr>,
@@ -303,24 +328,19 @@ impl<'a> TypeChecker<'a> {
     fn new(elaborated: &'a Elaborated) -> Self {
         let types = &elaborated.types;
         let defines = &elaborated.defines;
-        let mut enumeral_table = BTreeMap::new();
-        for t in types {
-            if t.kind == DeclarationKind::Type {
-                for enumeral in &t.enumerals {
-                    enumeral_table.insert(enumeral.name.clone(), t.name.clone());
-                }
-            }
-        }
+        let names = &*elaborated.names;
         Self {
             elaborated,
             static_context: None,
             expected_kind: None,
             types,
-            enumeral_table,
+            names,
             locals: vec![BTreeMap::new()],
+            declared_locals: BTreeMap::new(),
             binding_writes: Vec::new(),
             return_ty: None,
             me_type: None,
+            event_span: None,
             diagnostics: Vec::new(),
             defines,
         }
@@ -330,12 +350,303 @@ impl<'a> TypeChecker<'a> {
         Diagnostic::new(code, message, span.0, span.1)
     }
 
+    /// Report once per source span: inherited and `when`-view copies of a
+    /// member are traversed again.
+    fn report_once(&mut self, code: &'static str, message: String, span: crate::ast::Span) {
+        let diagnostic = self.error(code, message, span);
+        let seen = self.diagnostics.iter().any(|earlier| {
+            earlier.code == code
+                && (earlier.start, earlier.end) == (diagnostic.start, diagnostic.end)
+        });
+        if !seen {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// The top of a composed type's `like`/`when` base chain.
+    fn base_root<'s>(&'s self, name: &'s str) -> &'s str {
+        let mut current = name;
+        for _ in 0..self.types.len() {
+            match self.find_type(current).and_then(|ty| ty.base.as_deref()) {
+                Some(base) => current = base,
+                None => break,
+            }
+        }
+        current
+    }
+
+    /// Whether `event` names an event or event port of `owner` or of any
+    /// type sharing its base chain. Sibling subtypes are accepted, because
+    /// which view is active is a run-time fact (E0413).
+    fn family_has_event(&self, owner: &str, event: &str) -> bool {
+        let root = self.base_root(owner);
+        self.types
+            .iter()
+            .filter(|ty| self.base_root(&ty.name) == root)
+            .any(|ty| {
+                let namespace = crate::resolve::Namespace::Event;
+                self.names
+                    .composed_member_index(&ty.name, namespace, event)
+                    .is_some()
+                    // `emit <cover group>` samples a group whose event has
+                    // no declaration of its own.
+                    || ty.covers.iter().any(|group| group.name == event)
+                    // The `name: event` field spelling is accepted too.
+                    || ty.fields.iter().any(|field| {
+                        field.name == event
+                            && matches!(&field.ty, TypeExpr::Named { name, .. } if name == "event")
+                    })
+                    || ty
+                        .ports
+                        .iter()
+                        .any(|port| port.is_event && port.name == event)
+                    || self
+                        .names
+                        .composed_static_index(&ty.name, namespace, event)
+                        .is_some()
+            })
+    }
+
+    /// `E0740`: an event path that names no declared event. A receiver
+    /// whose type is not statically known stays unchecked, as do HDL (`$`)
+    /// paths, `global` paths and the predefined every-cycle events.
+    fn check_event_path(&mut self, path: &[String], span: crate::ast::Span) {
+        let joined = path.join(".");
+        if joined.contains('$')
+            || joined == "cycle"
+            || joined.starts_with("global.")
+            || crate::interp::is_every_cycle_event(&joined)
+        {
+            return;
+        }
+        let Some((event, receivers)) = path.split_last() else {
+            return;
+        };
+        if let Some((type_name, member)) = event.split_once("::") {
+            if receivers.is_empty()
+                && self.find_type(type_name).is_some()
+                && !self.family_has_event(type_name, member)
+            {
+                let message = format!("unknown event '{type_name}::{member}'");
+                self.report_once("E0740", message, span);
+            }
+            return;
+        }
+        let Some(mut owner) = self.me_type.or(self.static_context).map(str::to_owned) else {
+            return;
+        };
+        for (position, segment) in receivers.iter().enumerate() {
+            if position == 0 && segment == "me" {
+                continue;
+            }
+            if position == 0 && segment == "sys" {
+                owner = segment.clone();
+                continue;
+            }
+            let next = match self.local(segment).filter(|_| position == 0) {
+                Some(Ty::Object(name)) => Some(name.clone()),
+                Some(_) => None,
+                None => self
+                    .find_type(&owner)
+                    .and_then(|ty| self.field_of(ty, segment))
+                    .and_then(|field| match self.type_of(&field.ty) {
+                        Ty::Object(name) => Some(name),
+                        _ => None,
+                    }),
+            };
+            match next {
+                Some(name) => owner = name,
+                None => return,
+            }
+        }
+        if self.find_type(&owner).is_some() && !self.family_has_event(&owner, event) {
+            let message = format!("unknown event '{event}' in '{owner}'");
+            self.report_once("E0740", message, span);
+        }
+    }
+
+    /// [`Self::check_event_path`] for an event written as an expression
+    /// (a TCM sampling event or an `emit` target).
+    fn check_event_expr(&mut self, expr: &Expr, span: crate::ast::Span) {
+        let mut path = Vec::new();
+        if event_segments(expr, &mut path) {
+            self.check_event_path(&path, span);
+        }
+    }
+
+    fn check_on_events(&mut self, on: &crate::ast::OnDecl) {
+        match &on.type_qualified {
+            Some(type_name) => {
+                if let Some(event) = on.path.last() {
+                    self.check_event_path(&[format!("{type_name}::{event}")], on.span);
+                }
+            }
+            None => self.check_event_path(&on.path, on.span),
+        }
+    }
+
+    fn is_ambiguous_enumerand(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren { expr, .. } => self.is_ambiguous_enumerand(expr),
+            Expr::Ident { name, .. } => self.names.is_enumerand_ambiguous(name),
+            _ => false,
+        }
+    }
+
+    /// `E0741`: a bare enumerand that several enumerated types declare,
+    /// written where nothing supplies a type.
+    fn check_untyped_enumerand(&mut self, expr: &Expr) {
+        let mut inner = expr;
+        while let Expr::Paren { expr, .. } = inner {
+            inner = expr;
+        }
+        let Expr::Ident { name, span } = inner else {
+            return;
+        };
+        if !self.names.is_enumerand_ambiguous(name)
+            || self.defines.contains_key(name)
+            || self.local(name).is_some()
+            || self.me_field(name).is_some()
+            || self
+                .me_type
+                .or(self.static_context)
+                .is_some_and(|owner| self.bare_static_field(owner, name).is_some())
+        {
+            return;
+        }
+        let candidates: Vec<String> = self
+            .names
+            .composed_enumerand_owners(name)
+            .map(|owner| {
+                let declared = self
+                    .find_type(owner)
+                    .and_then(|ty| ty.enumerals.iter().find(|entry| entry.name == *name));
+                match declared {
+                    Some(entry) => {
+                        let at = entry.name_span.0;
+                        format!("'{owner}' (line {}, column {})", at.line, at.column)
+                    }
+                    None => format!("'{owner}'"),
+                }
+            })
+            .collect();
+        let message = format!(
+            "ambiguous enumerated value '{name}': declared by {}; use a typed variable or field",
+            candidates.join(" and ")
+        );
+        self.report_once("E0741", message, *span);
+    }
+
     fn push_scope(&mut self) {
         self.locals.push(BTreeMap::new());
     }
 
     fn pop_scope(&mut self) {
+        let depth = self.locals.len();
+        self.declared_locals.retain(|(at, _), _| *at < depth);
         self.locals.pop();
+    }
+
+    fn declare_local_type(&mut self, name: &str, ty: Option<&TypeExpr>) {
+        let key = (self.locals.len(), name.to_owned());
+        match ty {
+            Some(ty) => self.declared_locals.insert(key, ty.clone()),
+            None => self.declared_locals.remove(&key),
+        };
+    }
+
+    /// The declared type of an assignment target or list receiver, where
+    /// it is known statically: a local, a field, or an element of either.
+    fn declared_type(&mut self, expr: &Expr) -> Option<TypeExpr> {
+        match expr {
+            Expr::Ident { name, .. } => {
+                match self
+                    .locals
+                    .iter()
+                    .rposition(|scope| scope.contains_key(name))
+                {
+                    Some(index) => self
+                        .declared_locals
+                        .get(&(index + 1, name.clone()))
+                        .cloned(),
+                    None => self.field_type(self.me_type?, name),
+                }
+            }
+            Expr::Paren { expr, .. } => self.declared_type(expr),
+            Expr::MemberAccess { object, name, .. } => {
+                // The object was already inferred and reported once.
+                let reported = self.diagnostics.len();
+                let object_ty = self.infer(object);
+                self.diagnostics.truncate(reported);
+                let Ty::Object(type_name) = object_ty else {
+                    return None;
+                };
+                self.field_type(&type_name, name)
+            }
+            Expr::Index { base, .. } => {
+                let base = self.declared_type(base)?;
+                match self.unaliased(&base) {
+                    TypeExpr::List { element, .. } => Some((**element).clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn field_type(&self, type_name: &str, field: &str) -> Option<TypeExpr> {
+        self.field_of(self.find_type(type_name)?, field)
+            .map(|entry| entry.ty.clone())
+    }
+
+    fn unaliased<'t>(&'t self, mut ty: &'t TypeExpr) -> &'t TypeExpr {
+        for _ in 0..64 {
+            let TypeExpr::Named { name, .. } = ty else {
+                break;
+            };
+            match self
+                .find_type(name)
+                .filter(|declared| declared.kind == DeclarationKind::Type)
+                .and_then(|declared| declared.underlying.as_ref())
+            {
+                Some(underlying) => ty = underlying,
+                None => break,
+            }
+        }
+        ty
+    }
+
+    /// Width on store (LANG-29), static part: a vector literal that cannot
+    /// fit the declared slot, also inside a list literal.
+    fn check_store_width(&mut self, value: &Expr, target: &TypeExpr) {
+        let target = self.unaliased(target).clone();
+        match (value, &target) {
+            (Expr::Paren { expr, .. }, _) => self.check_store_width(expr, &target),
+            (Expr::ListConcat { items, .. }, TypeExpr::List { element, .. }) => {
+                for item in items {
+                    self.check_store_width(item, element);
+                }
+            }
+            (Expr::BitLiteral { text, span }, TypeExpr::Scalar { base, width, .. }) => {
+                if let Ok(crate::numeral::Based::Mvl(vector)) = crate::numeral::parse_based(text)
+                    && let Some(crate::numeral::SlotBits::Bits(bits)) =
+                        crate::numeral::slot_bits(*base, width.as_deref(), self.defines)
+                    && vector.significant_width() > bits
+                {
+                    self.diagnostics.push(self.error(
+                        "E0781",
+                        format!(
+                            "MVL value {} needs {} bits but the slot holds {bits}; \
+                             truncation is not performed",
+                            vector.render(),
+                            vector.significant_width()
+                        ),
+                        *span,
+                    ));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn bind_local(&mut self, name: &str, ty: Ty) {
@@ -460,15 +771,79 @@ impl<'a> TypeChecker<'a> {
     /// The declared kind of a `me` field.
     fn me_field(&self, name: &str) -> Option<Ty> {
         let type_name = self.me_type?;
-        let t = self.types.iter().find(|t| t.name == type_name)?;
-        t.fields
-            .iter()
-            .find(|field| field.name == name)
+        self.field_of(self.find_type(type_name)?, name)
             .map(|field| self.type_of(&field.ty))
     }
 
     fn find_type(&self, name: &str) -> Option<&'a ElaboratedType> {
-        self.types.iter().find(|t| t.name == name)
+        self.types.get(self.names.composed_type_index(name)?)
+    }
+
+    /// The field `name` of a composed type, through the binding model.
+    fn field_of(&self, ty: &'a ElaboratedType, name: &str) -> Option<&'a crate::ast::Field> {
+        let namespace = crate::resolve::Namespace::Value;
+        ty.fields.get(
+            self.names
+                .composed_member_index(&ty.name, namespace, name)?,
+        )
+    }
+
+    /// The composed methods of `ty` from the first one named `name`.
+    fn methods_from(&self, ty: &'a ElaboratedType, name: &str) -> &'a [MethodDecl] {
+        let namespace = crate::resolve::Namespace::Method;
+        self.names
+            .composed_member_index(&ty.name, namespace, name)
+            .map_or(&[], |first| &ty.methods[first..])
+    }
+
+    /// The declaration of method `name` on `ty`: the unmodified one, else
+    /// the first (an extension that precedes the declaration).
+    fn declared_method(&self, ty: &'a ElaboratedType, name: &str) -> Option<&'a MethodDecl> {
+        let methods = self.methods_from(ty, name);
+        methods
+            .iter()
+            .find(|method| method.name == name && method.modifier.is_none())
+            .or_else(|| methods.first())
+    }
+
+    /// The `method_type` signature a call `port$(args)` through an `out`
+    /// method port of `type_name` is checked against (9.13), with the
+    /// port and method_type names. A call to an `in` port's `port$` is
+    /// the ordinary call of its implementing method, found elsewhere.
+    fn out_method_port_signature(
+        &self,
+        type_name: &str,
+        callee: &str,
+    ) -> Option<(&'a MethodDecl, &'a str, &'a str)> {
+        let port_name = callee.strip_suffix('$')?;
+        let ty = self.find_type(type_name)?;
+        let port = ty.ports.iter().find(|port| port.name == port_name)?;
+        let info = port.method.as_ref().filter(|info| !info.is_in)?;
+        let signature = self.elaborated.method_types.get(&info.type_name)?;
+        Some((signature, port.name.as_str(), info.type_name.as_str()))
+    }
+
+    /// The argument count of a call through an `out` method port must
+    /// equal the `method_type`'s parameter count (`E0431`, decision).
+    fn check_method_port_arity(
+        &mut self,
+        signature: &MethodDecl,
+        port: &str,
+        type_name: &str,
+        args: &[Expr],
+        span: crate::ast::Span,
+    ) {
+        if signature.params.len() != args.len() {
+            self.diagnostics.push(self.error(
+                "E0431",
+                format!(
+                    "method port '{port}' (method_type '{type_name}') expects {} argument(s), got {}",
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            ));
+        }
     }
 
     /// Walk retained type-position expressions without letting the surrounding
@@ -573,7 +948,7 @@ impl<'a> TypeChecker<'a> {
                 if name == "instance_iterator" {
                     return Ty::Iterator;
                 }
-                if self.enumeral_table.values().any(|t| t == name) {
+                if self.names.is_enumeral_type(name) {
                     // An enumeral type.
                     return Ty::Enum(name.clone());
                 }
@@ -644,6 +1019,8 @@ impl<'a> TypeChecker<'a> {
             Stmt::VarDecl { name, ty, init, .. } => {
                 if let Some(ty) = ty {
                     self.check_type_expr(ty);
+                } else if let Some(init) = init {
+                    self.check_untyped_enumerand(init);
                 }
                 let declared = ty.as_ref().map(|ty| self.type_of(ty));
                 let inferred = if let Some(init) = init {
@@ -667,6 +1044,10 @@ impl<'a> TypeChecker<'a> {
                     Ty::Unknown
                 };
                 self.bind_local(name, declared.unwrap_or(inferred));
+                self.declare_local_type(name, ty.as_ref());
+                if let (Some(ty), Some(init)) = (ty, init) {
+                    self.check_store_width(init, ty);
+                }
             }
             Stmt::Assign { target, value, .. } | Stmt::RgfAssign { target, value, .. } => {
                 // Resolve the target once while preserving value-before-target
@@ -677,8 +1058,19 @@ impl<'a> TypeChecker<'a> {
                 let value_ty = self.infer_with_hint(Some(target_ty.clone()), value);
                 self.diagnostics.extend(target_errors);
                 self.check_assignable(&value_ty, &target_ty, value.span(), "assignment");
+                if let Some(declared) = self.declared_type(target) {
+                    self.check_store_width(value, &declared);
+                }
             }
             Stmt::ExprStmt { expr, .. } => {
+                if let Expr::Call { callee, args, .. } = expr
+                    && matches!(&**callee, Expr::Ident { name, .. }
+                        if matches!(name.as_str(), "out" | "outf" | "append"))
+                {
+                    for arg in args {
+                        self.check_untyped_enumerand(arg);
+                    }
+                }
                 self.infer(expr);
             }
             Stmt::Return { value, .. } => {
@@ -690,6 +1082,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(return_ty) = self.return_ty {
                     let target = self.type_of(return_ty);
                     self.check_assignable(&value_ty, &target, value.span(), "return value");
+                    self.check_store_width(value, return_ty);
                 }
             }
             Stmt::If {
@@ -775,6 +1168,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::Print { exprs, .. } => {
                 for expr in exprs {
+                    self.check_untyped_enumerand(expr);
                     self.infer(expr);
                 }
             }
@@ -784,15 +1178,26 @@ impl<'a> TypeChecker<'a> {
             Stmt::Wait { cycles, .. } => {
                 self.infer(cycles);
             }
-            Stmt::Emit { target, .. } => {
+            Stmt::Emit { target, span } => {
+                let mut bare = target;
+                while let Expr::Paren { expr, .. } = bare {
+                    bare = expr;
+                }
+                if matches!(bare, Expr::Ident { .. }) {
+                    self.check_event_expr(bare, *span);
+                }
                 self.infer(target);
             }
             Stmt::Start { call, .. } | Stmt::Compute { call, .. } => {
                 self.infer(call);
             }
-            Stmt::WaitTemporal { te, .. } => self.check_temporal(te),
-            Stmt::Sync { te, .. } => {
+            Stmt::WaitTemporal { te, span } => {
+                self.event_span = Some(*span);
+                self.check_temporal(te);
+            }
+            Stmt::Sync { te, span } => {
                 if let Some(te) = te {
+                    self.event_span = Some(*span);
                     self.check_temporal(te);
                 }
             }
@@ -800,9 +1205,17 @@ impl<'a> TypeChecker<'a> {
                 if let Ty::Object(owner) = self.infer_ident(item)
                     && let Some(ty) = self.find_type(&owner)
                 {
-                    let original_owner = self.me_type.replace(&ty.name);
-                    let original_scopes =
-                        std::mem::replace(&mut self.locals, vec![BTreeMap::new()]);
+                    // The interpreter's keeping scope: `it` is the item,
+                    // a bare item field names the item's field, and the
+                    // `do`'s own scope (body locals, `me` and its fields)
+                    // stays visible underneath for generation inputs.
+                    let mut scope = BTreeMap::new();
+                    for field in &ty.fields {
+                        scope.insert(field.name.clone(), self.type_of(&field.ty));
+                    }
+                    scope.insert("it".to_owned(), Ty::Object(ty.name.clone()));
+                    let original_scopes = self.locals.clone();
+                    self.locals.push(scope);
                     for constraint in keeping {
                         let kind = self.infer(&constraint.expr);
                         self.check_assignable(
@@ -813,7 +1226,6 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                     self.locals = original_scopes;
-                    self.me_type = original_owner;
                 }
             }
             Stmt::StopRun { .. }
@@ -838,7 +1250,12 @@ impl<'a> TypeChecker<'a> {
     /// member/index/operator rules along the way.
     fn infer(&mut self, expr: &Expr) -> Ty {
         match expr {
-            Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => Ty::Int,
+            Expr::IntLiteral { .. } => Ty::Int,
+            Expr::BitLiteral { text, .. } => match crate::numeral::parse_based(text) {
+                Ok(crate::numeral::Based::Mvl(vector)) => Ty::Mvl(vector.width()),
+                _ => Ty::Int,
+            },
+            Expr::BitConcat { items, span } => self.infer_bit_concat(items, *span),
             Expr::RealLiteral { .. } => Ty::Real,
             Expr::BoolLiteral { .. } => Ty::Bool,
             Expr::StringLiteral { .. } => Ty::Str,
@@ -847,6 +1264,8 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess {
                 object, name, span, ..
             } => {
+                // A receiver gets no type from its member.
+                self.check_untyped_enumerand(object);
                 let object_ty = self.infer(object);
                 self.infer_member(&object_ty, name, *span)
             }
@@ -858,7 +1277,19 @@ impl<'a> TypeChecker<'a> {
             Expr::Index { base, index, span } => {
                 let base_ty = self.infer_with_hint(None, base);
                 let index_ty = self.infer_with_hint(Some(Ty::Int), index);
-                if let Ty::List(element) = base_ty {
+                if matches!(base_ty, Ty::Mvl(_)) {
+                    if has_opinion(&index_ty) && !matches!(index_ty, Ty::Int | Ty::Enum(_)) {
+                        self.diagnostics.push(self.error(
+                            "E0223",
+                            format!(
+                                "bit index has kind '{}' — an integer is required",
+                                index_ty.name()
+                            ),
+                            index.span(),
+                        ));
+                    }
+                    Ty::Mvl(1)
+                } else if let Ty::List(element) = base_ty {
                     if has_opinion(&index_ty) && !matches!(index_ty, Ty::Int | Ty::Enum(_)) {
                         self.diagnostics.push(self.error(
                             "E0223",
@@ -982,6 +1413,11 @@ impl<'a> TypeChecker<'a> {
                 Ty::Bool
             }
             Expr::CastAs { expr, ty, .. } => {
+                // `red.as_a(light_t)` names the type; `red.as_a(int)` does not.
+                if !matches!(ty, TypeExpr::Named { name, .. } if self.names.is_enumeral_type(name))
+                {
+                    self.check_untyped_enumerand(expr);
+                }
                 self.infer(expr);
                 self.check_type_expr(ty);
                 // Several runtime casts preserve the input value. Do not
@@ -991,10 +1427,27 @@ impl<'a> TypeChecker<'a> {
             Expr::BitSlice {
                 base, high, low, ..
             } => {
-                self.infer(base);
+                let base_ty = self.infer(base);
                 self.infer(high);
                 self.infer(low);
-                Ty::Int
+                match (base_ty, constant_bound(high), constant_bound(low)) {
+                    (Ty::Mvl(width), Some(high_bit), Some(low_bit)) => {
+                        if low_bit > high_bit || high_bit >= width as i128 {
+                            self.diagnostics.push(self.error(
+                                "E0780",
+                                format!(
+                                    "bit slice [{high_bit}:{low_bit}] is outside the \
+                                     {width}-bit MVL vector"
+                                ),
+                                expr.span(),
+                            ));
+                            Ty::Unknown
+                        } else {
+                            Ty::Mvl((high_bit - low_bit + 1) as usize)
+                        }
+                    }
+                    _ => Ty::Int,
+                }
             }
             Expr::InTable { tuple, rows, .. } => {
                 for expr in tuple {
@@ -1075,6 +1528,77 @@ impl<'a> TypeChecker<'a> {
             Ty::List(item) => item.as_ref(),
             kind => kind,
         };
+        self.check_membership_set(element, item, set, span);
+        self.check_set_enum_types(set);
+    }
+
+    /// A bracket set literal's named values (single values and range
+    /// bounds, across every part of a mixed literal) are enumerals of
+    /// one enumerated type: `[red, small .. large]` mixing `color_t`
+    /// with `size_t` is rejected (4.11.6, 5.2.12). Names and member
+    /// paths (`x.c`, `x.l[0]`, `x.f()`) take their declared kind; an
+    /// enumerand declared by several types names none, and other
+    /// expressions (whose kind may come from such an enumerand) are
+    /// skipped.
+    fn check_set_enum_types(&mut self, set: &crate::ast::InSetExpr) {
+        if matches!(set, crate::ast::InSetExpr::Expr(_)) {
+            return;
+        }
+        let mut first: Option<String> = None;
+        for expr in set.sub_exprs() {
+            let mut inner = expr;
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let kind = match inner {
+                Expr::Ident { name, .. } => {
+                    if self.names.is_enumerand_ambiguous(name) {
+                        continue;
+                    }
+                    self.infer_ident(name)
+                }
+                Expr::MemberAccess { .. }
+                | Expr::QualifiedField { .. }
+                | Expr::Index { .. }
+                | Expr::Call { .. } => {
+                    // The set's parts were already checked; re-inference
+                    // is static, so drop its repeated diagnostics.
+                    let before = self.diagnostics.len();
+                    let writes = self.binding_writes.len();
+                    let kind = self.infer_with_hint(None, inner);
+                    self.diagnostics.truncate(before);
+                    self.binding_writes.truncate(writes);
+                    kind
+                }
+                _ => continue,
+            };
+            let Ty::Enum(type_name) = kind else {
+                continue;
+            };
+            match &first {
+                None => first = Some(type_name),
+                Some(expected) if *expected != type_name => {
+                    let message = format!(
+                        "the set literal mixes enumerals of '{expected}' and '{type_name}'"
+                    );
+                    self.diagnostics
+                        .push(self.error("E0223", message, expr.span()));
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// [`Self::check_membership`] over one set shape, with `item` the
+    /// element's scalar kind (a contained list's item kind).
+    fn check_membership_set(
+        &mut self,
+        element: &Expr,
+        item: &Ty,
+        set: &crate::ast::InSetExpr,
+        span: crate::ast::Span,
+    ) {
         match set {
             crate::ast::InSetExpr::Items(items) => {
                 for value in items {
@@ -1091,6 +1615,12 @@ impl<'a> TypeChecker<'a> {
                     (&high_kind, high.span()),
                 ] {
                     self.check_set_scalar(kind, location);
+                }
+            }
+            // A mixed literal (`[3, 7 .. 9]`): each part as written.
+            crate::ast::InSetExpr::Union(parts) => {
+                for part in parts {
+                    self.check_membership_set(element, item, part, span);
                 }
             }
             crate::ast::InSetExpr::Expr(container) => {
@@ -1122,20 +1652,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn check_set(&mut self, set: &crate::ast::InSetExpr) {
-        match set {
-            crate::ast::InSetExpr::Items(items) => {
-                for item in items {
-                    self.infer(item);
-                }
-            }
-            crate::ast::InSetExpr::Range(low, high) => {
-                self.infer(low);
-                self.infer(high);
-            }
-            crate::ast::InSetExpr::Expr(expr) => {
-                self.infer(expr);
-            }
+        for expr in set.sub_exprs() {
+            self.infer(expr);
         }
+        self.check_set_enum_types(set);
     }
 
     /// Traverse temporal value children without inventing an event type or
@@ -1145,6 +1665,10 @@ impl<'a> TypeChecker<'a> {
         match te {
             TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => {
                 self.infer(expr);
+            }
+            TemporalExpr::Exec { te, body } => {
+                self.check_temporal(te);
+                self.check_body(body);
             }
             TemporalExpr::Repeat { low, high, te, .. } => {
                 if let Some(low) = low {
@@ -1176,13 +1700,19 @@ impl<'a> TypeChecker<'a> {
             TemporalExpr::Not(te)
             | TemporalExpr::Fail(te)
             | TemporalExpr::Eventually(te)
+            | TemporalExpr::Detach(te)
             | TemporalExpr::Group(te) => self.check_temporal(te),
             TemporalExpr::IndexedEventRef { target } => {
                 if let Expr::MemberAccess { object, .. } = target {
                     self.infer(object);
                 }
             }
-            TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
+            TemporalExpr::EventRef { path } => {
+                if let Some(span) = self.event_span {
+                    self.check_event_path(path, span);
+                }
+            }
+            TemporalExpr::Cycle => {}
         }
     }
 
@@ -1207,6 +1737,10 @@ impl<'a> TypeChecker<'a> {
         }
         if name.ends_with('$') {
             return Ty::Unknown;
+        }
+        // `$0`-`$N`, the string-match captures (clause 4.12).
+        if crate::string_match::capture_variable(name).is_some() {
+            return Ty::Str;
         }
         if let Some(expr) = self.defines.get(name) {
             return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
@@ -1234,19 +1768,17 @@ impl<'a> TypeChecker<'a> {
         {
             return kind;
         }
-        if let Some(type_name) = self.enumeral_table.get(name) {
-            return Ty::Enum(type_name.clone());
+        if let Some(type_name) = self.names.enumerand_type_name(name) {
+            return Ty::Enum(type_name.to_owned());
         }
         Ty::Unknown
     }
 
     fn static_field(&self, owner: &str, name: &str) -> Option<Ty> {
-        self.elaborated
-            .static_fields
-            .get(owner)?
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| self.type_of(&field.ty))
+        let namespace = crate::resolve::Namespace::Value;
+        let position = self.names.composed_static_index(owner, namespace, name)?;
+        let field = self.elaborated.static_fields.get(owner)?.get(position)?;
+        Some(self.type_of(&field.ty))
     }
 
     fn bare_static_field(&self, owner: &str, name: &str) -> Option<Ty> {
@@ -1262,11 +1794,13 @@ impl<'a> TypeChecker<'a> {
 
     /// Prefer the declaration over an extension that precedes it in the file.
     fn static_method(&self, owner: &str, name: &str) -> Option<&'a MethodDecl> {
-        let methods = self.elaborated.static_methods.get(owner)?;
+        let namespace = crate::resolve::Namespace::Method;
+        let first = self.names.composed_static_index(owner, namespace, name)?;
+        let methods = self.elaborated.static_methods.get(owner)?.get(first..)?;
         methods
             .iter()
             .find(|method| method.name == name && method.modifier.is_none())
-            .or_else(|| methods.iter().find(|method| method.name == name))
+            .or_else(|| methods.first())
     }
 
     /// A field or method name on a known receiver kind: the field's
@@ -1284,10 +1818,10 @@ impl<'a> TypeChecker<'a> {
         let Some(t) = self.find_type(type_name) else {
             return Ty::Unknown;
         };
-        if let Some(field) = t.fields.iter().find(|field| field.name == name) {
+        if let Some(field) = self.field_of(t, name) {
             return self.type_of(&field.ty);
         }
-        if let Some(method) = t.methods.iter().find(|m| m.name == name) {
+        if let Some(method) = self.methods_from(t, name).first() {
             return method
                 .return_type
                 .as_ref()
@@ -1304,6 +1838,12 @@ impl<'a> TypeChecker<'a> {
         if !t.whens.is_empty() {
             return Ty::Unknown;
         }
+        // A subtype of this receiver may declare the member in a `when`
+        // view. The runtime revalidates the live determinants before the
+        // access, so the conservative answer is unknown, not E0221.
+        if self.subtype_declares_member(type_name, name) {
+            return Ty::Unknown;
+        }
         // The predefined any-instance members are not declared per type.
         if PREDEFINED_MEMBERS.contains(&name) {
             return Ty::Unknown;
@@ -1316,10 +1856,45 @@ impl<'a> TypeChecker<'a> {
         Ty::Unknown
     }
 
+    fn subtype_declares_member(&self, type_name: &str, name: &str) -> bool {
+        self.types.iter().any(|ty| {
+            if ty.name == type_name {
+                return false;
+            }
+            let mut base = ty.base.as_deref();
+            let mut descendant = false;
+            while let Some(current) = base {
+                if current == type_name {
+                    descendant = true;
+                    break;
+                }
+                base = self
+                    .types
+                    .iter()
+                    .find(|candidate| candidate.name == current)
+                    .and_then(|candidate| candidate.base.as_deref());
+            }
+            descendant
+                && (ty.fields.iter().any(|field| field.name == name)
+                    || ty.methods.iter().any(|method| method.name == name)
+                    || ty.events.iter().any(|event| event.name == name)
+                    || ty.ports.iter().any(|port| port.name == name))
+        })
+    }
+
     fn infer_call(&mut self, callee: &Expr, args: &[Expr], span: crate::ast::Span) -> Ty {
         let saved = self.expected_kind.take();
         let result = self.infer_call_inner(callee, args, span);
         self.expected_kind = saved;
+        if let Expr::MemberAccess { object, name, .. } = callee
+            && matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+            && let Some(item) = args.last()
+            && let Some(receiver) = self.declared_type(object)
+            && let TypeExpr::List { element, .. } = self.unaliased(&receiver)
+        {
+            let element = (**element).clone();
+            self.check_store_width(item, &element);
+        }
         result
     }
 
@@ -1415,8 +1990,9 @@ impl<'a> TypeChecker<'a> {
             }
             return match name.as_str() {
                 "append" => Ty::Str,
-                "out" | "outf" | "dut_error" | "error" | "message" | "stop_run"
-                | "raise_objection" | "drop_objection" | "set_check" | "do_bind" => Ty::Void,
+                "out" | "outf" | "dut_error" | "error" | "message" | "messagef" | "stop_run"
+                | "raise_objection" | "drop_objection" | "set_check" | "set_check_by_name"
+                | "do_bind" => Ty::Void,
                 "pack" | "swap" | "hdl_get" => Ty::Int,
                 _ => Ty::Unknown,
             };
@@ -1428,16 +2004,28 @@ impl<'a> TypeChecker<'a> {
                 let method = me_name
                     .as_deref()
                     .and_then(|type_name| self.find_type(type_name))
-                    .and_then(|t| {
-                        t.methods
-                            .iter()
-                            .find(|m| m.name == *name && m.modifier.is_none())
-                            .or_else(|| t.methods.iter().find(|m| m.name == *name))
-                    });
+                    .and_then(|t| self.declared_method(t, name));
+                let port_signature = if method.is_none() {
+                    me_name
+                        .as_deref()
+                        .and_then(|type_name| self.out_method_port_signature(type_name, name))
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let method = method.or_else(|| {
                     let owner = crate::elab::inherited_static_method_owner(
                         &self.elaborated.types,
-                        &self.elaborated.static_methods,
+                        self.names,
                         self.static_context?,
                         name,
                     )?;
@@ -1627,12 +2215,24 @@ impl<'a> TypeChecker<'a> {
                         _ => element.as_ref().clone(),
                     };
                 }
-                let method = self.find_type(type_name_of(&object_ty)).and_then(|ty| {
-                    ty.methods
-                        .iter()
-                        .find(|method| method.name == *name && method.modifier.is_none())
-                        .or_else(|| ty.methods.iter().find(|method| method.name == *name))
-                });
+                let method = self
+                    .find_type(type_name_of(&object_ty))
+                    .and_then(|ty| self.declared_method(ty, name));
+                let port_signature = if method.is_none() && matches!(object_ty, Ty::Object(_)) {
+                    self.out_method_port_signature(type_name_of(&object_ty), name)
+                } else {
+                    None
+                };
+                if let Some((signature, port, type_name)) = port_signature {
+                    let argument_types = self.infer_arguments(args, Some(signature));
+                    self.check_args(signature, args, &argument_types);
+                    self.check_method_port_arity(signature, port, type_name, args, span);
+                    return signature
+                        .return_type
+                        .as_ref()
+                        .map(|rt| self.type_of(rt))
+                        .unwrap_or(Ty::Void);
+                }
                 let argument_types = self.infer_arguments(args, method);
                 match &object_ty {
                     Ty::Object(_) => {
@@ -1666,12 +2266,9 @@ impl<'a> TypeChecker<'a> {
             // resolution is the plain one (4.17.3).
             Expr::QualifiedField { base, field, .. } => {
                 let object_ty = self.infer(base);
-                let method = self.find_type(type_name_of(&object_ty)).and_then(|ty| {
-                    ty.methods
-                        .iter()
-                        .find(|method| method.name == *field && method.modifier.is_none())
-                        .or_else(|| ty.methods.iter().find(|method| method.name == *field))
-                });
+                let method = self
+                    .find_type(type_name_of(&object_ty))
+                    .and_then(|ty| self.declared_method(ty, field));
                 let argument_types = self.infer_arguments(args, method);
                 if let Some(method) = method {
                     self.check_args(method, args, &argument_types);
@@ -1721,6 +2318,7 @@ impl<'a> TypeChecker<'a> {
             };
             let target = self.type_of(param_ty);
             self.check_assignable(&kinds[position], &target, arg.span(), "argument");
+            self.check_store_width(arg, param_ty);
         }
     }
 
@@ -1732,8 +2330,21 @@ impl<'a> TypeChecker<'a> {
         span: crate::ast::Span,
     ) -> Ty {
         use crate::ast::BinaryOp;
-        let lhs_ty = self.infer(lhs);
-        let rhs_ty = self.infer(rhs);
+        let mut lhs_ty = self.infer(lhs);
+        let mut rhs_ty = self.infer(rhs);
+        // A sized literal beside a vector in a bitwise operator is read at
+        // its declared width (see the runtime rule).
+        if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
+            if matches!(lhs_ty, Ty::Mvl(_)) && rhs_ty == Ty::Int {
+                rhs_ty = literal_vector_ty(rhs).unwrap_or(rhs_ty);
+            } else if matches!(rhs_ty, Ty::Mvl(_)) && lhs_ty == Ty::Int {
+                lhs_ty = literal_vector_ty(lhs).unwrap_or(lhs_ty);
+            }
+        }
+        // Neither side of `red == red` gives the other a type.
+        if self.is_ambiguous_enumerand(lhs) && self.is_ambiguous_enumerand(rhs) {
+            self.check_untyped_enumerand(lhs);
+        }
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 for (side, operand_ty) in [("left", &lhs_ty), ("right", &rhs_ty)] {
@@ -1798,6 +2409,27 @@ impl<'a> TypeChecker<'a> {
                             span,
                         ));
                     }
+                }
+                if let (Ty::Mvl(left), Ty::Mvl(right)) = (&lhs_ty, &rhs_ty)
+                    && !matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
+                {
+                    if left != right {
+                        self.diagnostics.push(self.error(
+                            "E0782",
+                            format!(
+                                "the operands of a bitwise operator on MVL vectors must have \
+                                 the same width, found {left} and {right} bits"
+                            ),
+                            span,
+                        ));
+                        return Ty::Unknown;
+                    }
+                    return lhs_ty;
+                }
+                if matches!(op, BinaryOp::ShiftLeft | BinaryOp::ShiftRight)
+                    && matches!(lhs_ty, Ty::Mvl(_))
+                {
+                    return lhs_ty;
                 }
                 if lhs_ty == Ty::Unknown || rhs_ty == Ty::Unknown {
                     Ty::Unknown
@@ -1873,10 +2505,63 @@ impl<'a> TypeChecker<'a> {
                 }
                 if inner == Ty::Unknown {
                     Ty::Unknown
+                } else if matches!(inner, Ty::Mvl(_)) {
+                    inner
                 } else {
                     Ty::Int
                 }
             }
+        }
+    }
+
+    /// `%{a, b, ...}`: every operand needs a known width (an MVL vector, a
+    /// sized based literal or a `bool`); the result is a vector of the
+    /// summed width. An operand of unknown kind makes the width unknown.
+    fn infer_bit_concat(&mut self, items: &[Expr], span: crate::ast::Span) -> Ty {
+        let mut total = Some(0usize);
+        for item in items {
+            let mut inner = item;
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let width = if let Expr::BitLiteral { text, .. } = inner
+                && let Ok(vector) = crate::numeral::parse_based_vector(text)
+            {
+                Some(vector.width())
+            } else {
+                match self.infer(item) {
+                    Ty::Mvl(width) => Some(width),
+                    Ty::Bool => Some(1),
+                    Ty::Unknown => None,
+                    other => {
+                        self.diagnostics.push(self.error(
+                            "E0783",
+                            format!(
+                                "a bit concatenation operand needs a known width, but this is '{}'",
+                                other.name()
+                            ),
+                            item.span(),
+                        ));
+                        None
+                    }
+                }
+            };
+            total = total.zip(width).map(|(sum, width)| sum + width);
+        }
+        match total {
+            Some(sum) if sum > crate::numeral::MAX_WIDTH => {
+                self.diagnostics.push(self.error(
+                    "E0784",
+                    format!(
+                        "the bit concatenation is wider than {} bits",
+                        crate::numeral::MAX_WIDTH
+                    ),
+                    span,
+                ));
+                Ty::Unknown
+            }
+            Some(sum) if sum > 0 => Ty::Mvl(sum),
+            _ => Ty::Unknown,
         }
     }
 
@@ -1949,6 +2634,7 @@ fn check_field_init(checker: &mut TypeChecker, field: &crate::ast::Field) {
     let target = checker.type_of(&field.ty);
     let value = checker.infer_with_hint(Some(target.clone()), init);
     checker.check_assignable(&value, &target, init.span(), "field init value");
+    checker.check_store_width(init, &field.ty);
 }
 
 /// An extension can omit result/parameter annotations supplied by its
@@ -1976,11 +2662,19 @@ fn check_method<'a>(
             .map(|ty| checker.type_of(ty))
             .unwrap_or(Ty::Unknown);
         checker.bind_local(&parameter.name, ty);
+        let declared = parameter.ty.as_ref().or_else(|| {
+            prototype
+                .params
+                .get(index)
+                .and_then(|parameter| parameter.ty.as_ref())
+        });
+        checker.declare_local_type(&parameter.name, declared);
     }
     if let Some(ty) = checker.return_ty
         && !method.params.iter().any(|p| p.name == "result")
     {
         checker.bind_local("result", checker.type_of(ty));
+        checker.declare_local_type("result", Some(ty));
     }
     // Bind every parameter before checking dependent annotation expressions;
     // even physically later parameters shadow owner fields.
@@ -2116,6 +2810,7 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
         for constraint in &t.constraints {
             checker.infer(&constraint.expr);
         }
+        check_event_declarations(&mut checker, t);
         let mut coverage_kinds = BTreeMap::<String, BTreeMap<String, Ty>>::new();
         for group in &t.covers {
             for item in &group.items {
@@ -2164,14 +2859,19 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 checker.check_body(&on.body);
                 checker.me_type = Some(&t.name);
             } else {
+                checker.check_on_events(on);
                 checker.check_body(&on.body);
             }
         }
         for rule in &t.expects {
+            checker.event_span = Some(rule.span);
             checker.check_temporal(&rule.te);
             checker.check_body(&rule.else_body);
         }
         for method in &t.methods {
+            if let Some(event) = &method.tcm_event {
+                checker.check_event_expr(event, method.name_span);
+            }
             if method.is_static {
                 if registered_static_member(
                     elaborated,
@@ -2212,9 +2912,81 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
     for (owner, ons) in &elaborated.static_ons {
         checker.static_context = Some(owner);
         for on in ons {
+            checker.check_on_events(on);
             checker.check_body(&on.body);
         }
     }
     checker.static_context = None;
     checker.diagnostics
+}
+
+/// The dotted segments of an event written as an expression; `false` for
+/// forms that are not a plain path (calls, indexes and the like).
+fn event_segments(expr: &Expr, path: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => event_segments(expr, path),
+        Expr::Ident { name, .. } => {
+            path.push(name.clone());
+            true
+        }
+        Expr::MemberAccess { object, name, .. } => {
+            let plain = event_segments(object, path);
+            path.push(name.clone());
+            plain
+        }
+        Expr::StaticAccess {
+            type_name, member, ..
+        } => {
+            path.push(format!("{type_name}::{member}"));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Event definitions of one composed type: `E0742` for a repeated
+/// declaration that does not say `is only`, and `E0740` for the events its
+/// triggers sample.
+fn check_event_declarations<'a>(checker: &mut TypeChecker<'a>, t: &'a ElaboratedType) {
+    for (position, event) in t.events.iter().enumerate() {
+        let overrides = event
+            .trigger
+            .as_ref()
+            .is_some_and(|trigger| trigger.modifier.as_deref() == Some("only"));
+        // `when` views may combine sibling declarations of one name.
+        let repeated = t.when_of.is_empty()
+            && !overrides
+            && t.events[..position]
+                .iter()
+                .any(|earlier| earlier.name == event.name && earlier.is_static == event.is_static);
+        if repeated {
+            let message = format!("duplicate event '{}' in '{}'", event.name, t.name);
+            checker.report_once("E0742", message, event.name_span);
+        }
+        for item in event.trigger.iter().flat_map(|trigger| &trigger.items) {
+            checker.check_event_path(&item.path, event.span);
+        }
+    }
+}
+
+/// The value of a slice bound that is a plain integer literal.
+fn constant_bound(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::IntLiteral { text, .. } => text.replace('_', "").parse().ok(),
+        Expr::Paren { expr, .. } => constant_bound(expr),
+        _ => None,
+    }
+}
+
+/// The vector type of a based literal read at its declared width.
+fn literal_vector_ty(expr: &Expr) -> Option<Ty> {
+    match expr {
+        Expr::Paren { expr, .. } => literal_vector_ty(expr),
+        Expr::BitLiteral { text, .. } if !text.starts_with("0c") && !text.starts_with("0C") => {
+            crate::numeral::parse_based_vector(text)
+                .ok()
+                .map(|vector| Ty::Mvl(vector.width()))
+        }
+        _ => None,
+    }
 }

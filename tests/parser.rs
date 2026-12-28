@@ -644,6 +644,111 @@ fn quoted_hdl_paths_parse() {
 }
 
 #[test]
+fn escaped_and_indexed_quoted_hdl_paths_parse() {
+    let source = "struct s {\n    run() is {\n        \
+         var a := 'top.bus[3].data';\n        \
+         var b := 'top.bus[7:0]';\n        \
+         var c := 'top.dut.\\g_core[0]';\n        \
+         var d := 'top.\\escaped.name';\n        \
+         var e := 'hFF\\suffix';\n        \
+         var f := 'hFF[3]';\n        \
+         var g := 'top.123';\n    };\n};\n";
+    let declarations = expect_clean(source);
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let expected = [
+        "top.bus[3].data",
+        "top.bus[7:0]",
+        "top.dut.\\g_core[0]",
+        "top.\\escaped.name",
+        "hFF\\suffix",
+        "hFF[3]",
+        "top.123",
+    ];
+    assert_eq!(run.body.len(), expected.len());
+    for (statement, expected_path) in run.body.iter().zip(expected) {
+        let Stmt::VarDecl {
+            init: Some(Expr::HdlPath { path, span }),
+            ..
+        } = statement
+        else {
+            panic!("expected a quoted HDL path initializer");
+        };
+        assert_eq!(path, expected_path);
+        // The span covers both quotes and preserves the exact source text.
+        assert_eq!(
+            source[span.0.byte..span.1.byte].to_owned(),
+            format!("'{expected_path}'")
+        );
+    }
+}
+
+#[test]
+fn malformed_quoted_hdl_paths_have_precise_diagnostics() {
+    for (case, message, span_text) in [
+        (
+            "var a := '';",
+            "expected a path segment after the opening quote",
+            "'",
+        ),
+        (
+            "var a := 'top..sig';",
+            "expected '.' or a closing quote in the quoted path",
+            "..",
+        ),
+        (
+            "var a := 'top.sig.';",
+            "expected a path segment after '.'",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[]';",
+            "expected an index expression inside '[...]'",
+            "]",
+        ),
+        (
+            "var a := 'top.sig[3';",
+            "expected ']' before the closing quote in the indexed HDL path",
+            "'",
+        ),
+        (
+            "var a := 'top.sig[3;",
+            "expected ']' before ';' in the indexed HDL path",
+            ";",
+        ),
+        (
+            "var a := 'top.\\';",
+            "expected an escaped HDL identifier after '\\'",
+            "'",
+        ),
+        (
+            "var a := 'top. sig';",
+            "whitespace is not allowed inside a quoted HDL path",
+            "sig",
+        ),
+        (
+            "var a := 'top.sig[3]junk';",
+            "expected '.' or a closing quote in the quoted path",
+            "junk",
+        ),
+    ] {
+        let source = format!("struct s {{ run() is {{ {case} }}; }};\n");
+        let result = parse(&source);
+        let diagnostic = result.diagnostics.first().unwrap_or_else(|| {
+            panic!("expected a diagnostic for {case}");
+        });
+        assert_eq!(diagnostic.code, "E0102", "{case}");
+        assert_eq!(diagnostic.message, message, "{case}");
+        assert_eq!(
+            &source[diagnostic.start.byte..diagnostic.end.byte],
+            span_text,
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn recovery_reports_each_bad_declaration() {
     let result = parse("foo bar;\nstruct ok_s { a: uint; };\nunit also_bad;\n");
     let codes: Vec<&str> = result.diagnostics.iter().map(|d| d.code).collect();
@@ -977,6 +1082,29 @@ fn event_trigger_forms_parse() {
 }
 
 #[test]
+fn grouped_trigger_records_its_join_operator() {
+    // TMP-08: a group joined by one operator records it; a group joining
+    // with both records `mixed` rather than the last operator seen.
+    let declarations = expect_clean(
+        "unit u {\n    event a is (rise(x$) and true(y$ == 1)) @sim;\n    \
+         event o is (fall(x$) or true(y$) or rise(y$)) @sim;\n    \
+         event m is (rise(x$) and true(y$) or fall(x$)) @sim;\n    \
+         event n is (rise(x$) or true(y$) and fall(x$)) @sim;\n};\n",
+    );
+    let ops: Vec<Option<&str>> = declarations[0]
+        .members
+        .iter()
+        .map(|member| {
+            let Member::Event(event) = member else {
+                panic!("expected an event member");
+            };
+            event.trigger.as_ref().unwrap().group_op.as_deref()
+        })
+        .collect();
+    assert_eq!(ops, [Some("and"), Some("or"), Some("mixed"), Some("mixed")]);
+}
+
+#[test]
 fn keep_bind_constraints_parse() {
     let declarations = expect_clean(
         "unit u {\n    keep bind (sig_clk, external);\n    keep bind bfm0 to ~/dut/u0;\n};\n",
@@ -1035,6 +1163,27 @@ fn prefixed_field_declarations_parse() {
         panic!("expected a field");
     };
     assert!(physical.physical && !physical.no_gen);
+}
+
+#[test]
+fn is_instance_suffix_is_recorded() {
+    // GEN-13: generation reaches only the unit instances of the tree.
+    let declarations = expect_clean(
+        "unit v_u {};\nunit leaf {};\nunit u {\n    a: v_u is instance;\n    b: v_u;\n    \
+         c: list of v_u is instance;\n    leaf is instance;\n    d: s_t is inline;\n    \
+         inl is inline;\n};\nstruct inl {};\nstruct s_t {};\n",
+    );
+    let flags: Vec<bool> = declarations[2]
+        .members
+        .iter()
+        .map(|member| match member {
+            Member::Field(field) => field.is_instance,
+            _ => panic!("expected a field"),
+        })
+        .collect();
+    // GEN-17: `is inline` parses (an ordinary word, not a keyword) and
+    // does not mark a unit instance.
+    assert_eq!(flags, [true, false, true, true, false, false]);
 }
 
 #[test]
@@ -1329,10 +1478,9 @@ fn define_replacement_substitutes_subsequent_code() {
 }
 
 #[test]
-fn define_replacement_is_single_pass() {
-    // The spliced replacement tokens are not rescanned (documented v1
-    // approximation in src/preproc.rs): `A` becomes `B` even though `B`
-    // is itself defined.
+fn define_replacement_is_rescanned() {
+    // Replacement tokens are rescanned against the rules in force at
+    // the use site, so `A` becomes `B` and then `2`.
     let declarations = expect_clean(
         "#define A B\n#define B 2\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
     );
@@ -1345,10 +1493,54 @@ fn define_replacement_is_single_pass() {
     else {
         panic!("expected a var declaration");
     };
-    let Expr::Ident { name, .. } = init else {
-        panic!("expected the unsubstituted identifier, got {init:?}");
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the rescanned integer literal, got {init:?}");
     };
-    assert_eq!(name, "B");
+    assert_eq!(text, "2");
+}
+
+#[test]
+fn backtick_preprocessor_names_share_plain_rule_keys() {
+    // Backtick-prefixed Verilog-style names normalize to the plain rule
+    // key in directives and use sites.
+    let declarations = expect_clean(
+        "#define `WIDTH 8\nextend sys {\n    run() is also {\n        var x: uint = `WIDTH;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::IntLiteral { text, .. } = init else {
+        panic!("expected the backtick-expanded integer, got {init:?}");
+    };
+    assert_eq!(text, "8");
+}
+
+#[test]
+fn define_replacement_cycle_stops_at_repeated_name() {
+    // A malformed replacement containing its own name must not loop.
+    // The repeated name is emitted as an ordinary identifier.
+    let declarations = expect_clean(
+        "#define A B\n#define B A\nextend sys {\n    run() is also {\n        var x: uint = A;\n    };\n};\n",
+    );
+    let Member::Method(run) = &declarations[0].members[0] else {
+        panic!("expected a method");
+    };
+    let Stmt::VarDecl {
+        init: Some(init), ..
+    } = &run.body[0]
+    else {
+        panic!("expected a var declaration");
+    };
+    let Expr::Ident { name, .. } = init else {
+        panic!("expected the cycle-stopping identifier, got {init:?}");
+    };
+    assert_eq!(name, "A");
 }
 
 #[test]
@@ -2299,4 +2491,48 @@ fn annotation_body_takes_fields_and_methods_only() {
             "10:5: error[E0137]: an annotation member must be a field or method (clause 35.2)",
         ]
     );
+}
+
+#[test]
+fn mixed_set_literals_parse_as_unions() {
+    // LANG-21: a bracket literal mixing single values and inclusive
+    // ranges is a union of value runs and ranges in source order; a pure
+    // value list stays `Items` and a lone range stays `Range`.
+    use e1647::ast::InSetExpr;
+    let declarations = expect_clean(
+        "struct s {\n    x: uint;\n    \
+         keep x in [3, 4, 7 .. 9, 12];\n    \
+         keep x in [1, 2];\n    \
+         keep x in [1 .. 2];\n};\n",
+    );
+    let set_of = |index: usize| {
+        let Member::Constraint(keep) = &declarations[0].members[index] else {
+            panic!("expected a keep");
+        };
+        let Expr::InSet { set, .. } = &keep.expr else {
+            panic!("expected a membership: {:?}", keep.expr);
+        };
+        set.clone()
+    };
+    let InSetExpr::Union(parts) = set_of(1) else {
+        panic!("expected a union: {:?}", set_of(1));
+    };
+    assert_eq!(parts.len(), 3, "{parts:?}");
+    assert!(matches!(&parts[0], InSetExpr::Items(items) if items.len() == 2));
+    assert!(matches!(&parts[1], InSetExpr::Range(_, _)));
+    assert!(matches!(&parts[2], InSetExpr::Items(items) if items.len() == 1));
+    assert!(matches!(set_of(2), InSetExpr::Items(items) if items.len() == 2));
+    assert!(matches!(set_of(3), InSetExpr::Range(_, _)));
+
+    // The same form is a set value and an in_table row element.
+    let declarations = expect_clean(
+        "extend sys {\n    run() is also {\n        \
+         for each (v) in [1, 4 .. 6] { out(v); };\n        \
+         var hit: bool = (2) in_table { [1 .. 2, 5]; };\n    };\n};\n",
+    );
+    let Member::Method(method) = &declarations[0].members[0] else {
+        panic!("expected run()");
+    };
+    let rendered = format!("{:?}", method.body);
+    assert_eq!(rendered.matches("Union(").count(), 2, "{rendered}");
 }

@@ -1,0 +1,1 @@
+5:15: error[E0410]: invalid string-match pattern "/a{4,2}/": interval {4,2} has its maximum below its minimum

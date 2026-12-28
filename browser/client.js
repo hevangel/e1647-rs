@@ -12,9 +12,21 @@ export class Sandbox {
     this.pending = null;
   }
   get busy() { return this.pending !== null; }
-  request(source, { operation = "check", seed = "1" } = {}) {
+  // `input` is one source string, or a bundle `{ entry, files }` whose
+  // `files` maps normalized relative paths to source text. Bundle imports
+  // resolve only against those paths.
+  request(input, { operation = "check", seed = "1" } = {}) {
     if (this.pending) return Promise.reject(new SandboxError("busy", "A request is already running"));
-    if (typeof source !== "string") return Promise.reject(new SandboxError("invalid_source", "Source must be text"));
+    let message;
+    if (typeof input === "string") message = { source: input };
+    else {
+      const files = input?.files;
+      if (typeof input?.entry !== "string" || typeof files !== "object" || files === null || Array.isArray(files)
+        || !Object.values(files).every((text) => typeof text === "string")) {
+        return Promise.reject(new SandboxError("invalid_source", "Source must be text or a bundle of text files"));
+      }
+      message = { bundle: { entry: input.entry, files: Object.entries(files) } };
+    }
     return new Promise((resolve, reject) => {
       const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
       const finish = (error, response) => {
@@ -33,7 +45,7 @@ export class Sandbox {
         event.preventDefault();
         finish(new SandboxError("worker_error", event.message || "The worker failed"));
       };
-      worker.postMessage({ source, operation, seed: String(seed), wasmUrl: this.wasmUrl });
+      worker.postMessage({ ...message, operation, seed: String(seed), wasmUrl: this.wasmUrl });
     });
   }
   cancel() {

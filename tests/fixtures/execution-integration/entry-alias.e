@@ -29,6 +29,10 @@ extend sys {
         emit ready;
         sync;
         gate.up();
+        wait cycle;
+        emit ready;
+        wait cycle;
+        emit ready;
     };
     run() is also {
         gate = new semaphore;

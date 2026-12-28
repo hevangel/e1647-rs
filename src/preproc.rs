@@ -29,16 +29,14 @@
 //!   inside an excluded branch defines nothing and its region gets no
 //!   substitutions.
 //!
-//! Documented v1 approximations:
-//! - substitution is single-pass: the spliced replacement tokens are
-//!   not rescanned, so a name that only appears inside another rule's
-//!   replacement stays as written (and 21.3's "the replacement shall
-//!   not contain the name" runtime error cannot loop here; it is not
-//!   diagnosed);
+//! Replacement tokens are rescanned against the rules in force at the
+//! use site, so one rule may expand to another. A repeated name in the
+//! expansion stack is emitted unchanged instead of looping; nesting is
+//! bounded by `MAX_DEFINE_EXPANSION_DEPTH`.
+//!
+//! Remaining approximations:
 //! - redefining a name without an intervening `#undef` takes the last
 //!   value, like an undefined-then-redefined rule (21.4);
-//! - the backtick-prefixed Verilog-style preprocessor names of 4.1.5.4
-//!   are not accepted — a rule's name must be a plain identifier token;
 //! - cross-file visibility (Annex B.5's include order through
 //!   `import`) is not modeled: each file is preprocessed independently;
 //! - the `#else` group of a conditional whose first group is included
@@ -48,13 +46,62 @@
 use crate::lexer::{Token, TokenKind};
 use std::collections::BTreeMap;
 
+/// Maximum nested replacement depth. The standard requires a replacement
+/// not to contain its own name; this bound also keeps malformed cycles
+/// from looping forever. A cyclic reference is emitted as the original
+/// identifier token.
+const MAX_DEFINE_EXPANSION_DEPTH: usize = 64;
+
+/// Replacement rules shared across a multi-file preprocessing session.
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    rules: BTreeMap<String, Vec<Token>>,
+}
+
 /// Substitute the clause 21.3 replacement rules through one token
 /// stream, in source order.
 pub fn substitute_defines(tokens: Vec<Token>) -> Vec<Token> {
-    let mut rules: BTreeMap<String, Vec<Token>> = BTreeMap::new();
+    let mut state = State::default();
+    substitute_defines_with_state(tokens, &mut state)
+}
+
+/// Apply replacement rules using a caller-owned state. Multi-file
+/// drivers pass the same state in include order so definitions from an
+/// imported file reach later files.
+pub fn substitute_defines_with_state(tokens: Vec<Token>, state: &mut State) -> Vec<Token> {
+    let tokens = normalize_backtick_names(tokens);
     let mut output = Vec::with_capacity(tokens.len());
-    walk(&tokens, 0, tokens.len(), &mut rules, &mut output);
+    walk(&tokens, 0, tokens.len(), &mut state.rules, &mut output);
     output
+}
+
+/// Treat a backtick-prefixed identifier as one preprocessor name. The
+/// backtick is removed from the token text so `#define `NAME ...` and a
+/// later `` `NAME`` reference share the plain rule key `NAME`; the
+/// span still covers both source tokens.
+fn normalize_backtick_names(tokens: Vec<Token>) -> Vec<Token> {
+    let mut normalized = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        if is_punct(&tokens[index], "`")
+            && let Some(Token {
+                kind: TokenKind::Identifier(name),
+                end,
+                ..
+            }) = tokens.get(index + 1)
+        {
+            normalized.push(Token {
+                kind: TokenKind::Identifier(name.clone()),
+                start: tokens[index].start,
+                end: *end,
+            });
+            index += 2;
+            continue;
+        }
+        normalized.push(tokens[index].clone());
+        index += 1;
+    }
+    normalized
 }
 
 /// Walk `tokens[start..end]`, splicing defined names' replacements and
@@ -80,13 +127,44 @@ fn walk(
             continue;
         }
         match &tokens[index].kind {
-            TokenKind::Identifier(word) => match rules.get(word) {
-                Some(replacement) => output.extend(replacement.iter().cloned()),
+            TokenKind::Identifier(word) => match rules.get(word).cloned() {
+                Some(replacement) => {
+                    let mut stack = vec![word.clone()];
+                    emit_expanded(&replacement, rules, output, &mut stack);
+                }
                 None => output.push(tokens[index].clone()),
             },
             _ => output.push(tokens[index].clone()),
         }
         index += 1;
+    }
+}
+
+/// Append replacement tokens, recursively expanding identifiers against
+/// the same rule set. The explicit stack prevents self-reference and
+/// mutual cycles; a repeated name is emitted as an ordinary token.
+fn emit_expanded(
+    tokens: &[Token],
+    rules: &BTreeMap<String, Vec<Token>>,
+    output: &mut Vec<Token>,
+    stack: &mut Vec<String>,
+) {
+    for token in tokens {
+        let TokenKind::Identifier(word) = &token.kind else {
+            output.push(token.clone());
+            continue;
+        };
+        let Some(replacement) = rules.get(word) else {
+            output.push(token.clone());
+            continue;
+        };
+        if stack.iter().any(|name| name == word) || stack.len() >= MAX_DEFINE_EXPANSION_DEPTH {
+            output.push(token.clone());
+            continue;
+        }
+        stack.push(word.clone());
+        emit_expanded(replacement, rules, output, stack);
+        stack.pop();
     }
 }
 

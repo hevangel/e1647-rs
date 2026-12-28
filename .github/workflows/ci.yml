@@ -39,10 +39,15 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-targets --all-features
 
-  # Standalone WASM ABI plus real Chromium worker/API/demo tests. Native
-  # xezim process spawning is excluded; no host imports are permitted.
+  # Standalone WASM ABI plus real Chromium/Firefox/WebKit worker/API/demo
+  # tests. Native xezim process spawning is excluded; no host imports are
+  # permitted.
   check-wasm:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -55,13 +60,15 @@ jobs:
           node-version: '22'
       - run: npm ci --prefix browser --ignore-scripts
       - run: node scripts/build_browser.mjs
-      - run: node browser/node_modules/playwright/cli.js install --with-deps chromium
+      - run: node browser/node_modules/playwright/cli.js install --with-deps ${{ matrix.engine }}
       - run: node scripts/test_browser.mjs
+        env:
+          E1647_BROWSER_ENGINE: ${{ matrix.engine }}
       - name: Retain browser evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: browser-sandbox-evidence
+          name: browser-sandbox-evidence-${{ matrix.engine }}
           path: local/browser-sandbox/
           if-no-files-found: warn
           retention-days: 7

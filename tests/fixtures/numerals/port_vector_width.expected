@@ -1,0 +1,2 @@
+9:9: error[E0800]: cannot write 4 bits to port 'p' of 'wide_u': its element type is 8 bits wide
+-- output --

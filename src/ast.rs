@@ -30,6 +30,11 @@ pub enum DeclarationKind {
     /// numeric_type operator machinery itself is a later milestone
     /// (the migration plan's T7.1).
     NumericType,
+    /// `method_type name(params) [: type];` (clause 9.13): a named
+    /// method signature that `method_port` declarations reference. The
+    /// signature is the declaration's single body-less
+    /// [`Member::Method`].
+    MethodType,
     /// `[package] interface name [like base, ...] { signature; ... }`
     /// (clause 6.13): a named collection of method signatures. No object
     /// is *of* an interface type; a value of interface type points at an
@@ -354,8 +359,12 @@ pub struct EventTrigger {
     pub items: Vec<EventTriggerItem>,
     /// A Boolean combination guarding the whole trigger (`is
     /// (fall(a) and true(b)) @clk`) — the joined sample conditions are
-    /// stored in the items, the combination operator here.
+    /// stored in the items, the combination operator here: `and`, `or`,
+    /// or `mixed` when the group joins its items with both.
     pub group_op: Option<String>,
+    /// The positions in `items` that a group's `or` precedes; `and` binds
+    /// tighter, so they separate the alternatives of the guard.
+    pub or_before: Vec<usize>,
 }
 
 /// One sampled item of an [`EventTrigger`]: `@p_smp.clk` on its own or a
@@ -382,6 +391,10 @@ pub struct PortDecl {
     pub name_span: Span,
     pub direction: PortDirection,
     pub element: TypeExpr,
+    /// `of <method_type>` of a `method_port` (9.13): the referenced
+    /// `method_type` name and its span. `None` for simple and event
+    /// ports.
+    pub method_type: Option<(String, Span)>,
     /// `@name(...)` attachments written immediately before the member
     /// (clause 35.3), recorded only.
     pub annotations: Vec<Annotation>,
@@ -410,6 +423,14 @@ pub struct Field {
     /// (T2.1): the value lives in the interpreter's per-type static
     /// store, never in an instance.
     pub is_static: bool,
+    /// `is instance` suffix (clause 9.2): a unit-typed field written
+    /// with it is a unit instance of the tree, which generation
+    /// generates below its parent (GEN-13); without it the field is a
+    /// unit reference.
+    pub is_instance: bool,
+    /// `is inline` suffix (clause 6.9.8): a struct field generated in place;
+    /// a unit-typed field may not carry it (GEN-18, `E0230`).
+    pub is_inline: bool,
     /// `= init-value` suffix (clause 6.9.1/6.9.2), as written. Allowed
     /// only where a value is not generated (a `!` or `const` field, or
     /// a `static` field, whose value is created at declaration) and
@@ -698,10 +719,12 @@ pub enum Stmt {
         keeping: Vec<KeepConstraint>,
         span: Span,
     },
-    /// `check that <cond> else { .. }` — on a false condition the else
-    /// body runs (usually a `dut_error` call) and the DUT-error counter
-    /// increments; the run itself continues.
+    /// `check [<name>] that <cond> else { .. }`: on a false condition
+    /// the else body runs (usually a `dut_error` call, which reports the
+    /// failure under the check's effect) and the failure counts once;
+    /// the optional name is the handle `set_check_by_name` matches.
     Check {
+        name: Option<String>,
         condition: Expr,
         else_body: Vec<Stmt>,
         span: Span,
@@ -1074,6 +1097,14 @@ pub fn render_expr_compact(expr: &Expr) -> String {
             render_expr_compact(then_expr),
             render_expr_compact(else_expr)
         ),
+        Expr::BitConcat { items, .. } => format!(
+            "%{{{}}}",
+            items
+                .iter()
+                .map(render_expr_compact)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         Expr::ListConcat { items, .. } => format!(
             "{{{}}}",
             items
@@ -1255,7 +1286,8 @@ pub enum Expr {
         else_expr: Box<Expr>,
         span: Span,
     },
-    /// A quoted hierarchical HDL path (`'memory_tb.address'`) — read or
+    /// A quoted hierarchical HDL path (`'memory_tb.address'`,
+    /// `'top.bus[3]'`, or an escaped HDL identifier) — read or
     /// assigned through the simulator bridge ([`crate::hdl`]).
     HdlPath {
         path: String,
@@ -1314,6 +1346,13 @@ pub enum Expr {
     /// element type is not known at the literal (a variable's declared
     /// type names it at run time).
     ListConcat {
+        items: Vec<Expr>,
+        span: Span,
+    },
+    /// `%{ e1, e2, ... }` — the bit-concatenation operator (clause 4.6,
+    /// Table 12). The first operand is the most significant; see the
+    /// LANG-29 rules in [`crate::numeral`].
+    BitConcat {
         items: Vec<Expr>,
         span: Span,
     },
@@ -1427,10 +1466,45 @@ pub enum InSetExpr {
     Items(Vec<Expr>),
     /// `[low .. high]` — inclusive numeric range.
     Range(Box<Expr>, Box<Expr>),
+    /// `[a, lo .. hi, b]` — a bracket literal mixing single values and
+    /// inclusive ranges (clause 5.2.12's range list): matches when any
+    /// part matches. The parser builds it only when the literal mixes
+    /// the two forms, so each part is an [`InSetExpr::Items`] (a run of
+    /// consecutive single values) or an [`InSetExpr::Range`], never
+    /// another `Union` or an `Expr`. Pure value lists stay `Items` and a
+    /// lone range stays `Range`.
+    Union(Vec<InSetExpr>),
     /// Any other set expression (clause 4.11.6's set-exp): a value that
     /// evaluates to a set (or a list — membership by item equality).
     /// The bracket-literal forms above keep their dedicated evaluation.
     Expr(Box<Expr>),
+}
+
+impl InSetExpr {
+    /// The expressions written in the set, in source order: the items,
+    /// the range bounds (low then high), the general set expression, or
+    /// a union's parts in turn.
+    pub fn sub_exprs(&self) -> Vec<&Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts.iter().flat_map(InSetExpr::sub_exprs).collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
+
+    /// [`Self::sub_exprs`], mutably.
+    pub fn sub_exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            InSetExpr::Items(items) => items.iter_mut().collect(),
+            InSetExpr::Range(low, high) => vec![low, high],
+            InSetExpr::Union(parts) => parts
+                .iter_mut()
+                .flat_map(InSetExpr::sub_exprs_mut)
+                .collect(),
+            InSetExpr::Expr(expr) => vec![expr],
+        }
+    }
 }
 
 /// One element of an `in_table` row (clause 4.11.8): a scalar expression
@@ -1506,6 +1580,91 @@ pub enum TemporalExpr {
     },
     /// `( te )` — grouping.
     Group(Box<TemporalExpr>),
+    /// `detach(te)` — the operand is evaluated as an independent attempt
+    /// stream that starts with the enclosing expression's attempt, not at
+    /// the position where the enclosing sequence reaches it. The operand
+    /// inherits the context sampling like any other sub-expression.
+    Detach(Box<TemporalExpr>),
+    /// `te exec { actions }` — the actions run at each sampling point
+    /// where `te` succeeds.
+    Exec {
+        te: Box<TemporalExpr>,
+        body: Vec<Stmt>,
+    },
+}
+
+impl TemporalExpr {
+    /// The direct sub-expressions.
+    pub fn children(&self) -> Vec<&TemporalExpr> {
+        match self {
+            Self::EventRef { .. }
+            | Self::IndexedEventRef { .. }
+            | Self::Cycle
+            | Self::True { .. }
+            | Self::EdgeSample { .. } => Vec::new(),
+            Self::Sequence { items } => items.iter().collect(),
+            Self::Yield { lhs, rhs } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                vec![lhs, rhs]
+            }
+            Self::Sampled { te, event } => vec![te, event],
+            Self::Not(te)
+            | Self::Fail(te)
+            | Self::Eventually(te)
+            | Self::Group(te)
+            | Self::Detach(te)
+            | Self::Repeat { te, .. }
+            | Self::Exec { te, .. } => vec![te],
+        }
+    }
+
+    /// Every `exec` action block, at any depth.
+    pub fn exec_bodies(&self) -> Vec<&[Stmt]> {
+        let mut bodies: Vec<&[Stmt]> = self
+            .children()
+            .into_iter()
+            .flat_map(TemporalExpr::exec_bodies)
+            .collect();
+        if let Self::Exec { body, .. } = self {
+            bodies.push(body);
+        }
+        bodies
+    }
+
+    /// [`TemporalExpr::exec_bodies`] for rewriting passes.
+    pub fn exec_bodies_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+        match self {
+            Self::EventRef { .. }
+            | Self::IndexedEventRef { .. }
+            | Self::Cycle
+            | Self::True { .. }
+            | Self::EdgeSample { .. } => Vec::new(),
+            Self::Sequence { items } => items
+                .iter_mut()
+                .flat_map(TemporalExpr::exec_bodies_mut)
+                .collect(),
+            Self::Yield { lhs, rhs } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                let mut bodies = lhs.exec_bodies_mut();
+                bodies.extend(rhs.exec_bodies_mut());
+                bodies
+            }
+            Self::Sampled { te, event } => {
+                let mut bodies = te.exec_bodies_mut();
+                bodies.extend(event.exec_bodies_mut());
+                bodies
+            }
+            Self::Not(te)
+            | Self::Fail(te)
+            | Self::Eventually(te)
+            | Self::Group(te)
+            | Self::Detach(te)
+            | Self::Repeat { te, .. } => te.exec_bodies_mut(),
+            Self::Exec { te, body } => {
+                let mut bodies = te.exec_bodies_mut();
+                bodies.push(body);
+                bodies
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1517,6 +1676,9 @@ pub enum EdgeRoutine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatKind {
+    /// `delay(exp)`: that many units of simulation time, held as a repeat
+    /// of the global `cycle` that no sampling event applies to.
+    Delay,
     /// `[n]` / `[n..n]` fixed repeat.
     Fixed,
     /// `~[l..h]` true-match repeat.
@@ -1547,6 +1709,7 @@ impl Expr {
             | Expr::BitSlice { span, .. }
             | Expr::InSet { span, .. }
             | Expr::ListConcat { span, .. }
+            | Expr::BitConcat { span, .. }
             | Expr::IsA { span, .. }
             | Expr::InTable { span, .. }
             | Expr::Evaluate { span, .. }

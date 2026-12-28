@@ -6882,3 +6882,89 @@ These profiles are published check vectors. The Part 2 Specman probes
 remain the source of the settings and edge-case observations needed for
 the e runtime's 32-bit methods.
 [CRC RevEng catalogue](https://reveng.sourceforge.io/crc-catalogue/17plus.htm)
+## Wave 40: temporal match ends, event clocks and same-cycle order
+
+- TMP-11: a sequence holds only when its last item ends at the last state of
+  the path, and a zero-count repeat item takes no state
+  (`tests/fixtures/temporal-samecycle/match-end.*`).
+- TMP-01 slice 3: event atoms, `cycle`, propositions and edges under an
+  explicit `@event` are evaluated over that event's periods
+  (`tests/fixtures/temporal-clocks/`). One unit test in `tests/temporal.rs`
+  now emits `clk` for its `@clk` right-hand side. TMP-01 stays open: a TCM's
+  sampling event is not the default clock of the waits in its body.
+- TMP-12: sampling points are built from the occurrences in emission order
+  (`tests/fixtures/temporal-samecycle/order.*`). No earlier fixture output
+  changed.
+- The period and same-point rules are this implementation's reading of
+  12.2; they have not been compared with a reference simulator.
+
+### HDL-03 closing evidence
+
+- CI runs 52181589744 and 52181586779 at d52901a concluded `success` in every
+  job, including `check-hdl-profile` with the live `port-write` and `vector`
+  fixtures. HDL-03 is checked; its remaining bridge limits are HDL-09.
+
+## Wave 40: MVL vector operators, typing and store widths (LANG-29)
+
+- Store paths, constant widths, named numeric types, casts, signs and part
+  assignment are pinned in `tests/fixtures/numerals/` and `tests/numerals.rs`.
+- Reduction operators are E0860, a non-goal: no lawful source available to
+  this project defines them for `e`.
+- The nine-state tables, cast and comparison rules are implementation
+  decisions; they have not been compared with a reference simulator.
+
+## Wave 41: default sampling clock of a TCM
+
+- TMP-01: in an `@event` TCM, `wait`, `sync` and `wait [n]*cycle` count and
+  sample the instance's own event
+  (`tests/fixtures/temporal-clocks/tcm-clock-*`: two instances on different
+  clocks, compound waits, edges, a nested TCM on another clock, and the
+  cycle-budget guard).
+- Four fixtures (`tcm-calls/entry.e`, `value-calls/entry.e`,
+  `execution-integration/entry-alias.e` and `live-when-methods.e`) emitted a
+  TCM's clock once and finished only because later waits counted global
+  cycles. Their drivers now emit it again; their expected outputs are
+  unchanged.
+- The rules are this implementation's reading of 12.1.4 and 17.1.2; they have
+  not been compared with a reference simulator.
+
+## Wave 45: solver and interpreter integer semantics
+
+- GEN-01: `tests/solve_semantics.rs` compares each selectable backend with
+  the interpreter point by point, and `solve::search_tests` compares the
+  propagation search with enumeration. Three large-domain tests failed before
+  the change: values above the 31-bit domain reported unsatisfiable, two
+  joint `when` views reported unsatisfiable, and a `when` view keeping a value
+  that violates `x * 100000 > 0` after 32-bit wrapping.
+- The `solver-pumpkin` tests ran locally on rustc 1.92.0 with
+  `--ignore-rust-version` (a dependency declares 1.95).
+- Native behaviour only; not compared with a reference simulator.
+- GEN-02 (partial): `tests/global_constraints.rs` covers `all_different`
+  over fields and lists, wide linear sums, and E0407 for impossible and
+  out-of-budget problems.
+- GEN-02 (wave 47, complete): the same file covers list sums, permutations
+  of constants, their E0407 cases and an unknown name in a sum key.
+- GEN-03: `tests/solve_semantics.rs` compares general-divisor predicates
+  with the interpreter at every point of a small signed domain, including
+  zero divisors, and checks generation around them.
+- GEN-04 (partial): `tests/connected_paths.rs` covers deep paths, sibling
+  reads, a method's own `gen` and E0407 for unsatisfiable connections.
+- GEN-04 (wave 47, complete): the same file adds jointly solved sibling
+  objects, whole-object equalities (generated, bound to existing objects
+  and on a `gen` path), independently active `when` views and contradictory
+  cases. Native behaviour only.
+- GEN-08 (wave 47, complete): `tests/chosen_from.rs` solves other fields
+  around a chosen element, binds and compares whole targets and reports
+  E0417 for impossible choices. It replaces the E0402 pointer-equality
+  test. Native behaviour only.
+- GEN-09 (wave 47, complete): `tests/range_generated.rs` compares reduced
+  sets value by value for negation, implication and arithmetic shapes, and
+  pins the E0317 and E0407 cases. The E0317 test in `tests/interp.rs` now
+  lists only the shapes that remain unsupported. Native behaviour only.
+- GEN-11 (wave 47, complete): `tests/joint_bounds.rs` solves joint indexes
+  over 16 and 64 slots and six guards, and pins E0980 past 64 slots and
+  eight guards. Native behaviour only.
+- EX-14 (wave 47, complete): `tests/sequence_kinds.rs` extends enumerated
+  types, selects and runs sequence kinds and pins E0206, E0981 and the
+  unknown-kind case. Native behaviour only; not compared with a reference
+  simulator.

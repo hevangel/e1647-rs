@@ -1,0 +1,2 @@
+5:24: error[E0108]: expected an expression
+5:24: error[E0113]: expected a field, method, 'when' or 'keep' declaration (other members are not supported yet)

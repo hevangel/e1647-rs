@@ -239,11 +239,11 @@ fn solver_translation_declines_overflowing_coefficients_and_constants() {
 #[test]
 fn enumeration_handles_minimum_rhs_and_declines_full_width_domains() {
     let exprs = parse_exprs("a * a >= (-9223372036854775807 - 1)");
-    let small = translate(&exprs, &bounds_from(&[("a", (0, 2))])).unwrap();
+    let small = translate(&exprs, &bounds_from(&[("a", (-1, 1))])).unwrap();
     for seed in 0..6 {
         assert_eq!(
             solve(&small, seed),
-            SolveOutcome::Solved(vec![i128::from(seed % 3)])
+            SolveOutcome::Solved(vec![i128::from(seed % 3) - 1])
         );
     }
 
@@ -275,8 +275,11 @@ fn translate_linear_equality() {
 #[test]
 fn translate_moves_rhs_constants_and_merges_terms() {
     let exprs = parse_exprs("2*a - b + 5 >= b - 3");
-    let problem =
-        translate(&exprs, &bounds_from(&[("a", (0, 50)), ("b", (0, 50))])).expect("translatable");
+    // Bounds include negatives: a non-negative variable may be unsigned,
+    // and `b - 3` would then wrap in the interpreter (see
+    // `solve_semantics.rs`).
+    let problem = translate(&exprs, &bounds_from(&[("a", (-50, 50)), ("b", (-50, 50))]))
+        .expect("translatable");
     let e1647::solve::BoolNode::Atom(linear) = &problem.constraints[0] else {
         panic!("expected an atom");
     };
@@ -452,13 +455,11 @@ fn translate_range_with_expression_bounds() {
 #[test]
 fn translate_rejects_unsupported_shapes() {
     let bounds = bounds_from(&[("a", (0, 10))]);
-    for source in [
-        "a / a == 4",
-        "a / 0 == 4",
-        "a / 2 == -1",
-        "a / -5 == 2",
-        "a % 0 == 1",
-    ] {
+    // Literal shapes outside the range forms take the general one (GEN-03).
+    for source in ["a / a == 4", "a / 2 == -1"] {
+        assert!(translate(&parse_exprs(source), &bounds).is_ok(), "{source}");
+    }
+    for source in ["a / 0 == 4", "a / -5 == 2", "a % 0 == 1"] {
         assert!(matches!(
             translate(&parse_exprs(source), &bounds),
             Err(TranslationError::Unsupported(_))
@@ -729,7 +730,7 @@ fn polynomial_expansion_spreads_the_product() {
     // (a + 1) * (b - 2) == 0  ⟺  a·b - 2a + b == 2
     let exprs = parse_exprs("(a + 1) * (b - 2) == 0");
     let problem =
-        translate(&exprs, &bounds_from(&[("a", (0, 9)), ("b", (0, 9))])).expect("translatable");
+        translate(&exprs, &bounds_from(&[("a", (-9, 9)), ("b", (-9, 9))])).expect("translatable");
     let Some(e1647::solve::BoolNode::Poly(polynomial)) = problem.constraints.first() else {
         panic!("expected a polynomial atom");
     };

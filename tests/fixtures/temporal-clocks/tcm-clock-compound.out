@@ -1,0 +1,31 @@
+mark 1
+mark 2
+mark 3
+mark 4
+sequence a b
+mark 5
+mark 6
+next a
+mark 7
+a on other
+mark 8
+flag
+mark 9
+mark 10
+rise level
+mark 11
+mark 12
+mark 13
+two cycles
+mark 14
+inner entry
+mark 15
+mark 16
+inner cycle: next other
+mark 17
+back on clk
+mark 18
+detached a
+mark 19
+mark 20
+not a b

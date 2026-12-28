@@ -8,3 +8,6 @@
 # Archived reference source fingerprints use exact LF-terminated bytes.
 examples/reference_check.e text eol=lf
 examples/reference_subset.e text eol=lf
+
+# Workbook fixtures (tests/data/make_xlsx.py).
+*.xlsx binary

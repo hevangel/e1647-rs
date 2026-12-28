@@ -28,6 +28,10 @@
 //! segments (clause 4.2.3): the lexer skips prose between `'> and `<'`,
 //! so the parser sees one continuous token stream.
 //!
+//! Quoted hierarchical HDL paths are primary expressions: simple dotted
+//! names, `[...]` indexes and backslash-escaped HDL identifiers preserve
+//! their exact text and source span for the simulator bridge.
+//!
 //! The 2019 annotations (clause 35) parse here: the `[package]
 //! [repeatable] annotation @name { member; ... }` declaration (35.2)
 //! and the `@name` / `@name(attr = const-exp, ...)` attachments
@@ -86,6 +90,7 @@
 //! - `E0129` a defaulted template parameter followed by a non-defaulted
 //!   one (clause 8.5.4)
 //! - `E0131` `chosen_from` right side is not `read_only(exp)` (clause 10.5.8)
+//! - `E0744` a TLM port or socket declaration (excluded, STD-01)
 //! - `E0201` duplicate declaration name
 //! - `E0202` duplicate field name
 //! - `E0203` unknown type name
@@ -253,24 +258,57 @@ pub fn parse(source: &str) -> ParseResult {
 /// implementation every file is one module (an imported file is spliced
 /// as whole declarations before the importing file's own), so the check
 /// must see each file alone.
+/// State shared by a multi-file parse in include order: the replacement
+/// rules used by the pre-pass and the flag set consulted by conditional
+/// directives.
+#[derive(Debug, Default)]
+pub struct ParseState {
+    defined: BTreeSet<String>,
+    preproc: crate::preproc::State,
+    /// Added to every token's byte offset (see [`Position::file_tag`]).
+    pub(crate) file_base: usize,
+}
+
 pub fn parse_unchecked(source: &str) -> ParseResult {
+    parse_unchecked_with_state(source, &mut ParseState::default())
+}
+
+/// Parse one file while sharing preprocessor and conditional-directive
+/// state with earlier files in an import chain.
+pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> ParseResult {
     let mut diagnostics = Vec::new();
     let tokens = match lexer::tokenize(source) {
         // The pre-passes run in phase order (see `parse`).
-        Ok(tokens) => {
+        Ok(mut tokens) => {
+            for token in &mut tokens {
+                token.start.byte += state.file_base;
+                token.end.byte += state.file_base;
+            }
             let mut table_diagnostics = Vec::new();
-            let tokens =
-                tables::expand_tables(preproc::substitute_defines(tokens), &mut table_diagnostics);
+            let tokens = tables::expand_tables(
+                preproc::substitute_defines_with_state(tokens, &mut state.preproc),
+                &mut table_diagnostics,
+            );
             diagnostics.extend(table_diagnostics);
-            macros::expand_macros(tokens)
+            let (tokens, macro_diagnostics) = macros::expand_macros_with_diagnostics(tokens);
+            diagnostics.extend(
+                macro_diagnostics
+                    .into_iter()
+                    .map(|d| Diagnostic::new(d.code, d.message, d.start, d.end)),
+            );
+            tokens
         }
         Err(err) => {
             let end = Position {
-                byte: err.position.byte + 1,
+                byte: state.file_base + err.position.byte + 1,
                 line: err.position.line,
                 column: err.position.column + 1,
             };
-            diagnostics.push(Diagnostic::new("E0001", err.message, err.position, end));
+            let start = Position {
+                byte: state.file_base + err.position.byte,
+                ..err.position
+            };
+            diagnostics.push(Diagnostic::new("E0001", err.message, start, end));
             return ParseResult {
                 declarations: Vec::new(),
                 diagnostics,
@@ -283,7 +321,9 @@ pub fn parse_unchecked(source: &str) -> ParseResult {
         column: 1,
     });
     let mut parser = Parser::new(tokens, eof);
+    parser.defined = std::mem::take(&mut state.defined);
     let declarations = parser.parse_program();
+    state.defined = std::mem::take(&mut parser.defined);
     diagnostics.extend(parser.diagnostics);
     diagnostics.extend(crate::check::check_annotation_module_scope(&declarations));
     ParseResult {
@@ -770,6 +810,27 @@ impl Parser {
                     packaged = true;
                     continue;
                 }
+                // `method_type NAME(params) [: type];` (clause 9.13): a
+                // named method signature that method ports reference.
+                // The word is contextual (it is not a lexer keyword), so
+                // it opens a declaration only before a method name and
+                // `(`.
+                Some(TokenKind::Identifier(word))
+                    if word == "method_type"
+                        && matches!(
+                            self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                            Some(TokenKind::Punctuation(p)) if p == "("
+                        ) =>
+                {
+                    let declaration = self.parse_method_type_declaration();
+                    let annotations = std::mem::take(&mut pending_annotations);
+                    packaged = false;
+                    if let Some(mut declaration) = declaration {
+                        declaration.annotations = annotations;
+                        declarations.push(declaration);
+                    }
+                    continue;
+                }
                 // File-level preprocessor directives: only `#define` /
                 // `#undef` (clause 21.3 lists the conditional forms as
                 // statement, struct-member and action positions, not
@@ -916,6 +977,45 @@ impl Parser {
             name_span: (start, start),
             value: None,
         }));
+        let enumerals = vec![members.pop().expect("MAIN enumeral")];
+        // The predefined `kind` field selects a sequence variant (EX-14).
+        // A generated sub-sequence is not the MAIN one unless constrained.
+        members.push(Member::Field(Field {
+            name: "kind".to_owned(),
+            name_span: (start, start),
+            ty: TypeExpr::Named {
+                name: kind.clone(),
+                span: (start, start),
+            },
+            physical: false,
+            no_gen: false,
+            range_gen: false,
+            is_const: false,
+            is_static: false,
+            is_instance: false,
+            is_inline: false,
+            init: None,
+            visibility: None,
+            annotations: Vec::new(),
+        }));
+        members.push(Member::Constraint(KeepConstraint {
+            expr: Expr::Binary {
+                op: BinaryOp::NotEq,
+                lhs: Box::new(Expr::Ident {
+                    name: "kind".to_owned(),
+                    span: (start, start),
+                }),
+                rhs: Box::new(Expr::Ident {
+                    name: "MAIN".to_owned(),
+                    span: (start, start),
+                }),
+                span: (start, start),
+            },
+            is_soft: true,
+            is_bind: false,
+            annotations: Vec::new(),
+            span: (start, start),
+        }));
         Some(vec![
             Declaration {
                 kind: DeclarationKind::Type,
@@ -934,7 +1034,7 @@ impl Parser {
                 implements: Vec::new(),
                 modifiers: Vec::new(),
                 annotations: Vec::new(),
-                members: vec![members.pop().expect("MAIN enumeral")],
+                members: enumerals,
                 span: (start, end),
             },
             Declaration {
@@ -1008,12 +1108,22 @@ impl Parser {
     /// an annotation may attach to (clause 35.3): a type
     /// declaration/extension (`struct`, `unit`, `extend`, `type`,
     /// `interface`), a template declaration/extension, a macro
-    /// definition, or a `package` prefix of one of those. The
-    /// `numeric_type`/`method_type` declaration forms and C routine
-    /// declarations of the clause's list do not parse in this
-    /// implementation yet, so no attachment can precede them.
+    /// definition, a `method_type NAME(` declaration (clause 9.13), or a
+    /// `package` prefix of one of the type/template forms. The
+    /// `numeric_type` declaration form and C routine declarations of the
+    /// clause's list do not parse in this implementation yet, so no
+    /// attachment can precede them.
     fn peek_attachable_module_entity(&self) -> bool {
         match self.peek_kind() {
+            Some(TokenKind::Identifier(word))
+                if word == "method_type"
+                    && matches!(
+                        self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                        Some(TokenKind::Punctuation(p)) if p == "("
+                    ) =>
+            {
+                true
+            }
             Some(TokenKind::Keyword(k)) if k.as_str() == "package" => {
                 matches!(
                     self.peek_second_kind(),
@@ -1073,6 +1183,44 @@ impl Parser {
             });
         }
         Some(annotations)
+    }
+
+    /// `method_type NAME(params) [: type];` (clause 9.13): the
+    /// signature is recorded as the single body-less method member of a
+    /// [`DeclarationKind::MethodType`] declaration, so parameters and the
+    /// return type reuse the method grammar.
+    fn parse_method_type_declaration(&mut self) -> Option<Declaration> {
+        let start = self.current_span().0;
+        self.bump(); // 'method_type'
+        let saved_interface_body = self.interface_body;
+        self.interface_body = true;
+        let signature = self.parse_method();
+        self.interface_body = saved_interface_body;
+        let Some(Member::Method(method)) = signature else {
+            self.recover_to_declaration_boundary();
+            return None;
+        };
+        let end = self.last_end();
+        Some(Declaration {
+            kind: DeclarationKind::MethodType,
+            name: method.name.clone(),
+            name_span: method.name_span,
+            underlying: None,
+            subtype_range: None,
+            template_params: Vec::new(),
+            template_conditions: Vec::new(),
+            template_extend: None,
+            packaged: false,
+            like: None,
+            like_span: None,
+            like_type: None,
+            bases: Vec::new(),
+            implements: Vec::new(),
+            modifiers: Vec::new(),
+            annotations: Vec::new(),
+            members: vec![Member::Method(method)],
+            span: (start, end),
+        })
     }
 
     /// `[package] [repeatable] annotation @name { member; ... };`
@@ -1607,6 +1755,68 @@ impl Parser {
         })
     }
 
+    /// The enumerals between `[` and `]`, `name [= value]` each.
+    fn parse_enumeral_members(&mut self) -> Option<Vec<Member>> {
+        let mut members = Vec::new();
+        loop {
+            if self.at_punct("]") || self.peek().is_none() {
+                break;
+            }
+            let Some((enumeral_name, enumeral_span)) =
+                self.expect_identifier("E0102", "expected an enumeral name")
+            else {
+                break;
+            };
+            let value = if self.eat_punct("=") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            members.push(Member::Enumeral(Enumeral {
+                name: enumeral_name,
+                name_span: enumeral_span,
+                value,
+            }));
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        Some(members)
+    }
+
+    /// The `[..];` of an enumerated type extension, after its `:`.
+    fn parse_enum_extension(
+        &mut self,
+        start: Position,
+        name: String,
+        name_span: (Position, Position),
+    ) -> Option<Declaration> {
+        self.expect_punct("[", "E0106", "expected '[' to open the enumeral list")?;
+        let members = self.parse_enumeral_members()?;
+        self.expect_punct("]", "E0107", "expected ']' to close the enumeral list")?;
+        self.expect_punct(";", "E0105", "expected ';' after the type extension")?;
+        Some(Declaration {
+            kind: DeclarationKind::Extend,
+            name,
+            name_span,
+            underlying: None,
+            subtype_range: None,
+            template_params: Vec::new(),
+            template_conditions: Vec::new(),
+            template_extend: None,
+            packaged: false,
+            like: None,
+            like_span: None,
+            like_type: None,
+            bases: Vec::new(),
+            implements: Vec::new(),
+            modifiers: Vec::new(),
+            annotations: Vec::new(),
+            members,
+            span: (start, self.last_end()),
+        })
+    }
+
     fn parse_type_declaration(&mut self) -> Option<Declaration> {
         let start = self.current_span().0;
         self.bump(); // 'type'
@@ -1678,30 +1888,7 @@ impl Parser {
                 span: (start, self.eof),
             });
         }
-        let mut members = Vec::new();
-        loop {
-            if self.at_punct("]") || self.peek().is_none() {
-                break;
-            }
-            let Some((enumeral_name, enumeral_span)) =
-                self.expect_identifier("E0102", "expected an enumeral name")
-            else {
-                break;
-            };
-            let value = if self.eat_punct("=") {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            members.push(Member::Enumeral(Enumeral {
-                name: enumeral_name,
-                name_span: enumeral_span,
-                value,
-            }));
-            if !self.eat_punct(",") {
-                break;
-            }
-        }
+        let members = self.parse_enumeral_members()?;
         if self
             .expect_punct("]", "E0107", "expected ']' to close the enumeral list")
             .is_none()
@@ -1986,6 +2173,11 @@ impl Parser {
             self.recover_to_declaration_boundary();
             return None;
         }
+        // `extend <enum type>: [A, B = 3];` (clause 5.8.3): the new
+        // enumerals join the declared type at elaboration (EX-14).
+        if kind == DeclarationKind::Extend && modifiers.is_empty() && self.eat_punct(":") {
+            return self.parse_enum_extension(start, name, name_span);
+        }
         let mut like = None;
         let mut like_span = None;
         let mut like_type = None;
@@ -2207,7 +2399,18 @@ impl Parser {
             Some(TokenKind::Keyword(k)) if k == "import" => self.parse_import(),
             Some(TokenKind::Keyword(k)) if k == "define" => self.parse_define().map(|m| vec![m]),
             Some(TokenKind::Identifier(_)) => {
-                if matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == "(") {
+                if let Some(kind) = self.peek_tlm_kind() {
+                    self.error_here(
+                        "E0744",
+                        &format!(
+                            "'{kind}' is not supported: TLM ports and sockets are excluded \
+                             from this implementation"
+                        ),
+                    );
+                    self.recover_to_member_boundary();
+                    None
+                } else if matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == "(")
+                {
                     self.parse_method().map(|m| vec![m])
                 } else if self.peek_is_port_declaration() {
                     self.parse_port().map(|p| vec![p])
@@ -2730,6 +2933,16 @@ impl Parser {
                 event: Box::new(event),
             };
         }
+        // `te exec { actions }` runs the actions on each success of `te`.
+        while self.eat_keyword("exec") {
+            self.expect_punct("{", "E0106", "expected '{' to open the 'exec' block")?;
+            let body = self.parse_statements();
+            self.expect_punct("}", "E0107", "expected '}' to close the 'exec' block")?;
+            te = crate::ast::TemporalExpr::Exec {
+                te: Box::new(te),
+                body,
+            };
+        }
         Some(te)
     }
 
@@ -2857,6 +3070,30 @@ impl Parser {
             )?;
             return Some(crate::ast::TemporalExpr::Group(Box::new(inner)));
         }
+        // `detach(te)`: the operand runs as its own attempt stream.
+        if self.eat_keyword("detach") {
+            self.expect_punct("(", "E0109", "expected '(' after 'detach'")?;
+            let inner = self.parse_temporal_expr()?;
+            self.expect_punct(
+                ")",
+                "E0110",
+                "expected ')' to close the detached temporal expression",
+            )?;
+            return Some(crate::ast::TemporalExpr::Detach(Box::new(inner)));
+        }
+        // `delay(exp)` counts simulation time; the run loop's time unit is
+        // one virtual cycle.
+        if self.eat_keyword("delay") {
+            self.expect_punct("(", "E0109", "expected '(' after 'delay'")?;
+            let expr = self.parse_expr()?;
+            self.expect_punct(")", "E0110", "expected ')' after the delay expression")?;
+            return Some(crate::ast::TemporalExpr::Repeat {
+                kind: crate::ast::RepeatKind::Delay,
+                low: Some(expr),
+                high: None,
+                te: Box::new(crate::ast::TemporalExpr::Cycle),
+            });
+        }
         self.error_here(
             "E0120",
             "unsupported or unexpected temporal-expression construct",
@@ -2880,9 +3117,18 @@ impl Parser {
             self.bump();
             first.push('$');
         }
-        let mut target = Expr::Ident {
-            name: first.clone(),
-            span: (start, self.last_end()),
+        // `Type::field[i].event` reads the list from the static field.
+        let mut target = match first.split_once("::") {
+            Some((type_name, member)) => Expr::StaticAccess {
+                type_name: type_name.to_owned(),
+                member: member.to_owned(),
+                member_span: (start, self.last_end()),
+                span: (start, self.last_end()),
+            },
+            None => Expr::Ident {
+                name: first.clone(),
+                span: (start, self.last_end()),
+            },
         };
         let mut path = vec![first];
         let mut indexed = false;
@@ -3277,7 +3523,10 @@ impl Parser {
         // the same-named struct (`verify is instance;`).
         if self.at_keyword("is") && !self.at_punct(":") {
             self.bump(); // 'is'
-            if !self.eat_keyword("instance") && !self.eat_keyword("inline") {
+            // `inline` is an ordinary word to the lexer, not a keyword.
+            let is_instance = self.eat_keyword("instance");
+            let is_inline = !is_instance && self.eat_word("inline");
+            if !is_instance && !is_inline {
                 self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
                 return None;
             }
@@ -3301,6 +3550,8 @@ impl Parser {
                             range_gen: false,
                             is_const: false,
                             is_static: self.member_static,
+                            is_instance,
+                            is_inline,
                             init: None,
                             visibility: self.member_visibility.clone(),
                             annotations: Vec::new(),
@@ -3321,11 +3572,20 @@ impl Parser {
         } else {
             None
         };
-        // `is instance` / `is inline` suffixes are syntactic in this
-        // subset.
-        if self.eat_keyword("is") && !self.eat_keyword("instance") && !self.eat_keyword("inline") {
-            self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
-            return None;
+        // `is instance` marks a unit instance (recorded for generation,
+        // GEN-13); `is inline` (an ordinary word to the lexer) marks a
+        // struct field that is generated like any other (GEN-17).
+        let mut is_instance = false;
+        let mut is_inline = false;
+        if self.eat_keyword("is") {
+            if self.eat_keyword("instance") {
+                is_instance = true;
+            } else if self.eat_word("inline") {
+                is_inline = true;
+            } else {
+                self.error_here("E0104", "expected 'instance' or 'inline' after 'is'");
+                return None;
+            }
         }
         // The final member of a body may omit the `;` (Specman accepts
         // both spellings).
@@ -3345,6 +3605,8 @@ impl Parser {
                         range_gen,
                         is_const,
                         is_static: self.member_static,
+                        is_instance,
+                        is_inline,
                         init: init.clone(),
                         visibility: self.member_visibility.clone(),
                         annotations: Vec::new(),
@@ -3516,8 +3778,34 @@ impl Parser {
             && matches!(
                 self.tokens.get(self.pos + 3).map(|t| &t.kind),
                 Some(TokenKind::Identifier(id))
-                    if id == "simple_port" || id == "event_port"
+                    if id == "simple_port" || id == "event_port" || id == "method_port"
             )
+    }
+
+    /// The TLM port or socket kind in the type of the `name: …;` member
+    /// at the cursor. TLM is an explicit exclusion (`E0744`).
+    fn peek_tlm_kind(&self) -> Option<&'static str> {
+        if !matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == ":") {
+            return None;
+        }
+        for token in self.tokens.iter().skip(self.pos + 2) {
+            match &token.kind {
+                TokenKind::Punctuation(p) if matches!(p.as_str(), ";" | "{" | "}") => break,
+                TokenKind::Identifier(word) => {
+                    for kind in [
+                        "interface_port",
+                        "tlm_initiator_socket",
+                        "tlm_target_socket",
+                    ] {
+                        if word == kind {
+                            return Some(kind);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn parse_port(&mut self) -> Option<Member> {
@@ -3574,12 +3862,44 @@ impl Parser {
                     name_span,
                     direction,
                     element,
+                    method_type: None,
+                    annotations: Vec::new(),
+                    span: (start, end),
+                }));
+            }
+            // A method port (9.13): `p: in|out method_port of <method_type>
+            // is instance;` — the element names a `method_type`.
+            Some(TokenKind::Identifier(id)) if id == "method_port" => {
+                self.bump();
+                if !self.eat_keyword("of") {
+                    self.error_here("E0112", "expected 'of' after 'method_port'");
+                    return None;
+                }
+                let (type_name, type_span) =
+                    self.expect_type_name("expected the method_type name after 'of'")?;
+                if self.eat_keyword("is") {
+                    self.eat_keyword("instance");
+                }
+                self.expect_punct(";", "E0105", "expected ';' after the port declaration")?;
+                let end = self.last_end();
+                return Some(Member::Port(PortDecl {
+                    name,
+                    name_span,
+                    direction,
+                    element: TypeExpr::Named {
+                        name: "method_port".to_owned(),
+                        span: type_span,
+                    },
+                    method_type: Some((type_name, type_span)),
                     annotations: Vec::new(),
                     span: (start, end),
                 }));
             }
             _ => {
-                self.error_here("E0104", "expected 'simple_port' or 'event_port'");
+                self.error_here(
+                    "E0104",
+                    "expected 'simple_port', 'event_port' or 'method_port'",
+                );
                 return None;
             }
         }
@@ -3600,6 +3920,7 @@ impl Parser {
             name_span,
             direction,
             element,
+            method_type: None,
             annotations: Vec::new(),
             span: (start, end),
         }))
@@ -3655,16 +3976,25 @@ impl Parser {
         // sample.
         if self.eat_punct("(") {
             let mut items = Vec::new();
-            let mut group_op = None;
+            let mut group_op: Option<String> = None;
+            let mut or_before = Vec::new();
             loop {
                 items.push(self.parse_edge_sample()?);
-                if self.eat_keyword("and") {
-                    group_op = Some("and".to_owned());
+                let op = if self.eat_keyword("and") {
+                    "and"
                 } else if self.eat_keyword("or") {
-                    group_op = Some("or".to_owned());
+                    or_before.push(items.len());
+                    "or"
                 } else {
                     break;
-                }
+                };
+                // A group joining with both operators keeps no structure
+                // in the item list; it is recorded as `mixed` so no
+                // consumer reads it as a uniform `and`/`or`.
+                group_op = Some(match group_op.as_deref() {
+                    Some(previous) if previous != op => "mixed".to_owned(),
+                    _ => op.to_owned(),
+                });
             }
             self.expect_punct(")", "E0110", "expected ')' to close the trigger group")?;
             self.expect_punct("@", "E0108", "expected '@' in the event trigger")?;
@@ -3679,6 +4009,7 @@ impl Parser {
                 cycle,
                 items,
                 group_op,
+                or_before,
             });
         }
         let mut items = Vec::new();
@@ -3694,6 +4025,7 @@ impl Parser {
             cycle,
             items,
             group_op: None,
+            or_before: Vec::new(),
         })
     }
 
@@ -3980,6 +4312,111 @@ impl Parser {
         }
     }
 
+    /// `E0743`: the constraint starting here holds a temporal obligation,
+    /// which generation cannot solve. Reports the first temporal token and
+    /// consumes the constraint; `None` leaves ordinary constraints alone.
+    fn reject_temporal_constraint(&mut self) -> Option<Expr> {
+        let (mut depth, mut at, mut found) = (0usize, self.pos, None);
+        // An `evaluate` block holds statements, which have their own rules.
+        let mut block: Option<usize> = None;
+        let mut evaluating = false;
+        while let Some(token) = self.tokens.get(at) {
+            match &token.kind {
+                TokenKind::Keyword(word) | TokenKind::Identifier(word) if word == "evaluate" => {
+                    evaluating = true;
+                }
+                TokenKind::Punctuation(p) if p == "{" && evaluating && block.is_none() => {
+                    block = Some(depth);
+                }
+                _ => {}
+            }
+            if found.is_none() && block.is_none() && self.is_temporal_token(at) {
+                found = Some(at);
+            }
+            if let TokenKind::Punctuation(p) = &token.kind {
+                match p.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" if depth == 0 => break,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if block == Some(depth) {
+                            (block, evaluating) = (None, false);
+                        }
+                    }
+                    ";" if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        let token = self.tokens.get(found?)?;
+        let span = (token.start, token.end);
+        let spelled = match &token.kind {
+            TokenKind::Keyword(word) | TokenKind::Punctuation(word) => word.clone(),
+            _ => String::new(),
+        };
+        self.diagnostics.push(Diagnostic::new(
+            "E0743",
+            format!(
+                "temporal constraint ('{spelled}') is not supported in generation: a 'keep' \
+                 constrains values at one point; state temporal obligations in 'expect' or 'assume'"
+            ),
+            span.0,
+            span.1,
+        ));
+        self.pos = at;
+        Some(Expr::BoolLiteral { value: true, span })
+    }
+
+    /// Whether the token at `at` can only belong to a temporal expression.
+    fn is_temporal_token(&self, at: usize) -> bool {
+        let kind = |index: usize| self.tokens.get(index).map(|t| &t.kind);
+        let punct = |index: usize, symbol: &str| matches!(kind(index), Some(TokenKind::Punctuation(p)) if p == symbol);
+        match kind(at) {
+            Some(TokenKind::Keyword(word)) => match word.as_str() {
+                "eventually" | "detach" | "fail" | "exec" => true,
+                // `edge() == rise` names an edge kind, so require operands.
+                "rise" | "fall" | "change" | "delay" | "true" => punct(at + 1, "("),
+                "cycle" => punct(at + 1, "@") || punct(at + 1, ";"),
+                _ => false,
+            },
+            // `@event`, but not the annotation read `@Type.member`.
+            Some(TokenKind::Punctuation(p)) if p == "@" => {
+                let postfix = at.checked_sub(1).is_some_and(|previous| {
+                    matches!(
+                        kind(previous),
+                        Some(TokenKind::Identifier(_) | TokenKind::Number(_))
+                    ) || punct(previous, ")")
+                        || punct(previous, "]")
+                });
+                let mut end = at + 2;
+                while punct(end, ".") {
+                    end += 2;
+                }
+                postfix || punct(end, ";") || punct(end, "=>")
+            }
+            // A sequence `{a; b}` standing as the whole constraint.
+            Some(TokenKind::Punctuation(p)) if p == "{" && at == self.pos => {
+                let (mut depth, mut sequence, mut index) = (0usize, false, at);
+                while kind(index).is_some() {
+                    if punct(index, "{") {
+                        depth += 1;
+                    } else if punct(index, "}") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if depth == 1 && punct(index, ";") {
+                        sequence = true;
+                    }
+                    index += 1;
+                }
+                sequence && (punct(index + 1, ";") || punct(index + 1, "@"))
+            }
+            _ => false,
+        }
+    }
+
     fn parse_keep(&mut self) -> Option<KeepConstraint> {
         let start = self.current_span().0;
         self.bump(); // 'keep'
@@ -4018,6 +4455,8 @@ impl Parser {
                 args: first,
                 span: (start, self.last_end()),
             }
+        } else if let Some(rejected) = self.reject_temporal_constraint() {
+            rejected
         } else {
             self.parse_expr()?
         };
@@ -4297,7 +4736,7 @@ impl Parser {
                     };
                     (ty, init)
                 };
-                self.expect_punct(";", "E0105", "expected ';' after variable declaration")?;
+                self.expect_stmt_semi("expected ';' after variable declaration")?;
                 let end = self.last_end();
                 Some(Stmt::VarDecl {
                     name,
@@ -4311,13 +4750,13 @@ impl Parser {
             Some(TokenKind::Keyword(k)) if k == "while" => self.parse_while_statement(),
             Some(TokenKind::Keyword(k)) if k == "break" => {
                 self.bump();
-                self.expect_punct(";", "E0105", "expected ';' after 'break'")?;
+                self.expect_stmt_semi("expected ';' after 'break'")?;
                 let end = self.last_end();
                 Some(Stmt::Break { span: (start, end) })
             }
             Some(TokenKind::Keyword(k)) if k == "continue" => {
                 self.bump();
-                self.expect_punct(";", "E0105", "expected ';' after 'continue'")?;
+                self.expect_stmt_semi("expected ';' after 'continue'")?;
                 let end = self.last_end();
                 Some(Stmt::Continue { span: (start, end) })
             }
@@ -4346,7 +4785,7 @@ impl Parser {
                         }
                     }
                 }
-                self.expect_punct(";", "E0105", "expected ';' after 'print'")?;
+                self.expect_stmt_semi("expected ';' after 'print'")?;
                 let end = self.last_end();
                 Some(Stmt::Print {
                     exprs,
@@ -4401,9 +4840,18 @@ impl Parser {
                 })
             }
             Some(TokenKind::Keyword(k)) if k == "check" => {
-                // `check that <cond> else <stmt-or-block>;` — the `that`
-                // keyword is optional in the reference grammar.
+                // `check [<name>] that <cond> else <stmt-or-block>;`: the
+                // `that` keyword is optional in the reference grammar; a
+                // check name is an identifier directly before `that`.
                 self.bump();
+                let name = match self.peek_kind() {
+                    Some(TokenKind::Identifier(name)) if self.peek_second_is_word("that") => {
+                        let name = name.clone();
+                        self.bump();
+                        Some(name)
+                    }
+                    _ => None,
+                };
                 self.eat_keyword("that");
                 let condition = self.parse_expr()?;
                 let else_body = if self.eat_keyword("else") {
@@ -4423,6 +4871,7 @@ impl Parser {
                 };
                 let end = self.last_end();
                 Some(Stmt::Check {
+                    name,
                     condition,
                     else_body,
                     span: (start, end),
@@ -4440,7 +4889,10 @@ impl Parser {
                         if self.at_keyword("keep") {
                             keeping.push(self.parse_keep()?);
                         } else {
-                            let expr = self.parse_expr()?;
+                            let expr = match self.reject_temporal_constraint() {
+                                Some(rejected) => rejected,
+                                None => self.parse_expr()?,
+                            };
                             keeping.push(KeepConstraint {
                                 span: expr.span(),
                                 expr,
@@ -4459,7 +4911,7 @@ impl Parser {
                     }
                     self.expect_punct("}", "E0107", "expected '}' to close the keeping block")?;
                 }
-                self.expect_punct(";", "E0105", "expected ';' after the do statement")?;
+                self.expect_stmt_semi("expected ';' after the do statement")?;
                 let end = self.last_end();
                 Some(Stmt::SeqDo {
                     item,
@@ -4552,7 +5004,7 @@ impl Parser {
                         rhs: Box::new(operand),
                         span: (start, self.last_end()),
                     };
-                    self.expect_punct(";", "E0105", "expected ';' after assignment")?;
+                    self.expect_stmt_semi("expected ';' after assignment")?;
                     let end = self.last_end();
                     Some(Stmt::Assign {
                         target: expr,
@@ -4898,7 +5350,17 @@ impl Parser {
         }
         matches!(
             self.peek_word(),
-            Some("true" | "change" | "rise" | "fall" | "not" | "fail" | "eventually")
+            Some(
+                "true"
+                    | "change"
+                    | "rise"
+                    | "fall"
+                    | "not"
+                    | "fail"
+                    | "eventually"
+                    | "detach"
+                    | "delay"
+            )
         )
     }
 
@@ -5135,19 +5597,9 @@ impl Parser {
             }
             let set = if self.at_punct("[") {
                 self.bump();
-                let first_item = self.parse_expr()?;
-                if self.eat_punct("..") {
-                    let high = self.parse_expr()?;
-                    self.expect_punct("]", "E0107", "expected ']' to close the range")?;
-                    crate::ast::InSetExpr::Range(Box::new(first_item), Box::new(high))
-                } else {
-                    let mut items = vec![first_item];
-                    while self.eat_punct(",") {
-                        items.push(self.parse_expr()?);
-                    }
-                    self.expect_punct("]", "E0107", "expected ']' to close the set")?;
-                    crate::ast::InSetExpr::Items(items)
-                }
+                let set = self.parse_set_items()?;
+                self.expect_set_close(&set)?;
+                set
             } else {
                 // A general set expression (`x in rgf_get_range(f.a)`,
                 // 4.11.6's set-exp) — evaluated to a set value. It parses
@@ -5347,6 +5799,251 @@ impl Parser {
         self.parse_primary()
     }
 
+    /// A quoted hierarchical HDL path: `'top.bus[3]'`, `'top.\escaped'`.
+    /// The lexer has already recognized the opening quote. The path text is
+    /// preserved byte-for-byte for simulator lookup, while the span covers
+    /// both quotes.
+    fn parse_quoted_hdl_path(&mut self, start: Position) -> Option<Expr> {
+        let open = self.bump();
+        debug_assert!(matches!(open.kind, TokenKind::Punctuation(ref p) if p == "'"));
+        let mut path = String::new();
+        let mut previous_end = open.end;
+        let mut after_dot = false;
+        loop {
+            let (next_start, _) = self.current_span();
+            if next_start.byte != previous_end.byte {
+                self.error_here(
+                    "E0102",
+                    "whitespace is not allowed inside a quoted HDL path",
+                );
+                return None;
+            }
+            if self.at_punct("'") {
+                self.error_here(
+                    "E0102",
+                    if after_dot {
+                        "expected a path segment after '.'"
+                    } else {
+                        "expected a path segment after the opening quote"
+                    },
+                );
+                return None;
+            }
+            if !self.parse_hdl_path_segment(&mut path, previous_end) {
+                return None;
+            }
+            previous_end = self.last_end();
+            loop {
+                while self.at_punct("[") {
+                    if !self.parse_hdl_path_index(&mut path, previous_end) {
+                        return None;
+                    }
+                    previous_end = self.last_end();
+                }
+                if self.at_punct("\\") {
+                    // An escaped identifier may directly follow a name
+                    // (`name\escaped`), with no hierarchy dot.
+                    if !self.parse_hdl_path_segment(&mut path, previous_end) {
+                        return None;
+                    }
+                    previous_end = self.last_end();
+                    continue;
+                }
+                break;
+            }
+            if self.at_punct(".") {
+                let dot = self.bump();
+                path.push('.');
+                previous_end = dot.end;
+                after_dot = true;
+                continue;
+            }
+            if self.at_punct("'") {
+                let quote = self.bump();
+                if quote.start.byte != previous_end.byte {
+                    self.error_here(
+                        "E0102",
+                        "whitespace is not allowed inside a quoted HDL path",
+                    );
+                    return None;
+                }
+                break;
+            }
+            if self.at_punct("]") {
+                self.error_here("E0102", "unexpected ']' in the quoted HDL path");
+                return None;
+            }
+            self.error_here(
+                "E0102",
+                "expected '.' or a closing quote in the quoted path",
+            );
+            return None;
+        }
+        let end = self.last_end();
+        Some(Expr::HdlPath {
+            path,
+            span: (start, end),
+        })
+    }
+
+    /// One segment of a quoted HDL path. A leading `\` starts an escaped
+    /// HDL identifier; its spelling is copied verbatim until the next `.`,
+    /// `[`, or closing quote. Ordinary segments accept identifier, keyword
+    /// and numeric spellings because HDL names may coincide with e words.
+    /// Returns false after recording a diagnostic.
+    fn parse_hdl_path_segment(&mut self, path: &mut String, previous_end: Position) -> bool {
+        let Some(token) = self.peek().cloned() else {
+            self.error_here(
+                "E0102",
+                "expected a path segment before the end of the source",
+            );
+            return false;
+        };
+        if token.start.byte != previous_end.byte {
+            self.error_here(
+                "E0102",
+                "whitespace is not allowed inside a quoted HDL path",
+            );
+            return false;
+        }
+        if self.at_punct("\\") {
+            let backslash = self.bump();
+            path.push('\\');
+            let mut previous_end = backslash.end;
+            let mut any = false;
+            while let Some(token) = self.peek().cloned() {
+                if self.at_punct(".")
+                    || self.at_punct("[")
+                    || self.at_punct("'")
+                    || self.at_punct(";")
+                {
+                    break;
+                }
+                if token.start.byte != previous_end.byte {
+                    self.error_here(
+                        "E0102",
+                        "whitespace is not allowed inside a quoted HDL path",
+                    );
+                    return false;
+                }
+                path.push_str(&Self::token_text(&token));
+                previous_end = token.end;
+                self.bump();
+                any = true;
+            }
+            if !any {
+                self.error_here("E0102", "expected an escaped HDL identifier after '\\'");
+                return false;
+            }
+            return true;
+        }
+        match token.kind {
+            TokenKind::Identifier(_) | TokenKind::Keyword(_) | TokenKind::Number(_) => {
+                path.push_str(&Self::token_text(&token));
+                self.bump();
+                true
+            }
+            _ => {
+                self.error_here(
+                    "E0102",
+                    if path.is_empty() {
+                        "expected a path segment after the opening quote"
+                    } else {
+                        "expected a path segment after '.'"
+                    },
+                );
+                false
+            }
+        }
+    }
+
+    /// One `[...]` index of a quoted HDL path. Index text is copied
+    /// verbatim; brackets may nest, but the path's closing quote may not
+    /// appear before the matching `]`. Returns false after recording a
+    /// diagnostic.
+    fn parse_hdl_path_index(&mut self, path: &mut String, previous_end: Position) -> bool {
+        let open = self.bump();
+        if open.start.byte != previous_end.byte {
+            self.error_here(
+                "E0102",
+                "whitespace is not allowed inside a quoted HDL path",
+            );
+            return false;
+        }
+        path.push('[');
+        let mut previous_end = open.end;
+        let mut depth = 1usize;
+        let mut any = false;
+        loop {
+            let Some(token) = self.peek().cloned() else {
+                self.error_here("E0102", "expected ']' to close the indexed HDL path");
+                return false;
+            };
+            if token.start.byte != previous_end.byte {
+                self.error_here(
+                    "E0102",
+                    "whitespace is not allowed inside a quoted HDL path",
+                );
+                return false;
+            }
+            if self.at_punct("[") {
+                depth += 1;
+                path.push('[');
+                self.bump();
+                previous_end = token.end;
+                any = true;
+                continue;
+            }
+            if self.at_punct("]") {
+                if !any {
+                    self.error_here("E0102", "expected an index expression inside '[...]'");
+                    return false;
+                }
+                depth -= 1;
+                path.push(']');
+                self.bump();
+                previous_end = token.end;
+                if depth == 0 {
+                    return true;
+                }
+                continue;
+            }
+            if self.at_punct("'") {
+                self.error_here(
+                    "E0102",
+                    "expected ']' before the closing quote in the indexed HDL path",
+                );
+                return false;
+            }
+            if self.at_punct(";") {
+                self.error_here("E0102", "expected ']' before ';' in the indexed HDL path");
+                return false;
+            }
+            path.push_str(&Self::token_text(&token));
+            self.bump();
+            previous_end = token.end;
+            any = true;
+        }
+    }
+
+    /// The exact source spelling of one token. String literals are
+    /// re-quoted because their token value excludes the delimiters.
+    fn token_text(token: &Token) -> String {
+        match &token.kind {
+            TokenKind::Keyword(text)
+            | TokenKind::Identifier(text)
+            | TokenKind::Number(text)
+            | TokenKind::Punctuation(text) => text.clone(),
+            TokenKind::StringLiteral(value) => {
+                let mut text = String::with_capacity(value.len() + 2);
+                text.push('"');
+                text.push_str(value);
+                text.push('"');
+                text
+            }
+        }
+    }
+
     fn parse_primary(&mut self) -> Option<Expr> {
         let (start, end) = self.current_span();
         // A template's value parameter in an expression position
@@ -5370,6 +6067,23 @@ impl Parser {
                 span: (start, formal_end),
             };
             return self.parse_postfix_chain(formal, start);
+        }
+        // `.field` — the implicit-`it` shorthand for `it.field` (an
+        // inline `do ... keeping { .f == 1 }` constraint, a list
+        // pseudo-method's per-item expression).
+        if self.at_punct(".") {
+            self.bump();
+            let (name, name_span) = self.expect_word("E0102", "expected a field name after '.'")?;
+            let member = Expr::MemberAccess {
+                object: Box::new(Expr::Ident {
+                    name: "it".to_owned(),
+                    span: (start, end),
+                }),
+                name,
+                name_span,
+                span: (start, name_span.1),
+            };
+            return self.parse_postfix_chain(member, start);
         }
         // `new [<type>] [with { assignments }]` — instance creation
         // (clause 6.3). The type is optional (`var p: packet = new;`).
@@ -5493,17 +6207,7 @@ impl Parser {
                 let items = if self.at_punct("]") {
                     crate::ast::InSetExpr::Items(Vec::new())
                 } else {
-                    let first = self.parse_expr()?;
-                    if self.eat_punct("..") {
-                        let high = self.parse_expr()?;
-                        crate::ast::InSetExpr::Range(Box::new(first), Box::new(high))
-                    } else {
-                        let mut items = vec![first];
-                        while self.eat_punct(",") {
-                            items.push(self.parse_expr()?);
-                        }
-                        crate::ast::InSetExpr::Items(items)
-                    }
+                    self.parse_set_items()?
                 };
                 self.expect_punct("]", "E0107", "expected ']' to close the set literal")?;
                 let end = self.last_end();
@@ -5535,16 +6239,48 @@ impl Parser {
                 };
                 self.parse_postfix_chain(concat, start)
             }
+            // `%{ e1, e2, ... }` — the bit-concatenation operand (clause
+            // 4.6, Table 12); the first element is the most significant.
+            Some(TokenKind::Punctuation(p)) if p == "%" && self.peek_second_is_punct("{") => {
+                self.bump();
+                self.bump();
+                let mut items = Vec::new();
+                loop {
+                    items.push(self.parse_expr()?);
+                    if !self.eat_punct(",") {
+                        break;
+                    }
+                }
+                self.expect_punct("}", "E0107", "expected '}' to close the bit concat")?;
+                let end = self.last_end();
+                let concat = Expr::BitConcat {
+                    items,
+                    span: (start, end),
+                };
+                self.parse_postfix_chain(concat, start)
+            }
             Some(TokenKind::Number(_)) => {
                 let token = self.bump();
                 let TokenKind::Number(text) = token.kind else {
                     unreachable!("peeked a number");
                 };
                 let expr = if text.contains('\'') {
-                    Expr::BitLiteral {
+                    let character = text.starts_with("0c") || text.starts_with("0C");
+                    if !character && let Err(error) = crate::numeral::parse_based(&text) {
+                        self.diagnostics.push(Diagnostic::new(
+                            error.code(),
+                            error.message(&text),
+                            start,
+                            end,
+                        ));
+                    }
+                    // A based literal may be sliced or indexed
+                    // (`8'b10x1[3:0]`, LANG-29).
+                    let literal = Expr::BitLiteral {
                         text,
                         span: (start, end),
-                    }
+                    };
+                    return self.parse_postfix_chain(literal, start);
                 } else if looks_like_real(&text) {
                     Expr::RealLiteral {
                         text,
@@ -5614,8 +6350,18 @@ impl Parser {
                 // so the construct is recognized by position and the
                 // recognizer backtracks to a plain identifier when the
                 // tokens after `evaluate` do not fit it.
+                let (before, reported) = (self.pos, self.diagnostics.len());
                 match self.try_parse_evaluate(start) {
                     Some(expr) => Some(expr),
+                    // The recognizer committed to an evaluate block and
+                    // then failed (an unclosed body, for one): its error
+                    // stands, there is no identifier to fall back to.
+                    None if self.pos != before => {
+                        if self.diagnostics.len() == reported {
+                            self.error_here("E0108", "expected an expression");
+                        }
+                        None
+                    }
                     None => {
                         let (name, _) = self.take_identifier();
                         let expr = Expr::Ident {
@@ -5656,36 +6402,9 @@ impl Parser {
                 self.parse_postfix_chain(expr, start)
             }
             Some(TokenKind::Punctuation(p)) if p == "'" => {
-                // Quoted hierarchical HDL path: 'path.to.signal'.
-                self.bump();
-                let (first, _) = self.expect_identifier(
-                    "E0102",
-                    "expected a path segment after the opening quote",
-                )?;
-                let mut path = first;
-                loop {
-                    if self.at_punct(".") {
-                        self.bump();
-                        let (segment, _) =
-                            self.expect_identifier("E0102", "expected a path segment after '.'")?;
-                        path.push('.');
-                        path.push_str(&segment);
-                    } else if self.at_punct("'") {
-                        self.bump();
-                        break;
-                    } else {
-                        self.error_here(
-                            "E0102",
-                            "expected '.' or a closing quote in the quoted path",
-                        );
-                        return None;
-                    }
-                }
-                let end = self.last_end();
-                Some(Expr::HdlPath {
-                    path,
-                    span: (start, end),
-                })
+                // Quoted hierarchical HDL path: 'path.to.signal',
+                // 'memory[3].data' or an escaped HDL identifier.
+                self.parse_quoted_hdl_path(start)
             }
             Some(TokenKind::Punctuation(p)) if p == "(" => {
                 // `(exp1, ..., expN) [not] in_table { row; row; ... }`
@@ -5708,6 +6427,15 @@ impl Parser {
                 // `(a == 1).as_a(bool)` — parenthesized primaries take
                 // the same postfix chain as identifiers.
                 self.parse_postfix_chain(paren, start)
+            }
+            Some(TokenKind::Punctuation(p)) if matches!(p.as_str(), "&" | "|" | "^") => {
+                // LANG-29: a prefix `&`, `|` or `^` (also after `~`) is a
+                // reduction operator, a documented non-goal.
+                self.error_here(
+                    "E0860",
+                    "reduction operators (unary '&', '|', '^' and their negations) are not supported",
+                );
+                None
             }
             _ => {
                 self.error_here("E0108", "expected an expression");
@@ -5833,25 +6561,55 @@ impl Parser {
     fn parse_table_row_element(&mut self) -> Option<TableElem> {
         if self.at_punct("[") {
             self.bump();
-            let first = self.parse_expr()?;
-            let set = if self.eat_punct("..") {
-                let high = self.parse_expr()?;
-                self.expect_punct("]", "E0107", "expected ']' to close the range")?;
-                InSetExpr::Range(Box::new(first), Box::new(high))
-            } else {
-                let mut items = vec![first];
-                while self.eat_punct(",") {
-                    items.push(self.parse_expr()?);
-                }
-                self.expect_punct("]", "E0107", "expected ']' to close the set")?;
-                InSetExpr::Items(items)
-            };
+            let set = self.parse_set_items()?;
+            self.expect_set_close(&set)?;
             return Some(TableElem::Set(set));
         }
         match self.parse_expr()? {
             Expr::SetOfValues { ty, full, .. } => Some(TableElem::TypeSet { ty, full }),
             other => Some(TableElem::Scalar(other)),
         }
+    }
+
+    /// The items of a non-empty bracket set literal (clause 5.2.12),
+    /// with the opening `[` consumed and the closing `]` left for the
+    /// caller: a comma-separated list whose items are single values or
+    /// inclusive `low .. high` ranges. A pure value list is
+    /// [`InSetExpr::Items`], a lone range is [`InSetExpr::Range`], and a
+    /// list that mixes the two (`[3, 7 .. 9]`, LANG-21) is
+    /// [`InSetExpr::Union`] of value runs and ranges in source order.
+    fn parse_set_items(&mut self) -> Option<InSetExpr> {
+        let mut parts: Vec<InSetExpr> = Vec::new();
+        loop {
+            let first = self.parse_expr()?;
+            if self.eat_punct("..") {
+                let high = self.parse_expr()?;
+                parts.push(InSetExpr::Range(Box::new(first), Box::new(high)));
+            } else if let Some(InSetExpr::Items(run)) = parts.last_mut() {
+                run.push(first);
+            } else {
+                parts.push(InSetExpr::Items(vec![first]));
+            }
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        Some(if parts.len() == 1 {
+            parts.pop().expect("one part")
+        } else {
+            InSetExpr::Union(parts)
+        })
+    }
+
+    /// Expect the `]` closing a set literal parsed by
+    /// [`Self::parse_set_items`].
+    fn expect_set_close(&mut self, set: &InSetExpr) -> Option<()> {
+        let message = if matches!(set, InSetExpr::Range(..)) {
+            "expected ']' to close the range"
+        } else {
+            "expected ']' to close the set"
+        };
+        self.expect_punct("]", "E0107", message)
     }
 
     /// Try to parse `evaluate [type] [(var)] { action; ... }` (clause
@@ -6070,6 +6828,11 @@ pub fn parse_temporal_expression(source: &str) -> Result<crate::ast::TemporalExp
             .map(|d| d.render())
             .unwrap_or_else(|| "expected a temporal expression".to_owned())
     })?;
+    // A recovered expression (the `delay`/`exec` placeholders) still
+    // failed to parse.
+    if let Some(diagnostic) = parser.diagnostics.first() {
+        return Err(diagnostic.render());
+    }
     if parser.peek().is_some() {
         parser.error_here("E0120", "unexpected token after the temporal expression");
         return Err(parser
@@ -6106,6 +6869,22 @@ pub(crate) fn parse_expression_tokens(
             eof,
         )
     })
+}
+
+/// Parse a recorded expression, keeping every diagnostic and the
+/// expression parsed despite them (the parser recovers from some
+/// errors, such as `E0123`, without losing the expression).
+pub(crate) fn parse_expression_tokens_lenient(
+    tokens: &[Token],
+) -> (Option<Expr>, Vec<crate::diagnostic::Diagnostic>) {
+    let eof = tokens.last().map(|token| token.end).unwrap_or(Position {
+        byte: 0,
+        line: 1,
+        column: 1,
+    });
+    let mut parser = Parser::new(tokens.to_vec(), eof);
+    let expr = parser.parse_expr();
+    (expr, parser.diagnostics)
 }
 
 /// Recover the element type carried by a runtime list.

@@ -1,0 +1,2 @@
+<source>:4:22: error[E0902]: an 'exec' action block contains 'wait'; exec actions run atomically and cannot contain time-consuming actions
+<source>:6:24: error[E0902]: an 'exec' action block contains 'sync'; exec actions run atomically and cannot contain time-consuming actions

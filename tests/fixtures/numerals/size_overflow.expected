@@ -1,0 +1,3 @@
+5:15: error[E0504]: literal '4'hFF' needs 8 bits but its size is 4; truncation is not performed
+6:15: error[E0500]: literal '0'b1' has size zero
+7:15: error[E0504]: literal '8'd256' needs 9 bits but its size is 8; truncation is not performed

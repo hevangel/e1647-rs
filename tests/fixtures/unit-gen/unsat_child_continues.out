@@ -1,0 +1,2 @@
+implicit gen: 8:1: error[E0407]: 'lane_u'
+p=3 q=0

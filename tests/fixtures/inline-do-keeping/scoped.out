@@ -1,0 +1,6 @@
+it 3
+dot 2 READ
+local 1
+field 4 WRITE
+me 5
+set 4

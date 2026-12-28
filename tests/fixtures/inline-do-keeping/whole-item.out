@@ -1,0 +1,1 @@
+sequence seq_s: 10:28: error[E0402]: a keeping constraint on the whole 'it' is not supported; constrain the item's fields (`it.f` or `.f`)

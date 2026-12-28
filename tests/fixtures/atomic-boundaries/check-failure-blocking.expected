@@ -1,0 +1,1 @@
+9:13: error[E0421]: the blocking call suspends this coroutine until the resource is available, which a 'check that' failure action (16.3.2.1) cannot do: the region is atomic (clause 33)

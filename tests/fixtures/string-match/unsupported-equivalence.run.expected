@@ -1,0 +1,1 @@
+5:15: error[E0410]: unsupported string-match pattern "/[[=e=]]/": '[=...=]' in a bracket expression is not supported

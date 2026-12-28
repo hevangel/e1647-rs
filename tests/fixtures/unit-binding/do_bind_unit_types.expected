@@ -1,0 +1,1 @@
+12:31: error[E0429]: 'do_bind_unit': port 'p' is uint in 'wide_u' but uint(bits: 8) in 'narrow_u'; bound ports must have the same element type (9.13)

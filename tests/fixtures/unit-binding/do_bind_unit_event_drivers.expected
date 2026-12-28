@@ -1,0 +1,1 @@
+9:31: error[E0428]: 'do_bind_unit': event port 'ev' is an 'out' port in both 'ev_u' and 'ev_u'; at most one port of a bound set may drive it (9.13)

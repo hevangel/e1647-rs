@@ -1,0 +1,1 @@
+11:5: error[E0424]: keep constraint cannot participate in generation: only `keep bind(p, q)` between two ports of the declaring unit and `keep bind(p, empty)` are modeled (9.13); this binding is neither recorded nor a generation constraint

@@ -1,0 +1,2 @@
+5:19: error[E0105]: expected ';' after keep constraint
+5:19: error[E0113]: expected a field, method, 'when' or 'keep' declaration (other members are not supported yet)

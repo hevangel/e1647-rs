@@ -1,0 +1,1 @@
+10:25: error[E0401]: simple port 'p' has no hdl_path() and is not bound to another port (9.13), so nothing supplies its value

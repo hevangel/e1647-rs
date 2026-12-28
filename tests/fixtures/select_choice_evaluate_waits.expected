@@ -1,0 +1,8 @@
+4:28: error[E0123]: 'wait' is not allowed in an evaluate block (clause 4.17.7)
+11:32: error[E0123]: 'sync' is not allowed in an evaluate block (clause 4.17.7)
+15:41: error[E0123]: 'wait' is not allowed in an evaluate block (clause 4.17.7)
+16:42: error[E0123]: 'return' is not allowed in an evaluate block (clause 4.17.7)
+19:45: error[E0123]: 'sync' is not allowed in an evaluate block (clause 4.17.7)
+23:46: error[E0123]: 'sync' is not allowed in an evaluate block (clause 4.17.7)
+21:48: error[E0123]: 'wait' is not allowed in an evaluate block (clause 4.17.7)
+30:55: error[E0123]: 'sync' is not allowed in an evaluate block (clause 4.17.7)
