@@ -13,8 +13,9 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
-in CI and completed EX-03: 94 of 139 tasks (67.6%) are checked and the 85% goal needs 119, 25
-more. Wave 45 completed GEN-01 (solver and interpreter integer
+in CI and completed EX-03 and
+EX-05 (adding EX-14 for sequence kinds): 95 of 140 tasks (67.9%) are
+checked and the 85% goal needs 119, 24 more. Wave 45 completed GEN-01 (solver and interpreter integer
 semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) were checked. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
 and the 85% goal needs 119, 30 more.
@@ -1004,7 +1005,7 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   message now names the boundary. An `expect` failure body that aborts
   before its `dut_error` still counts the failure. Tests:
   `tests/atomic_boundaries.rs`, `tests/fixtures/atomic-boundaries/`.
-- [ ] **EX-05 (L) — Implement general testbench execution.** Add scheduled
+- [x] **EX-05 (L) — Implement general testbench execution.** Add scheduled
   sequences and the remaining execution-phase coordination needed for
   general testbenches rather than the current built-in-`sys` subset.
   **Depends:** EX-01, TMP-01. **Done when:** multi-sequence scheduling,
@@ -1012,9 +1013,14 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   (partial): sequence bodies declared as TCMs run concurrently on the
   scheduler, `run()` of units runs at the start of the run phase (their
   TCMs were never scheduled before), and `stop_run()` no longer skips
-  extract, check and finalize (`tests/fixtures/testbench/`). Remaining:
-  the driver handshake (`do` blocking until `get_next_item`/`item_done`)
-  and `do` of a sub-sequence.
+  extract, check and finalize (`tests/fixtures/testbench/`). Wave 46: `do`
+  in a scheduled body blocks until the driver's `get_next_item()` takes the
+  item and emits `item_done`, `do` of a sequence-typed field runs the
+  sub-sequence, and an idle driver ends the run phase (E0960, E0961;
+  fixtures `handshake`, `idle-driver`, `never-taken`, `double-get`,
+  `get-outside-tcm` and `sequences` under `tests/fixtures/testbench/`).
+  Rules in [ARCHITECTURE.md](../docs/ARCHITECTURE.md). Sequence kinds are
+  EX-14.
 - [x] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
   remaining unsupported expression-taking forms and implicit index bindings
   currently diagnosed as E0405. **Done when:** the source-derived E0405
@@ -1106,6 +1112,12 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   that name must wait, `start` calls are exempt and `select` choices are
   not followed. Fixtures: `tests/fixtures/atomic-boundaries/sampling-error.*`,
   `sampled_operand_bodies.e` (three new E0229 lines).
+- [ ] **EX-14 (M): Implement sequence kinds.** `extend s_seq_kind_t: [INC]`
+  does not parse (enumerated type extension is missing), and the sequence
+  struct has no `kind` field, so a sequence cannot have named variants that
+  `do` selects (found by EX-05). **Depends:** EX-05. **Done when:** kinds can
+  be declared, selected by `keeping { .kind == INC }` and run, with fixtures.
+
 ## 5. Temporal and event semantics
 
 Sources: `docs/STATUS.md` (“What does not work yet”),

@@ -1045,8 +1045,25 @@ limits live in the PR bodies and the module headers.
   TCMs and sequence bodies declared as TCMs (`body() @event`, concurrent,
   with `driver` as a field of the sequence). A sequence body without an
   event still runs to completion before the scheduler. `stop_run()` ends
-  the run phase only; the post-run phases follow (EX-05, partial: there is
-  no `do`/`get_next_item`/`item_done` driver handshake). The recognized
+  the run phase only; the post-run phases follow. **Driver handshake
+  (EX-05).** The e `sequence` statement is not part of IEEE 1647; the
+  handshake follows the `get_next_item`/`item_done` sequencer API of the
+  Apache-2.0 UVM library in the pinned `external/uvm-ml-open-architecture`
+  tree, as an implementation decision. In a scheduled body, `do item`
+  generates the item, offers it to the sequence's driver (first come, first
+  served) and blocks until that driver emits `item_done`. The driver's
+  `get_next_item()` blocks until an item is offered; calling it again before
+  `item_done` is E0960 and calling it outside a TCM is E0961. The item is
+  the object in the sequence's field, which the next `do` regenerates in
+  place. `do` of a field whose type is a sequence runs that sequence's
+  `body()` on the parent's driver and returns when it does; give the
+  sub-sequence declaration its own `created_driver` name and do not
+  instantiate it. When every remaining coroutine is a driver waiting in
+  `get_next_item()` (and there are no `@sim` triggers or pending reruns) the
+  run phase ends; a `do` that is never completed ends at the cycle budget
+  (E0409). A body without a sampling event cannot block, so its `do` only
+  generates. Sequence kinds need enumerated type extension, which is not
+  implemented (EX-14). The recognized
   2019 library surface that has no model yet reports E0419 from the
   `UNIMPLEMENTED_2019` table.
 - **Tables (26, 32.3)** — `src/tables.rs` is a token pre-pass between

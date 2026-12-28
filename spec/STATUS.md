@@ -85,6 +85,9 @@ Expression-taking list routines resume at the same item over the snapshot
 taken at entry (EX-03).
 Scoped `evaluate`/constructor actions, static methods and
 `on` blocks remain atomic and are outside this scheduled value-call support.
+A scheduled sequence body's `do` blocks until its driver's
+`get_next_item()`/`item_done`, and `do` of a sequence-typed field runs that
+sub-sequence (EX-05); sequence kinds are not implemented (EX-14).
 Generation, coverage observation and check/expect failure actions are
 permanently atomic: a `wait` or `sync` reached there reports E0425, and one
 written directly in a failure action reports E0228 at check time (EX-04).

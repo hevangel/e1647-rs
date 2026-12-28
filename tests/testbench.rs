@@ -31,5 +31,5 @@ fn testbench_fixtures() {
             "{path:?}"
         );
     }
-    assert_eq!(count, 3);
+    assert_eq!(count, 8);
 }
