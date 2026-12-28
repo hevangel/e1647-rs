@@ -37,6 +37,8 @@ pub struct State {
     booleans: Vec<(u64, crate::ast::Expr, Option<bool>)>,
     numerics: Vec<(u64, crate::ast::Expr, Option<i128>)>,
     edges: Vec<(u64, EdgeRoutine, crate::ast::Expr, Option<bool>)>,
+    /// Samples of operands under an explicit sampling event, by event key.
+    clocked: Vec<(u64, crate::timeline::Probe)>,
     /// The sampling point `(cycle, sequence)` this state stands for.
     point: (u64, u32),
     /// A later sampling point of the same cycle follows this one.
@@ -124,11 +126,16 @@ impl State {
             && same(&self.booleans, &other.booleans)
             && same(&self.numerics, &other.numerics)
             && same(&self.edges, &other.edges)
+            && same(&self.clocked, &other.clocked)
     }
 
     /// Record one timeline expression sample in this state.
     pub fn record_probe(&mut self, context: u64, probe: &crate::timeline::Probe) {
         use crate::timeline::ProbeKind;
+        if probe.event.is_some() {
+            self.clocked.push((context, probe.clone()));
+            return;
+        }
         match probe.kind {
             ProbeKind::Boolean(value) => self.record_boolean(context, &probe.expr, value),
             ProbeKind::Numeric(value) => self.record_numeric(context, &probe.expr, value),
@@ -545,10 +552,35 @@ fn holds_clocked(
         TemporalExpr::EventRef { path } => Ok(states.iter().any(|state| state.occurs(path))),
         TemporalExpr::Cycle => Ok(true),
         TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => {
-            let sample = std::slice::from_ref(close.sample_point(clock));
-            holds_tight(atom, sample, attempt, callbacks)
+            let sample = close.sample_point(clock);
+            let key = clock.join(".");
+            let clocked = sample.clocked.iter().find(|(context, probe)| {
+                Some(*context) == callbacks.context
+                    && probe.event.as_deref() == Some(key.as_str())
+                    && same_operand(atom, probe)
+            });
+            match clocked.map(|(_, probe)| &probe.kind) {
+                Some(crate::timeline::ProbeKind::Boolean(value)) => Ok(*value == Some(true)),
+                Some(crate::timeline::ProbeKind::Edge(routine, value)) => {
+                    value.ok_or_else(|| EvalError::EdgeSample(edge_routine_name(*routine)))
+                }
+                // Caller-built paths record only unclocked samples.
+                _ => holds_tight(atom, std::slice::from_ref(sample), attempt, callbacks),
+            }
         }
         _ => Ok(false),
+    }
+}
+
+/// Whether `probe` is the sample of the proposition or edge `atom`.
+fn same_operand(atom: &TemporalExpr, probe: &crate::timeline::Probe) -> bool {
+    use crate::timeline::ProbeKind;
+    match (atom, &probe.kind) {
+        (TemporalExpr::True { expr }, ProbeKind::Boolean(_)) => *expr == probe.expr,
+        (TemporalExpr::EdgeSample { routine, expr }, ProbeKind::Edge(kind, _)) => {
+            routine == kind && *expr == probe.expr
+        }
+        _ => false,
     }
 }
 
@@ -1583,6 +1615,26 @@ fn contains_detach(te: &TemporalExpr) -> bool {
     }
 }
 
+/// The `true(exp)` propositions under an explicit sampling event, with the
+/// event's key. `te` is in the pushed form ([`push_clocks`]).
+pub fn collect_clocked_propositions<'te>(
+    te: &'te TemporalExpr,
+    out: &mut Vec<(String, &'te crate::ast::Expr)>,
+) {
+    match te {
+        TemporalExpr::Sampled { te: inner, event } => {
+            if let (TemporalExpr::True { expr }, Some(path)) = (&**inner, clock_path(event)) {
+                out.push((path.join("."), expr));
+            }
+        }
+        _ => {
+            for child in te.children() {
+                collect_clocked_propositions(child, out);
+            }
+        }
+    }
+}
+
 /// Collect the proposition (`true(exp)`) and numeric repeat-bound
 /// expressions appearing in `te`, in evaluation order — the caller
 /// evaluates them once (the values the callbacks will supply for every
@@ -1594,6 +1646,10 @@ pub fn collect_exprs<'te>(
 ) {
     match te {
         crate::ast::TemporalExpr::True { expr } => propositions.push(expr),
+        // Read at their sampling event, see `collect_clocked_propositions`.
+        crate::ast::TemporalExpr::Sampled { te: inner, event }
+            if clock_path(event).is_some()
+                && matches!(**inner, crate::ast::TemporalExpr::True { .. }) => {}
         crate::ast::TemporalExpr::Repeat {
             low,
             high,

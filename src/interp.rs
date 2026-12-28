@@ -837,6 +837,7 @@ enum TemporalEdgeValue {
 #[derive(Clone)]
 struct TemporalEdgeHistory {
     context: u64,
+    event: Option<String>,
     routine: crate::ast::EdgeRoutine,
     expr: Expr,
     cycle: u64,
@@ -16693,6 +16694,7 @@ impl<'a> Interp<'a> {
                 expr,
                 crate::timeline::ProbeKind::Boolean(value),
                 None,
+                None,
             );
         }
         for (expr, value) in numerics {
@@ -16701,9 +16703,124 @@ impl<'a> Interp<'a> {
                 expr,
                 crate::timeline::ProbeKind::Numeric(value),
                 None,
+                None,
             );
         }
+        self.sample_clocked_propositions(te, frame, me, context, None);
         self.sample_temporal_edges(te, frame, me, context, false);
+    }
+
+    /// Read the propositions under an explicit sampling event. With
+    /// `occurred` set, that event is occurring now and they are read at the
+    /// cycle's first occurrence the monitor sees. Otherwise a monitor that
+    /// was created after the occurrence fills in a missing sample.
+    fn sample_clocked_propositions(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        frame: &mut Frame,
+        me: Option<usize>,
+        context: u64,
+        occurred: Option<&str>,
+    ) {
+        let mut propositions = Vec::new();
+        crate::temporal::collect_clocked_propositions(te, &mut propositions);
+        for (event, expr) in propositions {
+            let kind = crate::timeline::ProbeKind::Boolean(None);
+            let Some(clock) = self.clocked_sample_due(context, expr, &kind, &event, occurred)
+            else {
+                continue;
+            };
+            let value = match self.eval_sampled_operand(expr, frame, me) {
+                Ok(Value::Bool(value)) => Some(value),
+                Ok(Value::Int(value)) => Some(value != 0),
+                _ => None,
+            };
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Boolean(value),
+                clock,
+                Some(event),
+            );
+        }
+    }
+
+    /// Whether the clocked operand is to be read now; if so, the occurrence
+    /// of its clock it is read at (`None` for a fill after the fact).
+    fn clocked_sample_due(
+        &self,
+        context: u64,
+        expr: &Expr,
+        kind: &crate::timeline::ProbeKind,
+        event: &str,
+        occurred: Option<&str>,
+    ) -> Option<Option<crate::timeline::SampleId>> {
+        use crate::timeline::ProbeKind;
+        if occurred.is_some_and(|occurred| occurred != event) {
+            return None;
+        }
+        let latest = self
+            .shadow_event_timelines
+            .get(event)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .and_then(|timeline| timeline.samples().last())
+            .filter(|sample| sample.id.cycle == self.cycle)?
+            .id;
+        let held = self
+            .sample_timelines
+            .get(&context)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .and_then(|timeline| timeline.samples().last())
+            .filter(|sample| sample.id.cycle == self.cycle)
+            .and_then(|sample| {
+                sample.probes.iter().find(|held| {
+                    held.event.as_deref() == Some(event)
+                        && held.expr == *expr
+                        && match (&held.kind, kind) {
+                            (ProbeKind::Boolean(_), ProbeKind::Boolean(_)) => true,
+                            (ProbeKind::Edge(a, _), ProbeKind::Edge(b, _)) => a == b,
+                            _ => false,
+                        }
+                })
+            });
+        match (occurred, held) {
+            (Some(_), Some(held)) if held.clock.is_some() => None,
+            (Some(_), _) => Some(Some(latest)),
+            (None, None) => Some(None),
+            (None, Some(_)) => None,
+        }
+    }
+
+    /// An explicit sampling event is occurring: read the operands it clocks
+    /// for every live rule and pending wait, before anything runs on it.
+    fn sample_clocked_monitors(&mut self, key: &str) {
+        if self.sampling_temporal {
+            return;
+        }
+        self.sampling_temporal = true;
+        let mut monitors: Vec<_> = self
+            .instance_rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !rule.retired && rule.end.is_none())
+            .map(|(context, rule)| {
+                let frame = Frame {
+                    method_owner: rule.view.clone(),
+                    ..Frame::default()
+                };
+                (context as u64, rule.te.clone(), frame, Some(rule.owner))
+            })
+            .collect();
+        monitors.extend(
+            self.temporal_wait_sampling
+                .iter()
+                .map(|(context, wait)| (*context, wait.te.clone(), wait.frame.clone(), wait.me)),
+        );
+        for (context, te, mut frame, me) in monitors {
+            self.sample_clocked_propositions(&te, &mut frame, me, context, Some(key));
+            self.sample_clocked_edges(&te, &mut frame, me, context, key);
+        }
+        self.sampling_temporal = false;
     }
 
     fn sample_wait_edge_values(&mut self) {
@@ -16743,17 +16860,24 @@ impl<'a> Interp<'a> {
             if event_clocks_only && temporal_sampling_is_global(sampling) {
                 continue;
             }
-            let (value, clock) = match self.temporal_clock(sampling) {
+            let event = sampling.and_then(sampling_event_key);
+            let (value, clock) = match (self.temporal_clock(sampling), &event) {
                 // Unsupported clock expression: no sample.
-                None => (None, None),
+                (None, _) => (None, None),
                 // The clock stream has no sample in this cycle.
-                Some(TemporalClock::Stream(None)) => (Some(false), None),
-                Some(TemporalClock::Stream(Some(sample))) => (
-                    self.sample_temporal_edge(context, routine, expr, frame, me),
-                    Some(sample),
-                ),
-                Some(TemporalClock::Global) => (
-                    self.sample_temporal_edge(context, routine, expr, frame, me),
+                (Some(TemporalClock::Stream(None)), _) => (Some(false), None),
+                (Some(TemporalClock::Stream(Some(_))), Some(event)) => {
+                    let kind = crate::timeline::ProbeKind::Edge(routine, None);
+                    let Some(clock) = self.clocked_sample_due(context, expr, &kind, event, None)
+                    else {
+                        continue;
+                    };
+                    let value =
+                        self.sample_temporal_edge((context, Some(event)), routine, expr, frame, me);
+                    (value, clock)
+                }
+                (Some(_), _) => (
+                    self.sample_temporal_edge((context, None), routine, expr, frame, me),
                     None,
                 ),
             };
@@ -16762,6 +16886,39 @@ impl<'a> Interp<'a> {
                 expr,
                 crate::timeline::ProbeKind::Edge(routine, value),
                 clock,
+                event,
+            );
+        }
+    }
+
+    /// [`Interp::sample_temporal_edges`] at an occurrence of `key`.
+    fn sample_clocked_edges(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        frame: &mut Frame,
+        me: Option<usize>,
+        context: u64,
+        key: &str,
+    ) {
+        let mut edges = Vec::new();
+        crate::temporal::collect_edges(te, None, &mut edges);
+        for (routine, expr, sampling) in edges {
+            let Some(event) = sampling.and_then(sampling_event_key) else {
+                continue;
+            };
+            let kind = crate::timeline::ProbeKind::Edge(routine, None);
+            let Some(clock) = self.clocked_sample_due(context, expr, &kind, &event, Some(key))
+            else {
+                continue;
+            };
+            let value =
+                self.sample_temporal_edge((context, Some(&event)), routine, expr, frame, me);
+            self.record_probe(
+                context,
+                expr,
+                crate::timeline::ProbeKind::Edge(routine, value),
+                clock,
+                Some(event),
             );
         }
     }
@@ -16793,7 +16950,7 @@ impl<'a> Interp<'a> {
 
     fn sample_temporal_edge(
         &mut self,
-        context: u64,
+        (context, event): (u64, Option<&str>),
         routine: crate::ast::EdgeRoutine,
         expr: &Expr,
         frame: &mut Frame,
@@ -16810,7 +16967,10 @@ impl<'a> Interp<'a> {
             _ => return None,
         };
         let previous = if let Some(history) = self.temporal_edges.iter_mut().find(|history| {
-            history.context == context && history.routine == routine && history.expr == *expr
+            history.context == context
+                && history.event.as_deref() == event
+                && history.routine == routine
+                && history.expr == *expr
         }) {
             // Rechecking in the same virtual cycle updates the current
             // sample, without changing which prior sample it compares to.
@@ -16823,6 +16983,7 @@ impl<'a> Interp<'a> {
         } else {
             self.temporal_edges.push(TemporalEdgeHistory {
                 context,
+                event: event.map(str::to_owned),
                 routine,
                 expr: expr.clone(),
                 cycle: self.cycle,
@@ -16962,6 +17123,7 @@ impl<'a> Interp<'a> {
         expr: &crate::ast::Expr,
         kind: crate::timeline::ProbeKind,
         clock: Option<crate::timeline::SampleId>,
+        event: Option<String>,
     ) {
         let timeline = match self.sample_timelines.get(&context) {
             Some(id) => *id,
@@ -16977,6 +17139,7 @@ impl<'a> Interp<'a> {
             expr: expr.clone(),
             kind,
             clock,
+            event,
         };
         self.shadow_timelines
             .upsert_probe(timeline, self.cycle, probe);
@@ -17047,6 +17210,7 @@ impl<'a> Interp<'a> {
         self.refresh_instance_rules();
         self.emitted.insert(key.clone());
         self.append_shadow_occurrence(&key, owner);
+        self.sample_clocked_monitors(&key);
         if !self.active_subtype_rules.is_empty() {
             self.sample_active_rules(true);
         }
@@ -19867,6 +20031,7 @@ impl<'a> Interp<'a> {
         let path = format!("{type_name}::{event_name}");
         self.emitted.insert(path.clone());
         self.append_shadow_occurrence(&path, None);
+        self.sample_clocked_monitors(&path);
         self.wake_tcm_listeners(&path);
         // The static on blocks: `static on <event>` of the declaring
         // type, plus every `on Type::event` block regardless of its
@@ -26833,6 +26998,18 @@ fn has_rebindable_event(te: &crate::ast::TemporalExpr) -> bool {
         | TemporalExpr::Repeat { te, .. }
         | TemporalExpr::Group(te)
         | TemporalExpr::Exec { te, .. } => has_rebindable_event(te),
+    }
+}
+
+/// The event key of an explicit sampling event that has occurrences of its
+/// own; `None` for the cycle clock and unsupported forms.
+fn sampling_event_key(sampling: &crate::ast::TemporalExpr) -> Option<String> {
+    match sampling {
+        crate::ast::TemporalExpr::Group(te) => sampling_event_key(te),
+        crate::ast::TemporalExpr::EventRef { path } => {
+            Some(path.join(".")).filter(|key| !is_every_cycle_event(key))
+        }
+        _ => None,
     }
 }
 
