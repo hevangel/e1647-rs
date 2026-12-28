@@ -456,3 +456,214 @@ fn byte_is_unsigned_in_both_engines() {
     let wrapped = interpreter_solutions("a - 200 < 0", &[("a", "byte", (0, 255))]);
     assert!(wrapped.is_empty(), "byte subtraction wraps unsigned");
 }
+
+/// Every backend this build can select, checked point by point: pinning the
+/// variables to each domain point must be `Solved` only for points the
+/// interpreter accepts and `Unsat` only for points it rejects. Returns the
+/// number of definite answers per backend.
+fn check_backends_pointwise(predicate: &str, vars: Vars) -> Vec<(Solver, usize)> {
+    let bounds: BTreeMap<String, (i64, i64)> = vars
+        .iter()
+        .map(|(name, _, bounds)| (name.to_string(), *bounds))
+        .collect();
+    let problem = translate(&parse_exprs(predicate), &bounds).expect(predicate);
+    let expected = interpreter_solutions(predicate, vars);
+    let mut points = vec![Vec::new()];
+    for var in &problem.vars {
+        points = points
+            .into_iter()
+            .flat_map(|point: Vec<i128>| {
+                (var.lower..=var.upper).map(move |value| {
+                    let mut next = point.clone();
+                    next.push(i128::from(value));
+                    next
+                })
+            })
+            .collect();
+    }
+    // The problem orders variables by name; the interpreter by declaration.
+    let order: Vec<usize> = vars
+        .iter()
+        .map(|(name, _, _)| problem.vars.iter().position(|v| &v.name == name).unwrap())
+        .collect();
+    let backends = [Solver::Auto, Solver::Enumerate, Solver::Pumpkin];
+    backends
+        .into_iter()
+        .map(|backend| {
+            let mut definite = 0;
+            // Over the declared domains: every answer is a member, and
+            // `Unsat` means the interpreter accepts nothing.
+            for seed in 0..16 {
+                match backend.solve(&problem, seed) {
+                    SolveOutcome::Solved(values) => {
+                        let declared: Vec<i128> = order.iter().map(|&at| values[at]).collect();
+                        assert!(
+                            expected.contains(&declared),
+                            "{predicate}: {backend:?} chose {values:?}"
+                        );
+                    }
+                    SolveOutcome::Unsat => {
+                        assert!(expected.is_empty(), "{predicate}: {backend:?}");
+                    }
+                    SolveOutcome::Unsupported => {}
+                }
+            }
+            for point in &points {
+                let mut pinned = problem.clone();
+                for (var, value) in pinned.vars.iter_mut().zip(point) {
+                    var.lower = *value as i64;
+                    var.upper = *value as i64;
+                }
+                let declared: Vec<i128> = order.iter().map(|&at| point[at]).collect();
+                let member = expected.contains(&declared);
+                match backend.solve(&pinned, 7) {
+                    SolveOutcome::Solved(values) => {
+                        assert!(member, "{predicate}: {backend:?} accepted {point:?}");
+                        assert_eq!(&values, point, "{predicate}: {backend:?}");
+                        definite += 1;
+                    }
+                    SolveOutcome::Unsat => {
+                        assert!(!member, "{predicate}: {backend:?} rejected {point:?}");
+                        definite += 1;
+                    }
+                    SolveOutcome::Unsupported => {}
+                }
+            }
+            (backend, definite)
+        })
+        .collect()
+}
+
+#[test]
+fn every_backend_agrees_with_the_interpreter_point_by_point() {
+    let vars: Vars = &[
+        ("a", "uint(bits: 3)", (0, 7)),
+        ("b", "int(bits: 3)", (-4, 3)),
+    ];
+    for predicate in [
+        "a == b",
+        "a != b",
+        "a + 2 == 9",
+        "a * 2 - b * 3 == a",
+        "a in [2 .. 5] && b not in [-1, 0, 1]",
+        "a >= 2 || b < -1",
+        "a % 4 == 3 || a % 4 == 0",
+        "b % 3 == -1",
+        "b % 3 != 1",
+        "a / 3 >= 1 && b / 2 == -1",
+        "a > 2 && b > -3 && a != 5",
+        "a == 9",
+    ] {
+        let results = check_backends_pointwise(predicate, vars);
+        // The enumeration backend decides every point. `Auto` and
+        // `Pumpkin` need the `solver-pumpkin` feature for linear problems;
+        // without it they decline, which is the deliberate fallback.
+        for (backend, definite) in results {
+            if backend == Solver::Enumerate || cfg!(feature = "solver-pumpkin") {
+                assert!(definite > 0, "{predicate}: {backend:?} decided nothing");
+            }
+        }
+    }
+}
+
+fn run_source(source: &str, seed: u64) -> (String, Vec<&'static str>) {
+    let parsed = e1647::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let elaborated = e1647::elab::elaborate(&parsed.declarations);
+    let result = e1647::interp::run(&elaborated, seed);
+    let codes = result.diagnostics.iter().map(|d| d.code).collect();
+    (result.output, codes)
+}
+
+#[test]
+fn values_above_the_31_bit_solver_domain_are_not_reported_unsatisfiable() {
+    // An unsized `int` is 32 bits wide while its solver domain is 31, so an
+    // `Unsat` over that domain is not a verdict.
+    for (ty, keep, low) in [
+        ("int", "v > 1073741823", 1_073_741_824_i64),
+        ("int", "v < -1073741824", i64::from(i32::MIN)),
+    ] {
+        let source = format!(
+            "struct s {{ v: {ty}; keep {keep}; }};\n\
+             extend sys {{ run() is also {{ var x: s; gen x; out(x.v); }}; }};"
+        );
+        for seed in 0..8 {
+            let (output, codes) = run_source(&source, seed);
+            assert!(codes.is_empty(), "{keep}: {codes:?}");
+            let value: i64 = output.trim().parse().unwrap();
+            let high = if low < 0 {
+                -1_073_741_825
+            } else {
+                i64::from(i32::MAX)
+            };
+            assert!((low..=high).contains(&value), "{keep}: {value}");
+        }
+    }
+}
+
+#[test]
+fn contradictions_over_the_full_type_range_stay_unsatisfiable() {
+    for keep in [
+        "v > 5; keep v < 3",
+        "(v == 1 || v == 2) && v > 5",
+        "v > 1073741823; keep v < 1073741000",
+    ] {
+        let source = format!(
+            "struct s {{ v: int; keep {keep}; }};\n\
+             extend sys {{ run() is also {{ var x: s; gen x; out(x.v); }}; }};"
+        );
+        let (output, codes) = run_source(&source, 1);
+        assert_eq!(output, "", "{keep}");
+        assert_eq!(codes, ["E0407"], "{keep}");
+    }
+}
+
+#[test]
+fn large_joint_when_views_are_not_reported_unsatisfiable() {
+    // Two active `when` views share `x`; the joint solve is far too large
+    // to search and its solver domains are narrower than `int`.
+    let source = r#"
+struct s {
+    p: [hi];
+    q: [lo];
+    x: int;
+    when hi'p { keep x > 1073741823; };
+    when lo'q { y: int; keep y < x; };
+};
+extend sys {
+    run() is also {
+        var v: s;
+        gen v;
+        out(v.x > 1073741823);
+    };
+};"#;
+    for seed in 0..4 {
+        let (output, codes) = run_source(source, seed);
+        assert!(codes.is_empty(), "seed {seed}: {codes:?}");
+        assert_eq!(output.trim(), "TRUE", "seed {seed}");
+    }
+}
+
+#[test]
+fn when_view_solver_answers_are_checked_against_wrapped_arithmetic() {
+    // `x * 100000` wraps at 32 bits; a mathematically chosen positive `x`
+    // need not satisfy the constraint.
+    let source = r#"
+struct s {
+    k: [hi];
+    x: int;
+    when hi'k { keep x * 100000 > 0; };
+};
+extend sys {
+    run() is also {
+        var v: s;
+        gen v;
+        out(v.x * 100000 > 0);
+    };
+};"#;
+    for seed in 0..32 {
+        let (output, codes) = run_source(source, seed);
+        assert!(codes.is_empty(), "seed {seed}: {codes:?}");
+        assert_eq!(output.trim(), "TRUE", "seed {seed}");
+    }
+}

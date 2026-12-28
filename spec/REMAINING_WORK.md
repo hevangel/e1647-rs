@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 44 ticked TMP-10 after its live fixture passed in CI and
+**Progress.** Wave 45 completed GEN-01 (solver and interpreter integer
+semantics): 90 of 139 tasks (64.7%) are checked and the 85% goal needs 119,
+29 more. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
 and the 85% goal needs 119, 30 more.
 Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
@@ -630,7 +632,7 @@ Sources: `docs/STATUS.md` (“Randomization”), `docs/ROADMAP.md` (M2),
 `docs/ARCHITECTURE.md` (“Remaining boundaries”), `src/solve.rs` module
 limits.
 
-- [ ] **GEN-01 (M) — Align solver and interpreter integer semantics.** Match
+- [x] **GEN-01 (M) — Align solver and interpreter integer semantics.** Match
   precision, signedness, truncation and overflow behavior in the constraint
   IR. **Done when:** exhaustive small-domain tests show identical solution
   sets for supported shapes and deliberate fallback otherwise. Wave 3 adds
@@ -650,7 +652,17 @@ limits.
   were adjusted for the new declination. Remaining: large-domain joint
   Unsat parity, seed-for-seed equivalence, the conservative declination
   slows some shapes, and the
-  `solver-pumpkin` path is unexercised in this environment.
+  `solver-pumpkin` path is unexercised in this environment. Wave 45: tests
+  compare `Auto`, `Enumerate` and `Pumpkin` (with the feature, run locally
+  and by CI) and the propagation search with the interpreter or each other
+  point by point over small domains. Large domains: a solver `Unsat` over
+  the 31-bit domain of an unsized `int`/`uint` was reported as
+  unsatisfiable although the 32-bit type had solutions; it is now reported
+  only when nothing can wrap and it holds over the full type. A selected
+  `when` view committed solver values without checking wrapped arithmetic.
+  A joint solve too large to search no longer claims "unsatisfiable".
+  Solution sets agree across backends; which solution a seed picks does
+  not, and nothing requires it to.
 - [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.

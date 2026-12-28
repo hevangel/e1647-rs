@@ -652,6 +652,101 @@ fn polynomial_precision_safe(polynomial: &Polynomial, vars: &[BoundedInt]) -> bo
     magnitude <= i128::from(i32::MAX)
 }
 
+/// The full range of a field type whose solver domain [`int_bounds`]
+/// narrows: an unsized `int` or `uint` is 32 bits wide, its solver domain
+/// 31. `None` when the solver domain already covers the type.
+pub(crate) fn narrowed_full_bounds(ty: &crate::ast::TypeExpr) -> Option<(i64, i64)> {
+    use crate::ast::{ScalarBase, TypeExpr};
+    let TypeExpr::Scalar {
+        base, width: None, ..
+    } = ty
+    else {
+        return None;
+    };
+    match base {
+        ScalarBase::Int => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+        ScalarBase::Uint => Some((0, i64::from(u32::MAX))),
+        _ => None,
+    }
+}
+
+/// Whether no arithmetic operation in `expr` can leave the 32-bit range it
+/// is computed in, for any values within `bounds`.
+fn wrap_free(
+    expr: &Expr,
+    bounds: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> bool {
+    use crate::ast::{BinaryOp, UnaryOp};
+    let fits = |expr: &Expr| {
+        expr_range(expr, bounds, signed).is_some_and(|range| {
+            if range.unsigned {
+                range.low >= 0 && range.high <= i128::from(u32::MAX)
+            } else {
+                range.low >= i128::from(i32::MIN) && range.high <= i128::from(i32::MAX)
+            }
+        })
+    };
+    let recurse = |expr: &Expr| wrap_free(expr, bounds, signed);
+    match expr {
+        Expr::Ident { .. } | Expr::IntLiteral { .. } | Expr::BitLiteral { .. } => true,
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Plus | UnaryOp::Not,
+            expr,
+            ..
+        } => recurse(expr),
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr: inner,
+            ..
+        } => recurse(inner) && fits(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let arithmetic = matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+            );
+            recurse(lhs) && recurse(rhs) && (!arithmetic || fits(expr))
+        }
+        Expr::InSet { element, .. } => recurse(element),
+        // Anything else is not translated, so it proves nothing.
+        _ => false,
+    }
+}
+
+/// The verdict over the variables' full type ranges (`full`), used when a
+/// narrowed solver domain reported `Unsat` (GEN-01). `Unsat` only when no
+/// operation can wrap; `Solved` when a solution lies outside the narrowed
+/// domains; `Unsupported` when neither is established.
+pub(crate) fn solve_over_full_ranges(
+    constraints: &[Expr],
+    full: &BTreeMap<String, (i64, i64)>,
+    signed: &BTreeSet<String>,
+) -> SolveOutcome {
+    let Ok(problem) = translate_with_signed(constraints, full, signed) else {
+        return SolveOutcome::Unsupported;
+    };
+    let branches = conjunction_alternatives(&problem.constraints)
+        .unwrap_or_else(|| vec![problem.constraints.clone()]);
+    let mut verdict = SolveOutcome::Unsat;
+    for constraints_of_branch in branches {
+        let branch = Problem {
+            vars: problem.vars.clone(),
+            constraints: constraints_of_branch,
+        };
+        match solve_by_search(&branch, 0) {
+            SolveOutcome::Unsat => {}
+            solved @ SolveOutcome::Solved(_) => return solved,
+            SolveOutcome::Unsupported => verdict = SolveOutcome::Unsupported,
+        }
+    }
+    if constraints.iter().all(|expr| wrap_free(expr, full, signed)) {
+        verdict
+    } else {
+        SolveOutcome::Unsupported
+    }
+}
+
 fn translate_bool(
     expr: &Expr,
     bounds: &BTreeMap<String, (i64, i64)>,
@@ -1709,14 +1804,20 @@ fn propagation_atoms<'a>(nodes: &'a [BoolNode], atoms: &mut Vec<&'a Linear>) {
     }
 }
 
+/// Propagation rounds before the search stops tightening. A cycle such as
+/// `a < b && b < a` narrows a wide domain by one value per round; stopping
+/// early only leaves the intervals wider.
+const PROPAGATION_ROUNDS: usize = 1_000;
+
 /// Tighten the variable intervals with the linear comparisons until a
-/// fixed point. `false` when some interval became empty.
+/// fixed point or [`PROPAGATION_ROUNDS`]. `false` when some interval became
+/// empty.
 fn propagate_bounds(
     atoms: &[&Linear],
     index: &BTreeMap<&str, usize>,
     doms: &mut [(i128, i128)],
 ) -> bool {
-    loop {
+    for _ in 0..PROPAGATION_ROUNDS {
         let mut changed = false;
         for atom in atoms {
             let rhs = i128::from(atom.rhs);
@@ -1773,9 +1874,10 @@ fn propagate_bounds(
             }
         }
         if !changed {
-            return true;
+            break;
         }
     }
+    true
 }
 
 /// Seeded depth-first search with bounds propagation, for problems whose
@@ -2487,6 +2589,56 @@ mod search_tests {
             lower,
             upper,
         }
+    }
+
+    #[test]
+    fn search_agrees_with_enumeration_point_by_point() {
+        // GEN-01: pin both variables to each point of a small domain; the
+        // search must accept exactly the points enumeration accepts.
+        let shapes = [
+            vec![linear(&[("a", 1), ("b", -1)], Cmp::Lt, 0)],
+            vec![linear(&[("a", 2), ("b", 3)], Cmp::Eq, 6)],
+            vec![linear(&[("a", 1), ("b", 1)], Cmp::Ne, 1)],
+            vec![BoolNode::Any(vec![
+                linear(&[("a", 1)], Cmp::Ge, 2),
+                linear(&[("b", 1)], Cmp::Le, -3),
+            ])],
+            vec![
+                linear(&[("a", 1), ("b", -1)], Cmp::Lt, 0),
+                linear(&[("b", 1), ("a", -1)], Cmp::Lt, 0),
+            ],
+        ];
+        for constraints in shapes {
+            for a in -4..=3 {
+                for b in -4..=3 {
+                    let problem = Problem {
+                        vars: vec![var("a", a, a), var("b", b, b)],
+                        constraints: constraints.clone(),
+                    };
+                    assert_eq!(
+                        solve_by_search(&problem, 3),
+                        solve_by_enumeration(&problem, 3),
+                        "{constraints:?} at ({a}, {b})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn propagation_of_a_cycle_over_wide_domains_terminates() {
+        let wide = i64::from(i32::MAX);
+        let problem = Problem {
+            vars: vec![var("a", -wide, wide), var("b", -wide, wide)],
+            constraints: vec![
+                linear(&[("a", 1), ("b", -1)], Cmp::Lt, 0),
+                linear(&[("b", 1), ("a", -1)], Cmp::Lt, 0),
+            ],
+        };
+        assert_ne!(
+            std::mem::discriminant(&solve_by_search(&problem, 1)),
+            std::mem::discriminant(&SolveOutcome::Solved(Vec::new()))
+        );
     }
 
     #[test]

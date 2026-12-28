@@ -253,6 +253,17 @@ generation fails reports E0407 but keeps a violating value, and the run
 continues, an implementation decision awaiting qualification (GEN-22;
 stopping the run is GEN-23).
 
+Solver and interpreter integer semantics (GEN-01): the IR accepts only
+shapes whose signedness agrees with 5.6.3, and tests compare every
+selectable backend with the interpreter point by point over small domains.
+The solver domain of an unsized `int` or `uint` is 31 bits. Its `Unsat` is
+reported only when no operation can wrap and the constraints stay
+unsatisfiable over the 32-bit type; otherwise `gen` falls back to sampling.
+A selected `when` view's solver answer is checked by the interpreter before
+it is kept. A joint solve too large to search reports E0407 "no solution
+found" rather than "unsatisfiable". Different backends may pick different
+solutions for the same seed.
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional
