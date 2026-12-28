@@ -22125,9 +22125,19 @@ impl<'a> Interp<'a> {
                 // use it, and best-effort: a builtin or unknown callee
                 // contributes no hints (the call itself reports its own
                 // error).
-                let hints = if self.args_need_context(args) {
+                let mut hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else { Vec::new() };
+                if args.iter().any(|arg| self.is_shared_enumerand(arg))
+                    && let Some(element) = self.list_item_hint(callee, frame, me)
+                {
+                    hints.resize(args.len(), None);
+                    for (hint, arg) in hints.iter_mut().zip(args) {
+                        if self.is_shared_enumerand(arg) {
+                            *hint = Some(element.clone());
+                        }
+                    }
+                }
                 let mut values = Vec::with_capacity(args.len());
                 for (position, arg) in args.iter().enumerate() {
                     let hint = hints.get(position).cloned().unwrap_or(None);
@@ -22423,7 +22433,7 @@ impl<'a> Interp<'a> {
                     .is_some_and(|ty| matches!(ty, TypeExpr::List { .. }));
                 let mut values = Vec::new();
                 for item in items {
-                    let value = if nested {
+                    let value = if nested || self.is_shared_enumerand(item) {
                         self.eval_with_hint(element.clone(), item, frame, me)?
                     } else {
                         self.eval(item, frame, me)?
@@ -23755,10 +23765,30 @@ impl<'a> Interp<'a> {
     /// Whether evaluating a call's arguments can use the parameter types:
     /// an untyped `evaluate`/`new`, or a bare enumerand several types declare.
     fn args_need_context(&self, args: &[Expr]) -> bool {
-        args.iter().any(|arg| {
-            expr_needs_context(arg)
-                || matches!(arg, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
-        })
+        args.iter()
+            .any(|arg| expr_needs_context(arg) || self.is_shared_enumerand(arg))
+    }
+
+    /// Whether `expr` is a bare enumerand several types declare, so the
+    /// context has to pick its type.
+    fn is_shared_enumerand(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
+    }
+
+    /// The element type an item argument of `list.add(item)` and its
+    /// siblings (27.3) is read in.
+    fn list_item_hint(&self, callee: &Expr, frame: &Frame, me: Option<usize>) -> Option<TypeExpr> {
+        let Expr::MemberAccess { object, name, .. } = callee else {
+            return None;
+        };
+        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert") {
+            return None;
+        }
+        let receiver = self.contextual_type_of(object, frame, me)?;
+        match self.resolved_hint_type(&receiver, 0)? {
+            TypeExpr::List { element, .. } => Some(*element),
+            _ => None,
+        }
     }
 
     fn call_arg_hints(
