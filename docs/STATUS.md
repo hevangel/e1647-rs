@@ -128,8 +128,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   the Table 1 phases — `setup`, generation (with `pre_generate`/
   `post_generate` and the `connect_pointers`/`connect_ports`/
   `check_generation` sub-phases), the clause 13.2.2 scheduler running
-  `start`ed TCMs concurrently, `run`, then `extract` → `check` →
-  `quit`/`finalize`. `emit` feeds an event log; temporal waits
+  `start`ed TCMs and TCM sequence bodies concurrently (`run()` of every
+  unit and struct in the tree first), then `extract` → `check` →
+  `quit`/`finalize`, also after `stop_run()`. `emit` feeds an event log; temporal waits
   re-evaluate against it; `expect`/`assume` rules stream through
   per-rule monitors ([`temporal::RuleMonitor`]) — at every scheduler
   cycle boundary the monitor consumes the newly finalized states, an
@@ -527,7 +528,8 @@ reading, nothing else.
   relation/list-size shapes that fell back to `E0407` (GEN-16) now use a
   bounded seeded search and a partial-problem path in the default build
   (the Pumpkin backend was not exercised).
-- General testbench execution, including scheduled sequences, automatic
+- The sequence driver handshake (`do`/`get_next_item`/`item_done`) and
+  sub-sequences (EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
   sockets, Excel readers, vendor coverage-database interchange (the

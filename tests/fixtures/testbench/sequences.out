@@ -1,0 +1,25 @@
+sys run
+cycle 0
+packet driver run
+frame driver run
+packet 3
+frame 105
+cycle 1
+packet 3
+  packet clk
+cycle 2
+packet sequence done
+frame 105
+  packet clk
+cycle 3
+  packet clk
+cycle 4
+frame sequence done
+  packet clk
+cycle 5
+  packet clk
+extract
+check: 2 2
+packet driver check: 2
+quit
+finalize

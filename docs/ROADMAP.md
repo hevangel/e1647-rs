@@ -561,7 +561,8 @@ in the same pull request that lands the work.
       32/64-bit modes where the operand static types pin them (untyped
       operand pairs stay unbounded). The clause 13.2.2 event-driven
       scheduler runs started TCMs concurrently (see the next item and
-      [STATUS.md](STATUS.md)); general testbench execution remains EX-05
+      [STATUS.md](STATUS.md)); sequence bodies declared as TCMs are scheduled
+      too, while the driver handshake remains EX-05
 - [~] Events, temporal expressions and time-consuming methods — started:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause
