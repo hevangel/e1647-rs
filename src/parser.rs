@@ -4264,6 +4264,111 @@ impl Parser {
         }
     }
 
+    /// `E0743`: the constraint starting here holds a temporal obligation,
+    /// which generation cannot solve. Reports the first temporal token and
+    /// consumes the constraint; `None` leaves ordinary constraints alone.
+    fn reject_temporal_constraint(&mut self) -> Option<Expr> {
+        let (mut depth, mut at, mut found) = (0usize, self.pos, None);
+        // An `evaluate` block holds statements, which have their own rules.
+        let mut block: Option<usize> = None;
+        let mut evaluating = false;
+        while let Some(token) = self.tokens.get(at) {
+            match &token.kind {
+                TokenKind::Keyword(word) | TokenKind::Identifier(word) if word == "evaluate" => {
+                    evaluating = true;
+                }
+                TokenKind::Punctuation(p) if p == "{" && evaluating && block.is_none() => {
+                    block = Some(depth);
+                }
+                _ => {}
+            }
+            if found.is_none() && block.is_none() && self.is_temporal_token(at) {
+                found = Some(at);
+            }
+            if let TokenKind::Punctuation(p) = &token.kind {
+                match p.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" if depth == 0 => break,
+                    ")" | "]" | "}" => {
+                        depth -= 1;
+                        if block == Some(depth) {
+                            (block, evaluating) = (None, false);
+                        }
+                    }
+                    ";" if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            at += 1;
+        }
+        let token = self.tokens.get(found?)?;
+        let span = (token.start, token.end);
+        let spelled = match &token.kind {
+            TokenKind::Keyword(word) | TokenKind::Punctuation(word) => word.clone(),
+            _ => String::new(),
+        };
+        self.diagnostics.push(Diagnostic::new(
+            "E0743",
+            format!(
+                "temporal constraint ('{spelled}') is not supported in generation: a 'keep' \
+                 constrains values at one point; state temporal obligations in 'expect' or 'assume'"
+            ),
+            span.0,
+            span.1,
+        ));
+        self.pos = at;
+        Some(Expr::BoolLiteral { value: true, span })
+    }
+
+    /// Whether the token at `at` can only belong to a temporal expression.
+    fn is_temporal_token(&self, at: usize) -> bool {
+        let kind = |index: usize| self.tokens.get(index).map(|t| &t.kind);
+        let punct = |index: usize, symbol: &str| matches!(kind(index), Some(TokenKind::Punctuation(p)) if p == symbol);
+        match kind(at) {
+            Some(TokenKind::Keyword(word)) => match word.as_str() {
+                "eventually" | "detach" | "fail" | "exec" => true,
+                // `edge() == rise` names an edge kind, so require operands.
+                "rise" | "fall" | "change" | "delay" | "true" => punct(at + 1, "("),
+                "cycle" => punct(at + 1, "@") || punct(at + 1, ";"),
+                _ => false,
+            },
+            // `@event`, but not the annotation read `@Type.member`.
+            Some(TokenKind::Punctuation(p)) if p == "@" => {
+                let postfix = at.checked_sub(1).is_some_and(|previous| {
+                    matches!(
+                        kind(previous),
+                        Some(TokenKind::Identifier(_) | TokenKind::Number(_))
+                    ) || punct(previous, ")")
+                        || punct(previous, "]")
+                });
+                let mut end = at + 2;
+                while punct(end, ".") {
+                    end += 2;
+                }
+                postfix || punct(end, ";") || punct(end, "=>")
+            }
+            // A sequence `{a; b}` standing as the whole constraint.
+            Some(TokenKind::Punctuation(p)) if p == "{" && at == self.pos => {
+                let (mut depth, mut sequence, mut index) = (0usize, false, at);
+                while kind(index).is_some() {
+                    if punct(index, "{") {
+                        depth += 1;
+                    } else if punct(index, "}") {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else if depth == 1 && punct(index, ";") {
+                        sequence = true;
+                    }
+                    index += 1;
+                }
+                sequence && (punct(index + 1, ";") || punct(index + 1, "@"))
+            }
+            _ => false,
+        }
+    }
+
     fn parse_keep(&mut self) -> Option<KeepConstraint> {
         let start = self.current_span().0;
         self.bump(); // 'keep'
@@ -4302,6 +4407,8 @@ impl Parser {
                 args: first,
                 span: (start, self.last_end()),
             }
+        } else if let Some(rejected) = self.reject_temporal_constraint() {
+            rejected
         } else {
             self.parse_expr()?
         };
@@ -4734,7 +4841,10 @@ impl Parser {
                         if self.at_keyword("keep") {
                             keeping.push(self.parse_keep()?);
                         } else {
-                            let expr = self.parse_expr()?;
+                            let expr = match self.reject_temporal_constraint() {
+                                Some(rejected) => rejected,
+                                None => self.parse_expr()?,
+                            };
                             keeping.push(KeepConstraint {
                                 span: expr.span(),
                                 expr,
