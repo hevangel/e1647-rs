@@ -469,3 +469,26 @@ fn copies_of_a_body_bind_per_receiver() {
         "{receivers:?}"
     );
 }
+
+/// Where a local may or may not have replaced a field of another kind, the
+/// use has no definite kind, so the pass reports nothing. Block scoping
+/// read the field here and reported `E0220`, though the runtime reads the
+/// local.
+#[test]
+fn a_local_that_may_be_bound_leaves_the_kind_open() {
+    let source = |body: &str| {
+        format!(
+            "<'\nstruct s {{ !x: string; !c: bool; m() is {{ {body} var y: uint = x; }}; }};\n'>"
+        )
+    };
+    let codes = |body: &str| {
+        let parsed = e1647::parser::parse(&source(body));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        e1647::typing::check_types(&parsed.elaborate())
+            .into_iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(codes(""), ["E0220"]);
+    assert!(codes("if c { var x: uint = 1; };").is_empty());
+}
