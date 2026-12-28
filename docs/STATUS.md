@@ -291,7 +291,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   `E0419` ([RUNTIME_CONFIG.md](RUNTIME_CONFIG.md), COV-07). Item, cross and
   transition `using also` entries in `cover ... is also` extensions
   override the earlier item's options, with `prev` composing its filters;
-  `never` and the parenthesised form remain unsupported (COV-01).
+  the list may be parenthesised. `never` remains unsupported (COV-01).
   `covers.set_per_inst_for_struct`, `set_unicov_hier`,
   `set_cross_instance_collection` and `get_top_size_items` store and
   query a coverage hierarchy, and `run --coverage` prints cross-instance

@@ -304,7 +304,8 @@ categories/options report E0419 (COV-07,
 [../docs/RUNTIME_CONFIG.md](../docs/RUNTIME_CONFIG.md)). Item, cross and
 transition `using also` overrides in `cover ... is also` extensions
 replace the earlier item's options, with `prev` composing its filters;
-`never` and parenthesised `using also (...)` remain unsupported (COV-01).
+The option list may be parenthesised, `using also (...)`, an
+implementation decision. `never` remains unsupported (COV-01).
 `covers.set_per_inst_for_struct`, `covers.set_unicov_hier`,
 `covers.set_cross_instance_collection` and `covers.get_top_size_items`
 store and query a coverage hierarchy (`RunResult::runtime_config`), and
