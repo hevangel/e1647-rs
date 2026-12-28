@@ -211,7 +211,7 @@ injected histories remain the deterministic test seam.
 - Slice 5 (same-cycle samples, TMP-03): landed for event occurrences; the
   counting rules are below.
 - Slice 6 (rebinding/indexed paths, TMP-04): landed (rules above).
-- Slice 7 (HDL edges): not started; it is HDL-02.
+- Slice 7 (HDL edges): landed with HDL-02 (`hdl_sync`).
 
 ## Counting same-cycle occurrences (TMP-03)
 

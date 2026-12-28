@@ -193,7 +193,8 @@ simulator `ticks` ticks (a positive integer), and no `hdl_run` is needed.
 
 The `sync` fixture runs a free-running HDL clock with no hand-scheduled step;
 tests/hdl_profile.rs runs its injected-history twin. Native unit tests pin
-the call order with a test backend. The live half runs only in CI.
+the call order with a test backend. The live half runs only in CI, where it
+passed at 39c9236 (runs 52207676116 and 52207674482).
 
 ### Event-ordering contract (HDL-04)
 
@@ -328,8 +329,9 @@ and 52181586779).
 strings have no spelling for them, and mapping them to `x` would change the
 value silently. Signals wider than 256 bits are permanently outside the
 shipped bridge's profile; the `wider` fixture pins that the refusal leaves the
-session usable (HDL-09; its live case and the changed `mvl`, `wide` and
-`overflow` cases run only in CI).
+session usable (HDL-09). The live `mvl`, `wide`, `overflow` and `wider`
+cases run only in CI, where they passed at 39c9236 (runs 52207676116 and
+52207674482).
 
 New diagnostic: E0800, a vector width that differs from the port's declared
 bit width.
