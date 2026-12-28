@@ -20275,55 +20275,56 @@ impl<'a> Interp<'a> {
                 }
             }
             "hdl_set" => {
-                if values.len() != 2 {
+                let [path, value] = values.as_slice() else {
                     return Err(self.error(
                         "E0402",
                         format!("'hdl_set' expects 2 arguments, got {}", values.len()),
                         span,
                     ));
-                }
-                let [path, value] = values.as_slice() else {
-                    unreachable!("checked the count");
                 };
                 let Value::Str(path) = path else {
                     return Err(self.error("E0402", "hdl_set expects a signal path string", span));
                 };
-                let Some(value) = as_i64(value) else {
+                if !matches!(value, Value::Mvl(_)) && as_i128(value).is_none() {
                     return Err(self.error(
                         "E0402",
-                        "hdl_set expects an integer (or boolean) value",
+                        "hdl_set expects an integer (or boolean) or MVL vector value",
                         span,
                     ));
-                };
-                if self.hdl.is_none() {
-                    return Err(not_loaded());
                 }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().set(path, value, cycle) {
+                let Some(signals) = self.hdl.as_mut() else {
+                    return Err(not_loaded());
+                };
+                // The same transport as a `'path'` assignment (HDL-09).
+                let written = match value {
+                    Value::Mvl(vector) => signals.set_vector(path, vector, cycle),
+                    _ => signals.write_integer(path, as_i128(value).unwrap_or(0), None, cycle),
+                };
+                match written {
                     Ok(()) => Ok(Value::Void),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
             }
             "hdl_get" => {
-                if values.len() != 1 {
+                let [path] = values.as_slice() else {
                     return Err(self.error(
                         "E0402",
                         format!("'hdl_get' expects 1 argument, got {}", values.len()),
                         span,
                     ));
-                }
-                let [path] = values.as_slice() else {
-                    unreachable!("checked the count");
                 };
                 let Value::Str(path) = path else {
                     return Err(self.error("E0402", "hdl_get expects a signal path string", span));
                 };
-                if self.hdl.is_none() {
-                    return Err(not_loaded());
-                }
                 let cycle = self.cycle;
-                match self.hdl.as_mut().unwrap().get(path, cycle) {
-                    Ok(value) => Ok(Value::Int(value)),
+                let Some(signals) = self.hdl.as_mut() else {
+                    return Err(not_loaded());
+                };
+                // The same transport as a `'path'` read (HDL-09).
+                match signals.read(path, cycle) {
+                    Ok(crate::hdl::PortValue::Int(value)) => Ok(Value::Int(value)),
+                    Ok(crate::hdl::PortValue::Vector(vector)) => Ok(Value::Mvl(vector)),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
             }

@@ -276,9 +276,9 @@ Port boundary (`simple_port`, `port$`):
 - A `'path'` signal expression reads and writes like a port, without an
   element type: a read yields an integer or a `Value::Mvl`, and a write takes
   either.
-- `hdl_get` and `hdl_set` remain integer only. `hdl_get` of an X/Z or wide
-  signal reports the bridge's E0408 text, which the `wide` and `mvl` fixtures
-  pin.
+- `hdl_get` and `hdl_set` read and write like a `'path'` expression
+  (HDL-09): `hdl_get` yields an integer or a `Value::Mvl`, and `hdl_set`
+  takes either. The `wide` and `mvl` fixtures pin both.
 - Event-port edge sampling reads like a port, so a single X or Z bit is a
   sample. A signal of two or more bits with no integer value is an E0408.
 - A bound set of ports with no `hdl_path()` holds a written vector in the
@@ -295,16 +295,15 @@ value with `SET`. A 32-bit signal also takes values up to `0xffff_ffff`, and a
 wider signal takes any value that fits it; both go through `SETV`, zero- or
 sign-extended. A value that does not fit is an E0408 and nothing is written.
 A bridge without `CAPS` takes `SET` alone, and the E0408 says that it carries
-integers only. A signal wider than 256 bits cannot be written (the `GETV` of
-its width is a bridge error).
+integers only. A signal wider than 256 bits cannot be read or written: the
+bridge's refusal is an E0408 and the session stays usable.
 
 The injected history carries the same values (`InjectedSignals::at_vector`,
 `SignalSource::set_vector`, `SignalSource::write_integer`,
 `SignalSource::read`) and applies the live rules. A known injected vector of
 at most 32 bits reads as an integer, signed at exactly 32 bits like `GET`.
 Writes wider than 256 bits, writes of `MVL_U`/`W`/`N`, a vector of another
-width than the signal's, and `hdl_get`/`hdl_set` on a signal wider than 32
-bits are rejected. The history learns a signal's width from vectors recorded
+width than the signal's are rejected. The history learns a signal's width from vectors recorded
 for it, else from the port's explicit element width. With neither it takes
 only values of up to 32 bits and cannot apply a narrower signal's limit, so
 twins declare wide signals with `at_vector`.
@@ -325,9 +324,12 @@ bridge commands in `scripts/qualify_hdl.py`, runs only in the CI job
 passed in the same job with the `vector` fixture at d52901a (runs 52181589744
 and 52181586779).
 
-Reading a signal wider than 256 bits is a bridge error that ends the session.
-`MVL_U`, `MVL_W` and `MVL_N` cannot be written. HDL-09 owns these limits and
-the 32-bit integer limit of `hdl_get` and `hdl_set`.
+`MVL_U`, `MVL_W` and `MVL_N` are permanently rejected on writes: VPI binary
+strings have no spelling for them, and mapping them to `x` would change the
+value silently. Signals wider than 256 bits are permanently outside the
+shipped bridge's profile; the `wider` fixture pins that the refusal leaves the
+session usable (HDL-09; its live case and the changed `mvl`, `wide` and
+`overflow` cases run only in CI).
 
 New diagnostic: E0800, a vector width that differs from the port's declared
 bit width.

@@ -101,15 +101,31 @@ fn vector_write_diagnostics() {
     }
 }
 
+/// HDL-09: `hdl_get` and `hdl_set` carry what `'path'` carries.
 #[test]
-fn integer_reads_of_unknown_signals_stay_errors() {
+fn hdl_get_and_hdl_set_carry_vectors_and_wide_values() {
     let mut signals = InjectedSignals::new();
-    signals.at_vector("top.narrow", 0, vector("1xz0"));
-    let (output, diagnostics) = run(&program("out(hdl_get(\"top.narrow\"), \"\\n\");"), signals);
-    assert_eq!(output, "");
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert!(diagnostics[0].contains("E0408"), "{diagnostics:?}");
-    assert!(diagnostics[0].contains("4'b1xz0"), "{diagnostics:?}");
+    signals
+        .at_vector("top.narrow", 0, vector("1xz0"))
+        .at_vector("top.word", 0, vector(&"0".repeat(64)));
+    let (output, diagnostics) = run(
+        &program(
+            "out(hdl_get(\"top.narrow\"), \"\\n\"); hdl_set(\"top.narrow\", 4'bz01x); \
+             out(hdl_get(\"top.narrow\"), \"\\n\"); hdl_set(\"top.word\", 64'h1_0000_0001); \
+             out(hdl_get(\"top.word\"), \"\\n\"); hdl_set(\"top.bus\", 32'h8000_0000); \
+             out(hdl_get(\"top.bus\"), \"\\n\");",
+        ),
+        signals,
+    );
+    assert_eq!(diagnostics, Vec::<String>::new());
+    assert_eq!(
+        output,
+        format!(
+            "4'b1xz0\n4'bz01x\n64'b{}1{}1\n-2147483648\n",
+            "0".repeat(31),
+            "0".repeat(31)
+        )
+    );
 }
 
 #[test]
@@ -149,9 +165,11 @@ fn injected_writes_reject_what_the_bridge_rejects() {
         ("d.word$ = 4'bu000;", "MVL_U cannot be written"),
         ("'top.bus' = 4'b10w0;", "MVL_W cannot be written"),
         ("'top.bus' = 4'bn000;", "MVL_N cannot be written"),
-        ("hdl_set(\"top.bus\", 2147483648);", "signed 32-bit value"),
-        ("hdl_set(\"top.wide\", 1);", "from 1 to 32 bits"),
-        ("out(hdl_get(\"top.wide\"));", "from 1 to 32 bits"),
+        ("hdl_set(\"top.bus\", 4'bu000);", "MVL_U cannot be written"),
+        ("hdl_set(\"top.bus\", 4'b10w0);", "MVL_W cannot be written"),
+        ("hdl_set(\"top.bus\", 4'bn000);", "MVL_N cannot be written"),
+        ("hdl_set(\"top.bus\", 64'h1_0000_0000);", "knows no width"),
+        ("out(hdl_get(\"top.huge\"));", "from 1 to 256 bits"),
         ("'top.wide' = 4'bx000;", "width does not match"),
         ("'top.bus' = 64'h1_0000_0000;", "knows no width"),
         ("'top.wide' = 128'h1_0000_0000_0000_0000;", "does not fit"),
