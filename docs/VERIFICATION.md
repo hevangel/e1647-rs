@@ -6942,6 +6942,8 @@ the e runtime's 32-bit methods.
 - GEN-02 (partial): `tests/global_constraints.rs` covers `all_different`
   over fields and lists, wide linear sums, and E0407 for impossible and
   out-of-budget problems.
+- GEN-02 (wave 47, complete): the same file covers list sums, permutations
+  of constants, their E0407 cases and an unknown name in a sum key.
 - GEN-03: `tests/solve_semantics.rs` compares general-divisor predicates
   with the interpreter at every point of a small signed domain, including
   zero divisors, and checks generation around them.

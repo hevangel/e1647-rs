@@ -532,8 +532,9 @@ reading, nothing else.
   bounded seeded search and a partial-problem path in the default build
   (the Pumpkin backend was not exercised). Solver `Unsat` over the 31-bit
   domain of an unsized `int`/`uint` is no longer reported unless it holds
-  over the full type (GEN-01). `all_different` constrains generation and
-  wide linear problems take checked solver candidates (GEN-02, open). `gen`
+  over the full type (GEN-01). `all_different`, list sums and permutations
+  of constants constrain generation and wide linear problems take checked
+  solver candidates (GEN-02). `gen`
   of a nested path enforces enclosing and sibling constraints (GEN-04,
   open).
 - Sequence kinds such as `extend s_seq_kind_t: [INC]` (EX-14; the driver
@@ -547,9 +548,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 46,
-96 of its 140 tasks (68.6%) are checked; the 85% goal needs 119, a gap of
-23 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
+97 of its 140 tasks (69.3%) are checked; the 85% goal needs 119, a gap of
+22 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

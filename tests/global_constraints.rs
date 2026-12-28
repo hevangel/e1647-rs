@@ -98,3 +98,43 @@ fn an_unknown_receiver_of_all_different_is_diagnosed() {
             .any(|d| d.code == "E0204")
     );
 }
+
+#[test]
+fn list_sums_are_hit_exactly_and_within_bounds() {
+    assert_holds(
+        "l: list of byte; keep l.size() == 6; keep l.sum(it) == 700;",
+        "v.l.size() == 6 and v.l.sum(it) == 700",
+    );
+    assert_holds(
+        "l: list of int; keep l.size() in [3..5]; keep -10000 == l.sum(it);",
+        "v.l.size() >= 3 and v.l.size() <= 5 and v.l.sum(it) == -10000",
+    );
+    assert_holds(
+        "l: list of uint; keep l.size() == 10; keep l.sum(it) <= 100; keep 90 < l.sum(it);",
+        "v.l.sum(it) > 90 and v.l.sum(it) <= 100",
+    );
+}
+
+#[test]
+fn an_unreachable_list_sum_reports_no_solution() {
+    assert_no_solution("l: list of bit; keep l.size() == 3; keep l.sum(it) == 4;");
+    assert_no_solution("l: list of byte; keep l.sum(it) > 5; keep l.sum(it) < 5;");
+}
+
+#[test]
+fn a_permutation_of_constants_is_generated() {
+    assert_holds(
+        "l: list of uint; keep l.is_a_permutation({10; 20; 30; 40; 50; 60; 70; 80; 80});",
+        "v.l.size() == 9 and v.l.is_a_permutation({10; 20; 30; 40; 50; 60; 70; 80; 80})",
+    );
+    // An item the element type cannot hold is never generated.
+    assert_no_solution("l: list of uint(bits: 2); keep l.is_a_permutation({1; 7});");
+    assert_no_solution("l: list of uint; keep l.size() == 3; keep l.is_a_permutation({1; 2});");
+}
+
+#[test]
+fn an_unknown_name_in_a_sum_key_is_diagnosed() {
+    let parsed = e1647::parser::parse(&program("l: list of byte; keep l.sum(it + zz) == 3;", ""));
+    let checked = e1647::check::check_declarations(&parsed.declarations);
+    assert!(checked.iter().any(|d| d.code == "E0204"));
+}

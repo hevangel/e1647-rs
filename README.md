@@ -80,7 +80,8 @@ solver — and everything else falls back to rejection sampling (see
 `src/interp.rs` for the exact semantics and its honest limits). An unsized
 `int`/`uint` solver domain is 31 bits, so a solver `Unsat` is reported only
 when it also holds over the 32-bit type; otherwise `gen` samples.
-`all_different` over fields or a scalar list is a supported global constraint.
+`all_different` over fields or a scalar list, list `sum` against a constant and
+`is_a_permutation` of integer constants are supported global constraints.
 
 ```sh
 e1647 run --solver enumerate <source.e>  # bounded integer enumeration, including linear problems

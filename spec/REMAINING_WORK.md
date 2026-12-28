@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
+**Progress.** Wave 47 completed GEN-02 (list sums and permutations):
+97 of 140 tasks (69.3%) are checked and the 85% goal needs 119, 22 more.
+Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
 (68.6%) are checked and the 85% goal needs 119, 23 more. Wave 45 completed GEN-01 (solver and interpreter integer
@@ -667,7 +669,7 @@ limits.
   A joint solve too large to search no longer claims "unsatisfiable".
   Solution sets agree across backends; which solution a seed picks does
   not, and nothing requires it to.
-- [ ] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
+- [x] **GEN-02 (L) — Widen domains and add global constraints.** Remove the
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
   **Done when:** wide problems either solve within documented resource
@@ -678,9 +680,12 @@ limits.
   solver candidates, which the interpreter checks, after 100 failed samples.
   Resource bounds: 1000 samples, 200,000 search candidates, a 2^20
   enumeration product, 64 disjunction branches, total degree 4 and 64
-  `all_different` items. Remaining: other global forms (sums over lists,
-  permutations) and polynomial problems over wide domains, which the search
-  rarely solves.
+  `all_different` items. Wave 47: `keep <list>.sum(it) <op> <constant>`
+  and `keep <list>.is_a_permutation({..})` over integer constants generate
+  by construction and are then checked. Wide polynomial problems use the
+  search budget above and otherwise sample, ending in E0407 rather than a
+  changed meaning. Sums and permutations that depend on other fields are
+  only checked.
 - [x] **GEN-03 (L) — Generalize division and modulo.** Extend beyond bounded
   quotient/remainder shapes to general divisor expressions and negative
   operands. **Depends:** GEN-01. **Done when:** truncating-division

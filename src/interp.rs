@@ -1255,6 +1255,12 @@ struct GenerationDomains {
     /// List fields under `keep <list>.all_different(it)`, whose items are
     /// drawn without repetition.
     distinct: BTreeSet<String>,
+    /// List fields under `keep <list>.sum(it) <op> <constant>`: the
+    /// interval of totals the generated items are drawn to add up to.
+    sums: BTreeMap<String, (i128, i128)>,
+    /// List fields under `keep <list>.is_a_permutation({..})` over integer
+    /// constants, generated as a shuffle of those items.
+    permutations: BTreeMap<String, Vec<i128>>,
     /// Values a select draw fixed for bool and enum fields.
     fixed: BTreeMap<String, Value>,
 }
@@ -1338,6 +1344,14 @@ impl GenerationDomains {
 
     fn narrow_integers(&mut self, name: &str, allowed: Vec<(i128, i128)>) {
         narrow_integer_domain(&mut self.integers, name, allowed);
+    }
+
+    fn narrow_sum(&mut self, list: &str, (low, high): (i128, i128)) {
+        let total = self
+            .sums
+            .entry(list.to_string())
+            .or_insert((i128::MIN, i128::MAX));
+        *total = (total.0.max(low), total.1.min(high));
     }
 
     fn add_integer_alternatives(&mut self, alternatives: Vec<IntegerDomains>) {
@@ -8932,6 +8946,21 @@ impl<'a> Interp<'a> {
                     domains.distinct.insert(list.to_string());
                 }
             }
+            Expr::Call { callee, args, .. }
+                if !negated
+                    && matches!(callee.as_ref(), Expr::MemberAccess { name, .. } if name == "is_a_permutation") =>
+            {
+                if let Expr::MemberAccess { object, .. } = callee.as_ref()
+                    && let Some(list) = own_field_name(object)
+                    && let [Expr::ListConcat { items, .. }] = args.as_slice()
+                    && let Some(values) = items
+                        .iter()
+                        .map(|item| self.const_int_eval(item))
+                        .collect::<Option<Vec<_>>>()
+                {
+                    domains.permutations.insert(list.to_string(), values);
+                }
+            }
             // A negated compound expression can allow values from either
             // branch. Its individual leaves cannot narrow the domain.
             _ if negated => {}
@@ -8978,6 +9007,11 @@ impl<'a> Interp<'a> {
                 ..
             } => {
                 for (side, other) in [(lhs, rhs), (rhs, lhs)] {
+                    if let Some(list) = summed_list(side)
+                        && let Some(value) = self.const_int_eval(other)
+                    {
+                        domains.narrow_sum(list, (value, value));
+                    }
                     if let Some(target) = self.generation_target(side)
                         && let Some(value) = self.const_int_eval(other)
                     {
@@ -8996,6 +9030,18 @@ impl<'a> Interp<'a> {
                 ) =>
             {
                 for (side, other, direct) in [(lhs, rhs, true), (rhs, lhs, false)] {
+                    if let Some(list) = summed_list(side)
+                        && let Some(value) = self.const_int_eval(other)
+                    {
+                        let below = matches!(op, BinaryOp::Lt | BinaryOp::Le) == direct;
+                        let strict = i128::from(matches!(op, BinaryOp::Lt | BinaryOp::Gt));
+                        let range = if below {
+                            (i128::MIN, value.saturating_sub(strict))
+                        } else {
+                            (value.saturating_add(strict), i128::MAX)
+                        };
+                        domains.narrow_sum(list, range);
+                    }
                     let Some(target) = self.generation_target(side) else {
                         continue;
                     };
@@ -9786,6 +9832,11 @@ impl<'a> Interp<'a> {
         ty: &TypeExpr,
         domains: &GenerationDomains,
     ) -> Result<Value, ExecError> {
+        if let Some(values) = domains.permutations.get(field)
+            && let Some(list) = self.sample_permutation(ty, values)?
+        {
+            return Ok(list);
+        }
         if let Some(allowed) = domains.list_lengths.get(field)
             && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
         {
@@ -9811,6 +9862,9 @@ impl<'a> Interp<'a> {
             if domains.distinct.contains(field) {
                 self.make_items_distinct(&list, &element)?;
             }
+            if let Some(&total) = domains.sums.get(field) {
+                self.make_items_sum(&list, &element, total)?;
+            }
             return Ok(list);
         }
         if let Some(value) = domains.fixed.get(field) {
@@ -9825,7 +9879,84 @@ impl<'a> Interp<'a> {
         {
             self.make_items_distinct(&value, &element)?;
         }
+        if let Some(&total) = domains.sums.get(field)
+            && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
+        {
+            self.make_items_sum(&value, &element, total)?;
+        }
         Ok(value)
+    }
+
+    /// A shuffle of `values` as the list field's value; `None` when the
+    /// element type cannot hold them all, which leaves the field to
+    /// sampling and the constraint to reject it.
+    fn sample_permutation(
+        &mut self,
+        ty: &TypeExpr,
+        values: &[i128],
+    ) -> Result<Option<Value>, ExecError> {
+        let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0) else {
+            return Ok(None);
+        };
+        let Some((low, high)) = self.generation_int_range(&element)? else {
+            return Ok(None);
+        };
+        if values.iter().any(|value| !(low..=high).contains(value)) {
+            return Ok(None);
+        }
+        let mut items: Vec<Value> = values.iter().map(|&value| Value::Int(value)).collect();
+        self.shuffle_generated(&mut items);
+        Ok(Some(Value::List(ListValue {
+            items: Rc::new(RefCell::new(items)),
+            element: Some(element.render()),
+        })))
+    }
+
+    fn shuffle_generated(&mut self, items: &mut [Value]) {
+        for last in (1..items.len()).rev() {
+            let other = self.rng.below(last as u128 + 1) as usize;
+            items.swap(last, other);
+        }
+    }
+
+    /// Redraw the items of a generated integer list so they add up to a
+    /// total in `total`. Each draw stays near the average still needed.
+    /// A total the length cannot reach leaves the list as sampled.
+    fn make_items_sum(
+        &mut self,
+        list: &Value,
+        element: &TypeExpr,
+        total: (i128, i128),
+    ) -> Result<(), ExecError> {
+        let Value::List(list) = list else {
+            return Ok(());
+        };
+        let Some((low, high)) = self.generation_int_range(element)? else {
+            return Ok(());
+        };
+        let length = list.items.borrow().len() as i128;
+        let (Some(least), Some(most)) = (length.checked_mul(low), length.checked_mul(high)) else {
+            return Ok(());
+        };
+        let (from, to) = (total.0.max(least), total.1.min(most));
+        if from > to {
+            return Ok(());
+        }
+        // The interval is at most `length * 2^64` wide.
+        let mut remaining = from + self.rng.below((to - from) as u128 + 1) as i128;
+        let mut items = Vec::new();
+        for left in (0..length).rev() {
+            let average = remaining.div_euclid(left + 1);
+            let spread = (average - low).min(high - average);
+            let from = (average - spread).max(remaining - left * high);
+            let to = (average + spread).min(remaining - left * low).max(from);
+            let item = from + self.rng.below((to - from) as u128 + 1) as i128;
+            remaining -= item;
+            items.push(Value::Int(item));
+        }
+        self.shuffle_generated(&mut items);
+        *list.items.borrow_mut() = items;
+        Ok(())
     }
 
     /// Redraw repeated scalar items of a generated list. A list that cannot
@@ -25274,6 +25405,24 @@ fn generation_target(expr: &Expr) -> Option<GenerationTarget<'_>> {
         return None;
     }
     own_field_name(object).map(GenerationTarget::ListLength)
+}
+
+/// The list field of `<list>.sum(it)` (the key may be omitted).
+fn summed_list(expr: &Expr) -> Option<&str> {
+    let Expr::Call { callee, args, .. } = expr else {
+        return None;
+    };
+    let Expr::MemberAccess { object, name, .. } = callee.as_ref() else {
+        return None;
+    };
+    let plain_key = match args.as_slice() {
+        [] => true,
+        [Expr::Ident { name, .. }] => name == "it",
+        _ => false,
+    };
+    (name == "sum" && plain_key)
+        .then_some(object)
+        .and_then(|object| own_field_name(object))
 }
 
 /// The field named by `field`, `me.field` or `self.field`.
