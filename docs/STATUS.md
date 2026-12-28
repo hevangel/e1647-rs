@@ -374,7 +374,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | Interfaces: `interface`, `implementing`, casts, dynamic dispatch | 6.13 | E0414 for a missing implementation |
 | Templates rework: value parameters, `conditions`, `template extend`, derived defaults, template interfaces/numeric types | 8.2–8.7 | canonical instance names computed after binding |
 | Range-generated `~` fields, `rgf=`, the rgf routines | 6.9.7, 10.3.13, 18.6, 29.13 | reduced-set generation, deterministic concrete value |
-| `keep target chosen_from read_only(list)` | 10.5.8 | seeded uniform pick among satisfying elements |
+| `keep target chosen_from read_only(list)` | 10.5.8 | seeded uniform pick among satisfying elements; solved with the other fields of the same `gen` (GEN-08) |
 | Custom numeric types + `numeric_i` dispatch | 5.2.15, clause 31 | values by value; missing `numeric_*` method is E0418 |
 | Simple macros | 15 | expand before parsing; captures are validated per category (E0821 for `file`, `cmd` and unknown ones; group repetition E0820) |
 | `repeat until`, the `do` sugar | 20 | |
@@ -550,8 +550,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
-98 of its 140 tasks (70.0%) are checked; the 85% goal needs 119, a gap of
-21 tasks.
+99 of its 140 tasks (70.7%) are checked; the 85% goal needs 119, a gap of
+20 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

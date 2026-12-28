@@ -6724,31 +6724,6 @@ fn gen_chosen_from_empty_list_reports_e0417() {
 }
 
 #[test]
-fn gen_chosen_from_pointer_equality_constraint_is_e0402() {
-    // T6.1: a pointer-equality constraint on the chosen_from target is
-    // an unsupported shape, reported instead of silently ignored.
-    let result = run_source(
-        "\n\
-         struct packet_s { x: uint; };\n\
-         struct holder {\n    lps: list of packet_s;\n    p: packet_s;\n    q: packet_s;\n    \
-         keep p chosen_from read_only(lps);\n    keep p == q;\n};\n\
-         extend sys {\n    run() is also {\n        var h: holder = new;\n        \
-         var q: packet_s = new; h.lps.add(q);\n        \
-         gen h.p;\n    };\n};\n",
-        1,
-    );
-    let diagnostic = &result.diagnostics[0];
-    assert_eq!(diagnostic.code, "E0402");
-    assert!(
-        diagnostic
-            .render()
-            .contains("pointer-equality constraint on the target 'p' is not supported"),
-        "rendered: {}",
-        diagnostic.render()
-    );
-}
-
-#[test]
 fn gen_chosen_from_nongenerative_target_is_e0402() {
     // T6.1: the target must be a generative struct field — a `!` field
     // keeps its value and is never assigned by gen.

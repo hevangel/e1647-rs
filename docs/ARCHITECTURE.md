@@ -1033,7 +1033,10 @@ limits live in the PR bodies and the module headers.
 - **chosen_from (10.5.8)** — `Expr::ChosenFrom` (the `read_only`
   wrapper unwrapped at parse); gen substitutes each list element into
   the target slot, evaluates the other constraints per candidate, and
-  picks uniformly with the seeded RNG; contradictions report E0417.
+  picks uniformly with the seeded RNG; contradictions report E0417. In a
+  whole-object `gen` the target joins the connected field set (GEN-08):
+  after 100 failed attempts, or at once under a whole-object equality, the
+  element is chosen first and the other fields are solved around it.
 - **Custom numerics (5.2.15, clause 31)** — `Value::Custom { type_name,
   instance }` with value semantics (`bind_slot_value` mints a fresh
   instance and runs `numeric_assign`); operator/conversion/output
