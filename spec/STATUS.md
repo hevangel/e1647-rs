@@ -64,9 +64,9 @@ Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
 and declarations without instances create no monitors. Event paths, indexed
 ones included, bind where an attempt starts and an attempt keeps its binding
-(TMP-04; [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#rebinding-and-indexed-paths)). A top-level `detach` whose operand needs more
-than the current sampling point does not succeed; `delay` and `exec` parse
-and report specific E0120 diagnostics (TMP-06).
+(TMP-04; [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#rebinding-and-indexed-paths)). `detach`, `delay`
+and `exec` execute under the rules in
+[TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#detach-delay-and-exec) (TMP-06).
 Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
 edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
 `and`/`or` guards. A group that mixes `and` and `or` reports E0402, and

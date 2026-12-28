@@ -1422,6 +1422,10 @@ impl<'a> TypeChecker<'a> {
             TemporalExpr::True { expr } | TemporalExpr::EdgeSample { expr, .. } => {
                 self.infer(expr);
             }
+            TemporalExpr::Exec { te, body } => {
+                self.check_temporal(te);
+                self.check_body(body);
+            }
             TemporalExpr::Repeat { low, high, te, .. } => {
                 if let Some(low) = low {
                     self.infer(low);

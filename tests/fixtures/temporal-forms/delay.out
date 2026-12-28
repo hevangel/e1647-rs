@@ -1,0 +1,2 @@
+step 0step 1step 2head resumeddelay(0) did not waitstep 3clocked TCM: three units, not three clocksstep 4two delays resumedstep 5step 6two after astep 7step 8step 9dut_error: no a one unit after b
+Checking is complete - 1 DUT error(s).

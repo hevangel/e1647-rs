@@ -807,6 +807,8 @@ struct InstanceRule {
     /// attempts; an open range marks the binding in effect.
     windows: Vec<(u64, Option<u64>)>,
     rebind_failed: bool,
+    /// The sampling points whose `exec` blocks have run.
+    exec_seen: usize,
 }
 
 impl InstanceRule {
@@ -849,6 +851,8 @@ struct TemporalWaitSampling {
     /// The last cycle whose sampling points have all been checked.
     observed: u64,
     path: crate::timeline::PathCursor,
+    /// The `exec` blocks already run: (position, sampling point).
+    fired: BTreeSet<(usize, (u64, u32))>,
 }
 
 /// Completed evaluation nodes retain their values across a suspended call.
@@ -1674,6 +1678,8 @@ enum AtomicBoundary {
     /// `sort`, `sum`, ...; clause 27) run to completion over one list
     /// snapshot (EX-03).
     ListCallback,
+    /// A temporal expression's `exec` action block, run at a success.
+    TemporalExec,
 }
 
 impl AtomicBoundary {
@@ -1685,6 +1691,7 @@ impl AtomicBoundary {
             AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
             AtomicBoundary::TemporalSampling => "temporal sampling (12.1)",
             AtomicBoundary::ListCallback => "a list pseudo-method item expression (clause 27)",
+            AtomicBoundary::TemporalExec => "a temporal 'exec' action block",
         }
     }
 }
@@ -2614,8 +2621,37 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
                 .iter()
                 .any(|&(from, until)| from <= cycle && until.is_none_or(|until| cycle < until))
         };
-        let verdict = rule.monitor.observe_attempts(path, &callbacks, &may_start);
         let kind = format!("{:?}", rule.declaration.kind).to_lowercase();
+        // `exec` blocks run at each new point where their operand succeeds,
+        // before the rule's verdict there.
+        let mut actions = Vec::new();
+        let mut exec_error = None;
+        if !rule.te.exec_bodies().is_empty() {
+            for end in rule.exec_seen..path.len() {
+                match crate::temporal::exec_successes(
+                    &rule.te,
+                    &path[..=end],
+                    &may_start,
+                    &callbacks,
+                ) {
+                    Ok(found) => actions.extend(found.into_iter().map(|(_, body)| body)),
+                    Err(error) => exec_error = Some(error),
+                }
+            }
+            rule.exec_seen = path.len();
+        }
+        let verdict = rule.monitor.observe_attempts(path, &callbacks, &may_start);
+        let verdict = match exec_error {
+            Some(error) => Err(error),
+            None => verdict,
+        };
+        if !actions.is_empty() {
+            let (owner, view) = (rule.owner, rule.view.clone());
+            for body in actions {
+                run_rule_exec(interp, &body, &kind, owner, view.clone());
+            }
+        }
+        let rule = &mut interp.instance_rules[context];
         match verdict {
             Ok(failed) => {
                 let at_end = at_quit && rule.end.is_none() && rule.monitor.failed_at_end();
@@ -2643,6 +2679,29 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         if interp.instance_rules[context].retired {
             interp.release_sample_timeline(context as u64);
         }
+    }
+}
+
+/// Run one `exec` block of a rule on the declaring instance.
+fn run_rule_exec(
+    interp: &mut Interp,
+    body: &[Stmt],
+    kind: &str,
+    owner: usize,
+    view: Option<String>,
+) {
+    let mut frame = Frame {
+        method_owner: view,
+        ..Frame::default()
+    };
+    let result = interp.within_boundary(AtomicBoundary::TemporalExec, |interp| {
+        interp.exec_block(body, &mut frame, Some(owner))
+    });
+    if let Err(diagnostic) = result {
+        interp.output.push_str(&format!(
+            "{kind} rule exec block: {}\n",
+            diagnostic.render()
+        ));
     }
 }
 
@@ -16344,7 +16403,8 @@ impl<'a> Interp<'a> {
                 | TemporalExpr::Eventually(te)
                 | TemporalExpr::Detach(te)
                 | TemporalExpr::Repeat { te, .. }
-                | TemporalExpr::Group(te) => bind(interp, te, frame, me)?,
+                | TemporalExpr::Group(te)
+                | TemporalExpr::Exec { te, .. } => bind(interp, te, frame, me)?,
                 TemporalExpr::Sampled { te, event } => {
                     bind(interp, te, frame, me)?;
                     bind(interp, event, frame, me)?;
@@ -16483,6 +16543,7 @@ impl<'a> Interp<'a> {
             family: self.instance_rules.len(),
             windows: vec![(0, None)],
             rebind_failed: false,
+            exec_seen: 0,
         });
     }
 
@@ -16568,6 +16629,7 @@ impl<'a> Interp<'a> {
             family,
             windows: vec![(cycle, None)],
             rebind_failed: previous.rebind_failed,
+            exec_seen: 0,
         };
         self.instance_rules.push(member);
         // Edge samples compare with the previous cycle's value, which the
@@ -18528,6 +18590,7 @@ impl<'a> Interp<'a> {
                 frame: frame.clone(),
                 me,
                 observed: 0,
+                fired: BTreeSet::new(),
                 path: crate::timeline::PathCursor::scoped(scope),
             });
         let mut result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
@@ -18537,7 +18600,9 @@ impl<'a> Interp<'a> {
         if matches!(result, Ok(Flow::Suspend))
             && let Some(pending) = &mut self.pending_suspension
         {
-            pending.clock = clock;
+            // Time passes every cycle, whatever the clock: a `delay` must
+            // be checked then.
+            pending.clock = clock.filter(|_| !crate::temporal::contains_delay(&bound));
         }
         if !matches!(result, Ok(Flow::Suspend)) {
             self.temporal_wait_contexts.remove(&key);
@@ -18643,12 +18708,14 @@ impl<'a> Interp<'a> {
     /// can have gained a match since the last check. Preserve a match
     /// that occurred after the waiter's turn, without rescanning every
     /// old prefix on every scheduler turn.
+    /// Whether the wait's expression has succeeded, with the `exec` blocks
+    /// to run for the points examined, up to the success.
     fn temporal_wait_succeeded(
         &mut self,
         te: &crate::ast::TemporalExpr,
         start: usize,
         context: u64,
-    ) -> Result<bool, crate::temporal::EvalError> {
+    ) -> Result<(bool, Vec<Vec<Stmt>>), crate::temporal::EvalError> {
         let observed = self
             .temporal_wait_sampling
             .get(&context)
@@ -18669,15 +18736,64 @@ impl<'a> Interp<'a> {
         // been open then, and its samples or points may have changed.
         let first = states.partition_point(|state| state.point().0 < observed);
         let latest = states.last().map_or(0, |state| state.point().0);
+        let has_exec = !te.exec_bodies().is_empty();
+        let mut succeeded = false;
+        let mut fired = Vec::new();
         for end in first..states.len() {
+            if has_exec {
+                let point = states[end].point();
+                let found =
+                    crate::temporal::exec_successes(te, &states[..=end], &|_| true, &callbacks)?;
+                fired.extend(found.into_iter().map(|(at, body)| ((at, point), body)));
+            }
             if crate::temporal::succeeds(te, &states[..=end], &callbacks)? {
-                return Ok(true);
+                succeeded = true;
+                break;
             }
         }
+        let mut actions = Vec::new();
         if let Some(sampling) = self.temporal_wait_sampling.get_mut(&context) {
-            sampling.observed = latest;
+            if !succeeded {
+                sampling.observed = latest;
+            }
+            // A point of the open cycle is examined again: run once each.
+            for (key, body) in fired {
+                if sampling.fired.insert(key) {
+                    actions.push(body);
+                }
+            }
         }
-        Ok(false)
+        Ok((succeeded, actions))
+    }
+
+    /// Check a wait and run its due `exec` blocks in the waiting frame.
+    fn check_temporal_wait(
+        &mut self,
+        te: &crate::ast::TemporalExpr,
+        span: crate::ast::Span,
+        frame: &mut Frame,
+        me: Option<usize>,
+        sampling: (usize, u64),
+    ) -> Result<bool, ExecError> {
+        let (start, context) = sampling;
+        let (succeeded, actions) =
+            self.temporal_wait_succeeded(te, start, context)
+                .map_err(|err| {
+                    self.error(
+                        "E0402",
+                        format!("temporal wait cannot be evaluated: {err:?}"),
+                        span,
+                    )
+                })?;
+        for body in actions {
+            let flow = self.within_boundary(AtomicBoundary::TemporalExec, |this| {
+                this.exec_block(&body, frame, me)
+            })?;
+            if matches!(flow, Flow::Stop) {
+                self.stop_requested = true;
+            }
+        }
+        Ok(succeeded)
     }
 
     fn retire_temporal_waits(&mut self, coroutine: u64) {
@@ -18709,40 +18825,16 @@ impl<'a> Interp<'a> {
         let (start, context) = sampling;
         if self.suspend_eligible() {
             self.sample_temporal_values(te, frame, me, context);
-            match self.temporal_wait_succeeded(te, start, context) {
-                Ok(true) => return Ok(Flow::Normal),
-                Ok(false) => {
-                    return self.suspend_here(
-                        frame,
-                        span,
-                        false,
-                        self.cycle + 1,
-                        true,
-                        Some(start),
-                    );
-                }
-                Err(err) => {
-                    return Err(self.error(
-                        "E0402",
-                        format!("temporal wait cannot be evaluated: {err:?}"),
-                        span,
-                    ));
-                }
+            if self.check_temporal_wait(te, span, frame, me, sampling)? {
+                return Ok(Flow::Normal);
             }
+            return self.suspend_here(frame, span, false, self.cycle + 1, true, Some(start));
         }
         let mut waited = 0u64;
         loop {
             self.sample_temporal_values(te, frame, me, context);
-            match self.temporal_wait_succeeded(te, start, context) {
-                Ok(true) => return Ok(Flow::Normal),
-                Ok(false) => {}
-                Err(err) => {
-                    return Err(self.error(
-                        "E0402",
-                        format!("temporal wait cannot be evaluated: {err:?}"),
-                        span,
-                    ));
-                }
+            if self.check_temporal_wait(te, span, frame, me, sampling)? {
+                return Ok(Flow::Normal);
             }
             if self.wait_budget == 0 || waited >= TEMPORAL_WAIT_CYCLES {
                 return Err(self.error(
@@ -26736,7 +26828,8 @@ fn has_rebindable_event(te: &crate::ast::TemporalExpr) -> bool {
         | TemporalExpr::Eventually(te)
         | TemporalExpr::Detach(te)
         | TemporalExpr::Repeat { te, .. }
-        | TemporalExpr::Group(te) => has_rebindable_event(te),
+        | TemporalExpr::Group(te)
+        | TemporalExpr::Exec { te, .. } => has_rebindable_event(te),
     }
 }
 

@@ -1582,6 +1582,86 @@ pub enum TemporalExpr {
     /// the position where the enclosing sequence reaches it. The operand
     /// inherits the context sampling like any other sub-expression.
     Detach(Box<TemporalExpr>),
+    /// `te exec { actions }` — the actions run at each sampling point
+    /// where `te` succeeds.
+    Exec {
+        te: Box<TemporalExpr>,
+        body: Vec<Stmt>,
+    },
+}
+
+impl TemporalExpr {
+    /// The direct sub-expressions.
+    pub fn children(&self) -> Vec<&TemporalExpr> {
+        match self {
+            Self::EventRef { .. }
+            | Self::IndexedEventRef { .. }
+            | Self::Cycle
+            | Self::True { .. }
+            | Self::EdgeSample { .. } => Vec::new(),
+            Self::Sequence { items } => items.iter().collect(),
+            Self::Yield { lhs, rhs } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                vec![lhs, rhs]
+            }
+            Self::Sampled { te, event } => vec![te, event],
+            Self::Not(te)
+            | Self::Fail(te)
+            | Self::Eventually(te)
+            | Self::Group(te)
+            | Self::Detach(te)
+            | Self::Repeat { te, .. }
+            | Self::Exec { te, .. } => vec![te],
+        }
+    }
+
+    /// Every `exec` action block, at any depth.
+    pub fn exec_bodies(&self) -> Vec<&[Stmt]> {
+        let mut bodies: Vec<&[Stmt]> = self
+            .children()
+            .into_iter()
+            .flat_map(TemporalExpr::exec_bodies)
+            .collect();
+        if let Self::Exec { body, .. } = self {
+            bodies.push(body);
+        }
+        bodies
+    }
+
+    /// [`TemporalExpr::exec_bodies`] for rewriting passes.
+    pub fn exec_bodies_mut(&mut self) -> Vec<&mut Vec<Stmt>> {
+        match self {
+            Self::EventRef { .. }
+            | Self::IndexedEventRef { .. }
+            | Self::Cycle
+            | Self::True { .. }
+            | Self::EdgeSample { .. } => Vec::new(),
+            Self::Sequence { items } => items
+                .iter_mut()
+                .flat_map(TemporalExpr::exec_bodies_mut)
+                .collect(),
+            Self::Yield { lhs, rhs } | Self::And(lhs, rhs) | Self::Or(lhs, rhs) => {
+                let mut bodies = lhs.exec_bodies_mut();
+                bodies.extend(rhs.exec_bodies_mut());
+                bodies
+            }
+            Self::Sampled { te, event } => {
+                let mut bodies = te.exec_bodies_mut();
+                bodies.extend(event.exec_bodies_mut());
+                bodies
+            }
+            Self::Not(te)
+            | Self::Fail(te)
+            | Self::Eventually(te)
+            | Self::Group(te)
+            | Self::Detach(te)
+            | Self::Repeat { te, .. } => te.exec_bodies_mut(),
+            Self::Exec { te, body } => {
+                let mut bodies = te.exec_bodies_mut();
+                bodies.push(body);
+                bodies
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1593,6 +1673,9 @@ pub enum EdgeRoutine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatKind {
+    /// `delay(exp)`: that many units of simulation time, held as a repeat
+    /// of the global `cycle` that no sampling event applies to.
+    Delay,
     /// `[n]` / `[n..n]` fixed repeat.
     Fixed,
     /// `~[l..h]` true-match repeat.
