@@ -87,7 +87,7 @@ SITES = {
     ("src/interp.rs", "E0405", 7): (
         "call_table_manager_method",
         "Any table_manager method outside the implemented 32.3 subset",
-        "LANG-11; the two Excel readers are STD-02; non-goal for arbitrary "
+        "LANG-11; non-goal for arbitrary "
         "unknown names.",
     ),
     ("src/interp.rs", "E0405", 8): (
