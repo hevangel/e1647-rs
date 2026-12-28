@@ -1071,7 +1071,19 @@ limits live in the PR bodies and the module headers.
   group per data row with `<#…>` substitution (stack depth = number of
   `#`s, string literals included); `TableValue`/`TableRowValue` shared
   handles back the procedural API; file-read tables are cached and
-  read-only until copied.
+  read-only until copied. **Workbooks (STD-02).**
+  `excel_to_table(file, sheet, tag)`, `read_table_from_excel(file, sheet,
+  tag [, error_if_none])` and `read_all_tables_from_excel(file, sheet)`
+  read `.xlsx` (the default extension) with `src/xlsx.rs`: ZIP members
+  stored or deflated, shared and inline strings, Booleans, numbers as
+  stored and cached formula values. Within a sheet a table is laid out as
+  in csv: a tag row (first cell), the header, data rows and an empty row.
+  Short rows are padded to the header; `get_csv_line_num()` returns the
+  worksheet row. Styles are not read, so dates are serial numbers. `.xls`,
+  ZIP64, encryption and XML document types are refused; files and parts
+  are limited to 64 MiB and a sheet to 4,000,000 cells. No dependency is
+  added. The argument list of `read_all_tables_from_excel` is an
+  implementation decision.
 - **Annotations (35)** — `Annotation { name, attrs, span }` records on
   the node it precedes (declarations and the nine attachable member
   structs); attachments have no semantic effect; elab collects the

@@ -799,6 +799,17 @@ fn restore_binding(frame: &mut Frame, name: &str, value: Option<Value>, ty: Opti
     };
 }
 
+/// `get_csv_file_name`, `get_excel_file_name` or `get_excel_sheet_name`
+/// (32.3) of a table or row with this source.
+fn table_source_name(routine: &str, file: Option<&str>, sheet: Option<&str>) -> String {
+    let name = match (routine, sheet) {
+        ("get_csv_file_name", None) | ("get_excel_file_name", Some(_)) => file,
+        ("get_excel_sheet_name", _) => sheet,
+        _ => None,
+    };
+    name.unwrap_or_default().to_owned()
+}
+
 struct InstanceRule {
     // Dynamic rules monitor one contiguous activation interval.
     view: Option<String>,
@@ -1629,7 +1640,7 @@ struct Interp<'a> {
     /// cached and read-only — one shared value per (file, tag), so
     /// modifying it is the copy-first runtime error. Keyed by the
     /// resolved path and the tag.
-    table_cache: BTreeMap<(String, String), Rc<RefCell<crate::tables::TableValue>>>,
+    table_cache: BTreeMap<(String, Option<String>, String), Rc<RefCell<crate::tables::TableValue>>>,
     /// GEN-13: the unit instances whose own fields are being generated,
     /// each with the names of its unit-instance fields. A constraint
     /// conjunct over a path through one of those fields is deferred to
@@ -14402,7 +14413,7 @@ impl<'a> Interp<'a> {
                     Some(Value::Bool(flag)) => *flag,
                     _ => true,
                 };
-                self.read_table_from_csv_cached(file, tag, error_if_none, span)
+                self.read_table_cached(file, None, tag, error_if_none, span)
             }
             ("read_table_from_csv", _) => Err(self.error(
                 "E0402",
@@ -14414,25 +14425,38 @@ impl<'a> Interp<'a> {
                 let tables = crate::tables::read_csv_tables(&key).map_err(|err| {
                     self.error("E0401", format!("read_all_tables_from_csv: {err}"), span)
                 })?;
-                let items: Vec<Value> = tables
-                    .into_iter()
-                    .map(|entry| Value::Table(Rc::new(RefCell::new(entry.table))))
-                    .collect();
-                Ok(Value::List(ListValue {
-                    items: Rc::new(RefCell::new(items)),
-                    element: Some("table".to_owned()),
-                }))
+                Ok(Self::table_list(tables))
             }
             ("read_all_tables_from_csv", _) => Err(self.error(
                 "E0402",
                 "'table_manager.read_all_tables_from_csv' expects the file name",
                 span,
             )),
-            // The excel readers are the honest 32.3 stubs: no Excel
-            // reader exists in this stage.
-            ("read_table_from_excel", _) | ("read_all_tables_from_excel", _) => Err(self.error(
-                "E0419",
-                format!("'{name}()' is recognised (clause 32.3) but not implemented in this stage"),
+            ("read_table_from_excel", [Value::Str(file), Value::Str(sheet), Value::Str(tag)])
+            | (
+                "read_table_from_excel",
+                [Value::Str(file), Value::Str(sheet), Value::Str(tag), Value::Bool(_)],
+            ) => {
+                let error_if_none = match values.last() {
+                    Some(Value::Bool(flag)) => *flag,
+                    _ => true,
+                };
+                self.read_table_cached(file, Some(sheet), tag, error_if_none, span)
+            }
+            ("read_table_from_excel", _) => Err(self.error(
+                "E0402",
+                "'table_manager.read_table_from_excel' expects (file-name, sheet, tag [, error_if_none])",
+                span,
+            )),
+            ("read_all_tables_from_excel", [Value::Str(file), Value::Str(sheet)]) => {
+                let tables = crate::tables::read_excel_tables(file, sheet).map_err(|err| {
+                    self.error("E0401", format!("read_all_tables_from_excel: {err}"), span)
+                })?;
+                Ok(Self::table_list(tables))
+            }
+            ("read_all_tables_from_excel", _) => Err(self.error(
+                "E0402",
+                "'table_manager.read_all_tables_from_excel' expects (file-name, sheet)",
                 span,
             )),
             ("is_empty_line", [Value::Str(line)]) | ("is_table_end", [Value::Str(line)]) => {
@@ -14473,29 +14497,53 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// `table_manager.read_table_from_csv(file, tag [, error_if_none])`
-    /// (32.3): the file-read table is cached per run and read-only —
-    /// one shared value per (resolved path, tag). With
-    /// `error_if_none` FALSE a missing table reads as NULL.
-    fn read_table_from_csv_cached(
+    fn table_list(tables: Vec<crate::tables::CsvTable>) -> Value {
+        let items: Vec<Value> = tables
+            .into_iter()
+            .map(|entry| Value::Table(Rc::new(RefCell::new(entry.table))))
+            .collect();
+        Value::List(ListValue {
+            items: Rc::new(RefCell::new(items)),
+            element: Some("table".to_owned()),
+        })
+    }
+
+    /// `table_manager.read_table_from_csv` and `read_table_from_excel`
+    /// (32.3): the file-read table is cached per run and read-only, one
+    /// shared value per (resolved path, sheet, tag). With `error_if_none`
+    /// FALSE a missing table reads as NULL.
+    fn read_table_cached(
         &mut self,
         file: &str,
+        sheet: Option<&str>,
         tag: &str,
         error_if_none: bool,
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
-        let key = crate::tables::with_csv_extension(file);
-        let cache_key = (key.clone(), tag.to_owned());
+        let (routine, key) = match sheet {
+            Some(_) => (
+                "read_table_from_excel",
+                crate::tables::with_xlsx_extension(file),
+            ),
+            None => (
+                "read_table_from_csv",
+                crate::tables::with_csv_extension(file),
+            ),
+        };
+        let cache_key = (key.clone(), sheet.map(str::to_owned), tag.to_owned());
         if let Some(cached) = self.table_cache.get(&cache_key) {
             return Ok(Value::Table(cached.clone()));
         }
-        let tables = crate::tables::read_csv_tables(&key)
-            .map_err(|err| self.error("E0401", format!("read_table_from_csv: {err}"), span))?;
+        let tables = match sheet {
+            Some(sheet) => crate::tables::read_excel_tables(&key, sheet),
+            None => crate::tables::read_csv_tables(&key),
+        }
+        .map_err(|err| self.error("E0401", format!("{routine}: {err}"), span))?;
         let Some(entry) = tables.into_iter().find(|entry| entry.tag == tag) else {
             if error_if_none {
                 return Err(self.error(
                     "E0401",
-                    format!("read_table_from_csv: no table '{tag}' in '{key}'"),
+                    format!("{routine}: no table '{tag}' in '{key}'"),
                     span,
                 ));
             }
@@ -14535,13 +14583,15 @@ impl<'a> Interp<'a> {
             Ok(())
         };
         match (name, values.as_slice()) {
-            ("get_csv_file_name", []) => Ok(Value::Str(
-                table.borrow().file_name.clone().unwrap_or_default(),
-            )),
-            ("get_excel_file_name", []) | ("get_excel_sheet_name", []) => {
-                // No Excel source exists in this stage: the empty
-                // answers (the csv readers never set one).
-                Ok(Value::Str(String::new()))
+            // A table comes from a csv file or from a worksheet; the
+            // other source's getters answer "".
+            ("get_csv_file_name" | "get_excel_file_name" | "get_excel_sheet_name", []) => {
+                let source = table.borrow();
+                Ok(Value::Str(table_source_name(
+                    name,
+                    source.file_name.as_deref(),
+                    source.sheet_name.as_deref(),
+                )))
             }
             ("get_columns_num", []) => Ok(Value::Int(table.borrow().columns.len() as i128)),
             ("get_column_name", [Value::Int(column)]) => {
@@ -14833,12 +14883,15 @@ impl<'a> Interp<'a> {
                 Ok(Value::Void)
             }
             ("get_csv_line_num", []) => Ok(Value::Int(row.borrow().line.unwrap_or(0) as i128)),
-            ("get_csv_file_name", []) => Ok(Value::Str(
-                row.borrow().file_name.clone().unwrap_or_default(),
-            )),
-            ("get_excel_file_name", []) | ("get_excel_sheet_name", []) => {
-                // No Excel source exists in this stage: the empty answers.
-                Ok(Value::Str(String::new()))
+            // A table comes from a csv file or from a worksheet; the
+            // other source's getters answer "".
+            ("get_csv_file_name" | "get_excel_file_name" | "get_excel_sheet_name", []) => {
+                let source = row.borrow();
+                Ok(Value::Str(table_source_name(
+                    name,
+                    source.file_name.as_deref(),
+                    source.sheet_name.as_deref(),
+                )))
             }
             ("copy_source_info_from", [Value::TableRow { row: other, .. }]) => {
                 let other = other.borrow().clone();

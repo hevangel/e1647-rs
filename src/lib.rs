@@ -46,3 +46,4 @@ pub mod tables;
 pub mod temporal;
 pub mod timeline;
 pub mod typing;
+mod xlsx;

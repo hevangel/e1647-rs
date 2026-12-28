@@ -153,19 +153,9 @@ SITES = {
         "STD-05",
     ),
     ("src/interp.rs", "E0419", 6): (
-        "call_table_manager_method",
-        "read_table_from_excel / read_all_tables_from_excel",
-        "STD-02",
-    ),
-    ("src/interp.rs", "E0419", 7): (
         "eval_inner",
         "Construction of every RECOGNIZED_REFLECTION_TYPES name",
         "STD-04, except the four 32.2 iterator types in STD-05",
-    ),
-    ("src/tables.rs", "E0419", 0): (
-        "expand_from_data",
-        "The table-operator form excel_to_table(...)",
-        "STD-02",
     ),
 }
 
@@ -174,9 +164,6 @@ DIRECT_NAMES = [
     ("skip_field", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
     ("skip_instance", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
     ("with_ports", "32.2", "src/interp.rs", "E0419", 5, "STD-05"),
-    ("read_table_from_excel", "32.3", "src/interp.rs", "E0419", 6, "STD-02"),
-    ("read_all_tables_from_excel", "32.3", "src/interp.rs", "E0419", 6, "STD-02"),
-    ("excel_to_table", "26.3", "src/tables.rs", "E0419", 0, "STD-02"),
 ]
 
 
@@ -396,13 +383,8 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
             f"{source_link('src/builtins.rs', entry['line'])} | {entry['task']} |"
         )
     add("")
-    add("## Related stubs outside this scan")
-    add("")
-    add("These are deliberately not counted as E0405/E0419 entries, but they")
-    add("belong to the same completion work:")
-    add("`table_row.get_excel_file_name()`/`get_excel_sheet_name()` return empty")
-    add("strings (STD-02). This inventory does not claim to enumerate every")
-    add("other diagnostic or approximation in the repository.")
+    add("This inventory does not claim to enumerate every other diagnostic or")
+    add("approximation in the repository.")
     add("")
     return "\n".join(out)
 

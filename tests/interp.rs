@@ -6701,33 +6701,6 @@ fn table_copy_is_writable_and_read_helpers_work() {
 }
 
 #[test]
-fn excel_table_readers_report_the_stub() {
-    // The excel readers are the honest 32.3 stubs: recognised, E0419
-    // at run time.
-    let parsed = e1647::parser::parse(
-        "extend sys {\n    \
-         run() is also {\n        \
-         table_manager.read_table_from_excel(\"f\", \"s\", \"t\");\n    };\n};\n",
-    );
-    assert!(parsed.diagnostics.is_empty(), "parse failed");
-    let elaborated = elaborate(&parsed.declarations);
-    assert!(elaborated.diagnostics.is_empty(), "elab failed");
-    let result = run(&elaborated, 1);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| d.render().contains("E0419")),
-        "expected the E0419 stub, got {:?}",
-        result
-            .diagnostics
-            .iter()
-            .map(|d| d.render())
-            .collect::<Vec<_>>()
-    );
-}
-
-#[test]
 fn gen_chosen_from_empty_list_reports_e0417() {
     // T6.1: an empty read-only list is a generation contradiction too.
     let result = run_source(

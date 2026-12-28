@@ -913,6 +913,7 @@ the work.
       stubs (`rerun()` was later implemented by LANG-14)
 - [x] Phase 9 — Tables (T9.1–T9.3): the `table … with { … }` preprocessor,
       `table from` operators + `csv_to_table`, the `table_manager` API
+      (`excel_to_table` and the Excel readers over `.xlsx` followed, STD-02)
 - [x] Phase 10 — Annotations (T10.1–T10.3): `annotation @name`, attaching
       annotations, the annotation API
 - [x] Phase 11 — Reflection catalogue (T11.1–T11.2): `E0419` stubs for the
