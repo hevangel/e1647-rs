@@ -868,8 +868,9 @@ Two diagnostics explain most of the current boundary behavior:
   runtime revalidates every determinant against the live instance before a
   qualified access. Chained modifiers and nested views compose; a determinant
   change after an earlier access invalidates the old subtype view.
-- General constraint solving: wide domains, division/modulo and temporal
-  constraints exceed the bounded linear/polynomial solvers. Soft
+- General constraint solving: wide domains and temporal constraints exceed
+  the bounded linear/polynomial solvers; general quotients and remainders
+  are searched as expression trees within the same bounds. Soft
   constraints relax by priority (later-declared wins; exact up to five per
   generation site, earlier ones grouped beyond that), a policy still
   awaiting reference confirmation. Full connected field sets remain

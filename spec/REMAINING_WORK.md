@@ -13,8 +13,8 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 45 completed GEN-01 (solver and interpreter integer
-semantics): 90 of 139 tasks (64.7%) are checked and the 85% goal needs 119,
-29 more. Wave 44 ticked TMP-10 after its live fixture passed in CI and
+semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) are checked and the 85% goal needs 119,
+28 more. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
 and the 85% goal needs 119, 30 more.
 Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
@@ -677,10 +677,20 @@ limits.
   `all_different` items. Remaining: other global forms (sums over lists,
   permutations) and polynomial problems over wide domains, which the search
   rarely solves.
-- [ ] **GEN-03 (L) — Generalize division and modulo.** Extend beyond bounded
+- [x] **GEN-03 (L) — Generalize division and modulo.** Extend beyond bounded
   quotient/remainder shapes to general divisor expressions and negative
   operands. **Depends:** GEN-01. **Done when:** truncating-division
   semantics are preserved and zero divisors/unsupported shapes are honest.
+  Wave 45: comparisons with any divisor expression and operands of either
+  sign translate to `BoolNode::Arithmetic`, evaluated by the enumeration and
+  search backends (Pumpkin declines it, so `Auto` uses them). A candidate
+  that divides by zero is rejected instead of aborting generation with
+  E0403; a constant zero divisor still reports E0403. Declined, and left to
+  sampling: a possibly zero divisor inside a disjunction, arithmetic that
+  could leave 32 bits, and a negative value beside an unsigned operand.
+  Tests: `general_divisors_agree_point_by_point` and
+  `generation_avoids_zero_divisors_and_reports_constant_ones` in
+  `tests/solve_semantics.rs`. Wide domains are bounded by GEN-02's budgets.
 - [ ] **GEN-04 (L) — Implement full connected field sets.** Replace the
   depth-two `gen <obj>` path rebasing with complete CFS construction and
   enforcement. **Depends:** GEN-01. **Done when:** arbitrary supported paths,

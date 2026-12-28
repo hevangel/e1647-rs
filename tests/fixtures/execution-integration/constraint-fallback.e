@@ -3,7 +3,7 @@ struct fallback_sample_s {
     b: uint(bits: 2);
 
     keep b in [1 .. 3];
-    keep a + b == 3 && a / b == 2;
+    keep a + b == 3 && (a >> 1) == 1;
 };
 struct unsigned_sample_s {
     code: uint(bits: 3);

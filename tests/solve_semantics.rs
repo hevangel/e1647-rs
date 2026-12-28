@@ -245,10 +245,6 @@ fn division_and_modulo_truncate_toward_zero_in_both_engines() {
     ] {
         translated += usize::from(check(predicate, vars));
     }
-    // Variable divisors are outside the IR and must be declined.
-    for predicate in ["a / b == 2", "a % b == 1", "b / b == 1"] {
-        assert!(!check(predicate, vars), "{predicate} must be declined");
-    }
     assert!(
         translated >= 6,
         "only {translated} division shapes translated"
@@ -666,4 +662,110 @@ extend sys {
         assert!(codes.is_empty(), "seed {seed}: {codes:?}");
         assert_eq!(output.trim(), "TRUE", "seed {seed}");
     }
+}
+
+#[test]
+fn general_divisors_agree_point_by_point() {
+    // GEN-03: variable and compound divisors, operands of either sign. A
+    // zero divisor satisfies neither a comparison nor its negation.
+    let vars: Vars = &[
+        ("a", "int(bits: 4)", (-8, 7)),
+        ("b", "int(bits: 3)", (-4, 3)),
+    ];
+    let bounds: BTreeMap<String, (i64, i64)> = vars
+        .iter()
+        .map(|(name, _, bounds)| (name.to_string(), *bounds))
+        .collect();
+    for predicate in [
+        "a / b == 2",
+        "a / b != 2",
+        "a % b == -1",
+        "a % b >= 1",
+        "a / (b + 1) < 0",
+        "7 / b == a",
+        "a / b + a % b == 1",
+        "a % (b * 2) == 1",
+        "-a / b > 1",
+        "(a + b) / 2 == b",
+        "a / b / b == 1",
+        "not (a / b == 1)",
+    ] {
+        let problem = translate(&parse_exprs(predicate), &bounds).expect(predicate);
+        let mut members = 0;
+        for a in -8..=7 {
+            for b in -4..=3 {
+                // Evaluate each point as a run of its own: a zero divisor
+                // is a runtime error outside generation.
+                let source = format!(
+                    "extend sys {{ run() is also {{ var a: int(bits: 4) = {a}; \
+                     var b: int(bits: 3) = {b}; if {predicate} {{ out(\"yes\"); }}; }}; }};"
+                );
+                let member = run_source(&source, 0).0.trim() == "yes";
+                members += usize::from(member);
+                let mut pinned = problem.clone();
+                for var in &mut pinned.vars {
+                    let value = if var.name == "a" { a } else { b };
+                    (var.lower, var.upper) = (value, value);
+                }
+                let outcome = Solver::Enumerate.solve(&pinned, 0);
+                assert_eq!(
+                    matches!(outcome, SolveOutcome::Solved(_)),
+                    member,
+                    "{predicate} at ({a}, {b}): {outcome:?}"
+                );
+            }
+        }
+        assert!(members > 0, "{predicate} is vacuous");
+    }
+}
+
+#[test]
+fn possibly_zero_divisors_in_disjunctions_are_declined() {
+    let bounds = BTreeMap::from([("a".to_string(), (-8, 7)), ("b".to_string(), (-4, 3))]);
+    for predicate in [
+        "b == 0 || a / b == 2",
+        "a / b == 2 || b == 0",
+        "not (a / b == 2 && a > 0)",
+        "a / 0 == 1",
+        "a % (1 - 1) == 1",
+    ] {
+        let translated = translate(&parse_exprs(predicate), &bounds);
+        // `1 - 1` is not folded: the interpreter reports it at run time.
+        if predicate == "a % (1 - 1) == 1" {
+            continue;
+        }
+        assert!(translated.is_err(), "{predicate}: {translated:?}");
+    }
+}
+
+#[test]
+fn generation_avoids_zero_divisors_and_reports_constant_ones() {
+    let generate = |members: &str| {
+        format!(
+            "struct s {{ {members} }};\n\
+             extend sys {{ run() is also {{ var v: s; gen v; out(v.b != 0); }}; }};"
+        )
+    };
+    for members in [
+        "a: uint(bits: 8); b: uint(bits: 3); keep a / b == 7;",
+        "a: uint(bits: 8); b: uint(bits: 3); keep a % b == 2;",
+        "a: int(bits: 8); b: int(bits: 8); keep a / b == -3; keep a % b == -2;",
+        "a: int(bits: 8); b: int(bits: 8); keep a % (b + 1) == -2; keep b != 0;",
+        // A disjunction is sampled, and candidates with b == 0 are rejected.
+        "a: int(bits: 4); b: int(bits: 3); keep a / b == 1 || a / b == -1;",
+    ] {
+        for seed in 0..12 {
+            let (output, codes) = run_source(&generate(members), seed);
+            assert!(codes.is_empty(), "{members} seed {seed}: {codes:?}");
+            assert_eq!(output.trim(), "TRUE", "{members} seed {seed}");
+        }
+    }
+    let (output, codes) = run_source(&generate("b: uint(bits: 3); keep b / 0 == 1;"), 1);
+    assert_eq!((output.as_str(), codes), ("", vec!["E0403"]));
+    // Only a zero divisor would satisfy the other constraint.
+    let (output, codes) = run_source(
+        &generate("a: uint(bits: 3); b: uint(bits: 3); keep b == 0; keep a / b == 1;"),
+        1,
+    );
+    assert_eq!((output.as_str(), codes), ("", vec!["E0407"]));
 }

@@ -455,13 +455,11 @@ fn translate_range_with_expression_bounds() {
 #[test]
 fn translate_rejects_unsupported_shapes() {
     let bounds = bounds_from(&[("a", (0, 10))]);
-    for source in [
-        "a / a == 4",
-        "a / 0 == 4",
-        "a / 2 == -1",
-        "a / -5 == 2",
-        "a % 0 == 1",
-    ] {
+    // Literal shapes outside the range forms take the general one (GEN-03).
+    for source in ["a / a == 4", "a / 2 == -1"] {
+        assert!(translate(&parse_exprs(source), &bounds).is_ok(), "{source}");
+    }
+    for source in ["a / 0 == 4", "a / -5 == 2", "a % 0 == 1"] {
         assert!(matches!(
             translate(&parse_exprs(source), &bounds),
             Err(TranslationError::Unsupported(_))

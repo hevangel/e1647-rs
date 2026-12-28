@@ -8065,7 +8065,17 @@ impl<'a> Interp<'a> {
             }
             let mut empty_frame = Frame::default();
             let frame = frame.as_deref_mut().unwrap_or(&mut empty_frame);
-            match self.eval(predicate, frame, Some(index))? {
+            let value = match self.eval(predicate, frame, Some(index)) {
+                // A candidate that divides by zero does not satisfy the
+                // constraint; a constant zero divisor is reported.
+                Err(ExecError::Diagnostic(error))
+                    if error.code == "E0403" && has_variable_divisor(predicate) =>
+                {
+                    return Ok(false);
+                }
+                value => value?,
+            };
+            match value {
                 Value::Bool(true) => {}
                 Value::Bool(false) => return Ok(false),
                 _ => {
@@ -26409,6 +26419,26 @@ fn unsat_verdict(
         crate::solve::SolveOutcome::Unsat
     } else {
         crate::solve::SolveOutcome::Unsupported
+    }
+}
+
+/// Whether the constraint has a quotient or remainder by something other
+/// than a literal, so that another candidate may avoid a zero divisor.
+fn has_variable_divisor(expr: &Expr) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } | Expr::Unary { expr, .. } => has_variable_divisor(expr),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let mut divisor = rhs.as_ref();
+            while let Expr::Paren { expr, .. } | Expr::Unary { expr, .. } = divisor {
+                divisor = expr;
+            }
+            (matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                && !matches!(divisor, Expr::IntLiteral { .. } | Expr::BitLiteral { .. }))
+                || has_variable_divisor(lhs)
+                || has_variable_divisor(rhs)
+        }
+        Expr::InSet { element, .. } => has_variable_divisor(element),
+        _ => false,
     }
 }
 

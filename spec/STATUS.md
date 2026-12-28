@@ -269,6 +269,10 @@ constrain generation (GEN-02). A constraint list too wide for exact solving
 takes checked solver candidates after 100 failed samples, within the search
 budget; beyond it `gen` reports E0407.
 
+Quotients and remainders with any divisor expression solve with truncation
+toward zero (GEN-03). A generation candidate that divides by zero is
+rejected; a constant zero divisor reports E0403.
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional

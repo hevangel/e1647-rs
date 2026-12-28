@@ -13,7 +13,9 @@
 //! (total degree capped at 4).
 //! Bounded integer quotient comparisons with nonzero literal divisors
 //! translate to inclusive ranges. Remainder equalities translate to
-//! bounded disjunctions of matching values or a single congruence.
+//! bounded disjunctions of matching values or a single congruence. Other
+//! quotient and remainder comparisons ([`BoolNode::Arithmetic`]) are
+//! evaluated as expression trees by the built-in search backends.
 //!
 //! Both built-in backends implement [`SolverBackend`]. [`Solver::Enumerate`]
 //! searches bounded integer assignments in seeded order, including polynomial
@@ -82,15 +84,148 @@ pub enum BoolNode {
         remainder: i64,
         cmp: Cmp,
     },
+    /// A comparison of expressions with a quotient or remainder that the
+    /// other atoms cannot express: any divisor, operands of either sign.
+    /// An assignment that divides by zero satisfies no comparison, and
+    /// neither does its negation.
+    Arithmetic {
+        lhs: Box<Term>,
+        rhs: Box<Term>,
+        cmp: Cmp,
+    },
     All(Vec<BoolNode>),
     Any(Vec<BoolNode>),
 }
 
+/// An integer expression over the problem variables. Division and remainder
+/// truncate toward zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Term {
+    Constant(i64),
+    Variable(String),
+    Negate(Box<Term>),
+    Add(Box<Term>, Box<Term>),
+    Sub(Box<Term>, Box<Term>),
+    Mul(Box<Term>, Box<Term>),
+    Div(Box<Term>, Box<Term>),
+    Rem(Box<Term>, Box<Term>),
+}
+
+impl Term {
+    fn operands(&self) -> [Option<&Term>; 2] {
+        match self {
+            Term::Constant(_) | Term::Variable(_) => [None, None],
+            Term::Negate(inner) => [Some(inner), None],
+            Term::Add(a, b)
+            | Term::Sub(a, b)
+            | Term::Mul(a, b)
+            | Term::Div(a, b)
+            | Term::Rem(a, b) => [Some(a), Some(b)],
+        }
+    }
+
+    /// The value under `map`; `None` when a variable is unassigned, and
+    /// `Some(None)` for a zero divisor or an overflow.
+    fn value(&self, map: &BTreeMap<&str, i128>) -> Option<Option<i128>> {
+        let (a, b) = match self.operands() {
+            [None, _] => {
+                return match self {
+                    Term::Constant(value) => Some(Some(i128::from(*value))),
+                    Term::Variable(name) => map.get(name.as_str()).map(|value| Some(*value)),
+                    _ => Some(None),
+                };
+            }
+            [Some(a), None] => return Some(a.value(map)?.and_then(i128::checked_neg)),
+            [Some(a), Some(b)] => (a.value(map)?, b.value(map)?),
+        };
+        let (Some(a), Some(b)) = (a, b) else {
+            return Some(None);
+        };
+        Some(match self {
+            Term::Add(..) => a.checked_add(b),
+            Term::Sub(..) => a.checked_sub(b),
+            Term::Mul(..) => a.checked_mul(b),
+            Term::Div(..) => a.checked_div(b),
+            Term::Rem(..) => a.checked_rem(b),
+            _ => None,
+        })
+    }
+
+    /// An interval containing every value over the variable bounds. `None`
+    /// when the term or a subterm can leave the signed 32-bit range, or
+    /// names an unknown variable.
+    fn interval(&self, vars: &[BoundedInt]) -> Option<(i128, i128)> {
+        let (low, high) = match self {
+            Term::Constant(value) => (i128::from(*value), i128::from(*value)),
+            Term::Variable(name) => {
+                let var = vars.iter().find(|var| &var.name == name)?;
+                (i128::from(var.lower), i128::from(var.upper))
+            }
+            Term::Negate(inner) => {
+                let (low, high) = inner.interval(vars)?;
+                (-high, -low)
+            }
+            Term::Add(a, b) => {
+                let (a, b) = (a.interval(vars)?, b.interval(vars)?);
+                (a.0 + b.0, a.1 + b.1)
+            }
+            Term::Sub(a, b) => {
+                let (a, b) = (a.interval(vars)?, b.interval(vars)?);
+                (a.0 - b.1, a.1 - b.0)
+            }
+            Term::Mul(a, b) => {
+                let (a, b) = (a.interval(vars)?, b.interval(vars)?);
+                let products = [a.0 * b.0, a.0 * b.1, a.1 * b.0, a.1 * b.1];
+                (
+                    products.into_iter().fold(i128::MAX, i128::min),
+                    products.into_iter().fold(i128::MIN, i128::max),
+                )
+            }
+            // Neither a quotient nor a remainder exceeds the dividend.
+            Term::Div(a, b) | Term::Rem(a, b) => {
+                let (a, _) = (a.interval(vars)?, b.interval(vars)?);
+                let magnitude = a.0.abs().max(a.1.abs());
+                if a.0 >= 0 && b.interval(vars)?.0 >= 0 {
+                    (0, magnitude)
+                } else {
+                    (-magnitude, magnitude)
+                }
+            }
+        };
+        (low >= i128::from(i32::MIN) && high <= i128::from(i32::MAX)).then_some((low, high))
+    }
+
+    /// Whether some divisor inside the term may be zero.
+    fn may_divide_by_zero(&self, vars: &[BoundedInt]) -> bool {
+        let here = match self {
+            Term::Div(_, divisor) | Term::Rem(_, divisor) => divisor
+                .interval(vars)
+                .is_none_or(|(low, high)| low <= 0 && high >= 0),
+            _ => false,
+        };
+        here || self
+            .operands()
+            .into_iter()
+            .flatten()
+            .any(|term| term.may_divide_by_zero(vars))
+    }
+
+    fn collect_variables(&self, names: &mut BTreeSet<String>) {
+        if let Term::Variable(name) = self {
+            names.insert(name.clone());
+        }
+        for term in self.operands().into_iter().flatten() {
+            term.collect_variables(names);
+        }
+    }
+}
+
 impl BoolNode {
-    /// Whether the tree contains a polynomial atom.
+    /// Whether the tree contains a polynomial or general arithmetic atom,
+    /// which only the built-in search backends evaluate.
     fn has_polynomial(&self) -> bool {
         match self {
-            BoolNode::Poly(_) => true,
+            BoolNode::Poly(_) | BoolNode::Arithmetic { .. } => true,
             BoolNode::Atom(_) | BoolNode::Remainder { .. } => false,
             BoolNode::All(children) | BoolNode::Any(children) => {
                 children.iter().any(BoolNode::has_polynomial)
@@ -111,6 +246,10 @@ impl BoolNode {
             }
             BoolNode::Remainder { field, .. } => {
                 names.insert(field.clone());
+            }
+            BoolNode::Arithmetic { lhs, rhs, .. } => {
+                lhs.collect_variables(names);
+                rhs.collect_variables(names);
             }
             BoolNode::All(children) | BoolNode::Any(children) => {
                 for child in children {
@@ -274,12 +413,36 @@ pub fn translate_with_signed(
                 "a possibly negative value meets an unsigned operand",
             ));
         }
-        constraints_nodes.push(translate_bool(constraint, bounds)?);
+        let node = translate_bool(constraint, bounds)?;
+        if disjoins_zero_division(&node, &vars, false) {
+            // The interpreter rejects a candidate that divides by zero,
+            // even when another branch of the disjunction would hold.
+            return Err(TranslationError::Unsupported(
+                "a possibly zero divisor inside a disjunction",
+            ));
+        }
+        constraints_nodes.push(node);
     }
     Ok(Problem {
         vars,
         constraints: constraints_nodes,
     })
+}
+
+/// Whether a disjunction holds an atom that may divide by zero.
+fn disjoins_zero_division(node: &BoolNode, vars: &[BoundedInt], inside: bool) -> bool {
+    match node {
+        BoolNode::Arithmetic { lhs, rhs, .. } => {
+            inside && (lhs.may_divide_by_zero(vars) || rhs.may_divide_by_zero(vars))
+        }
+        BoolNode::All(children) => children
+            .iter()
+            .any(|child| disjoins_zero_division(child, vars, inside)),
+        BoolNode::Any(children) => children
+            .iter()
+            .any(|child| disjoins_zero_division(child, vars, true)),
+        BoolNode::Atom(_) | BoolNode::Poly(_) | BoolNode::Remainder { .. } => false,
+    }
 }
 
 /// Translate the constraints that the IR can express and leave the rest to
@@ -603,6 +766,9 @@ fn node_precision_safe(node: &BoolNode, vars: &[BoundedInt]) -> bool {
         } => {
             i128::from(*divisor).abs() <= i128::from(i32::MAX)
                 && i128::from(*remainder).abs() <= i128::from(i32::MAX)
+        }
+        BoolNode::Arithmetic { lhs, rhs, .. } => {
+            lhs.interval(vars).is_some() && rhs.interval(vars).is_some()
         }
         BoolNode::All(nodes) | BoolNode::Any(nodes) => {
             nodes.iter().all(|node| node_precision_safe(node, vars))
@@ -932,9 +1098,98 @@ fn translate_comparison(
         Ok(linear) => Ok(BoolNode::Atom(linear)),
         Err(atom_error) => match polynomial_comparison(expr, bounds) {
             Ok(polynomial) => Ok(BoolNode::Poly(polynomial)),
-            Err(_) => Err(atom_error),
+            Err(_) => arithmetic_comparison(expr, bounds).ok_or(atom_error),
         },
     }
+}
+
+/// The general form of a comparison that contains a quotient or remainder;
+/// `None` for other shapes. A divisor that is always zero is left to the
+/// interpreter, which reports it.
+fn arithmetic_comparison(expr: &Expr, bounds: &BTreeMap<String, (i64, i64)>) -> Option<BoolNode> {
+    use crate::ast::BinaryOp;
+    let Expr::Binary { op, lhs, rhs, .. } = expr else {
+        return None;
+    };
+    let cmp = match op {
+        BinaryOp::Eq => Cmp::Eq,
+        BinaryOp::NotEq => Cmp::Ne,
+        BinaryOp::Lt => Cmp::Lt,
+        BinaryOp::Le => Cmp::Le,
+        BinaryOp::Gt => Cmp::Gt,
+        BinaryOp::Ge => Cmp::Ge,
+        _ => return None,
+    };
+    let (mut divides, mut zero) = (false, false);
+    let lhs = term_of(lhs, bounds, &mut divides, &mut zero)?;
+    let rhs = term_of(rhs, bounds, &mut divides, &mut zero)?;
+    let vars: Vec<BoundedInt> = bounds
+        .iter()
+        .map(|(name, (lower, upper))| BoundedInt {
+            name: name.clone(),
+            lower: *lower,
+            upper: *upper,
+        })
+        .collect();
+    // Arithmetic that could leave 32 bits wraps in the interpreter.
+    lhs.interval(&vars)?;
+    rhs.interval(&vars)?;
+    (divides && !zero).then(|| BoolNode::Arithmetic {
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        cmp,
+    })
+}
+
+fn term_of(
+    expr: &Expr,
+    bounds: &BTreeMap<String, (i64, i64)>,
+    divides: &mut bool,
+    zero: &mut bool,
+) -> Option<Term> {
+    use crate::ast::{BinaryOp, UnaryOp};
+    Some(match expr {
+        Expr::IntLiteral { text, .. } | Expr::BitLiteral { text, .. } => Term::Constant(
+            i64::try_from(crate::interp::parse_int_literal(text)?)
+                .ok()
+                .filter(|value| i32::try_from(*value).is_ok())?,
+        ),
+        Expr::Ident { name, .. } => {
+            bounds.get(name)?;
+            Term::Variable(name.clone())
+        }
+        Expr::Paren { expr, .. }
+        | Expr::Unary {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => term_of(expr, bounds, divides, zero)?,
+        Expr::Unary {
+            op: UnaryOp::Negate,
+            expr,
+            ..
+        } => Term::Negate(Box::new(term_of(expr, bounds, divides, zero)?)),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            let a = Box::new(term_of(lhs, bounds, divides, zero)?);
+            let b = Box::new(term_of(rhs, bounds, divides, zero)?);
+            match op {
+                BinaryOp::Add => Term::Add(a, b),
+                BinaryOp::Sub => Term::Sub(a, b),
+                BinaryOp::Mul => Term::Mul(a, b),
+                BinaryOp::Div | BinaryOp::Mod => {
+                    *divides = true;
+                    *zero |= b.interval(&[]) == Some((0, 0));
+                    if *op == BinaryOp::Div {
+                        Term::Div(a, b)
+                    } else {
+                        Term::Rem(a, b)
+                    }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// Restrict operands to signed 32-bit values so that the interpreter's
@@ -1122,6 +1377,11 @@ fn negate_node(node: BoolNode) -> Result<BoolNode, TranslationError> {
             cmp: flip_cmp(polynomial.cmp),
             ..polynomial
         })),
+        BoolNode::Arithmetic { lhs, rhs, cmp } => Ok(BoolNode::Arithmetic {
+            lhs,
+            rhs,
+            cmp: flip_cmp(cmp),
+        }),
         BoolNode::Remainder {
             field,
             divisor,
@@ -2216,6 +2476,11 @@ fn eval_partial_node(node: &BoolNode, map: &BTreeMap<&str, i128>) -> PartialEval
             Some(value) => holds(*cmp, value - i128::from(*remainder)),
             None => PartialEval::Unknown,
         },
+        BoolNode::Arithmetic { lhs, rhs, cmp } => match (lhs.value(map), rhs.value(map)) {
+            (Some(Some(a)), Some(Some(b))) => holds(*cmp, a.saturating_sub(b)),
+            (Some(None), _) | (_, Some(None)) => PartialEval::False,
+            _ => PartialEval::Unknown,
+        },
     }
 }
 
@@ -2269,7 +2534,9 @@ fn polynomial_value(polynomial: &Polynomial, map: &BTreeMap<&str, i128>) -> Opti
 /// Expand a linear node into flat conjunctions within the branch budget.
 fn branch_alternatives(node: &BoolNode) -> Option<Vec<Vec<BoolNode>>> {
     match node {
-        BoolNode::Atom(_) | BoolNode::Remainder { .. } => Some(vec![vec![node.clone()]]),
+        BoolNode::Atom(_) | BoolNode::Remainder { .. } | BoolNode::Arithmetic { .. } => {
+            Some(vec![vec![node.clone()]])
+        }
         BoolNode::Poly(_) => None,
         BoolNode::All(children) => conjunction_alternatives(children),
         BoolNode::Any(branches) => {
@@ -2504,7 +2771,7 @@ mod pumpkin_backend {
             // before the backend sees a problem; reaching one here is a
             // bug, and the caller falls back to rejection sampling for
             // it.
-            BoolNode::Any(_) | BoolNode::Poly(_) => Err(()),
+            BoolNode::Any(_) | BoolNode::Poly(_) | BoolNode::Arithmetic { .. } => Err(()),
         }
     }
 

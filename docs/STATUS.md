@@ -525,8 +525,8 @@ reading, nothing else.
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
   and bounded-enumerable non-linear subsets — polynomial products of
-  total degree ≤ 4 over capped domain products; wide domains, division
-  and modulo still defer to rejection sampling; `chosen_from` and the
+  total degree ≤ 4 over capped domain products, and quotients and
+  remainders with general divisors (GEN-03); wide domains still defer to rejection sampling; `chosen_from` and the
   rgf reduced sets are the sampling-side exceptions). Reactivated view units regenerate only on the next generation (GEN-23) and some small
   relation/list-size shapes that fell back to `E0407` (GEN-16) now use a
   bounded seeded search and a partial-problem path in the default build
@@ -546,8 +546,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 45,
-90 of its 139 tasks (64.7%) are checked; the 85% goal needs 119, a gap of
-29 tasks.
+91 of its 139 tasks (65.5%) are checked; the 85% goal needs 119, a gap of
+28 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

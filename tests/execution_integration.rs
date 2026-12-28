@@ -1019,10 +1019,10 @@ fn unsupported_constraint_reaches_the_solver_only_as_a_checked_partial_problem()
     use e1647::solve::{BoolNode, Problem, SolveOutcome, SolverBackend};
 
     // GEN-16: the translatable `keep b in [1 .. 3]` goes to the solver on
-    // its own, never the division constraint or the unsigned comparison.
+    // its own, never the shift constraint or the unsigned comparison.
     // The rejection sampler still checks every constraint, so a value the
     // solver offers for `b` that the full constraint list rejects (here
-    // `b == 3` with `a + b == 3 && a / b == 2`) is redrawn.
+    // `b == 3` with `a + b == 3 && (a >> 1) == 1`) is redrawn.
     struct PartialSolver(std::cell::Cell<u64>);
     impl SolverBackend for PartialSolver {
         fn solve(&self, problem: &Problem, _: u64) -> SolveOutcome {
