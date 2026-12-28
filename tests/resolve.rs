@@ -1461,3 +1461,32 @@ fn inherited_when_and_template_members_share_one_binding() {
     assert!(items.len() >= 2, "{items:?}");
     assert!(items.windows(2).all(|pair| pair[0] == pair[1]), "{items:?}");
 }
+
+/// Template declarations by name (TS-01): the model's index names the
+/// declaration the former scan found.
+#[test]
+fn template_declaration_lookups_match_the_former_scan() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let declarations = &parsed.declarations;
+        let model = ResolveModel::from_declarations(declarations);
+        for declaration in declarations {
+            let former = declarations.iter().find(|candidate| {
+                candidate.name == declaration.name
+                    && !candidate.template_params.is_empty()
+                    && candidate.template_extend.is_none()
+            });
+            let found = model.template_declaration(declarations, &declaration.name);
+            assert_eq!(
+                found.map(|d| d.name_span),
+                former.map(|d| d.name_span),
+                "{}: {}",
+                path.display(),
+                declaration.name
+            );
+            checked += usize::from(former.is_some());
+        }
+    });
+    assert!(checked > 10, "{checked}");
+}

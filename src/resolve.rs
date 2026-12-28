@@ -159,6 +159,9 @@ pub struct ResolveModel {
     /// Enumerands of the composed `type` declarations by name, one entry
     /// per declaring type in elaborated order, with the owning type.
     composed_enumerands: BTreeMap<String, Vec<(BindingId, String)>>,
+    /// Template declarations by name: the position of the first one in
+    /// the declaration list the model was built from.
+    templates: BTreeMap<String, usize>,
 }
 
 /// One composed type's binding, its position in the elaborated type list
@@ -244,6 +247,7 @@ impl ResolveModel {
             composed: BTreeMap::new(),
             composed_statics: BTreeMap::new(),
             composed_enumerands: BTreeMap::new(),
+            templates: BTreeMap::new(),
         }
     }
 
@@ -413,8 +417,13 @@ impl ResolveModel {
         model.modules = modules;
         let mut scopes: Vec<ScopeId> = Vec::with_capacity(declarations.len());
         // Slice 1: base declarations (module scope, order independent).
-        for (declaration, &module) in declarations.iter().zip(decl_modules) {
+        for (position, (declaration, &module)) in declarations.iter().zip(decl_modules).enumerate()
+        {
             model.current_module = module;
+            if !declaration.template_params.is_empty() && declaration.template_extend.is_none() {
+                let entry = model.templates.entry(declaration.name.clone());
+                entry.or_insert(position);
+            }
             let scope = if declaration.kind == DeclarationKind::Extend {
                 // Resolved in slice 2 once every base type is declared.
                 ScopeId(u32::MAX)
@@ -1227,6 +1236,17 @@ impl ResolveModel {
             }
             _ => Resolution::Unresolved,
         }
+    }
+
+    /// The template `name` (8.2) among `declarations`, which must be the
+    /// list this model was built from. Template extensions are not
+    /// templates.
+    pub fn template_declaration<'d>(
+        &self,
+        declarations: &'d [Declaration],
+        name: &str,
+    ) -> Option<&'d Declaration> {
+        declarations.get(*self.templates.get(name)?)
     }
 
     /// Every type-namespace binding with this name at module scope, in
