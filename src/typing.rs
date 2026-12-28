@@ -1754,12 +1754,10 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn static_field(&self, owner: &str, name: &str) -> Option<Ty> {
-        self.elaborated
-            .static_fields
-            .get(owner)?
-            .iter()
-            .find(|field| field.name == name)
-            .map(|field| self.type_of(&field.ty))
+        let namespace = crate::resolve::Namespace::Value;
+        let position = self.names.composed_static_index(owner, namespace, name)?;
+        let field = self.elaborated.static_fields.get(owner)?.get(position)?;
+        Some(self.type_of(&field.ty))
     }
 
     fn bare_static_field(&self, owner: &str, name: &str) -> Option<Ty> {
@@ -1775,11 +1773,13 @@ impl<'a> TypeChecker<'a> {
 
     /// Prefer the declaration over an extension that precedes it in the file.
     fn static_method(&self, owner: &str, name: &str) -> Option<&'a MethodDecl> {
-        let methods = self.elaborated.static_methods.get(owner)?;
+        let namespace = crate::resolve::Namespace::Method;
+        let first = self.names.composed_static_index(owner, namespace, name)?;
+        let methods = self.elaborated.static_methods.get(owner)?.get(first..)?;
         methods
             .iter()
             .find(|method| method.name == name && method.modifier.is_none())
-            .or_else(|| methods.iter().find(|method| method.name == name))
+            .or_else(|| methods.first())
     }
 
     /// A field or method name on a known receiver kind: the field's
@@ -2009,7 +2009,7 @@ impl<'a> TypeChecker<'a> {
                 let method = method.or_else(|| {
                     let owner = crate::elab::inherited_static_method_owner(
                         &self.elaborated.types,
-                        &self.elaborated.static_methods,
+                        self.names,
                         self.static_context?,
                         name,
                     )?;

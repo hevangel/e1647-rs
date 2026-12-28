@@ -11385,15 +11385,10 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let blocks: Vec<&MethodDecl> = self
-            .static_methods
-            .get(type_name)
-            .map(|methods| {
-                methods
-                    .iter()
-                    .filter(|method| method.name == name)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .static_methods_from(type_name, name)
+            .iter()
+            .filter(|method| method.name == name)
+            .collect();
         if blocks.is_empty() {
             return Err(self.error(
                 "E0401",
@@ -23693,7 +23688,7 @@ impl<'a> Interp<'a> {
     fn bare_static_method_owner(&self, name: &str) -> Option<&str> {
         crate::elab::inherited_static_method_owner(
             self.types,
-            self.static_methods,
+            self.names,
             self.static_context.as_deref()?,
             name,
         )
@@ -23741,7 +23736,7 @@ impl<'a> Interp<'a> {
         is_static: bool,
     ) -> Option<&'a MethodDecl> {
         let methods: &'a [MethodDecl] = if is_static {
-            self.static_methods.get(owner)?
+            self.static_methods_from(owner, name)
         } else {
             self.methods_from(owner, name)
         };
@@ -24719,6 +24714,18 @@ impl<'a> Interp<'a> {
             .names
             .composed_static_index(owner, Namespace::Value, name)?;
         self.static_fields.get(owner)?.get(position)
+    }
+
+    /// The static methods `owner` declares from the first one named
+    /// `name`, through the binding model; empty when it declares none.
+    fn static_methods_from(&self, owner: &str, name: &str) -> &'a [MethodDecl] {
+        let first = self
+            .names
+            .composed_static_index(owner, Namespace::Method, name);
+        match (first, self.static_methods.get(owner)) {
+            (Some(first), Some(methods)) => &methods[first..],
+            _ => &[],
+        }
     }
 
     /// The method `name` of a composed type, through the binding model.

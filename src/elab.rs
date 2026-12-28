@@ -3140,22 +3140,18 @@ impl<'a> Elaborator<'a> {
 /// type whose [`ElaboratedType::when_of`] is empty.
 pub(crate) fn inherited_static_method_owner<'a>(
     types: &'a [ElaboratedType],
-    methods: &'a BTreeMap<String, Vec<MethodDecl>>,
+    names: &crate::resolve::ResolveModel,
     start: &str,
     name: &str,
 ) -> Option<&'a str> {
-    let mut current = start;
+    let mut current = types.get(names.composed_type_index(start)?)?;
     for _ in 0..64 {
-        if let Some((owner, blocks)) = methods.get_key_value(current)
-            && blocks.iter().any(|method| method.name == name)
-        {
-            return Some(owner);
+        let declared =
+            names.composed_static_index(&current.name, crate::resolve::Namespace::Method, name);
+        if declared.is_some() {
+            return Some(&current.name);
         }
-        current = types
-            .iter()
-            .find(|ty| ty.name == current)?
-            .base
-            .as_deref()?;
+        current = types.get(names.composed_type_index(current.base.as_deref()?)?)?;
     }
     None
 }
