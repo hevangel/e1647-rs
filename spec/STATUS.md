@@ -87,7 +87,14 @@ Scoped `evaluate`/constructor actions, static methods and
 `on` blocks remain atomic and are outside this scheduled value-call support.
 A scheduled sequence body's `do` blocks until its driver's
 `get_next_item()`/`item_done`, and `do` of a sequence-typed field runs that
-sub-sequence (EX-05); sequence kinds are not implemented (EX-14).
+sub-sequence (EX-05).
+
+`extend <enum type>: [..];` adds enumerals (E0206 for a duplicate, E0981 for
+a type that is not enumerated). Sequence kinds are declared that way,
+described in `when KIND'kind` blocks and selected with
+`do s keeping { .kind == KIND }` (EX-14). The qualifier of
+`extend KIND'kind s_seq` is still ignored, so its members apply to every
+kind.
 Generation, coverage observation and check/expect failure actions are
 permanently atomic: a `wait` or `sync` reached there reports E0425, and one
 written directly in a failure action reports E0228 at check time (EX-04).

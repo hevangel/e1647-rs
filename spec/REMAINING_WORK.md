@@ -14,8 +14,8 @@ than disguised as defects.
 
 **Progress.** Wave 47 completed GEN-02 (list sums and permutations),
 GEN-04 (connected field sets), GEN-08 (`chosen_from`), GEN-09 (reduced
-sets) and GEN-11 (joint bounds): 101 of 140 tasks (72.1%) are checked and
-the 85% goal needs 119, 18 more.
+sets), GEN-11 (joint bounds) and EX-14 (sequence kinds): 102 of 140 tasks
+(72.9%) are checked and the 85% goal needs 119, 17 more.
 Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
@@ -1046,8 +1046,8 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   sub-sequence, and an idle driver ends the run phase (E0960, E0961;
   fixtures `handshake`, `idle-driver`, `never-taken`, `double-get`,
   `get-outside-tcm` and `sequences` under `tests/fixtures/testbench/`).
-  Rules in [ARCHITECTURE.md](../docs/ARCHITECTURE.md). Sequence kinds are
-  EX-14.
+  Rules in [ARCHITECTURE.md](../docs/ARCHITECTURE.md). Sequence kinds were
+  split out as EX-14.
 - [x] **EX-06 (M) — Close routine/list-method fallbacks.** Implement the
   remaining unsupported expression-taking forms and implicit index bindings
   currently diagnosed as E0405. **Done when:** the source-derived E0405
@@ -1139,11 +1139,15 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   that name must wait, `start` calls are exempt and `select` choices are
   not followed. Fixtures: `tests/fixtures/atomic-boundaries/sampling-error.*`,
   `sampled_operand_bodies.e` (three new E0229 lines).
-- [ ] **EX-14 (M): Implement sequence kinds.** `extend s_seq_kind_t: [INC]`
+- [x] **EX-14 (M): Implement sequence kinds.** `extend s_seq_kind_t: [INC]`
   does not parse (enumerated type extension is missing), and the sequence
   struct has no `kind` field, so a sequence cannot have named variants that
   `do` selects (found by EX-05). **Depends:** EX-05. **Done when:** kinds can
   be declared, selected by `keeping { .kind == INC }` and run, with fixtures.
+  Wave 47: enumerated type extension parses, sequences have a `kind` field
+  and a kind's `when` view runs. Tests: `tests/sequence_kinds.rs`. The
+  qualifier of `extend INC'kind s_seq` is still ignored for every struct
+  type, so variants are written as `when INC'kind` blocks.
 
 ## 5. Temporal and event semantics
 

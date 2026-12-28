@@ -98,6 +98,8 @@
 //! - `E0417` `chosen_from` contradiction (10.5.8): the read-only list is
 //!   empty, or none of its elements satisfies the other constraints on
 //!   paths through the target
+//! - `E0981` an `extend <type>: [..]` of a type that is not enumerated
+//!   (EX-14; raised by the checker)
 //! - `E0980` the joint generation of active `when` subtypes exceeds a
 //!   resource bound (GEN-11)
 //! - `E0317` a constraint involving a range-generated field whose shape
@@ -1411,6 +1413,8 @@ struct Interp<'a> {
     solve_calls: std::cell::Cell<u64>,
     /// How many pinned sub-object generations are on the stack (GEN-04).
     connected_depth: usize,
+    /// Sequences whose fields are being defaulted (EX-14).
+    defaulting_sequences: BTreeSet<&'a str>,
     solver: &'a dyn crate::solve::SolverBackend,
     output: String,
     depth: usize,
@@ -2183,6 +2187,7 @@ fn run_inner_ucd(
         seed,
         solve_calls: std::cell::Cell::new(0),
         connected_depth: 0,
+        defaulting_sequences: BTreeSet::new(),
         solver,
         output: String::new(),
         depth: 0,
@@ -2422,7 +2427,8 @@ fn run_inner_ucd(
         // revisited.
         let generated = interp.within_boundary(AtomicBoundary::Generation, |interp| {
             interp.call_phase_method(sequence_index, "pre_generate", &mut diagnostics);
-            interp.gen_object(sequence_index, &[])?;
+            // The started sequence is the MAIN variant (EX-14).
+            interp.gen_object(sequence_index, &[main_kind_keep()])?;
             let sys_tree: BTreeSet<usize> = interp.field_tree(sys_index).into_iter().collect();
             let tree: Vec<usize> = interp
                 .field_tree(sequence_index)
@@ -3370,6 +3376,11 @@ impl<'a> Interp<'a> {
                 if field.is_static {
                     continue;
                 }
+                // A sequence holding sequences of its own type (EX-14)
+                // defaults the nested one to NULL: each level would
+                // otherwise allocate the next without end.
+                let family = self.sequence_family(type_name);
+                let outermost = family.is_some_and(|name| self.defaulting_sequences.insert(name));
                 // Clause 6.9.1/6.9.4: initialize before init() and retain
                 // the type default if an initializer fails.
                 let value = match self.initial_field_value(field) {
@@ -3380,6 +3391,9 @@ impl<'a> Interp<'a> {
                     }
                 };
                 fields.push((field.name.clone(), value));
+                if outermost && let Some(name) = family {
+                    self.defaulting_sequences.remove(name);
+                }
             }
             for port in &ty.ports {
                 if let Some(hdl_path) = &port.hdl_path {
@@ -3474,6 +3488,43 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// A new object for the sequence-typed slot `name`.
+    fn new_sub_sequence(
+        &mut self,
+        name: &str,
+        slot_is_local: bool,
+        frame: &Frame,
+        me: usize,
+    ) -> Option<usize> {
+        let type_name = match self.declared_type_of(name, slot_is_local, frame, me)? {
+            TypeExpr::Named { name, .. } => name,
+            TypeExpr::WhenQualified { value, base, .. } => when_view_name(&value, &base)?,
+            _ => return None,
+        };
+        let family = self.sequence_family(&type_name)?;
+        let outermost = self.defaulting_sequences.insert(family);
+        let index = self.instantiate(&type_name);
+        if outermost {
+            self.defaulting_sequences.remove(family);
+        }
+        Some(index)
+    }
+
+    /// The sequence that `type_name` is, or is a kind view of.
+    fn sequence_family(&self, type_name: &str) -> Option<&'a str> {
+        let base = type_name.rsplit(' ').next()?;
+        let sequences: &'a [crate::elab::SequenceInfo] = self.sequences;
+        sequences
+            .iter()
+            .find(|sequence| sequence.name == base)
+            .map(|sequence| sequence.name.as_str())
+    }
+
+    fn is_defaulting_sequence(&self, type_name: &str) -> bool {
+        self.sequence_family(type_name)
+            .is_some_and(|name| self.defaulting_sequences.contains(name))
+    }
+
     fn default_for(&mut self, ty: &TypeExpr) -> Value {
         self.default_for_alias_depth(ty, 0)
     }
@@ -3559,7 +3610,7 @@ impl<'a> Interp<'a> {
                 {
                     return self.default_for_alias_depth(underlying, alias_depth + 1);
                 }
-                if self.depth > 100 {
+                if self.depth > 100 || self.is_defaulting_sequence(name) {
                     return Value::Void;
                 }
                 self.depth += 1;
@@ -3574,7 +3625,7 @@ impl<'a> Interp<'a> {
                 let Some(view_name) = when_view_name(value, base) else {
                     return Value::Void;
                 };
-                if self.depth > 100 {
+                if self.depth > 100 || self.is_defaulting_sequence(&view_name) {
                     return Value::Void;
                 }
                 self.depth += 1;
@@ -4898,6 +4949,21 @@ impl<'a> Interp<'a> {
         // A struct instance is randomized in place, recursively — under
         // the enclosing instance's constraints that reference it
         // (10.3.6-10.3.7's connected field sets).
+        // A NULL sub-sequence slot gets its object before `keeping`
+        // selects its kind (EX-14).
+        let current = match current {
+            Value::Void if !keeping.is_empty() => {
+                match self.new_sub_sequence(name, slot_is_local, frame, me_index) {
+                    Some(index) => {
+                        let value = Value::Object(index);
+                        self.store(slot_is_local, name, value.clone(), frame, me_index, span)?;
+                        value
+                    }
+                    None => Value::Void,
+                }
+            }
+            current => current,
+        };
         if let Value::Object(index) = current {
             let mut extra = Vec::new();
             for keep in keeping {
@@ -10904,8 +10970,11 @@ impl<'a> Interp<'a> {
     }
 
     fn is_sequence(&self, index: usize) -> bool {
+        // A sequence kind is a `when` subtype of the sequence (EX-14).
         let type_name = &self.instances[index].type_name;
-        self.sequences.iter().any(|seq| &seq.name == type_name)
+        self.sequences
+            .iter()
+            .any(|seq| self.type_is_a(type_name, &seq.name))
     }
 
     /// Whether `name` on `receiver` is the built-in `get_next_item()` of a
@@ -27079,6 +27148,29 @@ fn strip_path_conjuncts(expr: &Expr, fields: &[String]) -> Option<Expr> {
         }),
         _ if expr_touches_paths(expr, fields) => None,
         _ => Some(expr.clone()),
+    }
+}
+
+/// `keep kind == MAIN` for a sequence the run starts.
+fn main_kind_keep() -> KeepConstraint {
+    let span = origin_span();
+    let ident = |name: &str| {
+        Box::new(Expr::Ident {
+            name: name.to_owned(),
+            span,
+        })
+    };
+    KeepConstraint {
+        expr: Expr::Binary {
+            op: BinaryOp::Eq,
+            lhs: ident("kind"),
+            rhs: ident("MAIN"),
+            span,
+        },
+        is_soft: false,
+        is_bind: false,
+        annotations: Vec::new(),
+        span,
     }
 }
 

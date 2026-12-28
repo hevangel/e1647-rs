@@ -966,6 +966,45 @@ impl Parser {
             name_span: (start, start),
             value: None,
         }));
+        let enumerals = vec![members.pop().expect("MAIN enumeral")];
+        // The predefined `kind` field selects a sequence variant (EX-14).
+        // A generated sub-sequence is not the MAIN one unless constrained.
+        members.push(Member::Field(Field {
+            name: "kind".to_owned(),
+            name_span: (start, start),
+            ty: TypeExpr::Named {
+                name: kind.clone(),
+                span: (start, start),
+            },
+            physical: false,
+            no_gen: false,
+            range_gen: false,
+            is_const: false,
+            is_static: false,
+            is_instance: false,
+            is_inline: false,
+            init: None,
+            visibility: None,
+            annotations: Vec::new(),
+        }));
+        members.push(Member::Constraint(KeepConstraint {
+            expr: Expr::Binary {
+                op: BinaryOp::NotEq,
+                lhs: Box::new(Expr::Ident {
+                    name: "kind".to_owned(),
+                    span: (start, start),
+                }),
+                rhs: Box::new(Expr::Ident {
+                    name: "MAIN".to_owned(),
+                    span: (start, start),
+                }),
+                span: (start, start),
+            },
+            is_soft: true,
+            is_bind: false,
+            annotations: Vec::new(),
+            span: (start, start),
+        }));
         Some(vec![
             Declaration {
                 kind: DeclarationKind::Type,
@@ -984,7 +1023,7 @@ impl Parser {
                 implements: Vec::new(),
                 modifiers: Vec::new(),
                 annotations: Vec::new(),
-                members: vec![members.pop().expect("MAIN enumeral")],
+                members: enumerals,
                 span: (start, end),
             },
             Declaration {
@@ -1705,6 +1744,68 @@ impl Parser {
         })
     }
 
+    /// The enumerals between `[` and `]`, `name [= value]` each.
+    fn parse_enumeral_members(&mut self) -> Option<Vec<Member>> {
+        let mut members = Vec::new();
+        loop {
+            if self.at_punct("]") || self.peek().is_none() {
+                break;
+            }
+            let Some((enumeral_name, enumeral_span)) =
+                self.expect_identifier("E0102", "expected an enumeral name")
+            else {
+                break;
+            };
+            let value = if self.eat_punct("=") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            members.push(Member::Enumeral(Enumeral {
+                name: enumeral_name,
+                name_span: enumeral_span,
+                value,
+            }));
+            if !self.eat_punct(",") {
+                break;
+            }
+        }
+        Some(members)
+    }
+
+    /// The `[..];` of an enumerated type extension, after its `:`.
+    fn parse_enum_extension(
+        &mut self,
+        start: Position,
+        name: String,
+        name_span: (Position, Position),
+    ) -> Option<Declaration> {
+        self.expect_punct("[", "E0106", "expected '[' to open the enumeral list")?;
+        let members = self.parse_enumeral_members()?;
+        self.expect_punct("]", "E0107", "expected ']' to close the enumeral list")?;
+        self.expect_punct(";", "E0105", "expected ';' after the type extension")?;
+        Some(Declaration {
+            kind: DeclarationKind::Extend,
+            name,
+            name_span,
+            underlying: None,
+            subtype_range: None,
+            template_params: Vec::new(),
+            template_conditions: Vec::new(),
+            template_extend: None,
+            packaged: false,
+            like: None,
+            like_span: None,
+            like_type: None,
+            bases: Vec::new(),
+            implements: Vec::new(),
+            modifiers: Vec::new(),
+            annotations: Vec::new(),
+            members,
+            span: (start, self.last_end()),
+        })
+    }
+
     fn parse_type_declaration(&mut self) -> Option<Declaration> {
         let start = self.current_span().0;
         self.bump(); // 'type'
@@ -1776,30 +1877,7 @@ impl Parser {
                 span: (start, self.eof),
             });
         }
-        let mut members = Vec::new();
-        loop {
-            if self.at_punct("]") || self.peek().is_none() {
-                break;
-            }
-            let Some((enumeral_name, enumeral_span)) =
-                self.expect_identifier("E0102", "expected an enumeral name")
-            else {
-                break;
-            };
-            let value = if self.eat_punct("=") {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-            members.push(Member::Enumeral(Enumeral {
-                name: enumeral_name,
-                name_span: enumeral_span,
-                value,
-            }));
-            if !self.eat_punct(",") {
-                break;
-            }
-        }
+        let members = self.parse_enumeral_members()?;
         if self
             .expect_punct("]", "E0107", "expected ']' to close the enumeral list")
             .is_none()
@@ -2083,6 +2161,11 @@ impl Parser {
             ));
             self.recover_to_declaration_boundary();
             return None;
+        }
+        // `extend <enum type>: [A, B = 3];` (clause 5.8.3): the new
+        // enumerals join the declared type at elaboration (EX-14).
+        if kind == DeclarationKind::Extend && modifiers.is_empty() && self.eat_punct(":") {
+            return self.parse_enum_extension(start, name, name_span);
         }
         let mut like = None;
         let mut like_span = None;
