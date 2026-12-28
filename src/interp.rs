@@ -22457,6 +22457,10 @@ impl<'a> Interp<'a> {
                             l = sized_literal_vector(lhs).map_or(l, Value::Mvl);
                         }
                     }
+                    if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                        self.retype_bare_enumeral(lhs, &mut l, &r);
+                        self.retype_bare_enumeral(rhs, &mut r, &l);
+                    }
                     self.apply_binary(*op, l, r, *span, &precision)
                 }
             },
@@ -23844,6 +23848,36 @@ impl<'a> Interp<'a> {
             _ => return Err(self.error("E0412", "in_table element type mismatch", span)),
         };
         Ok(range.0 <= index && index <= range.1)
+    }
+
+    /// A bare enumeral that several types declare (every sequence kind
+    /// type declares `MAIN`) takes the type of the value it is compared
+    /// with (EX-14).
+    fn retype_bare_enumeral(&self, expr: &Expr, value: &mut Value, other: &Value) {
+        let Expr::Ident { name, .. } = expr else {
+            return;
+        };
+        let (
+            Value::Enum {
+                type_name,
+                name: held,
+            },
+            Value::Enum {
+                type_name: wanted, ..
+            },
+        ) = (value, other)
+        else {
+            return;
+        };
+        if held == name
+            && type_name != wanted
+            && self
+                .names
+                .composed_enumerand_owners(name)
+                .any(|owner| owner == wanted)
+        {
+            type_name.clone_from(wanted);
+        }
     }
 
     fn apply_binary(
