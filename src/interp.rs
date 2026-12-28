@@ -6635,6 +6635,9 @@ impl<'a> Interp<'a> {
         let mut joint_soft = selections.next().expect("at least one soft subset");
         let mut pending = vec![BTreeMap::new()];
         let mut declined = false;
+        // Some choice was too large to search, so a failure is not a
+        // proof of unsatisfiability.
+        let mut unproven = false;
         // GEN-20: one backend seed per joint solve, drawn from the
         // per-solve sequence on first use (the run seed for the run's
         // first solve), so a whole-object retry draws a different joint
@@ -6651,14 +6654,18 @@ impl<'a> Interp<'a> {
                     pending.push(BTreeMap::new());
                     continue;
                 }
-                return Err(self.error(
-                    "E0407",
+                let message = if unproven {
+                    format!(
+                        "no solution found for the constraints of active when subtypes of '{}'",
+                        parent.name
+                    )
+                } else {
                     format!(
                         "the constraints of active when subtypes of '{}' are unsatisfiable",
                         parent.name
-                    ),
-                    parent.span,
-                ));
+                    )
+                };
+                return Err(self.error("E0407", message, parent.span));
             };
             let mut next_guard = None;
             let mut bounds = BTreeMap::new();
@@ -7327,6 +7334,17 @@ impl<'a> Interp<'a> {
                 crate::solve::SolveOutcome::Unsat if !crate::solve::precision_safe(&problem) => {
                     None
                 }
+                // A solution outside the narrowed solver domains: leave
+                // the views to sequential sampling.
+                crate::solve::SolveOutcome::Unsat
+                    if matches!(
+                        unsat_verdict(&problem, &expressions, &bounds, &joint_field_types(&fields),),
+                        crate::solve::SolveOutcome::Solved(_)
+                    ) =>
+                {
+                    declined = true;
+                    continue 'attempt;
+                }
                 crate::solve::SolveOutcome::Unsat => continue 'attempt,
                 _ => {
                     declined = true;
@@ -7400,9 +7418,18 @@ impl<'a> Interp<'a> {
                     }
                 }
                 // Exhaustive search over the bounded domain proved there
-                // is no assignment under the interpreter's own semantics.
+                // is no assignment under the interpreter's own semantics,
+                // unless that domain is narrower than some field's type.
+                if matches!(
+                    unsat_verdict(&problem, &expressions, &bounds, &joint_field_types(&fields),),
+                    crate::solve::SolveOutcome::Solved(_)
+                ) {
+                    declined = true;
+                }
                 continue 'attempt;
             }
+            // Too large to search: nothing was proved.
+            unproven = true;
             self.restore_generation_candidate(index, &checkpoint);
             continue 'attempt;
         }
@@ -7757,13 +7784,27 @@ impl<'a> Interp<'a> {
                     type_span,
                 )?;
             }
-            match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
-                Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. }))
-                    if let Some(checkpoint) = &checkpoint =>
-                {
-                    self.restore_generation_candidate(index, checkpoint)
+            // A selected `when` view takes the solver's answer even when
+            // its domains or arithmetic differ from the interpreter's, so
+            // the interpreter checks the candidate before it is kept.
+            if !joint
+                || self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    type_span,
+                )?
+            {
+                match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
+                    Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. }))
+                        if let Some(checkpoint) = &checkpoint =>
+                    {
+                        self.restore_generation_candidate(index, checkpoint)
+                    }
+                    result => return result,
                 }
-                result => return result,
+            } else if let Some(checkpoint) = &checkpoint {
+                self.restore_generation_candidate(index, checkpoint);
             }
         }
         let equalities = if joint {
@@ -7779,7 +7820,9 @@ impl<'a> Interp<'a> {
             // Plain rejection sampling gets the first attempts, so shapes
             // it solves keep their draws; the solver steers the integer
             // fields once the constraint list proved hard to hit by luck.
-            if let Some(problem) = partial.as_ref().filter(|_| attempt >= PARTIAL_SOLVE_AFTER) {
+            if let Some((problem, unsat_final)) =
+                partial.as_ref().filter(|_| attempt >= PARTIAL_SOLVE_AFTER)
+            {
                 let seed = self.next_solve_seed();
                 let outcome = match self.solver.solve(problem, seed) {
                     crate::solve::SolveOutcome::Unsupported => {
@@ -7795,7 +7838,7 @@ impl<'a> Interp<'a> {
                             alternative_domains.insert(var.name.clone(), vec![(value, value)]);
                         }
                     }
-                    crate::solve::SolveOutcome::Unsat => {
+                    crate::solve::SolveOutcome::Unsat if *unsat_final => {
                         return Err(self.error(
                             "E0407",
                             format!("the constraints of '{type_name}' are unsatisfiable"),
@@ -8482,11 +8525,17 @@ impl<'a> Interp<'a> {
                         .collect(),
                 ))
             }
-            crate::solve::SolveOutcome::Unsat => Err(self.error(
-                "E0407",
-                format!("the constraints of '{type_name}' are unsatisfiable"),
-                span,
-            )),
+            crate::solve::SolveOutcome::Unsat
+                if unsat_verdict(&problem, &solver_constraints, &bounds, field_types)
+                    == crate::solve::SolveOutcome::Unsat =>
+            {
+                Err(self.error(
+                    "E0407",
+                    format!("the constraints of '{type_name}' are unsatisfiable"),
+                    span,
+                ))
+            }
+            crate::solve::SolveOutcome::Unsat => Ok(None),
             crate::solve::SolveOutcome::Unsupported | crate::solve::SolveOutcome::Solved(_) => {
                 Ok(None)
             }
@@ -8503,7 +8552,7 @@ impl<'a> Interp<'a> {
         &self,
         field_types: &[(String, TypeExpr)],
         constraints: &[Expr],
-    ) -> Result<Option<crate::solve::Problem>, ExecError> {
+    ) -> Result<Option<(crate::solve::Problem, bool)>, ExecError> {
         let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
         else {
             return Ok(None);
@@ -8515,7 +8564,16 @@ impl<'a> Interp<'a> {
         ) else {
             return Ok(None);
         };
-        Ok((skipped > 0 && crate::solve::precision_safe(&problem)).then_some(problem))
+        if skipped == 0 || !crate::solve::precision_safe(&problem) {
+            return Ok(None);
+        }
+        // Whether an `Unsat` of the translated part holds over the full
+        // field ranges. The full list is checked, so a list with an
+        // untranslatable constraint needs every variable's domain to be
+        // exact.
+        let unsat_final = unsat_verdict(&problem, &solver_constraints, &bounds, field_types)
+            == crate::solve::SolveOutcome::Unsat;
+        Ok(Some((problem, unsat_final)))
     }
 
     /// The backend seed for the next `try_solve_fields` or joint sibling
@@ -26220,6 +26278,52 @@ fn soft_subsets(constraints: &[&KeepConstraint]) -> Vec<SoftSelection> {
             hard_only: false,
         })
         .collect()
+}
+
+/// The declared types of the integer bindings of a joint sibling problem.
+fn joint_field_types(
+    fields: &BTreeMap<String, (usize, &crate::ast::Field, JointFieldKind)>,
+) -> Vec<(String, TypeExpr)> {
+    fields
+        .iter()
+        .filter(|(_, (_, _, kind))| matches!(kind, JointFieldKind::Integer))
+        .map(|(binding, (_, field, _))| (binding.clone(), field.ty.clone()))
+        .collect()
+}
+
+/// What a solver `Unsat` means over the variables' whole types (GEN-01):
+/// `Unsat` when it may be reported, `Solved` when the types hold a solution
+/// the narrowed solver domains do not, `Unsupported` when unknown.
+fn unsat_verdict(
+    problem: &crate::solve::Problem,
+    constraints: &[Expr],
+    bounds: &BTreeMap<String, (i64, i64)>,
+    field_types: &[(String, TypeExpr)],
+) -> crate::solve::SolveOutcome {
+    let mut full = bounds.clone();
+    let mut narrowed = false;
+    for (name, ty) in field_types {
+        if let Some(range) = crate::solve::narrowed_full_bounds(ty)
+            && problem.vars.iter().any(|var| &var.name == name)
+        {
+            full.insert(name.clone(), range);
+            narrowed = true;
+        }
+    }
+    if narrowed {
+        let verdict = crate::solve::solve_over_full_ranges(constraints, &full, &BTreeSet::new());
+        if matches!(verdict, crate::solve::SolveOutcome::Solved(_)) {
+            return verdict;
+        }
+        if verdict != crate::solve::SolveOutcome::Unsat {
+            return crate::solve::SolveOutcome::Unsupported;
+        }
+    }
+    if crate::solve::precision_safe(problem) {
+        crate::solve::SolveOutcome::Unsat
+    } else {
+        crate::solve::SolveOutcome::Unsupported
+    }
 }
 
 /// The generation passes over `constraints`: the soft subsets of

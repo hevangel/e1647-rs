@@ -6927,3 +6927,15 @@ the e runtime's 32-bit methods.
   unchanged.
 - The rules are this implementation's reading of 12.1.4 and 17.1.2; they have
   not been compared with a reference simulator.
+
+## Wave 45: solver and interpreter integer semantics
+
+- GEN-01: `tests/solve_semantics.rs` compares each selectable backend with
+  the interpreter point by point, and `solve::search_tests` compares the
+  propagation search with enumeration. Three large-domain tests failed before
+  the change: values above the 31-bit domain reported unsatisfiable, two
+  joint `when` views reported unsatisfiable, and a `when` view keeping a value
+  that violates `x * 100000 > 0` after 32-bit wrapping.
+- The `solver-pumpkin` tests ran locally on rustc 1.92.0 with
+  `--ignore-rust-version` (a dependency declares 1.95).
+- Native behaviour only; not compared with a reference simulator.

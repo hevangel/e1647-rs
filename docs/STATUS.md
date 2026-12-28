@@ -530,7 +530,9 @@ reading, nothing else.
   rgf reduced sets are the sampling-side exceptions). Reactivated view units regenerate only on the next generation (GEN-23) and some small
   relation/list-size shapes that fell back to `E0407` (GEN-16) now use a
   bounded seeded search and a partial-problem path in the default build
-  (the Pumpkin backend was not exercised).
+  (the Pumpkin backend was not exercised). Solver `Unsat` over the 31-bit
+  domain of an unsized `int`/`uint` is no longer reported unless it holds
+  over the full type (GEN-01).
 - The sequence driver handshake (`do`/`get_next_item`/`item_done`) and
   sub-sequences (EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
@@ -542,9 +544,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 44,
-89 of its 139 tasks (64.0%) are checked; the 85% goal needs 119, a gap of
-30 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 45,
+90 of its 139 tasks (64.7%) are checked; the 85% goal needs 119, a gap of
+29 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
