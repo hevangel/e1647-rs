@@ -22124,16 +22124,7 @@ impl<'a> Interp<'a> {
                 let mut hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else { Vec::new() };
-                if args.iter().any(|arg| self.is_shared_enumerand(arg))
-                    && let Some(element) = self.list_item_hint(callee, frame, me)
-                {
-                    hints.resize(args.len(), None);
-                    for (hint, arg) in hints.iter_mut().zip(args) {
-                        if self.is_shared_enumerand(arg) {
-                            *hint = Some(element.clone());
-                        }
-                    }
-                }
+                self.hint_list_items(&mut hints, callee, args, frame, me);
                 let mut values = Vec::with_capacity(args.len());
                 for (position, arg) in args.iter().enumerate() {
                     let hint = hints.get(position).cloned().unwrap_or(None);
@@ -23771,19 +23762,51 @@ impl<'a> Interp<'a> {
         matches!(expr, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
     }
 
-    /// The element type an item argument of `list.add(item)` and its
-    /// siblings (27.3) is read in.
-    fn list_item_hint(&self, callee: &Expr, frame: &Frame, me: Option<usize>) -> Option<TypeExpr> {
-        let Expr::MemberAccess { object, name, .. } = callee else {
-            return None;
+    /// The types `list.add(item)` and its siblings (27.3) read an argument
+    /// holding a shared enumerand in: the element type for a bare item,
+    /// and for a list literal the row type of a nested receiver or the
+    /// receiver's own type when the literal is spliced.
+    fn hint_list_items(
+        &self,
+        hints: &mut Vec<Option<TypeExpr>>,
+        callee: &Expr,
+        args: &[Expr],
+        frame: &Frame,
+        me: Option<usize>,
+    ) {
+        let shared = |arg: &Expr| {
+            self.is_shared_enumerand(arg)
+                || matches!(arg, Expr::ListConcat { items, .. }
+                    if items.iter().any(|item| self.is_shared_enumerand(item)))
         };
-        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert") {
-            return None;
+        let Expr::MemberAccess { object, name, .. } = callee else {
+            return;
+        };
+        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+            || !args.iter().any(shared)
+        {
+            return;
         }
-        let receiver = self.contextual_type_of(object, frame, me)?;
-        match self.resolved_hint_type(&receiver, 0)? {
-            TypeExpr::List { element, .. } => Some(*element),
-            _ => None,
+        let Some(receiver) = self
+            .contextual_type_of(object, frame, me)
+            .and_then(|ty| self.resolved_hint_type(&ty, 0))
+        else {
+            return;
+        };
+        let TypeExpr::List { element, .. } = &receiver else {
+            return;
+        };
+        let nested = matches!(
+            self.resolved_hint_type(element, 0),
+            Some(TypeExpr::List { .. })
+        );
+        hints.resize(args.len(), None);
+        for (hint, arg) in hints.iter_mut().zip(args) {
+            if self.is_shared_enumerand(arg) || nested && shared(arg) {
+                *hint = Some((**element).clone());
+            } else if shared(arg) {
+                *hint = Some(receiver.clone());
+            }
         }
     }
 

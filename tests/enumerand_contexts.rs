@@ -34,9 +34,15 @@ extend sys {
         out(q[0] in [red..y]);
         var lit: list of b_t = {red; y};
         out(lit[0] in [red..y]);
+        q = {y};
+        q.add({red});
+        out(q[1] in [red..y]);
+        var rows: list of list of b_t;
+        rows.add({red});
+        out(rows[0][0] in [red..y]);
     };
 };
 '>
 ");
-    assert_eq!(output.replace('\n', ""), "TRUETRUETRUETRUE");
+    assert_eq!(output.replace('\n', ""), "TRUETRUETRUETRUETRUETRUE");
 }
