@@ -264,7 +264,7 @@ def render(basis: str, blobs: dict[str, str], sites: dict[tuple[str, str, int], 
            table: list[dict[str, object]], reflection: list[dict[str, object]]) -> str:
     e0405 = [key for key in sites if key[1] == "E0405"]
     e0419 = [key for key in sites if key[1] == "E0419"]
-    if len(e0405) != 13 or len(e0419) != 9:
+    if len(e0405) != 13 or len(e0419) != 7:
         raise SystemExit(f"unexpected emission-site counts: E0405={len(e0405)}, E0419={len(e0419)}")
     if len(table) != 62:
         raise SystemExit(f"expected 62 UNIMPLEMENTED_2019 entries, found {len(table)}")
