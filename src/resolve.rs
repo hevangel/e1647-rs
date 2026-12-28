@@ -603,6 +603,22 @@ impl ResolveModel {
         self.binding_modules.get(&binding).copied()
     }
 
+    /// Each [`Self::duplicate_type_diagnostics`] entry with the file that
+    /// declares the repeated type, for a model built from loaded files.
+    pub fn duplicate_type_files(&self) -> Vec<(crate::diagnostic::Diagnostic, String)> {
+        let mut ids = self.duplicate_type_ids();
+        let diagnostics = self.duplicate_type_diagnostics();
+        ids.retain(|id| self.binding(*id).is_some());
+        diagnostics
+            .into_iter()
+            .zip(ids)
+            .filter_map(|(diagnostic, id)| {
+                let file = self.module_file(self.module_of_type(id)?)?;
+                Some((diagnostic, file.to_owned()))
+            })
+            .collect()
+    }
+
     /// Resolve a type name as seen from `module`: the module's own
     /// declarations shadow imported ones; otherwise the nearest import
     /// level that declares it decides, and several declarations at that
@@ -750,6 +766,20 @@ impl ResolveModel {
                     && !r.name.contains("::")
             })
             .collect()
+    }
+
+    /// The repeated base declarations of module-scope types, in binding order.
+    fn duplicate_type_ids(&self) -> Vec<BindingId> {
+        let mut ids: Vec<BindingId> = self
+            .duplicate_bindings()
+            .into_iter()
+            .filter(|(scope, namespace, _, _)| {
+                *scope == self.root() && *namespace == Namespace::Type
+            })
+            .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Declaration kind of a type binding (`type`, `struct`, `unit`, ...).
@@ -1095,13 +1125,26 @@ impl ResolveModel {
             .map(String::as_str)
     }
 
-    /// The composed `type` a bare enumerand names. A name several types
-    /// declare is ambiguous; the composed-type checker keeps its
-    /// established behavior of taking the last declaration, so that choice
-    /// is made here and `is_enumerand_ambiguous` tells it apart.
+    /// The composed `type` a bare enumerand names when nothing supplies a
+    /// type: `None` when no type declares it or several do, so no caller
+    /// picks one of several silently.
     pub fn enumerand_type_name(&self, name: &str) -> Option<&str> {
-        let (_, owner) = self.composed_enumerands.get(name)?.last()?;
-        Some(owner)
+        match self.composed_enumerands.get(name)?.as_slice() {
+            [(_, owner)] => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// The composed `type` a bare enumerand binds to where `expected` is the
+    /// type the context asks for: that type when it declares the name,
+    /// otherwise the first declaring type (positions with no context are
+    /// reported as `E0741` by the type pass).
+    pub fn bind_enumerand(&self, name: &str, expected: Option<&str>) -> Option<&str> {
+        let owners = self.composed_enumerands.get(name)?;
+        expected
+            .and_then(|wanted| owners.iter().find(|(_, owner)| owner == wanted))
+            .or_else(|| owners.first())
+            .map(|(_, owner)| owner.as_str())
     }
 
     /// Whether several composed `type`s declare this enumerand.
@@ -1341,16 +1384,8 @@ impl ResolveModel {
     /// an ambiguous module-scope type; `extend` blocks are not bindings,
     /// so legal repeated extensions never appear.
     pub fn duplicate_type_diagnostics(&self) -> Vec<crate::diagnostic::Diagnostic> {
-        let mut ids: Vec<BindingId> = self
-            .duplicate_bindings()
+        self.duplicate_type_ids()
             .into_iter()
-            .filter(|(scope, namespace, _, _)| {
-                *scope == self.root() && *namespace == Namespace::Type
-            })
-            .flat_map(|(_, _, _, ids)| ids.iter().skip(1).copied())
-            .collect();
-        ids.sort();
-        ids.into_iter()
             .filter_map(|id| self.binding(id))
             .map(|binding| {
                 crate::diagnostic::Diagnostic::new(

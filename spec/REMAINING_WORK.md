@@ -12,7 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 47 completed GEN-02 (list sums and permutations),
+**Progress.** Wave 48 advanced TS-01 (shared enumerands bind by the expected
+type in the checker and at run time; still open) and completed GEN-12
+(temporal `keep` diagnostic): 103 of 140 tasks (73.6%) are checked and the
+85% goal needs 119, 16 more. Wave 47 completed GEN-02 (list sums and permutations),
 GEN-04 (connected field sets), GEN-08 (`chosen_from`), GEN-09 (reduced
 sets), GEN-11 (joint bounds) and EX-14 (sequence kinds): 102 of 140 tasks
 (72.9%) are checked and the 85% goal needs 119, 17 more.
@@ -203,13 +206,17 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
     `src/check.rs` still find members, ports, method layers, event and static
     registries, templates and interfaces by comparing names. Recorded
     value-use references are not consumed;
-  - ambiguity outside the positions `E0741` covers is resolved silently, and
-    the checker takes the last declaring type where the interpreter takes the
-    first;
+  - wave 48: a shared enumerand binds to the expected type in both the type
+    pass and the interpreter (variables, fields, arguments, results,
+    comparisons, case arms, membership and ranges), and `E0741` also covers
+    casts, member receivers and two ambiguous operands
+    (`tests/name_binding.rs`). Positions not on that list (for example
+    `keep` constraints and built-in arguments) still take the first
+    declaring type silently;
   - unknown identifiers in methods are reported when executed (`E0401`), not
     statically;
-  - two imported files declaring one type are reported (`E0201`), but the
-    diagnostic is attributed to the entry file instead of the declaring file;
+  - the CLI attributes `E0201` to the declaring file since wave 48; other
+    checker diagnostics from imported files still name the entry file;
   - `elab.rs` builds a temporary composed-field index for `typeof()`, and
     `parser::parse` builds its own model for the per-file pass;
   - runtime storage and event identity are keyed by strings, and fallback
@@ -796,10 +803,15 @@ limits.
   200,000-candidate search and then reports E0407 naming the budget instead
   of falling back. Unsupported shapes, as opposed to sizes, still fall back.
   Tests: `tests/joint_bounds.rs`.
-- [ ] **GEN-12 (L) — Support temporal constraints in generation.** Translate
+- [x] **GEN-12 (L) — Support temporal constraints in generation.** Translate
   and solve temporal `keep` obligations instead of leaving them outside the
   solver. **Depends:** TMP-01, GEN-02. **Done when:** temporal obligations
   participate in generation or produce a precise unsupported diagnostic.
+  Wave 48 takes the diagnostic branch: a `keep` or `do ... keeping`
+  constraint holding a temporal expression (event sampling, `cycle`,
+  `true()`, `rise`/`fall`/`change`, `delay`, `eventually`, `detach`, `fail`,
+  `exec` or a `{a; b}` sequence) reports `E0743`
+  (`tests/temporal_constraints.rs`). No temporal obligation is solved.
 - [x] **GEN-13 (M): Generate unit instances below `sys`.** Child units are
   instantiated but not generated, so the value constraints of their unit
   types gate nothing (found by GEN-07). **Done when:** child-unit fields are

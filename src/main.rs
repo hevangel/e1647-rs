@@ -13,6 +13,19 @@ const USAGE: &str = "Usage: e1647 <command> <source.e> [--seed N] [--coverage] [
 /// and too deep (E0227) imports report diagnostics, no silent drops.
 /// Also returns the program's one binding model (TS-01), which the
 /// well-formedness pass read and elaboration takes over.
+/// The file a diagnostic renders under: the declaring file of a repeated
+/// type, otherwise the entry file.
+fn file_of<'a>(
+    duplicates: &'a [(e1647::diagnostic::Diagnostic, String)],
+    diagnostic: &e1647::diagnostic::Diagnostic,
+    entry: &'a str,
+) -> &'a str {
+    duplicates
+        .iter()
+        .find(|(duplicate, _)| duplicate == diagnostic)
+        .map_or(entry, |(_, file)| file)
+}
+
 fn parse_with_imports(
     path: &str,
     source: &str,
@@ -27,7 +40,8 @@ fn parse_with_imports(
     });
     let names = e1647::resolve::ResolveModel::from_loaded(&loaded);
     // Spans carry no file name in the flat ParseResult, so imported files'
-    // diagnostics render under the entry file's path (a known limitation).
+    // diagnostics render under the entry file's path (a known limitation),
+    // except E0201, which the model attributes (see `file_of`).
     let mut diagnostics: Vec<_> = loaded
         .diagnostics
         .into_iter()
@@ -84,9 +98,14 @@ fn run(
             }
         },
         "parse" => {
-            let (result, _) = parse_with_imports(path, &source);
+            let (result, names) = parse_with_imports(path, &source);
+            let duplicates = names.duplicate_type_files();
             for diagnostic in &result.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             if result.diagnostics.is_empty() {
                 for declaration in &result.declarations {
@@ -99,18 +118,31 @@ fn run(
         }
         "elab" => {
             let (result, names) = parse_with_imports(path, &source);
+            let duplicates = names.duplicate_type_files();
             for diagnostic in &result.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             let elaborated = e1647::elab::elaborate_with(&result.declarations, names);
             for diagnostic in &elaborated.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             // The conservative type check over the composed method
             // bodies (definite mismatches only — see src/typing.rs).
             let type_diagnostics = e1647::typing::check_types(&elaborated);
             for diagnostic in &type_diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             if result.diagnostics.is_empty()
                 && elaborated.diagnostics.is_empty()
@@ -126,15 +158,24 @@ fn run(
         }
         "run" => {
             let (result, names) = parse_with_imports(path, &source);
+            let duplicates = names.duplicate_type_files();
             for diagnostic in &result.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             if !result.diagnostics.is_empty() {
                 return ExitCode::FAILURE;
             }
             let elaborated = e1647::elab::elaborate_with(&result.declarations, names);
             for diagnostic in &elaborated.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             if !elaborated.diagnostics.is_empty() {
                 return ExitCode::FAILURE;
@@ -145,7 +186,11 @@ fn run(
             // start.
             let type_diagnostics = e1647::typing::check_types(&elaborated);
             for diagnostic in &type_diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             if !type_diagnostics.is_empty() {
                 return ExitCode::FAILURE;
@@ -166,7 +211,11 @@ fn run(
             }
             let outcome = e1647::interp::run_with_ucd(&elaborated, seed, &solver, &ucd);
             for diagnostic in &outcome.diagnostics {
-                eprintln!("{path}:{}", diagnostic.render());
+                eprintln!(
+                    "{}:{}",
+                    file_of(&duplicates, diagnostic, path),
+                    diagnostic.render()
+                );
             }
             print!("{}", outcome.output);
             if show_coverage {

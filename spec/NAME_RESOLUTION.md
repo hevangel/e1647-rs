@@ -239,6 +239,11 @@ and recorded in the task docs. Required cases:
   references are still not consumed, and no category is complete in the
   checker, elaborator and runtime.
 
+- **Enumerand binding (wave 48).** `ResolveModel::bind_enumerand` picks the
+  expected type, else the first declaring type, and
+  `enumerand_type_name` answers only for unambiguous names, so the type
+  pass no longer picks a different type from the interpreter.
+
 ## Test matrix
 
 - lexical shadowing: parameters, locals, loop variables, `it`, `inst`;

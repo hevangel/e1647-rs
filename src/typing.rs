@@ -483,6 +483,14 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    fn is_ambiguous_enumerand(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren { expr, .. } => self.is_ambiguous_enumerand(expr),
+            Expr::Ident { name, .. } => self.names.is_enumerand_ambiguous(name),
+            _ => false,
+        }
+    }
+
     /// `E0741`: a bare enumerand that several enumerated types declare,
     /// written where nothing supplies a type.
     fn check_untyped_enumerand(&mut self, expr: &Expr) {
@@ -1233,6 +1241,8 @@ impl<'a> TypeChecker<'a> {
             Expr::MemberAccess {
                 object, name, span, ..
             } => {
+                // A receiver gets no type from its member.
+                self.check_untyped_enumerand(object);
                 let object_ty = self.infer(object);
                 self.infer_member(&object_ty, name, *span)
             }
@@ -1380,6 +1390,11 @@ impl<'a> TypeChecker<'a> {
                 Ty::Bool
             }
             Expr::CastAs { expr, ty, .. } => {
+                // `red.as_a(light_t)` names the type; `red.as_a(int)` does not.
+                if !matches!(ty, TypeExpr::Named { name, .. } if self.names.is_enumeral_type(name))
+                {
+                    self.check_untyped_enumerand(expr);
+                }
                 self.infer(expr);
                 self.check_type_expr(ty);
                 // Several runtime casts preserve the input value. Do not
@@ -2313,6 +2328,10 @@ impl<'a> TypeChecker<'a> {
             } else if matches!(rhs_ty, Ty::Mvl(_)) && lhs_ty == Ty::Int {
                 lhs_ty = literal_vector_ty(lhs).unwrap_or(lhs_ty);
             }
+        }
+        // Neither side of `red == red` gives the other a type.
+        if self.is_ambiguous_enumerand(lhs) && self.is_ambiguous_enumerand(rhs) {
+            self.check_untyped_enumerand(lhs);
         }
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
