@@ -284,7 +284,11 @@ rejected; a constant zero divisor reports E0403.
 
 `gen` of a nested struct path applies and checks the constraints of every
 enclosing instance over that path, including those reading sibling fields
-(GEN-04). Sibling objects are not solved jointly.
+(GEN-04). Sibling sub-objects are solved together over their integer
+leaves, after 100 failed samples at the top level, and `keep p == q` makes
+both fields refer to one object. Paths deeper than 8 fields and Boolean,
+enumeral and list leaves are only sampled and checked, so a relation that
+sampling cannot hit ends in E0407.
 
 ## List queries
 

@@ -1309,6 +1309,8 @@ type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
+mod connected;
+
 /// The part of a `keep` list the sampler asks the solver for.
 struct PartialProblem {
     problem: crate::solve::Problem,
@@ -1395,6 +1397,8 @@ struct Interp<'a> {
     /// predicate rejects a sub-object) gets a different assignment for the
     /// sub-object instead of the same one every attempt (GEN-14).
     solve_calls: std::cell::Cell<u64>,
+    /// How many pinned sub-object generations are on the stack (GEN-04).
+    connected_depth: usize,
     solver: &'a dyn crate::solve::SolverBackend,
     output: String,
     depth: usize,
@@ -2166,6 +2170,7 @@ fn run_inner_ucd(
         rng: Rng::new(seed),
         seed,
         solve_calls: std::cell::Cell::new(0),
+        connected_depth: 0,
         solver,
         output: String::new(),
         depth: 0,
@@ -5322,6 +5327,36 @@ impl<'a> Interp<'a> {
                 }
             }
         }
+        if self.bind_generated_path(owners, path, &directed).is_some() {
+            // The existing object is an input: it is checked, not redrawn.
+            for (level, keep, view) in &directed {
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
+                if !keep.is_soft
+                    && !self.generation_candidate_matches(
+                        &predicates,
+                        Some(&mut frame),
+                        owners[*level],
+                        keep.span,
+                    )?
+                {
+                    self.instances[owners[owners.len() - 1]]
+                        .set(&path[path.len() - 1], Value::Object(target));
+                    return Err(self.error(
+                        "E0407",
+                        format!(
+                            "no solution found for the constraints connected to '{}'",
+                            path.join(".")
+                        ),
+                        span,
+                    ));
+                }
+            }
+            return Ok(());
+        }
         for attempt in 0..UNIT_TREE_ATTEMPTS {
             let mut carried: Vec<(KeepConstraint, usize, Option<&str>)> = Vec::new();
             for (level, (&owner, field)) in owners.iter().zip(path).enumerate() {
@@ -7630,7 +7665,7 @@ impl<'a> Interp<'a> {
     fn gen_selected_view(
         &mut self,
         index: usize,
-        view: &crate::elab::ElaboratedType,
+        view: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         constraints: &[&KeepConstraint],
         fixed: &[crate::ast::Field],
@@ -7800,7 +7835,7 @@ impl<'a> Interp<'a> {
     fn gen_object_with_constraints(
         &mut self,
         index: usize,
-        ty: &crate::elab::ElaboratedType,
+        ty: &'a crate::elab::ElaboratedType,
         enclosing: &[KeepConstraint],
         constraints: &[Expr],
         soft: &SoftSelection,
@@ -8006,6 +8041,15 @@ impl<'a> Interp<'a> {
         };
         let partial = self.partial_solver_problem(&field_types, &plain_constraints)?;
         let mut gave_up = false;
+        let connected = self.connected_set(index, ty, &field_types, &plain_constraints)?;
+        // Below a pinned sub-object the solver is asked at once, so that
+        // the attempts of nested levels do not multiply.
+        let connected_after = if self.connected_depth > 0 {
+            0
+        } else {
+            PARTIAL_SOLVE_AFTER
+        };
+        let mut connected_failures = 0;
         for attempt in 0..1000 {
             let domains = self.draw_selects(&base_domains);
             let mut alternative_domains =
@@ -8053,6 +8097,32 @@ impl<'a> Interp<'a> {
                     _ => {}
                 }
             }
+            // GEN-04: one solve over the fields and sub-object leaves.
+            let mut solution = BTreeMap::new();
+            if let Some(problem) = connected.as_ref().and_then(|set| set.problem.as_ref())
+                && attempt >= connected_after
+                && attempt % 2 == 0
+                && connected_failures < UNIT_TREE_ATTEMPTS
+            {
+                let seed = self.next_solve_seed();
+                let outcome = match self.solver.solve(problem, seed) {
+                    crate::solve::SolveOutcome::Unsupported => {
+                        crate::solve::solve_by_search(problem, seed)
+                    }
+                    outcome => outcome,
+                };
+                if let crate::solve::SolveOutcome::Solved(values) = outcome {
+                    for (var, value) in problem.vars.iter().zip(values) {
+                        if field_types.iter().any(|(name, _)| *name == var.name) {
+                            alternative_domains.insert(var.name.clone(), vec![(value, value)]);
+                        }
+                        solution.insert(var.name.clone(), value);
+                    }
+                } else {
+                    // Searching again would cost the same budget.
+                    connected_failures = UNIT_TREE_ATTEMPTS;
+                }
+            }
             for (names, natural) in &equalities {
                 let allowed = names.iter().fold(natural.clone(), |allowed, name| {
                     let bounds = alternative_domains
@@ -8070,6 +8140,7 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+            let mut unsolved = false;
             for (name, field_ty) in &field_types {
                 // A chosen_from target is assigned a list element after
                 // the other fields are sampled (so co-constraints see
@@ -8077,11 +8148,41 @@ impl<'a> Interp<'a> {
                 if chosen_names.contains(name) {
                     continue;
                 }
+                if let Some(set) = &connected {
+                    // A bound field takes another path's object below.
+                    if set.aliases.contains_key(std::slice::from_ref(name)) {
+                        continue;
+                    }
+                    if let Some(object_type) = set.fields.get(name) {
+                        let pins = set.pins(name, &solution, type_span);
+                        if !pins.is_empty() {
+                            match self.gen_pinned_object(object_type, &pins, type_span) {
+                                Ok(child) => self.set_generated_field(
+                                    index,
+                                    type_name,
+                                    name,
+                                    Value::Object(child),
+                                ),
+                                Err(ExecError::Diagnostic(Diagnostic {
+                                    code: "E0407", ..
+                                })) => {
+                                    connected_failures += 1;
+                                    unsolved = true;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let value = match alternative_domains.get(name) {
                     Some(allowed) => self.sample_int_in(field_ty, allowed)?,
                     None => self.sample_generation_field(name, field_ty, &domains)?,
                 };
                 self.set_generated_field(index, type_name, name, value);
+            }
+            if let Some(set) = &connected {
+                self.bind_connected(index, type_name, set);
             }
             // Clause 10.5.8: assign each chosen_from target now — the
             // other fields carry their sampled values, so the constraints
@@ -8107,7 +8208,14 @@ impl<'a> Interp<'a> {
                     type_span,
                 )?;
             }
-            if self.generation_candidate_matches(&predicates, Some(&mut frame), index, type_span)? {
+            if !unsolved
+                && self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    index,
+                    type_span,
+                )?
+            {
                 match self.generate_rgf_fields(index, &rgf_fields, &per_field, ty) {
                     Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if joint => {}
                     result => return result,
@@ -8122,6 +8230,25 @@ impl<'a> Interp<'a> {
             format!("no solution found for the constraints of '{type_name}' after 1000 attempts"),
             type_span,
         ))
+    }
+
+    /// A new object of `type_name` generated under `pins` (GEN-04).
+    fn gen_pinned_object(
+        &mut self,
+        type_name: &str,
+        pins: &[KeepConstraint],
+        span: crate::ast::Span,
+    ) -> Result<usize, ExecError> {
+        if self.depth > 50 {
+            return Err(self.error("E0406", "recursion too deep", span));
+        }
+        self.depth += 1;
+        self.connected_depth += 1;
+        let index = self.instantiate(type_name);
+        let result = self.gen_object(index, pins);
+        self.connected_depth -= 1;
+        self.depth -= 1;
+        result.map(|()| index)
     }
 
     /// Sample fields tied by bare integer equalities from one shared domain
@@ -27440,10 +27567,10 @@ fn fold_generation_integers(expr: &mut Expr, constant: &impl Fn(&str) -> Option<
 fn shared_generation_predicate(expr: &Expr, fields: &BTreeSet<String>) -> bool {
     match expr {
         Expr::Ident { name, .. } => fields.contains(name) || predefined_constant(name).is_some(),
-        Expr::MemberAccess { object, name, .. } => {
-            matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self")
-                && fields.contains(name)
-        }
+        // A parent field, or a path into one (GEN-04).
+        Expr::MemberAccess { .. } => constraint_path_segments(expr)
+            .and_then(|path| path.into_iter().next())
+            .is_some_and(|root| fields.contains(&root)),
         Expr::IntLiteral { .. } | Expr::BoolLiteral { .. } => true,
         Expr::Unary { expr, .. } | Expr::Paren { expr, .. } => {
             shared_generation_predicate(expr, fields)

@@ -12,8 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 47 completed GEN-02 (list sums and permutations):
-97 of 140 tasks (69.3%) are checked and the 85% goal needs 119, 22 more.
+**Progress.** Wave 47 completed GEN-02 (list sums and permutations) and
+GEN-04 (connected field sets): 98 of 140 tasks (70.0%) are checked and the
+85% goal needs 119, 21 more.
 Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
@@ -700,19 +701,21 @@ limits.
   Tests: `general_divisors_agree_point_by_point` and
   `generation_avoids_zero_divisors_and_reports_constant_ones` in
   `tests/solve_semantics.rs`. Wide domains are bounded by GEN-02's budgets.
-- [ ] **GEN-04 (L) — Implement full connected field sets.** Replace the
+- [x] **GEN-04 (L) — Implement full connected field sets.** Replace the
   depth-two `gen <obj>` path rebasing with complete CFS construction and
   enforcement. **Depends:** GEN-01. **Done when:** arbitrary supported paths,
   sibling scopes and whole-object equalities participate in generation.
-  Wave 45 (still open): `gen` of a struct path of any depth solves under
+  Wave 45: `gen` of a struct path of any depth solves under
   every enclosing instance's constraints over that path, rebased one field
   at a time with sibling and parent values as literals, then checks each as
   written and regenerates (32 attempts, then E0407). Before, a constraint
   reading a sibling (`keep p.v < q.v` on `gen x.p`) was silently ignored.
-  Tests: `tests/connected_paths.rs`. Remaining: fields of sibling objects
-  are not solved jointly (`keep p.v + q.v == 10` on `gen` of the parent is
-  left to sampling), and whole-object equalities are only checked, never
-  solved.
+  Wave 47: integer leaves of sibling sub-objects are solved jointly with
+  the parent's integer fields and the sub-objects' constraints, paths into
+  sub-objects join independently active `when` views, and whole-object
+  equalities (`keep p == q`, also on a `gen` path) bind one object. Limits:
+  depth 8; Boolean, enumeral and list leaves are only sampled and checked.
+  Tests: `tests/connected_paths.rs`.
 - [x] **GEN-05 (M) — Complete soft-constraint policy.** Honor individual
   soft priorities and select compatible subsets instead of relaxing all soft
   constraints together. **Done when:** priority ordering and conflicting

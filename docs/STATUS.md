@@ -535,8 +535,9 @@ reading, nothing else.
   over the full type (GEN-01). `all_different`, list sums and permutations
   of constants constrain generation and wide linear problems take checked
   solver candidates (GEN-02). `gen`
-  of a nested path enforces enclosing and sibling constraints (GEN-04,
-  open).
+  of a nested path enforces enclosing and sibling constraints, sibling
+  sub-objects are solved together and whole-object equalities bind one
+  object (GEN-04).
 - Sequence kinds such as `extend s_seq_kind_t: [INC]` (EX-14; the driver
   handshake and sub-sequences run, EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
@@ -549,8 +550,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
-97 of its 140 tasks (69.3%) are checked; the 85% goal needs 119, a gap of
-22 tasks.
+98 of its 140 tasks (70.0%) are checked; the 85% goal needs 119, a gap of
+21 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

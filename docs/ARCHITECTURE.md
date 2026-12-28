@@ -652,8 +652,13 @@ disposable workers (see
   constraints over the path (10.3.6-10.3.7's connected field sets). They
   rebase one field at a time (`p.v == select { .. }` → `v == select
   { .. }`), with sibling and parent values as literals, and each is then
-  checked as written in its owner. Sibling objects are not solved jointly,
-  and whole-object equalities are only checked (GEN-04).
+  checked as written in its owner. When an object's struct fields are
+  generated with it, `src/interp/connected.rs` solves the integer leaves
+  of those sub-objects, the object's integer fields and the sub-objects'
+  hard constraints as one problem, pins the values into each sub-object and
+  binds paths equated as whole objects to one object. Boolean, enumeral,
+  list and `when`-view leaves are sampled and checked. A `gen` path equated
+  with an existing object takes that object (GEN-04).
   `instance_constraints` adds an instance's active `when` views'
   constraints (nested views included) to explicit `gen p`, `gen o.p`,
   scalar `gen` and `chosen_from` co-constraints, skipping views the
