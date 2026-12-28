@@ -800,7 +800,25 @@ struct InstanceRule {
     start: usize,
     retired: bool,
     path: crate::timeline::PathCursor,
+    // Event references can be rebound between attempts (TMP-04). The
+    // monitors of one rule form a family, one per distinct binding.
+    family: usize,
+    /// The cycle ranges (`from`, `until`) in which this binding starts
+    /// attempts; an open range marks the binding in effect.
+    windows: Vec<(u64, Option<u64>)>,
+    rebind_failed: bool,
 }
+
+impl InstanceRule {
+    fn current(&self) -> bool {
+        self.windows
+            .last()
+            .is_some_and(|(_, until)| until.is_none())
+    }
+}
+
+/// The most distinct event bindings one rule instance monitors.
+const RULE_BINDING_LIMIT: usize = 64;
 
 /// The sampling clock of an edge sample, see [`Interp::temporal_clock`].
 enum TemporalClock {
@@ -814,6 +832,7 @@ enum TemporalEdgeValue {
     Real(f64),
 }
 
+#[derive(Clone)]
 struct TemporalEdgeHistory {
     context: u64,
     routine: crate::ast::EdgeRoutine,
@@ -2589,18 +2608,29 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
         let path = rule
             .path
             .sync(&sources, start as u64, end as u64, interp.cycle);
-        let verdict = rule.monitor.observe(path, &callbacks);
+        let windows = &rule.windows;
+        let may_start = |cycle| {
+            windows
+                .iter()
+                .any(|&(from, until)| from <= cycle && until.is_none_or(|until| cycle < until))
+        };
+        let verdict = rule.monitor.observe_attempts(path, &callbacks, &may_start);
         let kind = format!("{:?}", rule.declaration.kind).to_lowercase();
         match verdict {
             Ok(failed) => {
-                if failed || (at_quit && rule.end.is_none() && rule.monitor.failed_at_end()) {
+                let at_end = at_quit && rule.end.is_none() && rule.monitor.failed_at_end();
+                let closed = rule.end == Some(end);
+                if failed || (at_end && !covered_by_family(interp, context)) {
+                    let family = interp.instance_rules[context].family;
+                    retire_family(interp, family);
+                    let rule = &mut interp.instance_rules[context];
                     rule.retired = true;
                     let owner = rule.owner;
                     let declaration = rule.declaration.clone();
                     let view = rule.view.clone();
                     fire_expect_rule(interp, &declaration, &kind, owner, view);
-                } else if rule.end == Some(end) {
-                    rule.retired = true;
+                } else if closed {
+                    interp.instance_rules[context].retired = true;
                 }
             }
             Err(err) => {
@@ -2611,6 +2641,33 @@ fn check_expect_rules(interp: &mut Interp, at_quit: bool) {
             }
         }
         if interp.instance_rules[context].retired {
+            interp.release_sample_timeline(context as u64);
+        }
+    }
+}
+
+/// A rule that only has to succeed once is judged over all its bindings:
+/// the last monitor of the family reports, and only when none succeeded.
+fn covered_by_family(interp: &Interp, context: usize) -> bool {
+    let rule = &interp.instance_rules[context];
+    rule.monitor.succeeded().is_some()
+        && interp
+            .instance_rules
+            .iter()
+            .enumerate()
+            .any(|(other, member)| {
+                member.family == rule.family
+                    && (member.monitor.succeeded() == Some(true)
+                        || (other > context && !member.retired))
+            })
+}
+
+/// A rule fires once: stop every monitor of its other bindings.
+fn retire_family(interp: &mut Interp, family: usize) {
+    for context in 0..interp.instance_rules.len() {
+        let rule = &mut interp.instance_rules[context];
+        if rule.family == family && !rule.retired {
+            rule.retired = true;
             interp.release_sample_timeline(context as u64);
         }
     }
@@ -16126,7 +16183,7 @@ impl<'a> Interp<'a> {
     }
 
     fn entry_event_key(
-        &self,
+        &mut self,
         program: &crate::methods::Program<'_>,
         args: &[Value],
         owner: usize,
@@ -16150,7 +16207,6 @@ impl<'a> Interp<'a> {
         let Some(event) = &prototype.tcm_event else {
             return Ok(None);
         };
-        let path = self.event_path(event)?;
         // Entry synchronization precedes the body frame. Object parameters
         // already have evaluated values; binding their names here is pure.
         let mut frame = Frame {
@@ -16160,6 +16216,12 @@ impl<'a> Interp<'a> {
         for (parameter, value) in prototype.params.iter().zip(args) {
             frame.locals.insert(parameter.name.clone(), value.clone());
         }
+        if has_index(event) {
+            let key =
+                self.atomic_value(|this| this.receiver_event_key(event, &mut frame, Some(owner)))?;
+            return Ok(Some(key));
+        }
+        let path = self.event_path(event)?;
         Ok(Some(self.scoped_event_key(&path, &frame, Some(owner))))
     }
 
@@ -16223,6 +16285,22 @@ impl<'a> Interp<'a> {
         )
     }
 
+    /// The physical event a receiver path names: the receiver (including
+    /// its list indexes) is evaluated now.
+    fn receiver_event_key(
+        &mut self,
+        target: &Expr,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<String, ExecError> {
+        let (path, owner) = self.resolve_emitted_event(target, frame, me)?;
+        let name = path.rsplit('.').next().unwrap_or(&path);
+        Ok(owner.map_or(path.clone(), |owner| {
+            let view = frame.method_owner.as_deref().filter(|_| me == Some(owner));
+            self.registered_event_key(owner, name, view)
+        }))
+    }
+
     fn bind_temporal_events(
         &mut self,
         te: &crate::ast::TemporalExpr,
@@ -16247,12 +16325,7 @@ impl<'a> Interp<'a> {
                     }
                 }
                 TemporalExpr::IndexedEventRef { target } => {
-                    let (path, owner) = interp.resolve_emitted_event(target, frame, me)?;
-                    let name = path.rsplit('.').next().unwrap_or(&path);
-                    let key = owner.map_or(path.clone(), |owner| {
-                        let view = frame.method_owner.as_deref().filter(|_| me == Some(owner));
-                        interp.registered_event_key(owner, name, view)
-                    });
+                    let key = interp.receiver_event_key(target, frame, me)?;
                     *te = TemporalExpr::EventRef { path: vec![key] };
                 }
                 TemporalExpr::Sequence { items } => {
@@ -16363,11 +16436,15 @@ impl<'a> Interp<'a> {
             if active.contains(key) {
                 return true;
             }
-            let rule = &mut self.instance_rules[*context];
+            let rule = &self.instance_rules[*context];
             let end = rule.last_sampled.map_or(self.cycle as usize, |last| {
                 (self.cycle as usize).max(last + 1)
             });
-            rule.end = Some(end);
+            for member in &mut self.instance_rules {
+                if member.family == *context {
+                    member.end = Some(end);
+                }
+            }
             false
         });
     }
@@ -16403,7 +16480,108 @@ impl<'a> Interp<'a> {
             last_sampled: None,
             retired,
             path,
+            family: self.instance_rules.len(),
+            windows: vec![(0, None)],
+            rebind_failed: false,
         });
+    }
+
+    /// An attempt binds its event references where it starts: re-bind each
+    /// live rule whose references can change, and direct new attempts to
+    /// the monitor of that binding.
+    fn rebind_rules(&mut self, subtype_only: bool) {
+        for context in 0..self.instance_rules.len() {
+            let rule = &self.instance_rules[context];
+            if rule.retired
+                || rule.end.is_some()
+                || !rule.current()
+                || (subtype_only && rule.view.is_none())
+                || !has_rebindable_event(&rule.declaration.te)
+            {
+                continue;
+            }
+            let (declared, owner, family) = (rule.declaration.clone(), rule.owner, rule.family);
+            let mut frame = Frame {
+                method_owner: rule.view.clone(),
+                ..Frame::default()
+            };
+            match self.bind_temporal_events(&declared.te, &mut frame, Some(owner)) {
+                Ok(te) => self.rebind_rule(context, family, te),
+                Err(error) => self.report_rebind(context, error),
+            }
+        }
+    }
+
+    fn report_rebind(&mut self, context: usize, error: ExecError) {
+        if !self.instance_rules[context].rebind_failed {
+            self.instance_rules[context].rebind_failed = true;
+            self.pending_diagnostics.push(error);
+        }
+    }
+
+    fn rebind_rule(&mut self, context: usize, family: usize, te: crate::ast::TemporalExpr) {
+        if self.instance_rules[context].te == te {
+            return;
+        }
+        let cycle = self.cycle;
+        let members = self
+            .instance_rules
+            .iter()
+            .filter(|rule| rule.family == family);
+        let count = members.count();
+        let existing = self
+            .instance_rules
+            .iter()
+            .position(|rule| rule.family == family && rule.te == te);
+        if existing.is_none() && count >= RULE_BINDING_LIMIT {
+            let span = self.instance_rules[context].declaration.span;
+            let error = self.error(
+                "E0900",
+                format!(
+                    "a temporal rule was bound to more than {RULE_BINDING_LIMIT} distinct event sets; new attempts keep the previous binding"
+                ),
+                span,
+            );
+            self.report_rebind(context, error);
+            return;
+        }
+        if let Some((_, until)) = self.instance_rules[context].windows.last_mut() {
+            *until = Some(cycle);
+        }
+        if let Some(existing) = existing {
+            self.instance_rules[existing].windows.push((cycle, None));
+            return;
+        }
+        let next = self.instance_rules.len();
+        let previous = &self.instance_rules[context];
+        let member = InstanceRule {
+            view: previous.view.clone(),
+            end: None,
+            last_sampled: None,
+            declaration: previous.declaration.clone(),
+            owner: previous.owner,
+            monitor: crate::temporal::RuleMonitor::new(&te),
+            start: cycle as usize,
+            retired: false,
+            path: crate::timeline::PathCursor::scoped(path_scope(&te, next as u64)),
+            te,
+            family,
+            windows: vec![(cycle, None)],
+            rebind_failed: previous.rebind_failed,
+        };
+        self.instance_rules.push(member);
+        // Edge samples compare with the previous cycle's value, which the
+        // new binding does not change.
+        let histories: Vec<_> = self
+            .temporal_edges
+            .iter()
+            .filter(|history| history.context == context as u64)
+            .cloned()
+            .collect();
+        for mut history in histories {
+            history.context = next as u64;
+            self.temporal_edges.push(history);
+        }
     }
 
     fn sample_rule_values(&mut self) {
@@ -16418,6 +16596,7 @@ impl<'a> Interp<'a> {
             self.refresh_instance_rules();
         }
         self.sampling_temporal = true;
+        self.rebind_rules(subtype_only);
         for context in 0..self.instance_rules.len() {
             let rule = &mut self.instance_rules[context];
             if rule.retired || rule.end.is_some() || (subtype_only && rule.view.is_none()) {
@@ -26524,6 +26703,40 @@ fn path_scope(te: &crate::ast::TemporalExpr, context: u64) -> crate::timeline::P
         events,
         context,
         after: None,
+    }
+}
+
+/// Whether an event receiver path indexes a list.
+fn has_index(target: &Expr) -> bool {
+    match target {
+        Expr::Index { .. } => true,
+        Expr::MemberAccess { object, .. } => has_index(object),
+        Expr::Paren { expr, .. } => has_index(expr),
+        _ => false,
+    }
+}
+
+/// Whether `te` names an event through a receiver path, which can name a
+/// different event once a field or an index changes.
+fn has_rebindable_event(te: &crate::ast::TemporalExpr) -> bool {
+    use crate::ast::TemporalExpr;
+    match te {
+        TemporalExpr::EventRef { path } => path.len() > 1,
+        TemporalExpr::IndexedEventRef { .. } => true,
+        TemporalExpr::Cycle | TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => false,
+        TemporalExpr::Sequence { items } => items.iter().any(has_rebindable_event),
+        TemporalExpr::Yield { lhs, rhs }
+        | TemporalExpr::And(lhs, rhs)
+        | TemporalExpr::Or(lhs, rhs) => has_rebindable_event(lhs) || has_rebindable_event(rhs),
+        TemporalExpr::Sampled { te, event } => {
+            has_rebindable_event(te) || has_rebindable_event(event)
+        }
+        TemporalExpr::Not(te)
+        | TemporalExpr::Fail(te)
+        | TemporalExpr::Eventually(te)
+        | TemporalExpr::Detach(te)
+        | TemporalExpr::Repeat { te, .. }
+        | TemporalExpr::Group(te) => has_rebindable_event(te),
     }
 }
 
