@@ -554,9 +554,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 48,
-103 of its 140 tasks (73.6%) are checked; the 85% goal needs 119, a gap of
-16 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 49,
+104 of its 140 tasks (74.3%) are checked; the 85% goal needs 119, a gap of
+15 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
