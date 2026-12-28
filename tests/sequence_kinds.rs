@@ -97,3 +97,34 @@ fn an_undeclared_kind_has_no_solution() {
     assert!(!output.contains("ran"), "{output}");
     assert!(!codes.is_empty() || output.contains("error["), "{output}");
 }
+
+// Every kind type declares MAIN, and two may declare the same variant.
+#[test]
+fn two_sequences_with_shared_kind_names_each_run() {
+    let source = "struct item_s { !value: int; };\n\
+        sequence a_s using item = item_s, created_driver = a_u;\n\
+        sequence b_s using item = item_s, created_driver = b_u;\n\
+        extend a_s_kind_t: [INC];\n\
+        extend b_s_kind_t: [INC];\n\
+        extend a_s { !sub: a_s; body() is { out(\"a \", kind, \" \"); do sub keeping { .kind == INC }; }; };\n\
+        extend a_s { when INC'kind { body() is only { out(\"a-inc \"); }; }; };\n\
+        extend b_s { !sub: b_s; body() is { out(\"b \", kind, \" \"); do sub keeping { .kind == INC }; }; };\n\
+        extend b_s { when INC'kind { body() is only { out(\"b-inc \"); }; }; };\n\
+        extend sys { a: a_u is instance; b: b_u is instance; };";
+    let (output, codes) = run(source, 1);
+    assert!(codes.is_empty(), "{codes:?}");
+    assert_eq!(output, "a MAIN a-inc b MAIN b-inc");
+}
+
+#[test]
+fn a_shared_enumeral_name_takes_the_compared_type() {
+    let (output, codes) = run(
+        "type a_t: [X, MAIN];\n\
+         type b_t: [MAIN, Y];\n\
+         struct s { j: a_t; k: b_t; keep j == MAIN; keep k == MAIN; };\n\
+         extend sys { run() is also { var v: s; gen v; out(v.j == MAIN, v.k != MAIN); }; };",
+        1,
+    );
+    assert!(codes.is_empty(), "{codes:?}");
+    assert_eq!(output, "TRUEFALSE");
+}
