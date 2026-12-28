@@ -87,3 +87,33 @@ fn a_type_repeated_across_imports_is_reported_in_its_own_file() {
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(text.contains("b.e:3:") && text.contains("E0201"), "{text}");
 }
+
+#[test]
+fn diagnostics_from_imported_files_name_that_file() {
+    let dir = std::env::temp_dir().join(format!("e1647-bind-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let cases = [
+        // well-formedness, type pass, run time
+        ("E0203", "<'\n\nstruct s { f: missing_t; };\n'>\n"),
+        (
+            "E0220",
+            "<'\n\nextend sys { m() is { var x: int = \"s\" }; };\n'>\n",
+        ),
+        (
+            "E0401",
+            "<'\n\nextend sys { run() is also { nothing() }; };\n'>\n",
+        ),
+    ];
+    for (code, lib) in cases {
+        std::fs::write(dir.join("lib.e"), lib).expect("write lib.e");
+        std::fs::write(dir.join("top.e"), "<'\nimport lib;\n'>\n").expect("write top.e");
+        let output = Command::new(env!("CARGO_BIN_EXE_e1647"))
+            .arg("run")
+            .arg(dir.join("top.e"))
+            .output()
+            .expect("run e1647");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("lib.e:3:") && text.contains(code), "{text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

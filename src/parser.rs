@@ -264,6 +264,8 @@ pub fn parse(source: &str) -> ParseResult {
 pub struct ParseState {
     defined: BTreeSet<String>,
     preproc: crate::preproc::State,
+    /// Added to every token's byte offset (see [`Position::file_tag`]).
+    pub(crate) file_base: usize,
 }
 
 pub fn parse_unchecked(source: &str) -> ParseResult {
@@ -276,7 +278,11 @@ pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> Parse
     let mut diagnostics = Vec::new();
     let tokens = match lexer::tokenize(source) {
         // The pre-passes run in phase order (see `parse`).
-        Ok(tokens) => {
+        Ok(mut tokens) => {
+            for token in &mut tokens {
+                token.start.byte += state.file_base;
+                token.end.byte += state.file_base;
+            }
             let mut table_diagnostics = Vec::new();
             let tokens = tables::expand_tables(
                 preproc::substitute_defines_with_state(tokens, &mut state.preproc),
@@ -293,11 +299,15 @@ pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> Parse
         }
         Err(err) => {
             let end = Position {
-                byte: err.position.byte + 1,
+                byte: state.file_base + err.position.byte + 1,
                 line: err.position.line,
                 column: err.position.column + 1,
             };
-            diagnostics.push(Diagnostic::new("E0001", err.message, err.position, end));
+            let start = Position {
+                byte: state.file_base + err.position.byte,
+                ..err.position
+            };
+            diagnostics.push(Diagnostic::new("E0001", err.message, start, end));
             return ParseResult {
                 declarations: Vec::new(),
                 diagnostics,

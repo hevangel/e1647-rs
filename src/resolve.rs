@@ -603,22 +603,6 @@ impl ResolveModel {
         self.binding_modules.get(&binding).copied()
     }
 
-    /// Each [`Self::duplicate_type_diagnostics`] entry with the file that
-    /// declares the repeated type, for a model built from loaded files.
-    pub fn duplicate_type_files(&self) -> Vec<(crate::diagnostic::Diagnostic, String)> {
-        let mut ids = self.duplicate_type_ids();
-        let diagnostics = self.duplicate_type_diagnostics();
-        ids.retain(|id| self.binding(*id).is_some());
-        diagnostics
-            .into_iter()
-            .zip(ids)
-            .filter_map(|(diagnostic, id)| {
-                let file = self.module_file(self.module_of_type(id)?)?;
-                Some((diagnostic, file.to_owned()))
-            })
-            .collect()
-    }
-
     /// Resolve a type name as seen from `module`: the module's own
     /// declarations shadow imported ones; otherwise the nearest import
     /// level that declares it decides, and several declarations at that

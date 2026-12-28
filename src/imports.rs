@@ -26,6 +26,7 @@
 use crate::{
     ast::{Declaration, Member, Span},
     diagnostic::Diagnostic,
+    lexer::Position,
     parser::{ParseState, parse_unchecked_with_state},
 };
 use std::collections::BTreeSet;
@@ -54,6 +55,18 @@ pub struct Loaded {
     /// declarations sit in `declarations` and which loaded files it
     /// imports. The name resolver models these as module scopes.
     pub modules: Vec<LoadedModule>,
+    /// Imported file identities by [`crate::lexer::Position::file_tag`],
+    /// starting at tag 1.
+    tagged: Vec<String>,
+}
+
+impl Loaded {
+    /// The imported file a position belongs to; `None` for the entry file
+    /// (and for synthetic positions).
+    pub fn file_of(&self, position: crate::lexer::Position) -> Option<&str> {
+        let index = position.file_tag().checked_sub(1)?;
+        self.tagged.get(index).map(String::as_str)
+    }
 }
 
 /// One loaded file's slice of the merged declarations and its import edges.
@@ -168,6 +181,13 @@ where
                 });
             }
         }
+        // The entry file (the bottom of the stack) stays untagged.
+        self.state.file_base = if self.stack.len() == 1 {
+            0
+        } else {
+            self.loaded.tagged.push(file.clone());
+            self.loaded.tagged.len() << Position::FILE_SHIFT
+        };
         let result = parse_unchecked_with_state(source, &mut self.state);
         let first = self.loaded.declarations.len();
         self.loaded.declarations.extend(result.declarations);
