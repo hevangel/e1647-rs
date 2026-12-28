@@ -3306,8 +3306,9 @@ fn resolve_method_blocks<'a>(
             span.1,
         ));
     };
-    let blocks: Vec<&'a MethodDecl> = ty
-        .methods
+    let blocks: Vec<&'a MethodDecl> = names
+        .composed_member_index(&ty.name, Namespace::Method, name)
+        .map_or(&[][..], |first| &ty.methods[first..])
         .iter()
         .filter(|method| method.name == name)
         .collect();
