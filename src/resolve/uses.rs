@@ -42,6 +42,12 @@ pub const NO_MEMBER: &str = "the receiver type declares no such member";
 /// An HDL object or port value access (`name$`).
 pub const HDL_ACCESS: &str = "HDL signal access";
 
+/// A coverage item written without an expression whose name is no field.
+pub const NO_ITEM_FIELD: &str = "a coverage item that names no field";
+/// A name in the body of a template as declared, which has no composed
+/// instance to supply its members.
+pub const TEMPLATE_BODY: &str = "in a template's own body, outside any instance";
+
 /// One value use of one composed body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueUse {
@@ -72,7 +78,11 @@ pub struct UseTable {
 impl UseTable {
     pub fn new(names: &ResolveModel) -> Self {
         let mut sites = BTreeMap::new();
+        let mut predefined = BTreeMap::new();
         for binding in names.bindings() {
+            if binding.kind == BindingKind::Define {
+                predefined.entry(binding.name.clone()).or_insert(binding.id);
+            }
             if matches!(binding.kind, BindingKind::Value | BindingKind::Enumerand) {
                 let (start, end) = binding.span;
                 sites
@@ -83,6 +93,7 @@ impl UseTable {
         Self {
             base: names.bindings.len(),
             sites,
+            predefined,
             ..Self::default()
         }
     }
@@ -137,6 +148,47 @@ impl UseTable {
         let id = self.add(kind, name, (origin, origin));
         self.predefined.insert(name.to_owned(), id);
         id
+    }
+
+    /// Add the declaration layer's references to the sites no composed
+    /// body covers: constants elaboration folds (`define`, `const` and
+    /// `static` initializers, subtype ranges) and unmaterialized template
+    /// bodies.
+    pub fn add_declaration_uses(&mut self, names: &ResolveModel) {
+        let covered: std::collections::BTreeSet<(String, usize)> = self
+            .uses
+            .iter()
+            .map(|used| (used.name.clone(), used.span.0.byte))
+            .collect();
+        for reference in names.references() {
+            let value = matches!(reference.namespace, Namespace::Value | Namespace::Method);
+            // A qualified use is recorded under its member name.
+            let name = reference
+                .name
+                .rsplit_once("::")
+                .map_or(reference.name.as_str(), |(_, member)| member);
+            if !value || covered.contains(&(name.to_owned(), reference.span.0.byte)) {
+                continue;
+            }
+            let target = match &reference.resolution {
+                super::Resolution::Resolved(id) => UseTarget::Resolved(*id),
+                super::Resolution::Ambiguous(ids) => UseTarget::Ambiguous(ids.clone()),
+                super::Resolution::Unresolved => {
+                    if let Some(&id) = self.predefined.get(name) {
+                        UseTarget::Resolved(id)
+                    } else if matches!(name, "MAX_LONGINT" | "MIN_LONGINT" | "MAX_LONGUINT")
+                        || crate::interp::predefined_constant(name).is_some()
+                        || matches!(name, "NULL" | "TEST_DONE")
+                        || crate::builtins::is_builtin_routine(name)
+                    {
+                        UseTarget::Resolved(self.predefined(BindingKind::Predefined, name))
+                    } else {
+                        UseTarget::Unresolved(UNKNOWN_NAME)
+                    }
+                }
+            };
+            self.record(None, name, reference.span, target);
+        }
     }
 
     /// Record a use once per body copy; the first traversal wins.

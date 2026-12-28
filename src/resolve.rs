@@ -555,6 +555,10 @@ impl ResolveModel {
             {
                 reference_type(&mut model, *scope, underlying);
             }
+            if let Some((low, high)) = &declaration.subtype_range {
+                use_expr(&mut model, *scope, low, None);
+                use_expr(&mut model, *scope, high, None);
+            }
             for member in &declaration.members {
                 reference_member_types(&mut model, *scope, member);
                 use_member_exprs(&mut model, *scope, member);
@@ -1198,6 +1202,11 @@ impl ResolveModel {
         self.composed_inline_enumerands.get(name).copied()
     }
 
+    /// Whether a template is declared under this name.
+    pub fn is_template(&self, name: &str) -> bool {
+        self.templates.contains_key(name)
+    }
+
     /// The binding of the static field `name` declared by `type_name`.
     pub fn composed_static_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
         Some(self.composed_statics.get(type_name)?.fields.get(name)?.0)
@@ -1206,6 +1215,11 @@ impl ResolveModel {
     /// The binding of the static method `name` declared by `type_name`.
     pub fn composed_static_method_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
         Some(self.composed_statics.get(type_name)?.methods.get(name)?.0)
+    }
+
+    /// The binding of the static event `name` declared by `type_name`.
+    pub fn composed_static_event_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
+        Some(self.composed_statics.get(type_name)?.events.get(name)?.0)
     }
 
     /// The binding of the port `name` of the composed type.
@@ -1550,6 +1564,14 @@ fn reference_type(model: &mut ResolveModel, scope: ScopeId, ty: &TypeExpr) {
 /// members live in a nested scope and are not recorded here.
 fn use_member_exprs(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
     match member {
+        Member::Field(field) => {
+            if let Some(init) = &field.init {
+                use_expr(model, scope, init, None);
+            }
+        }
+        Member::Define {
+            value: Some(value), ..
+        } => use_expr(model, scope, value, None),
         Member::Constraint(constraint) if !constraint.is_bind => {
             use_expr(model, scope, &constraint.expr, None);
         }
@@ -1982,7 +2004,6 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
             Stmt::ForEach {
                 var,
                 index_var,
-                using,
                 list,
                 body,
                 span,
@@ -1995,9 +2016,6 @@ fn declare_block(model: &mut ResolveModel, scope: ScopeId, body: &[Stmt]) {
                 declare_local(model, block, var.as_deref().unwrap_or("it"), *span, None);
                 if let Some(index) = index_var {
                     declare_local(model, block, index, *span, None);
-                }
-                if let Some(using) = using {
-                    use_expr(model, block, using, None);
                 }
                 declare_block(model, block, body);
             }
@@ -2098,7 +2116,7 @@ fn declare_member(model: &mut ResolveModel, scope: ScopeId, member: &Member) {
             model.declare(
                 scope,
                 Namespace::Value,
-                BindingKind::Value,
+                BindingKind::Define,
                 name,
                 *span,
                 None,

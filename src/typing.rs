@@ -460,7 +460,17 @@ impl<'a> TypeChecker<'a> {
             return;
         };
         // A dotted path reads its root as a value.
-        let root_kind = receivers.first().map(|root| self.use_value(root, span));
+        let root_kind = receivers.first().map(|root| match root.split_once("::") {
+            Some((type_name, member)) => {
+                let target = match self.names.composed_static_binding(type_name, member) {
+                    Some(id) => UseTarget::Resolved(id),
+                    None => UseTarget::Unresolved(uses::NO_MEMBER),
+                };
+                self.record(root, span, target);
+                Ty::Unknown
+            }
+            None => self.use_value(root, span),
+        });
         if let Some((type_name, member)) = event.split_once("::") {
             if receivers.is_empty()
                 && self.find_type(type_name).is_some()
@@ -523,7 +533,13 @@ impl<'a> TypeChecker<'a> {
                     self.check_event_path(&[format!("{type_name}::{event}")], on.span);
                 }
             }
-            None => self.check_event_path(&on.path, on.span),
+            None => {
+                if let [event] = on.path.as_slice() {
+                    let target = self.event_target(event);
+                    self.record(event, on.span, target);
+                }
+                self.check_event_path(&on.path, on.span);
+            }
         }
     }
 
@@ -829,7 +845,17 @@ impl<'a> TypeChecker<'a> {
         {
             return (UseTarget::Resolved(id), Ty::Unknown);
         }
-        if name == "sys" {
+        // `sys`, the `files`, `packing` and `covers` pseudo objects and
+        // the wildcard.
+        let in_sequence = self.me_type.is_some_and(|owner| {
+            self.elaborated
+                .sequences
+                .iter()
+                .any(|sequence| sequence.name == owner)
+        });
+        if matches!(name, "sys" | "files" | "packing" | "covers" | "*")
+            || (name == "driver" && in_sequence)
+        {
             return (self.predefined(name), Ty::Unknown);
         }
         let in_subtype = self
@@ -862,12 +888,84 @@ impl<'a> TypeChecker<'a> {
         if matches!(name, "LOW" | "MEDIUM" | "HIGH") || crate::interp::is_check_effect(name) {
             return (self.predefined(name), Ty::Unknown);
         }
-        let reason = if self.unknown_receiver {
+        let in_template = self
+            .me_type
+            .is_some_and(|owner| self.names.is_template(owner));
+        let reason = if in_template {
+            uses::TEMPLATE_BODY
+        } else if self.unknown_receiver {
             uses::UNKNOWN_RECEIVER
         } else {
             uses::UNKNOWN_NAME
         };
         (UseTarget::Unresolved(reason), Ty::Unknown)
+    }
+
+    /// A coverage item with no expression samples the field it names.
+    fn bind_item_field(&mut self, name: &str, span: crate::ast::Span) {
+        let binding = self
+            .me_type
+            .and_then(|owner| self.field_binding(owner, name));
+        let target = match binding {
+            Some((id, _)) => UseTarget::Resolved(id),
+            None => UseTarget::Unresolved(uses::NO_ITEM_FIELD),
+        };
+        self.record(name, span, target);
+    }
+
+    /// Bind the uses of an expression the type rules do not cover.
+    fn bind_only(&mut self, expr: &Expr) {
+        let reported = self.diagnostics.len();
+        self.new_frame();
+        self.infer(expr);
+        self.diagnostics.truncate(reported);
+    }
+
+    /// The routine reads the category (`args[0]`) and option names by
+    /// spelling; a value that names nothing else is an option word too.
+    fn bind_option_words(&mut self, args: &[Expr]) {
+        for (position, arg) in args.iter().enumerate() {
+            if let Expr::Ident { name, span } = arg
+                && (position == 0
+                    || position % 2 == 1
+                    || matches!(self.lookup(name).0, UseTarget::Unresolved(_)))
+            {
+                let target = self.predefined(name);
+                self.record(name, *span, target);
+            }
+        }
+    }
+
+    /// Names a constraint reads by spelling: the arguments of `keep bind`
+    /// that are not ports, and the value of a unit attribute.
+    fn bind_constraint_words(&mut self, constraint: &crate::ast::KeepConstraint) {
+        match &constraint.expr {
+            Expr::Call { callee, args, .. } if constraint.is_bind => {
+                if let Expr::Ident { name, span } = &**callee {
+                    let target = self.predefined(name);
+                    self.record(name, *span, target);
+                }
+                for arg in args {
+                    if let Expr::Ident { name, span } = arg {
+                        let port = self
+                            .me_type
+                            .and_then(|owner| self.names.composed_port_binding(owner, name));
+                        let target = match port {
+                            Some(id) => UseTarget::Resolved(id),
+                            None => self.predefined(name),
+                        };
+                        self.record(name, *span, target);
+                    }
+                }
+            }
+            Expr::Binary { lhs, rhs, .. } if reads_attribute(lhs) => {
+                if let Expr::Ident { name, span } = &**rhs {
+                    let target = self.predefined(name);
+                    self.record(name, *span, target);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Run `check` with `it` and `index` bound as the runtime binds them
@@ -1795,7 +1893,11 @@ impl<'a> TypeChecker<'a> {
                 member_span,
                 ..
             } => {
-                let binding = self.names.composed_static_binding(type_name, member);
+                let names = self.names;
+                let binding = names
+                    .composed_static_binding(type_name, member)
+                    .or_else(|| names.composed_static_event_binding(type_name, member))
+                    .or_else(|| names.composed_static_method_binding(type_name, member));
                 let enumerand = self
                     .find_type(type_name)
                     .and_then(|ty| ty.enumerals.iter().find(|entry| entry.name == *member));
@@ -2042,25 +2144,45 @@ impl<'a> TypeChecker<'a> {
         match expr {
             Expr::Paren { expr, .. } => self.use_event(expr),
             Expr::Ident { name, span } => {
-                let binding = self.receiver().and_then(|owner| {
-                    self.names
-                        .composed_member_binding(owner, Namespace::Event, name)
-                        .or_else(|| self.names.composed_port_binding(owner, name))
-                });
-                let target = match binding {
-                    Some(id) => UseTarget::Resolved(id),
-                    None if crate::interp::is_every_cycle_event(name) || name == "cycle" => {
-                        self.predefined(name)
-                    }
-                    None => UseTarget::Unresolved(uses::UNKNOWN_NAME),
-                };
+                let target = self.event_target(name);
                 self.record(name, *span, target);
             }
             Expr::MemberAccess { object, .. } => {
                 self.infer(object);
             }
+            Expr::StaticAccess { .. } => {
+                self.infer(expr);
+            }
             _ => {}
         }
+    }
+
+    /// The binding of a bare event name: an event, event port, `event`
+    /// field or cover group (`emit` samples it) of the receiver, else a
+    /// local or parameter holding the event.
+    fn event_target(&mut self, name: &str) -> UseTarget {
+        // `sim` is the simulator's callback pseudo-event.
+        if crate::interp::is_every_cycle_event(name) || matches!(name, "cycle" | "sim") {
+            return self.predefined(name);
+        }
+        let member = name.strip_suffix('$').unwrap_or(name);
+        if let Some(owner) = self.receiver() {
+            let names = self.names;
+            let binding = names
+                .composed_member_binding(owner, Namespace::Event, member)
+                .or_else(|| names.composed_port_binding(owner, member))
+                .or_else(|| names.composed_member_binding(owner, Namespace::Value, member));
+            if let Some(id) = binding {
+                return UseTarget::Resolved(id);
+            }
+            let group = self
+                .find_type(owner)
+                .and_then(|ty| ty.covers.iter().find(|group| group.name == member));
+            if let Some(group) = group {
+                return UseTarget::Resolved(self.uses.declared(member, group.name_span));
+            }
+        }
+        self.lookup(name).0
     }
 
     fn static_field(&self, owner: &str, name: &str) -> Option<Ty> {
@@ -2309,6 +2431,9 @@ impl<'a> TypeChecker<'a> {
         {
             let target = self.predefined(name);
             self.record(name, callee.span(), target);
+            if name.starts_with("set_config") {
+                self.bind_option_words(args);
+            }
             for arg in args {
                 self.infer(arg);
             }
@@ -2963,6 +3088,13 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+/// A call of a unit or port attribute whose constraint value is a word.
+fn reads_attribute(expr: &Expr) -> bool {
+    matches!(expr, Expr::Call { callee, .. }
+    if matches!(&**callee, Expr::MemberAccess { name, .. }
+        if matches!(name.as_str(), "edge" | "delayed" | "pack_options" | "per_inst_cover")))
+}
+
 /// The list routines whose arguments are evaluated once per item.
 fn is_item_routine(name: &str) -> bool {
     crate::builtins::is_list_predicate(name)
@@ -3077,6 +3209,10 @@ fn check_method<'a>(
         checker.declared.insert(id, ty.clone());
         checker.frame.define("result", id);
     }
+    // The sampling event may name a parameter.
+    if let Some(event) = &method.tcm_event {
+        checker.use_event(event);
+    }
     // Bind every parameter before checking dependent annotation expressions;
     // even physically later parameters shadow owner fields.
     for parameter in &method.params {
@@ -3185,7 +3321,9 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
 /// The binding of every value use in the composed bodies (TS-01), as the
 /// type pass takes it.
 pub fn bind_value_uses(elaborated: &Elaborated) -> UseTable {
-    run(elaborated).uses
+    let mut uses = run(elaborated).uses;
+    uses.add_declaration_uses(&elaborated.names);
+    uses
 }
 
 fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
@@ -3216,6 +3354,7 @@ fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
         }
         for constraint in &t.constraints {
             checker.new_frame();
+            checker.bind_constraint_words(constraint);
             checker.infer(&constraint.expr);
         }
         check_event_declarations(&mut checker, t);
@@ -3232,7 +3371,7 @@ fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
                 let (value, span) = if let Some(expr) = &item.expr {
                     (checker.infer(expr), expr.span())
                 } else if let Some((name, span)) = item.names.first() {
-                    checker.use_value(name, *span);
+                    checker.bind_item_field(name, *span);
                     (checker.me_field(name).unwrap_or(Ty::Unknown), *span)
                 } else {
                     continue;
@@ -3288,8 +3427,10 @@ fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
         for method in &t.methods {
             if let Some(event) = &method.tcm_event {
                 checker.new_frame();
+                // `check_method` binds the uses, once the parameters are.
+                checker.dry_run = true;
                 checker.check_event_expr(event, method.name_span);
-                checker.use_event(event);
+                checker.dry_run = false;
             }
             if method.is_static {
                 if registered_static_member(
@@ -3385,6 +3526,13 @@ fn check_event_declarations<'a>(checker: &mut TypeChecker<'a>, t: &'a Elaborated
         }
         for item in event.trigger.iter().flat_map(|trigger| &trigger.items) {
             checker.check_event_path(&item.path, event.span);
+            if let [name] = item.path.as_slice() {
+                let target = checker.event_target(name);
+                checker.record(name, event.span, target);
+            }
+            if let Some(condition) = &item.condition {
+                checker.bind_only(condition);
+            }
         }
     }
 }
