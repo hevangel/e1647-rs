@@ -13,13 +13,13 @@ conformance or runtime-exhaustive coverage.
 
 ## Source and commit basis
 
-- Last commit that changed any scanned source file: `dc6938f4294c8a2fd9e7b6053c887ae38680f623`.
+- Last commit that changed any scanned source file: `b8efc454babde83308cd82c1808d405337244743`.
   Documentation-only commits after this basis do not change the
   inventory; a source change requires a deliberate regeneration.
 - The generator verifies that the working tree copies of the scanned
   files still match that basis; otherwise it stops and asks for an
   updated inventory rather than silently mixing revisions.
-- `src/interp.rs` blob at this basis: `df54eb36fb9f6d25c413fc27092986d1bbff9dda`.
+- `src/interp.rs` blob at this basis: `ff05a63094c9f364bd6f8dbf83ec4f04c2252802`.
 - `src/builtins.rs` blob at this basis: `bfd099c3c1fb0a7afc175c23772197a42c2d7eae`.
 - `src/tables.rs` blob at this basis: `0c6c9f9904141059c4a76ad21642400de8223de7`.
 - Regenerate exactly with: `python3 scripts/unsupported_names.py --write`.
@@ -78,7 +78,7 @@ treat every open fallback as reachable with an arbitrary name.
 | 21526 | E0405 | `call_hdl` | An hdl_* name with no implementation | Non-goal/defensive: BUILTIN_ROUTINES admits only the six implemented hdl_* names, so an arbitrary suffix does not reach this arm. |
 | 22242 | E0405 | `eval_inner` | Any list pseudo-method outside the implemented clause 27 subset | LANG-11 for remaining standard list names; non-goal for arbitrary unknown names. EX-06 verified the expression-taking forms and implicit index bindings present in the current subset. |
 | 22253 | E0405 | `eval_inner` | Any set pseudo-method outside the implemented clause 28.5 subset | LANG-11; non-goal for arbitrary unknown names. |
-| 22959 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
+| 22963 | E0419 | `eval_inner` | Construction of every RECOGNIZED_REFLECTION_TYPES name | STD-04, except the four 32.2 iterator types in STD-05 |
 
 ## Fixed non-table E0419 names
 
