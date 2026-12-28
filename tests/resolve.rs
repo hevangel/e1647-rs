@@ -1202,6 +1202,16 @@ fn composed_type_and_member_lookups_match_the_former_scans() {
                 );
                 members_checked += 1;
             }
+            for port in &ty.ports {
+                assert_eq!(
+                    m.composed_port_index(&ty.name, &port.name),
+                    first.ports.iter().position(|p| p.name == port.name),
+                    "{}: {}.{} port",
+                    path.display(),
+                    ty.name,
+                    port.name
+                );
+            }
         }
         assert_eq!(m.composed_type_index("no_such_type"), None);
         assert_eq!(
@@ -1235,7 +1245,11 @@ fn composed_static_lookups_match_the_former_scans() {
         let parsed = parse(source);
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
         let mut m = ResolveModel::from_composed_types(&elaborated.types);
-        m.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+        m.declare_composed_statics(
+            &elaborated.static_fields,
+            &elaborated.static_methods,
+            &elaborated.static_events,
+        );
         // Every static owner is covered, composed type or not.
         for owner in elaborated
             .static_fields
@@ -1252,6 +1266,16 @@ fn composed_static_lookups_match_the_former_scans() {
                     m.composed_static_index(owner, Namespace::Value, &field.name),
                     first,
                     "{}: {owner} static {position}",
+                    path.display()
+                );
+            }
+        }
+        for (owner, events) in &elaborated.static_events {
+            for event in events {
+                assert_eq!(
+                    m.composed_static_index(owner, Namespace::Event, &event.name),
+                    events.iter().position(|e| e.name == event.name),
+                    "{}: {owner} static event",
                     path.display()
                 );
             }
@@ -1436,4 +1460,68 @@ fn inherited_when_and_template_members_share_one_binding() {
         .collect();
     assert!(items.len() >= 2, "{items:?}");
     assert!(items.windows(2).all(|pair| pair[0] == pair[1]), "{items:?}");
+}
+
+/// Template declarations by name (TS-01): the model's index names the
+/// declaration the former scan found.
+#[test]
+fn template_declaration_lookups_match_the_former_scan() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let declarations = &parsed.declarations;
+        let model = ResolveModel::from_declarations(declarations);
+        for declaration in declarations {
+            let former = declarations.iter().find(|candidate| {
+                candidate.name == declaration.name
+                    && !candidate.template_params.is_empty()
+                    && candidate.template_extend.is_none()
+            });
+            let found = model.template_declaration(declarations, &declaration.name);
+            assert_eq!(
+                found.map(|d| d.name_span),
+                former.map(|d| d.name_span),
+                "{}: {}",
+                path.display(),
+                declaration.name
+            );
+            checked += usize::from(former.is_some());
+        }
+    });
+    assert!(checked > 10, "{checked}");
+}
+
+/// Inline field enumerals (TS-01): the model names the field the former
+/// scan over the composed types found.
+#[test]
+fn inline_enumerand_lookups_match_the_former_scan() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let types = &elaborated.types;
+        let inline = |ty: usize, field: usize| match &types[ty].fields[field].ty {
+            e1647::ast::TypeExpr::InlineEnum { names, .. } => Some(names),
+            _ => None,
+        };
+        let positions: Vec<(usize, usize)> = (0..types.len())
+            .flat_map(|ty| (0..types[ty].fields.len()).map(move |field| (ty, field)))
+            .collect();
+        for &(ty, field) in &positions {
+            for name in inline(ty, field).into_iter().flatten() {
+                let former = positions
+                    .iter()
+                    .find(|&&(t, f)| inline(t, f).is_some_and(|names| names.contains(name)))
+                    .copied();
+                assert_eq!(
+                    elaborated.names.inline_enumerand_field(name),
+                    former,
+                    "{}: {name}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+    });
+    assert!(checked > 0);
 }

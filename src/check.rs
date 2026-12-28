@@ -3575,6 +3575,7 @@ fn check_template_instance(
     let mut queue = Vec::new();
     let Some(binding) = crate::elab::bind_template_actuals(
         templates.declarations,
+        templates.names,
         template,
         args,
         &templates.defines,

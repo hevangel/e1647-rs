@@ -348,8 +348,8 @@
 //! the one-cycle implicit sync of the stand-alone model.
 
 use crate::ast::{
-    BinaryOp, DeclarationKind, EventDecl, Expr, Field, KeepConstraint, MethodDecl, OnDecl,
-    ScalarBase, Stmt, TypeExpr, UnaryOp, WhenQualifier,
+    BinaryOp, DeclarationKind, Expr, Field, KeepConstraint, MethodDecl, OnDecl, ScalarBase, Stmt,
+    TypeExpr, UnaryOp, WhenQualifier,
 };
 use crate::diagnostic::Diagnostic;
 use crate::elab::Elaborated;
@@ -1595,7 +1595,6 @@ struct Interp<'a> {
     /// store key is the same name.
     static_fields: &'a BTreeMap<String, Vec<Field>>,
     static_methods: &'a BTreeMap<String, Vec<MethodDecl>>,
-    static_events: &'a BTreeMap<String, Vec<EventDecl>>,
     static_ons: &'a BTreeMap<String, Vec<OnDecl>>,
     /// The annotation types (clause 35.2) by name with their
     /// `repeatable` flag: `new` of one is rejected (E0402) and the
@@ -2263,7 +2262,6 @@ fn run_inner_ucd(
         statics: BTreeMap::new(),
         static_fields: &elaborated.static_fields,
         static_methods: &elaborated.static_methods,
-        static_events: &elaborated.static_events,
         static_ons: &elaborated.static_ons,
         annotation_types: &elaborated.annotation_types,
         method_types: &elaborated.method_types,
@@ -3308,8 +3306,9 @@ fn resolve_method_blocks<'a>(
             span.1,
         ));
     };
-    let blocks: Vec<&'a MethodDecl> = ty
-        .methods
+    let blocks: Vec<&'a MethodDecl> = names
+        .composed_member_index(&ty.name, Namespace::Method, name)
+        .map_or(&[][..], |first| &ty.methods[first..])
         .iter()
         .filter(|method| method.name == name)
         .collect();
@@ -11387,15 +11386,10 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<Value, ExecError> {
         let blocks: Vec<&MethodDecl> = self
-            .static_methods
-            .get(type_name)
-            .map(|methods| {
-                methods
-                    .iter()
-                    .filter(|method| method.name == name)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .static_methods_from(type_name, name)
+            .iter()
+            .filter(|method| method.name == name)
+            .collect();
         if blocks.is_empty() {
             return Err(self.error(
                 "E0401",
@@ -11876,37 +11870,73 @@ impl<'a> Interp<'a> {
     /// lookup, not the instance's HDL-bound subset — every declared
     /// port is a member, bound or not.
     fn instance_has_port(&self, index: usize, name: &str) -> bool {
-        self.instance_port_declarations(index)
-            .any(|(_, port)| port.name == name)
+        self.instance_ports_named(index, name).next().is_some()
     }
 
+    /// The composed types whose ports instance `index` carries (its
+    /// nominal type and each active `when` view), each with the number of
+    /// leading ports a view inherits from its parent.
+    fn instance_port_views(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, usize)> + '_ {
+        let nominal = &self.instances[index].type_name;
+        self.types.iter().filter_map(move |view| {
+            let start = if &view.name == nominal {
+                0
+            } else if self.active_when_view(index, view) {
+                self.when_parent(view)
+                    .map_or(0, |parent| parent.ports.len())
+            } else {
+                return None;
+            };
+            Some((view, start))
+        })
+    }
+
+    /// Every port instance `index` carries, with the type declaring it.
     fn instance_port_declarations(
         &self,
         index: usize,
     ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, &'a crate::elab::PortInfo)> + '_
     {
-        let nominal = &self.instances[index].type_name;
-        self.types
-            .iter()
-            .filter_map(move |view| {
-                let start = if &view.name == nominal {
-                    0
-                } else if self.active_when_view(index, view) {
-                    self.when_parent(view)
-                        .map_or(0, |parent| parent.ports.len())
-                } else {
-                    return None;
-                };
-                Some((view, &view.ports[start..]))
-            })
-            .flat_map(|(view, ports)| ports.iter().map(move |port| (view, port)))
+        self.instance_port_views(index)
+            .flat_map(|(view, start)| view.ports[start..].iter().map(move |port| (view, port)))
+    }
+
+    /// The declarations of port `name` that instance `index` carries, in
+    /// type order, located through the shared binding model.
+    fn instance_ports_named<'n>(
+        &'n self,
+        index: usize,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n {
+        self.instance_port_views(index)
+            .flat_map(move |(view, start)| self.ports_from(view, name, start))
+    }
+
+    /// The ports of `ty` named `name` at or after position `start`.
+    fn ports_from<'n>(
+        &self,
+        ty: &'a crate::elab::ElaboratedType,
+        name: &'n str,
+        start: usize,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n
+    where
+        'a: 'n,
+    {
+        let ports = self
+            .names
+            .composed_port_index(&ty.name, name)
+            .map_or(&[][..], |first| &ty.ports[first.max(start)..]);
+        ports.iter().filter(move |port| port.name == name)
     }
 
     fn instance_hdl_path(&self, index: usize, name: &str) -> Option<&str> {
         self.instances[index].port_path(name).or_else(|| {
-            self.instance_port_declarations(index)
-                .find(|(_, port)| port.name == name)
-                .and_then(|(_, port)| port.hdl_path.as_deref())
+            self.instance_ports_named(index, name)
+                .next()
+                .and_then(|port| port.hdl_path.as_deref())
         })
     }
 
@@ -12196,10 +12226,7 @@ impl<'a> Interp<'a> {
 
     /// The port's declared kind, for diagnostics.
     fn port_kind_name(&self, owner: usize, port: &str) -> &'static str {
-        let info = self
-            .instance_port_declarations(owner)
-            .find(|(_, info)| info.name == port)
-            .map(|(_, info)| info);
+        let info = self.instance_ports_named(owner, port).next();
         if info.is_some_and(|info| info.method.is_some()) {
             "a method_port"
         } else if info.is_some_and(|info| info.is_event) {
@@ -12212,9 +12239,9 @@ impl<'a> Interp<'a> {
     /// The method-port declaration of `port` on `owner`: its
     /// `method_type` name and whether it is an `in` port.
     fn method_port_info(&self, owner: usize, port: &str) -> Option<(String, bool)> {
-        self.instance_port_declarations(owner)
-            .find(|(_, info)| info.name == port)
-            .and_then(|(_, info)| info.method.as_ref())
+        self.instance_ports_named(owner, port)
+            .next()
+            .and_then(|info| info.method.as_ref())
             .map(|method| (method.type_name.clone(), method.is_in))
     }
 
@@ -12544,9 +12571,9 @@ impl<'a> Interp<'a> {
             if is_event {
                 // LANG-26: the driver rule also covers event ports.
                 let direction = |owner: usize| {
-                    self.instance_port_declarations(owner)
-                        .find(|(_, info)| info.name == name)
-                        .map(|(_, info)| info.direction)
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| info.direction)
                 };
                 if direction(source) == Some(crate::ast::PortDirection::Out)
                     && direction(target) == Some(crate::ast::PortDirection::Out)
@@ -12564,9 +12591,9 @@ impl<'a> Interp<'a> {
             }
             if !is_event {
                 let describe = |owner: usize| {
-                    self.instance_port_declarations(owner)
-                        .find(|(_, info)| info.name == name)
-                        .map(|(_, info)| (info.direction, info.element_name()))
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| (info.direction, info.element_name()))
                 };
                 if let (Some((source_dir, source_element)), Some((target_dir, target_element))) =
                     (describe(source), describe(target))
@@ -18315,8 +18342,8 @@ impl<'a> Interp<'a> {
             .into_iter()
             .filter(|member| *member != origin)
             .filter(|(partner, name)| {
-                self.instance_port_declarations(*partner)
-                    .any(|(_, port)| port.is_event && port.name == *name)
+                self.instance_ports_named(*partner, name)
+                    .any(|port| port.is_event)
             })
             .collect()
     }
@@ -21281,10 +21308,9 @@ impl<'a> Interp<'a> {
         // check is the backstop for the documented gaps (statics inside
         // template bodies).
         let declared = self
-            .static_events
-            .get(type_name)
-            .is_some_and(|events| events.iter().any(|event| event.name == event_name));
-        if !declared {
+            .names
+            .composed_static_index(type_name, Namespace::Event, event_name);
+        if declared.is_none() {
             return Err(self.error(
                 "E0401",
                 format!("unknown static event '{type_name}::{event_name}'"),
@@ -21897,17 +21923,13 @@ impl<'a> Interp<'a> {
                     });
                 }
                 // Inline enumeral lists on fields: `[imm, reg]` etc.
-                for t in types {
-                    for field in &t.fields {
-                        if let TypeExpr::InlineEnum { names, .. } = &field.ty
-                            && names.iter().any(|n| n == name)
-                        {
-                            return Ok(Value::Enum {
-                                type_name: inline_enum_key(names),
-                                name: name.clone(),
-                            });
-                        }
-                    }
+                if let Some((ty, field)) = self.names.inline_enumerand_field(name)
+                    && let TypeExpr::InlineEnum { names, .. } = &types[ty].fields[field].ty
+                {
+                    return Ok(Value::Enum {
+                        type_name: inline_enum_key(names),
+                        name: name.clone(),
+                    });
                 }
                 // Message-verbosity levels — the fallback when nothing in
                 // the program declares a same-named enumerand (a declared
@@ -22099,9 +22121,10 @@ impl<'a> Interp<'a> {
                 // use it, and best-effort: a builtin or unknown callee
                 // contributes no hints (the call itself reports its own
                 // error).
-                let hints = if self.args_need_context(args) {
+                let mut hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else { Vec::new() };
+                self.hint_list_items(&mut hints, callee, args, frame, me);
                 let mut values = Vec::with_capacity(args.len());
                 for (position, arg) in args.iter().enumerate() {
                     let hint = hints.get(position).cloned().unwrap_or(None);
@@ -22397,7 +22420,7 @@ impl<'a> Interp<'a> {
                     .is_some_and(|ty| matches!(ty, TypeExpr::List { .. }));
                 let mut values = Vec::new();
                 for item in items {
-                    let value = if nested {
+                    let value = if nested || self.is_shared_enumerand(item) {
                         self.eval_with_hint(element.clone(), item, frame, me)?
                     } else {
                         self.eval(item, frame, me)?
@@ -23663,7 +23686,7 @@ impl<'a> Interp<'a> {
     fn bare_static_method_owner(&self, name: &str) -> Option<&str> {
         crate::elab::inherited_static_method_owner(
             self.types,
-            self.static_methods,
+            self.names,
             self.static_context.as_deref()?,
             name,
         )
@@ -23711,7 +23734,7 @@ impl<'a> Interp<'a> {
         is_static: bool,
     ) -> Option<&'a MethodDecl> {
         let methods: &'a [MethodDecl] = if is_static {
-            self.static_methods.get(owner)?
+            self.static_methods_from(owner, name)
         } else {
             self.methods_from(owner, name)
         };
@@ -23729,10 +23752,62 @@ impl<'a> Interp<'a> {
     /// Whether evaluating a call's arguments can use the parameter types:
     /// an untyped `evaluate`/`new`, or a bare enumerand several types declare.
     fn args_need_context(&self, args: &[Expr]) -> bool {
-        args.iter().any(|arg| {
-            expr_needs_context(arg)
-                || matches!(arg, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
-        })
+        args.iter()
+            .any(|arg| expr_needs_context(arg) || self.is_shared_enumerand(arg))
+    }
+
+    /// Whether `expr` is a bare enumerand several types declare, so the
+    /// context has to pick its type.
+    fn is_shared_enumerand(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
+    }
+
+    /// The types `list.add(item)` and its siblings (27.3) read an argument
+    /// holding a shared enumerand in: the element type for a bare item,
+    /// and for a list literal the row type of a nested receiver or the
+    /// receiver's own type when the literal is spliced.
+    fn hint_list_items(
+        &self,
+        hints: &mut Vec<Option<TypeExpr>>,
+        callee: &Expr,
+        args: &[Expr],
+        frame: &Frame,
+        me: Option<usize>,
+    ) {
+        let shared = |arg: &Expr| {
+            self.is_shared_enumerand(arg)
+                || matches!(arg, Expr::ListConcat { items, .. }
+                    if items.iter().any(|item| self.is_shared_enumerand(item)))
+        };
+        let Expr::MemberAccess { object, name, .. } = callee else {
+            return;
+        };
+        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+            || !args.iter().any(shared)
+        {
+            return;
+        }
+        let Some(receiver) = self
+            .contextual_type_of(object, frame, me)
+            .and_then(|ty| self.resolved_hint_type(&ty, 0))
+        else {
+            return;
+        };
+        let TypeExpr::List { element, .. } = &receiver else {
+            return;
+        };
+        let nested = matches!(
+            self.resolved_hint_type(element, 0),
+            Some(TypeExpr::List { .. })
+        );
+        hints.resize(args.len(), None);
+        for (hint, arg) in hints.iter_mut().zip(args) {
+            if self.is_shared_enumerand(arg) || nested && shared(arg) {
+                *hint = Some((**element).clone());
+            } else if shared(arg) {
+                *hint = Some(receiver.clone());
+            }
+        }
     }
 
     fn call_arg_hints(
@@ -24396,18 +24471,14 @@ impl<'a> Interp<'a> {
         }
         let types = self.types;
         let mut owner = types.iter().position(|ty| ty.name == view)?;
-        let mut slot = types[owner]
-            .fields
-            .iter()
-            .position(|field| field.name == name)?;
+        let mut slot = self.field_position(&types[owner], name)?;
         let declaration = &types[owner].fields[slot];
         if !self.is_dynamic_subtype_field(declaration) {
             return None;
         }
         if self.type_named(nominal).is_some_and(|ty| {
-            ty.fields
-                .iter()
-                .any(|field| field.name == name && field.name_span == declaration.name_span)
+            self.field_declared_at(ty, name, declaration.name_span)
+                .is_some()
         }) {
             return None;
         }
@@ -24421,10 +24492,8 @@ impl<'a> Interp<'a> {
             else {
                 break;
             };
-            let Some(parent_slot) = types[parent]
-                .fields
-                .iter()
-                .position(|field| field.name == name && field.name_span == declaration.name_span)
+            let Some(parent_slot) =
+                self.field_declared_at(&types[parent], name, declaration.name_span)
             else {
                 break;
             };
@@ -24649,15 +24718,25 @@ impl<'a> Interp<'a> {
             .any(|method| method.name == name && !method.is_static)
     }
 
-    /// The composed events of `ty` from the first one named `name`.
-    fn events_from(
+    /// Whether `ty` declares an instance event or event port `name` at
+    /// or after the `(events, ports)` positions given (a `when` view
+    /// skips the members it inherits).
+    fn declares_event_from(
         &self,
-        ty: &'a crate::elab::ElaboratedType,
+        ty: &crate::elab::ElaboratedType,
         name: &str,
-    ) -> &'a [crate::ast::EventDecl] {
-        self.names
-            .composed_member_index(&ty.name, Namespace::Event, name)
-            .map_or(&[], |first| &ty.events[first..])
+        (events, ports): (usize, usize),
+    ) -> bool {
+        let first_event = self
+            .names
+            .composed_member_index(&ty.name, Namespace::Event, name);
+        first_event.is_some_and(|first| {
+            ty.events[first.max(events)..]
+                .iter()
+                .any(|event| !event.is_static && event.name == name)
+        }) || ty.ports[ports..]
+            .iter()
+            .any(|port| port.is_event && port.name == name)
     }
 
     /// Position of the field `name` in a composed type's field list,
@@ -24665,6 +24744,21 @@ impl<'a> Interp<'a> {
     fn field_position(&self, ty: &crate::elab::ElaboratedType, name: &str) -> Option<usize> {
         self.names
             .composed_member_index(&ty.name, Namespace::Value, name)
+    }
+
+    /// Position of the copy of the field `name` declared at `span`, which
+    /// is at or after the first field of that name.
+    fn field_declared_at(
+        &self,
+        ty: &crate::elab::ElaboratedType,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Option<usize> {
+        let first = self.field_position(ty, name)?;
+        ty.fields[first..]
+            .iter()
+            .position(|field| field.name == name && field.name_span == span)
+            .map(|offset| first + offset)
     }
 
     /// The field `name` of a composed type, through the binding model.
@@ -24679,6 +24773,18 @@ impl<'a> Interp<'a> {
             .names
             .composed_static_index(owner, Namespace::Value, name)?;
         self.static_fields.get(owner)?.get(position)
+    }
+
+    /// The static methods `owner` declares from the first one named
+    /// `name`, through the binding model; empty when it declares none.
+    fn static_methods_from(&self, owner: &str, name: &str) -> &'a [MethodDecl] {
+        let first = self
+            .names
+            .composed_static_index(owner, Namespace::Method, name);
+        match (first, self.static_methods.get(owner)) {
+            (Some(first), Some(methods)) => &methods[first..],
+            _ => &[],
+        }
     }
 
     /// The method `name` of a composed type, through the binding model.
@@ -24816,15 +24922,8 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let name = path.rsplit('.').next().unwrap_or(path);
         let nominal = &self.instances[owner].type_name;
-        let has_event = |ty: &crate::elab::ElaboratedType| {
-            ty.events
-                .iter()
-                .any(|event| !event.is_static && event.name == name)
-                || ty
-                    .ports
-                    .iter()
-                    .any(|port| port.is_event && port.name == name)
-        };
+        let has_event =
+            |ty: &crate::elab::ElaboratedType| self.declares_event_from(ty, name, (0, 0));
         let mut inactive = false;
         for ty in self.types.iter().filter(|ty| has_event(ty)) {
             if &ty.name == nominal || self.active_when_view(owner, ty) {
@@ -24844,24 +24943,18 @@ impl<'a> Interp<'a> {
 
     fn registered_event_key(&self, owner: usize, name: &str, scope: Option<&str>) -> String {
         let nominal = &self.instances[owner].type_name;
-        let declares = |event: &crate::ast::EventDecl| !event.is_static && event.name == name;
-        if self.type_named(nominal).is_some_and(|ty| {
-            self.events_from(ty, name).iter().any(declares)
-                || ty
-                    .ports
-                    .iter()
-                    .any(|port| port.is_event && port.name == name)
-        }) {
+        if self
+            .type_named(nominal)
+            .is_some_and(|ty| self.declares_event_from(ty, name, (0, 0)))
+        {
             return instance_event_key(owner, name);
         }
         let declarations = self.types.iter().enumerate().filter(|(_, ty)| {
             !ty.when_of.is_empty()
                 && self.type_is_a(&ty.name, nominal)
                 && self.when_parent(ty).is_some_and(|parent| {
-                    ty.events[parent.events.len()..].iter().any(declares)
-                        || ty.ports[parent.ports.len()..]
-                            .iter()
-                            .any(|port| port.is_event && port.name == name)
+                    let added = (parent.events.len(), parent.ports.len());
+                    self.declares_event_from(ty, name, added)
                 })
         });
         let view = scope
@@ -25305,9 +25398,9 @@ impl<'a> Interp<'a> {
     /// The element type of a simple port declared on instance `index`
     /// (`None` for an event port or an unknown name).
     fn simple_port_element(&self, index: usize, port: &str) -> Option<&'a TypeExpr> {
-        self.instance_port_declarations(index)
-            .find(|(_, info)| info.name == port && !info.is_event)
-            .map(|(_, info)| &info.element)
+        self.instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| &info.element)
     }
 
     /// `port$ = value` write through the simulator bridge.
@@ -25322,9 +25415,9 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
         let declared = self
-            .instance_port_declarations(index)
-            .find(|(_, info)| info.name == port && !info.is_event)
-            .map(|(_, info)| (info.direction, &info.element));
+            .instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| (info.direction, &info.element));
         let declared_bits = declared.and_then(|(_, element)| port_signal_bits(element));
         let value = match declared {
             Some((direction, element)) => {
@@ -25431,10 +25524,7 @@ impl<'a> Interp<'a> {
         let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut drivers: Vec<String> = Vec::new();
         for (owner, name) in members {
-            let Some((_, info)) = self
-                .instance_port_declarations(*owner)
-                .find(|(_, info)| info.name == *name)
-            else {
+            let Some(info) = self.instance_ports_named(*owner, name).next() else {
                 continue;
             };
             let label = format!("'{name}' of '{}'", self.instances[*owner].type_name);
@@ -25463,8 +25553,8 @@ impl<'a> Interp<'a> {
         }
         if drivers.len() > 1 {
             let kind = if members.iter().any(|(owner, name)| {
-                self.instance_port_declarations(*owner)
-                    .any(|(_, info)| info.name == *name && info.is_event)
+                self.instance_ports_named(*owner, name)
+                    .any(|info| info.is_event)
             }) {
                 "event port"
             } else {
@@ -25496,9 +25586,9 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<(), ExecError> {
         let is_event = |owner: usize, name: &str| {
-            self.instance_port_declarations(owner)
-                .find(|(_, info)| info.name == name)
-                .map(|(_, info)| info.is_event)
+            self.instance_ports_named(owner, name)
+                .next()
+                .map(|info| info.is_event)
         };
         let events = members
             .iter()
@@ -25559,9 +25649,9 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<SimplePortSource, ExecError> {
         let declaration = self
-            .instance_port_declarations(index)
-            .find(|(_, info)| info.name == port)
-            .map(|(_, info)| info.is_event);
+            .instance_ports_named(index, port)
+            .next()
+            .map(|info| info.is_event);
         let lone = || {
             self.instance_hdl_path(index, port)
                 .map(|path| SimplePortSource::Hdl(path.to_owned()))
@@ -25575,8 +25665,8 @@ impl<'a> Interp<'a> {
         }
         let members = self.port_bound_set(index, port);
         if let Some((owner, name)) = members.iter().find(|(owner, name)| {
-            self.instance_port_declarations(*owner)
-                .any(|(_, info)| info.name == *name && info.is_event)
+            self.instance_ports_named(*owner, name)
+                .any(|info| info.is_event)
         }) {
             return Err(self.error(
                 "E0427",

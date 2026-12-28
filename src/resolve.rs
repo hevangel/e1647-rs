@@ -159,6 +159,12 @@ pub struct ResolveModel {
     /// Enumerands of the composed `type` declarations by name, one entry
     /// per declaring type in elaborated order, with the owning type.
     composed_enumerands: BTreeMap<String, Vec<(BindingId, String)>>,
+    /// Enumerands of inline field enumerals (`f: [a, b]`) by name: the
+    /// composed type and field position of the first field listing it.
+    composed_inline_enumerands: BTreeMap<String, (usize, usize)>,
+    /// Template declarations by name: the position of the first one in
+    /// the declaration list the model was built from.
+    templates: BTreeMap<String, usize>,
 }
 
 /// One composed type's binding, its position in the elaborated type list
@@ -170,6 +176,7 @@ struct ComposedType {
     fields: MemberIndex,
     methods: MemberIndex,
     events: MemberIndex,
+    ports: MemberIndex,
     /// Enumerand name to binding and declaration-order position (empty
     /// unless this is a `type` declaration).
     enumerands: MemberIndex,
@@ -180,6 +187,7 @@ struct ComposedType {
 struct StaticMembers {
     fields: MemberIndex,
     methods: MemberIndex,
+    events: MemberIndex,
 }
 
 /// Member name to its binding and position in the declaring list (the
@@ -242,6 +250,8 @@ impl ResolveModel {
             composed: BTreeMap::new(),
             composed_statics: BTreeMap::new(),
             composed_enumerands: BTreeMap::new(),
+            composed_inline_enumerands: BTreeMap::new(),
+            templates: BTreeMap::new(),
         }
     }
 
@@ -411,8 +421,13 @@ impl ResolveModel {
         model.modules = modules;
         let mut scopes: Vec<ScopeId> = Vec::with_capacity(declarations.len());
         // Slice 1: base declarations (module scope, order independent).
-        for (declaration, &module) in declarations.iter().zip(decl_modules) {
+        for (position, (declaration, &module)) in declarations.iter().zip(decl_modules).enumerate()
+        {
             model.current_module = module;
+            if !declaration.template_params.is_empty() && declaration.template_extend.is_none() {
+                let entry = model.templates.entry(declaration.name.clone());
+                entry.or_insert(position);
+            }
             let scope = if declaration.kind == DeclarationKind::Extend {
                 // Resolved in slice 2 once every base type is declared.
                 ScopeId(u32::MAX)
@@ -905,6 +920,7 @@ impl ResolveModel {
                 fields: MemberIndex::new(),
                 methods: MemberIndex::new(),
                 events: MemberIndex::new(),
+                ports: MemberIndex::new(),
                 enumerands: MemberIndex::new(),
             };
             let adopt = |model: &mut Self,
@@ -950,6 +966,12 @@ impl ResolveModel {
                 );
                 let entry = composed.fields.entry(field.name.clone());
                 entry.or_insert((id, position));
+                if let TypeExpr::InlineEnum { names, .. } = &field.ty {
+                    for name in names {
+                        let entry = self.composed_inline_enumerands.entry(name.clone());
+                        entry.or_insert((type_index, position));
+                    }
+                }
             }
             for (position, method) in ty.methods.iter().enumerate() {
                 let id = adopt(
@@ -975,21 +997,37 @@ impl ResolveModel {
                 let entry = composed.events.entry(event.name.clone());
                 entry.or_insert((id, position));
             }
+            for (position, port) in ty.ports.iter().enumerate() {
+                let id = adopt(
+                    self,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &port.name,
+                    port.name_span,
+                    None,
+                );
+                let entry = composed.ports.entry(port.name.clone());
+                entry.or_insert((id, position));
+            }
             self.composed.entry(ty.name.clone()).or_insert(composed);
         }
     }
 
     /// Add the static registries to the composed layer: each type's static
-    /// fields and methods, indexed apart from instance members and keeping
+    /// fields, methods and events, indexed apart from instance members and keeping
     /// their declaration bindings.
     pub fn declare_composed_statics(
         &mut self,
         fields: &BTreeMap<String, Vec<crate::ast::Field>>,
         methods: &BTreeMap<String, Vec<MethodDecl>>,
+        events: &BTreeMap<String, Vec<crate::ast::EventDecl>>,
     ) {
         let declared = DeclaredSpans::collect(self);
-        let owners: std::collections::BTreeSet<&String> =
-            fields.keys().chain(methods.keys()).collect();
+        let owners: std::collections::BTreeSet<&String> = fields
+            .keys()
+            .chain(methods.keys())
+            .chain(events.keys())
+            .collect();
         for owner in owners {
             let scope = self.push_scope(self.root(), ScopeKind::Static);
             let own = self.type_scope(owner);
@@ -1026,6 +1064,22 @@ impl ResolveModel {
                 let entry = statics.methods.entry(method.name.clone());
                 entry.or_insert((id, position));
             }
+            for (position, event) in events.get(owner).into_iter().flatten().enumerate() {
+                let found = declared.find(own, BindingKind::Event, &event.name, event.name_span);
+                let id = found.unwrap_or_else(|| {
+                    self.declare(
+                        scope,
+                        Namespace::Event,
+                        BindingKind::Event,
+                        &event.name,
+                        event.name_span,
+                        None,
+                    )
+                });
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.events.entry(event.name.clone());
+                entry.or_insert((id, position));
+            }
         }
     }
 
@@ -1056,6 +1110,13 @@ impl ResolveModel {
         members.get(name).copied()
     }
 
+    /// Position of the first port named `name` in the `ports` list of the
+    /// first composed type `type_name`. Ports are indexed apart from
+    /// fields.
+    pub fn composed_port_index(&self, type_name: &str, name: &str) -> Option<usize> {
+        Some(self.composed.get(type_name)?.ports.get(name)?.1)
+    }
+
     /// Index (in the elaborated type list) of the first composed type
     /// named `name`.
     pub fn composed_type_index(&self, name: &str) -> Option<usize> {
@@ -1082,7 +1143,7 @@ impl ResolveModel {
     }
 
     /// Position of the static member `name` declared by `type_name` itself
-    /// in its static field (value) or static method (method) registry.
+    /// in its static field (value), method or event registry.
     pub fn composed_static_index(
         &self,
         type_name: &str,
@@ -1093,9 +1154,16 @@ impl ResolveModel {
         let members = match namespace {
             Namespace::Value => &statics.fields,
             Namespace::Method => &statics.methods,
-            Namespace::Type | Namespace::Event => return None,
+            Namespace::Event => &statics.events,
+            Namespace::Type => return None,
         };
         Some(members.get(name)?.1)
+    }
+
+    /// The first composed field whose inline enumeral list holds `name`,
+    /// as `(type position, field position)`.
+    pub fn inline_enumerand_field(&self, name: &str) -> Option<(usize, usize)> {
+        self.composed_inline_enumerands.get(name).copied()
     }
 
     /// The type that declares an enumerand binding.
@@ -1184,6 +1252,17 @@ impl ResolveModel {
             }
             _ => Resolution::Unresolved,
         }
+    }
+
+    /// The template `name` (8.2) among `declarations`, which must be the
+    /// list this model was built from. Template extensions are not
+    /// templates.
+    pub fn template_declaration<'d>(
+        &self,
+        declarations: &'d [Declaration],
+        name: &str,
+    ) -> Option<&'d Declaration> {
+        declarations.get(*self.templates.get(name)?)
     }
 
     /// Every type-namespace binding with this name at module scope, in
@@ -1285,6 +1364,24 @@ impl ResolveModel {
             }
         }
         model
+    }
+
+    /// Replace the field types of the `index`th composed type in a
+    /// [`Self::from_composed_fields`] view with those of `ty`.
+    pub fn set_composed_field_types(&mut self, index: usize, ty: &crate::elab::ElaboratedType) {
+        // The view holds the root scope and then one scope per type.
+        let Some(scope) = self.scopes.get(index + 1) else {
+            return;
+        };
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for field in &ty.fields {
+            let key = (Namespace::Value, field.name.clone());
+            let nth = seen.entry(&field.name).or_default();
+            if let Some(&id) = scope.bindings.get(&key).and_then(|ids| ids.get(*nth)) {
+                self.bindings[id.0 as usize].type_expr = Some(field.ty.clone());
+            }
+            *nth += 1;
+        }
     }
 
     /// The type of the first field `field` of the first composed type

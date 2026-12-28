@@ -300,6 +300,7 @@ pub(crate) struct TemplateBinding {
 /// queue.
 pub(crate) fn bind_template_actuals(
     declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
     template: &Declaration,
     args: &[TypeExpr],
     defines: &BTreeMap<String, Expr>,
@@ -338,6 +339,7 @@ pub(crate) fn bind_template_actuals(
             // either kind).
             let mut ctx = Subst {
                 declarations,
+                names,
                 types: binding.types.clone(),
                 values: binding.values.clone(),
                 defines,
@@ -584,6 +586,8 @@ pub struct ElaboratedType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortInfo {
     pub name: String,
+    /// The declaration's name span, its identity in the binding model.
+    pub name_span: crate::ast::Span,
     pub hdl_path: Option<String>,
     /// An event port (9.5): carries events, not data — its `$` event is
     /// triggerable by sampling the bound HDL object per its `edge()`
@@ -834,6 +838,8 @@ impl<'a> Composed<'a> {
 
 struct Elaborator<'a> {
     declarations: &'a [Declaration],
+    /// The declaration layer of the binding model.
+    names: &'a crate::resolve::ResolveModel,
     base_by_name: BTreeMap<&'a str, usize>,
     extends_by_target: BTreeMap<&'a str, Vec<usize>>,
     diagnostics: Vec<Diagnostic>,
@@ -938,6 +944,7 @@ pub fn elaborate_with(
     }
     let mut elaborator = Elaborator {
         declarations,
+        names: &names,
         base_by_name,
         extends_by_target,
         diagnostics: Vec::new(),
@@ -996,12 +1003,17 @@ pub fn elaborate_with(
                 // The `implementing` entries render to the canonical
                 // names the conformance checks and the interpreter read;
                 // a parameterised entry's instance joins the worklist.
-                let implements =
-                    render_implements(&composed.implements, declarations, &defines, &mut queue);
+                let implements = render_implements(
+                    &composed.implements,
+                    declarations,
+                    &names,
+                    &defines,
+                    &mut queue,
+                );
                 let mut base = declaration.like.clone();
                 if deferred && declaration.template_params.is_empty() {
                     if let Some(like @ TypeExpr::TemplateRef { .. }) = &declaration.like_type {
-                        let mut ctx = Subst::new(declarations, &defines, &mut queue);
+                        let mut ctx = Subst::new(declarations, &names, &defines, &mut queue);
                         let actual = substitute_type(like, &mut ctx);
                         if let TypeExpr::TemplateRef { name, args, .. } = actual {
                             base = Some(crate::ast::template_instance_name(&name, &args));
@@ -1209,7 +1221,7 @@ pub fn elaborate_with(
     // method bodies and `implementing` entries, and grows with the
     // references substitution uncovers.
     for entry in &mut types {
-        substitute_entry(entry, declarations, &defines, &mut queue);
+        substitute_entry(entry, declarations, &names, &defines, &mut queue);
     }
     let mut done: BTreeSet<String> = types.iter().map(|t| t.name.clone()).collect();
     let mut reported_extension_arity: BTreeSet<usize> = BTreeSet::new();
@@ -1220,11 +1232,7 @@ pub fn elaborate_with(
         if budget == 0 {
             break;
         }
-        let Some(template) = declarations.iter().find(|declaration| {
-            declaration.name == template_name
-                && !declaration.template_params.is_empty()
-                && declaration.template_extend.is_none()
-        }) else {
+        let Some(template) = names.template_declaration(declarations, &template_name) else {
             // Not a template (or the reference targets a template
             // extension's name): mark the written spelling done so the
             // same occurrence does not retry.
@@ -1236,7 +1244,7 @@ pub fn elaborate_with(
         // A parameter with neither is not provided for — the instance
         // is skipped, honestly.
         let Some(binding) =
-            bind_template_actuals(declarations, template, &args, &defines, &mut queue)
+            bind_template_actuals(declarations, &names, template, &args, &defines, &mut queue)
         else {
             continue;
         };
@@ -1256,6 +1264,7 @@ pub fn elaborate_with(
             let mut stack: Vec<String> = Vec::new();
             let mut ctx = Subst {
                 declarations,
+                names: &names,
                 types: binding.types.clone(),
                 values: binding.values.clone(),
                 defines: &defines,
@@ -1324,6 +1333,7 @@ pub fn elaborate_with(
         if template.kind == DeclarationKind::NumericType {
             let mut ctx = Subst {
                 declarations,
+                names: &names,
                 types: binding.types.clone(),
                 values: binding.values.clone(),
                 defines: &defines,
@@ -1358,6 +1368,7 @@ pub fn elaborate_with(
         }
         let mut ctx = Subst {
             declarations,
+            names: &names,
             types: binding.types.clone(),
             values: binding.values.clone(),
             defines: &defines,
@@ -1480,6 +1491,7 @@ pub fn elaborate_with(
                 let mut queue = Vec::new();
                 let mut extension_ctx = Subst {
                     declarations,
+                    names: &names,
                     types: extension_types.clone(),
                     values: extension_values.clone(),
                     defines: &defines,
@@ -1497,6 +1509,7 @@ pub fn elaborate_with(
             let mut extension_queue = Vec::new();
             let mut extension_ctx = Subst {
                 declarations,
+                names: &names,
                 types: extension_types,
                 values: extension_values,
                 defines: &defines,
@@ -1567,6 +1580,7 @@ pub fn elaborate_with(
         // (enqueued above, materialized by the worklist).
         let mut base_ctx = Subst {
             declarations,
+            names: &names,
             types: binding.types.clone(),
             values: binding.values.clone(),
             defines: &defines,
@@ -1691,7 +1705,11 @@ pub fn elaborate_with(
         static_ons: static_registry(declarations),
     };
     names.adopt_composed(&result.types);
-    names.declare_composed_statics(&result.static_fields, &result.static_methods);
+    names.declare_composed_statics(
+        &result.static_fields,
+        &result.static_methods,
+        &result.static_events,
+    );
     result.names = std::sync::Arc::new(names);
     result.diagnostics.extend(coverage_constant_diagnostics);
     result
@@ -2611,8 +2629,13 @@ impl<'a> Elaborator<'a> {
             composed.prepend(any_unit);
             self.check_duplicate_fields(builtin, &composed);
             self.check_method_redefinitions(builtin, &composed);
-            let implements =
-                render_implements(&composed.implements, self.declarations, defines, queue);
+            let implements = render_implements(
+                &composed.implements,
+                self.declarations,
+                self.names,
+                defines,
+                queue,
+            );
             types.push(ElaboratedType {
                 kind: DeclarationKind::Unit,
                 name: builtin.to_owned(),
@@ -3134,22 +3157,18 @@ impl<'a> Elaborator<'a> {
 /// type whose [`ElaboratedType::when_of`] is empty.
 pub(crate) fn inherited_static_method_owner<'a>(
     types: &'a [ElaboratedType],
-    methods: &'a BTreeMap<String, Vec<MethodDecl>>,
+    names: &crate::resolve::ResolveModel,
     start: &str,
     name: &str,
 ) -> Option<&'a str> {
-    let mut current = start;
+    let mut current = types.get(names.composed_type_index(start)?)?;
     for _ in 0..64 {
-        if let Some((owner, blocks)) = methods.get_key_value(current)
-            && blocks.iter().any(|method| method.name == name)
-        {
-            return Some(owner);
+        let declared =
+            names.composed_static_index(&current.name, crate::resolve::Namespace::Method, name);
+        if declared.is_some() {
+            return Some(&current.name);
         }
-        current = types
-            .iter()
-            .find(|ty| ty.name == current)?
-            .base
-            .as_deref()?;
+        current = types.get(names.composed_type_index(current.base.as_deref()?)?)?;
     }
     None
 }
@@ -3327,6 +3346,7 @@ fn resolve_bare_words(
 /// default filling) and the monomorphization worklist.
 struct Subst<'d> {
     declarations: &'d [Declaration],
+    names: &'d crate::resolve::ResolveModel,
     types: BTreeMap<String, crate::ast::TypeExpr>,
     values: BTreeMap<String, Expr>,
     defines: &'d BTreeMap<String, Expr>,
@@ -3340,11 +3360,13 @@ impl<'d> Subst<'d> {
     /// carry no type bindings run through it.
     fn new(
         declarations: &'d [Declaration],
+        names: &'d crate::resolve::ResolveModel,
         defines: &'d BTreeMap<String, Expr>,
         queue: &'d mut Vec<(String, Vec<crate::ast::TypeExpr>)>,
     ) -> Self {
         Subst {
             declarations,
+            names,
             types: BTreeMap::new(),
             values: BTreeMap::new(),
             defines,
@@ -3484,14 +3506,20 @@ fn fill_template_defaults(
     args: Vec<crate::ast::TypeExpr>,
     ctx: &mut Subst,
 ) -> Vec<crate::ast::TypeExpr> {
-    let Some(template) = ctx.declarations.iter().find(|declaration| {
-        declaration.name == template_name
-            && !declaration.template_params.is_empty()
-            && declaration.template_extend.is_none()
-    }) else {
+    let Some(template) = ctx
+        .names
+        .template_declaration(ctx.declarations, template_name)
+    else {
         return args;
     };
-    match bind_template_actuals(ctx.declarations, template, &args, ctx.defines, ctx.queue) {
+    match bind_template_actuals(
+        ctx.declarations,
+        ctx.names,
+        template,
+        &args,
+        ctx.defines,
+        ctx.queue,
+    ) {
         Some(binding) => binding.actuals,
         None => args,
     }
@@ -3877,10 +3905,11 @@ pub(crate) fn value_constant_matches_type(
 fn render_implements(
     implements: &[TypeExpr],
     declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
     defines: &BTreeMap<String, Expr>,
     queue: &mut Vec<(String, Vec<crate::ast::TypeExpr>)>,
 ) -> Vec<String> {
-    let mut ctx = Subst::new(declarations, defines, queue);
+    let mut ctx = Subst::new(declarations, names, defines, queue);
     let mut rendered: Vec<String> = Vec::new();
     for interface in implements {
         let substituted = substitute_type(interface, &mut ctx);
@@ -3904,8 +3933,10 @@ pub(crate) fn substitute_condition(
     defines: &BTreeMap<String, Expr>,
     queue: &mut Vec<(String, Vec<TypeExpr>)>,
 ) {
+    let names = crate::resolve::ResolveModel::new();
     let mut ctx = Subst {
         declarations: &[],
+        names: &names,
         types: type_bindings.clone(),
         values: value_bindings.clone(),
         defines,
@@ -3923,6 +3954,7 @@ pub(crate) fn substitute_condition(
 fn port_info(port: &crate::ast::PortDecl, paths: &BTreeMap<String, String>) -> PortInfo {
     PortInfo {
         name: port.name.clone(),
+        name_span: port.name_span,
         hdl_path: paths.get(&port.name).cloned(),
         is_event: matches!(&port.element, TypeExpr::Named { name, .. } if name == "event"),
         direction: port.direction,
@@ -3990,10 +4022,11 @@ fn substitute_when(when: &mut WhenDecl, ctx: &mut Subst) {
 fn substitute_entry(
     entry: &mut ElaboratedType,
     declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
     defines: &BTreeMap<String, Expr>,
     queue: &mut Vec<(String, Vec<crate::ast::TypeExpr>)>,
 ) {
-    let mut ctx = Subst::new(declarations, defines, queue);
+    let mut ctx = Subst::new(declarations, names, defines, queue);
     for field in &mut entry.fields {
         field.ty = substitute_type(&field.ty, &mut ctx);
     }
@@ -4041,8 +4074,11 @@ fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resol
     }
     // (b) `typeof()`/`typeof_item()` resolution (5.9), in type order so
     // a field's resolved type feeds later resolutions.
+    // One member view serves the whole pass; each type's rewritten field
+    // types are written back into it.
+    let mut members = crate::resolve::ResolveModel::from_composed_fields(types);
     for index in 0..types.len() {
-        resolve_type_typeof(types, index);
+        resolve_type_typeof(types, &mut members, index);
     }
 }
 
@@ -4231,10 +4267,13 @@ fn synthesize_spelled_view(
 /// return and local-variable types. A placeholder whose argument's
 /// static type cannot be determined stays — the interpreter's value
 /// model yields nothing for it, and the checker has reported `E0208`.
-fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
+fn resolve_type_typeof(
+    types: &mut [ElaboratedType],
+    names: &mut crate::resolve::ResolveModel,
+    index: usize,
+) {
     // Phase 1 (read-only over `types`): the rewritten field types. Member
     // lookups resolve through the binding model of the composed fields.
-    let names = crate::resolve::ResolveModel::from_composed_fields(types);
     let mut env: BTreeMap<String, crate::ast::TypeExpr> = types[index]
         .fields
         .iter()
@@ -4242,7 +4281,7 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
         .collect();
     let mut new_field_types = Vec::with_capacity(types[index].fields.len());
     for field in &types[index].fields {
-        let resolved = resolve_typeof_in_type(&field.ty, &env, &names);
+        let resolved = resolve_typeof_in_type(&field.ty, &env, names);
         env.insert(field.name.clone(), resolved.clone());
         new_field_types.push(resolved);
     }
@@ -4250,25 +4289,25 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
     for (position, field) in types[index].fields.iter_mut().enumerate() {
         field.ty = new_field_types[position].clone();
     }
-    // Methods: parameters, return type and body locals, in order. The
-    // model is rebuilt so it sees the rewritten field types.
-    let names = crate::resolve::ResolveModel::from_composed_fields(types);
+    // Methods: parameters, return type and body locals, in order, against
+    // the rewritten field types.
+    names.set_composed_field_types(index, &types[index]);
     let mut new_methods = Vec::with_capacity(types[index].methods.len());
     for method in &types[index].methods {
         let mut method_env = env.clone();
         let mut new_method = method.clone();
         for param in &mut new_method.params {
             if let Some(ty) = &mut param.ty {
-                let resolved = resolve_typeof_in_type(ty, &method_env, &names);
+                let resolved = resolve_typeof_in_type(ty, &method_env, names);
                 method_env.insert(param.name.clone(), resolved.clone());
                 *ty = resolved;
             }
         }
         if let Some(return_type) = &mut new_method.return_type {
-            *return_type = resolve_typeof_in_type(return_type, &method_env, &names);
+            *return_type = resolve_typeof_in_type(return_type, &method_env, names);
         }
         for statement in &mut new_method.body {
-            resolve_statement_typeof(statement, &mut method_env, &names);
+            resolve_statement_typeof(statement, &mut method_env, names);
         }
         new_methods.push(new_method);
     }
