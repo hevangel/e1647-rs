@@ -451,7 +451,9 @@ expressions; `hdl_get` and `hdl_set` remain 32-bit integers. The CI profile
 runs the vector path against live xezim. Integer writes to ports and `'path'`
 expressions above 32 bits go through `SETV`; their live `port-write` case
 passes in CI. Remaining bridge limits are HDL-09.
-E1647_XEZIM_WAVE enables optional wave instrumentation. Explicit `hdl_run`
+E1647_XEZIM_WAVE enables optional wave instrumentation. `hdl_sync(ticks)`
+runs the simulator at every e cycle boundary (HDL-02; its live case awaits
+CI). Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
 the real profile, retaining owned evidence and image identity. The Dockerfile

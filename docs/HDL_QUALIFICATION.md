@@ -3,7 +3,8 @@
 This profile exercises real SystemVerilog simulation through the native e
 interpreter and the independently authored C VPI bridge. It is not a Specman
 comparison or a claim of general IEEE 1647/1800 event ordering. The interpreter
-still advances its own virtual scheduler separately from explicit `hdl_run`.
+still advances its own virtual scheduler separately from explicit `hdl_run`
+unless the program calls `hdl_sync` (below).
 
 ## Qualified observations
 
@@ -172,6 +173,27 @@ work at the current tick. `hdl_run(1)` also advances one tick and exposes
 updates due there. A read immediately after driving a clock, before any
 step, can still observe the previous value. The e virtual scheduler advances
 independently.
+
+### Scheduler synchronization (HDL-02)
+
+`hdl_sync(ticks)` ties the two schedulers together; it is a project routine,
+not part of IEEE 1647. From then on each e virtual cycle boundary runs the
+simulator `ticks` ticks (a positive integer), and no `hdl_run` is needed.
+
+- Time: one e cycle is `ticks` simulator ticks, counted from the call.
+- Order at a boundary: e rules take the closing cycle's samples, the
+  simulator runs to the post-NBA checkpoint, `@sim` events are sampled and
+  their `on` blocks run, then eligible TCMs take their turns.
+- Writes go to the simulator at once and take effect in the next run; a read
+  sees the values of the last checkpoint.
+- Run control: the simulator advances only while e cycles pass. It stops
+  when the e run phase ends; `hdl_finish` closes the session and ends the
+  synchronization. `hdl_run` while synchronized is `E0920`. A failed step is
+  `E0408`, reported once, and ends the synchronization.
+
+The `sync` fixture runs a free-running HDL clock with no hand-scheduled step;
+tests/hdl_profile.rs runs its injected-history twin. Native unit tests pin
+the call order with a test backend. The live half runs only in CI.
 
 ### Event-ordering contract (HDL-04)
 

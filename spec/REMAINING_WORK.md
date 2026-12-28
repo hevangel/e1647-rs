@@ -1400,7 +1400,11 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   the synchronization contract for events, time and run control instead of
   requiring explicit `hdl_run` boundaries. **Depends:** TMP-01, TMP-03,
   HDL-04. **Done when:** mixed e/SystemVerilog tests demonstrate the
-  documented ordering without manual scheduling assumptions.
+  documented ordering without manual scheduling assumptions. Wave 44:
+  `hdl_sync(ticks)` runs the simulator at every virtual cycle boundary, with
+  the contract in [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
+  Native order tests and an injected-history twin pass. Pending: the live
+  `sync` profile case has not yet run in the `check-hdl-profile` CI job.
 - [x] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
