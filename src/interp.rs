@@ -24421,18 +24421,14 @@ impl<'a> Interp<'a> {
         }
         let types = self.types;
         let mut owner = types.iter().position(|ty| ty.name == view)?;
-        let mut slot = types[owner]
-            .fields
-            .iter()
-            .position(|field| field.name == name)?;
+        let mut slot = self.field_position(&types[owner], name)?;
         let declaration = &types[owner].fields[slot];
         if !self.is_dynamic_subtype_field(declaration) {
             return None;
         }
         if self.type_named(nominal).is_some_and(|ty| {
-            ty.fields
-                .iter()
-                .any(|field| field.name == name && field.name_span == declaration.name_span)
+            self.field_declared_at(ty, name, declaration.name_span)
+                .is_some()
         }) {
             return None;
         }
@@ -24446,10 +24442,8 @@ impl<'a> Interp<'a> {
             else {
                 break;
             };
-            let Some(parent_slot) = types[parent]
-                .fields
-                .iter()
-                .position(|field| field.name == name && field.name_span == declaration.name_span)
+            let Some(parent_slot) =
+                self.field_declared_at(&types[parent], name, declaration.name_span)
             else {
                 break;
             };
@@ -24700,6 +24694,21 @@ impl<'a> Interp<'a> {
     fn field_position(&self, ty: &crate::elab::ElaboratedType, name: &str) -> Option<usize> {
         self.names
             .composed_member_index(&ty.name, Namespace::Value, name)
+    }
+
+    /// Position of the copy of the field `name` declared at `span`, which
+    /// is at or after the first field of that name.
+    fn field_declared_at(
+        &self,
+        ty: &crate::elab::ElaboratedType,
+        name: &str,
+        span: crate::ast::Span,
+    ) -> Option<usize> {
+        let first = self.field_position(ty, name)?;
+        ty.fields[first..]
+            .iter()
+            .position(|field| field.name == name && field.name_span == span)
+            .map(|offset| first + offset)
     }
 
     /// The field `name` of a composed type, through the binding model.

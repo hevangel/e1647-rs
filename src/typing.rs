@@ -448,7 +448,7 @@ impl<'a> TypeChecker<'a> {
                 Some(_) => None,
                 None => self
                     .find_type(&owner)
-                    .and_then(|ty| ty.fields.iter().find(|field| field.name == *segment))
+                    .and_then(|ty| self.field_of(ty, segment))
                     .and_then(|field| match self.type_of(&field.ty) {
                         Ty::Object(name) => Some(name),
                         _ => None,
@@ -595,10 +595,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn field_type(&self, type_name: &str, field: &str) -> Option<TypeExpr> {
-        self.find_type(type_name)?
-            .fields
-            .iter()
-            .find(|entry| entry.name == field)
+        self.field_of(self.find_type(type_name)?, field)
             .map(|entry| entry.ty.clone())
     }
 
@@ -774,15 +771,39 @@ impl<'a> TypeChecker<'a> {
     /// The declared kind of a `me` field.
     fn me_field(&self, name: &str) -> Option<Ty> {
         let type_name = self.me_type?;
-        let t = self.types.iter().find(|t| t.name == type_name)?;
-        t.fields
-            .iter()
-            .find(|field| field.name == name)
+        self.field_of(self.find_type(type_name)?, name)
             .map(|field| self.type_of(&field.ty))
     }
 
     fn find_type(&self, name: &str) -> Option<&'a ElaboratedType> {
-        self.types.iter().find(|t| t.name == name)
+        self.types.get(self.names.composed_type_index(name)?)
+    }
+
+    /// The field `name` of a composed type, through the binding model.
+    fn field_of(&self, ty: &'a ElaboratedType, name: &str) -> Option<&'a crate::ast::Field> {
+        let namespace = crate::resolve::Namespace::Value;
+        ty.fields.get(
+            self.names
+                .composed_member_index(&ty.name, namespace, name)?,
+        )
+    }
+
+    /// The composed methods of `ty` from the first one named `name`.
+    fn methods_from(&self, ty: &'a ElaboratedType, name: &str) -> &'a [MethodDecl] {
+        let namespace = crate::resolve::Namespace::Method;
+        self.names
+            .composed_member_index(&ty.name, namespace, name)
+            .map_or(&[], |first| &ty.methods[first..])
+    }
+
+    /// The declaration of method `name` on `ty`: the unmodified one, else
+    /// the first (an extension that precedes the declaration).
+    fn declared_method(&self, ty: &'a ElaboratedType, name: &str) -> Option<&'a MethodDecl> {
+        let methods = self.methods_from(ty, name);
+        methods
+            .iter()
+            .find(|method| method.name == name && method.modifier.is_none())
+            .or_else(|| methods.first())
     }
 
     /// The `method_type` signature a call `port$(args)` through an `out`
@@ -1797,10 +1818,10 @@ impl<'a> TypeChecker<'a> {
         let Some(t) = self.find_type(type_name) else {
             return Ty::Unknown;
         };
-        if let Some(field) = t.fields.iter().find(|field| field.name == name) {
+        if let Some(field) = self.field_of(t, name) {
             return self.type_of(&field.ty);
         }
-        if let Some(method) = t.methods.iter().find(|m| m.name == name) {
+        if let Some(method) = self.methods_from(t, name).first() {
             return method
                 .return_type
                 .as_ref()
@@ -1983,12 +2004,7 @@ impl<'a> TypeChecker<'a> {
                 let method = me_name
                     .as_deref()
                     .and_then(|type_name| self.find_type(type_name))
-                    .and_then(|t| {
-                        t.methods
-                            .iter()
-                            .find(|m| m.name == *name && m.modifier.is_none())
-                            .or_else(|| t.methods.iter().find(|m| m.name == *name))
-                    });
+                    .and_then(|t| self.declared_method(t, name));
                 let port_signature = if method.is_none() {
                     me_name
                         .as_deref()
@@ -2199,12 +2215,9 @@ impl<'a> TypeChecker<'a> {
                         _ => element.as_ref().clone(),
                     };
                 }
-                let method = self.find_type(type_name_of(&object_ty)).and_then(|ty| {
-                    ty.methods
-                        .iter()
-                        .find(|method| method.name == *name && method.modifier.is_none())
-                        .or_else(|| ty.methods.iter().find(|method| method.name == *name))
-                });
+                let method = self
+                    .find_type(type_name_of(&object_ty))
+                    .and_then(|ty| self.declared_method(ty, name));
                 let port_signature = if method.is_none() && matches!(object_ty, Ty::Object(_)) {
                     self.out_method_port_signature(type_name_of(&object_ty), name)
                 } else {
@@ -2253,12 +2266,9 @@ impl<'a> TypeChecker<'a> {
             // resolution is the plain one (4.17.3).
             Expr::QualifiedField { base, field, .. } => {
                 let object_ty = self.infer(base);
-                let method = self.find_type(type_name_of(&object_ty)).and_then(|ty| {
-                    ty.methods
-                        .iter()
-                        .find(|method| method.name == *field && method.modifier.is_none())
-                        .or_else(|| ty.methods.iter().find(|method| method.name == *field))
-                });
+                let method = self
+                    .find_type(type_name_of(&object_ty))
+                    .and_then(|ty| self.declared_method(ty, field));
                 let argument_types = self.infer_arguments(args, method);
                 if let Some(method) = method {
                     self.check_args(method, args, &argument_types);
