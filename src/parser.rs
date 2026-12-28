@@ -3025,9 +3025,18 @@ impl Parser {
             self.bump();
             first.push('$');
         }
-        let mut target = Expr::Ident {
-            name: first.clone(),
-            span: (start, self.last_end()),
+        // `Type::field[i].event` reads the list from the static field.
+        let mut target = match first.split_once("::") {
+            Some((type_name, member)) => Expr::StaticAccess {
+                type_name: type_name.to_owned(),
+                member: member.to_owned(),
+                member_span: (start, self.last_end()),
+                span: (start, self.last_end()),
+            },
+            None => Expr::Ident {
+                name: first.clone(),
+                span: (start, self.last_end()),
+            },
         };
         let mut path = vec![first];
         let mut indexed = false;

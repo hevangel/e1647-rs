@@ -166,9 +166,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   Static Type::event paths also parse in temporal expressions. Every created
   instance owns rule monitors and expression/failure-action contexts; new
   instances join monitoring, while unused declarations create no monitors.
-  Event references, including indexed receivers, bind at wait or rule
-  entry. Active reference rebinding and full event-specific timelines
-  remain gaps.
+  Event references, including indexed receivers, bind where an attempt
+  starts; later attempts follow a rebound reference (TMP-04). Full
+  event-specific timelines remain a gap.
   A suspended wait keeps its age across rechecks; successive waits reset it.
 - **Membership.** Scalar/list membership (4.11.6) executes over lists and
   integer/Boolean/enumeral sets. List-to-list containment is order-independent
@@ -503,8 +503,8 @@ reading, nothing else.
   Sampling points follow emission order, events that share a point are
   simultaneous, and a sequence match ends at the end of its path. Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
-  arbitrary variable snapshots
-  (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
+  and arbitrary variable snapshots
+  (TMP-02) remain
   unsupported. A top-level `detach` whose operand needs more than the
   current sampling point does not succeed, and
   `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in

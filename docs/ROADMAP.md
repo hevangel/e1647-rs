@@ -623,8 +623,8 @@ in the same pull request that lands the work.
       rule monitors and failure/sample contexts; new instances join monitoring.
       Static temporal event paths parse. Rechecked waits preserve age and new
       waits reset it. Indexed temporal paths bind to the selected receiver
-      at wait or rule activation. Active reference rebinding and complete
-      event-specific timelines remain gaps.
+      where an attempt starts, and later attempts follow a rebound reference
+      (TMP-04). Complete event-specific timelines remain a gap.
 - [x] Coverage data model and reports — `src/coverage.rs`
       builds buckets and grades from the recorded groups (14.3's
       ranges/defaults, 14.6 merging), the interpreter samples on the

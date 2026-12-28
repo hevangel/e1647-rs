@@ -111,6 +111,29 @@ If the standard does not define a rebinding case, the implementation must
 keep the current conservative behavior and document the boundary rather
 than choosing a new semantics.
 
+### Implemented binding rules (TMP-04)
+
+These are implementation decisions; no conformance is claimed.
+
+- A `wait`/`sync` is one attempt. It binds its event paths, receivers and
+  list indexes when it starts, and keeps them while suspended. The next
+  `wait` binds again.
+- An `@event` TCM binds its sampling event at the start and body entry; the
+  path may index a list (`run() @items[1].clk`) or a static list field
+  (`@sys::shared[0].clk`).
+- An `expect`/`assume` rule starts attempts at every sampling point. Where a
+  cycle closes, its paths are bound again, and attempts starting in that
+  cycle use that binding. Attempts already started keep theirs. For `=>` the
+  attempt is the left side together with the obligation it opens.
+- A NULL receiver binds to no event, so attempts started then do not match.
+  A path that cannot be evaluated (an index out of range) reports its
+  diagnostic once and new attempts keep the previous binding.
+- A success-required rule (no `=>`, `not` or `fail`) is satisfied by a
+  success under any binding, and a rule still fires at most once.
+- Each distinct binding keeps one monitor for the rest of the run. A rule
+  instance has at most 64; a further one reports `E0900` and keeps the
+  previous binding.
+
 ## Same-cycle ordering
 
 Every occurrence gets `(cycle, sequence)`. `sequence` increases in the order
@@ -187,8 +210,8 @@ injected histories remain the deterministic test seam.
   that context's samples.
 - Slice 5 (same-cycle samples, TMP-03): landed for event occurrences; the
   counting rules are below.
-- Slices 6 and 7 (rebinding/indexed paths, HDL edges): not started; they
-  are TMP-04 and HDL-02.
+- Slice 6 (rebinding/indexed paths, TMP-04): landed (rules above).
+- Slice 7 (HDL edges): not started; it is HDL-02.
 
 ## Counting same-cycle occurrences (TMP-03)
 

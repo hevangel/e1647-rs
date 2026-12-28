@@ -578,8 +578,8 @@ disposable workers (see
   Temporal expressions bind dotted event paths at rule registration or wait
   entry, retaining those identities through suspension; the pure core still
   accepts opaque string event keys. Static temporal paths use one
-  type-qualified segment. Indexed temporal path syntax and active event
-  reference rebinding remain unsupported. Scheduled value calls attach a
+  type-qualified segment. Indexed paths bind the selected receiver, and rules
+  re-bind for new attempts while old attempts keep their events (TMP-04). Scheduled value calls attach a
   `StatementEvaluation` tree to the statement path and descend through a
   synthetic call level. Completed evaluation nodes retain values and ordered
   child positions; replay traverses cached nodes until the pending call,
@@ -631,8 +631,8 @@ disposable workers (see
   under an explicit `@event` are sampled over that event's periods. An
   `@event` TCM supplies that event as the default clock of its `wait` and
   `sync` actions
-  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). Arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
-  rebinding (TMP-04) are the other remaining temporal boundaries.
+  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). Arbitrary variable snapshots (TMP-02) are the other remaining temporal
+  boundary.
   A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
   (unsupported edge values/clocks, unresolvable bounds) report `E0402` honestly.
@@ -878,8 +878,7 @@ Two diagnostics explain most of the current boundary behavior:
   including runtime-resolved receivers. Temporal histories are kept per
   event and per wait or rule. Finite real edge samples are retained;
   non-finite real samples are not. Arbitrary variable snapshots rather than
-  expression-result history (TMP-02), indexed temporal paths and
-  active rebinding (TMP-04), and MVL/custom-numeric edges plus static
+  expression-result history (TMP-02), and MVL/custom-numeric edges plus static
   edge-width legality (TMP-05) remain gaps. Dotted physical event identity
   is resolved. Precise e/HDL event ordering remains unfinished.
 - The remaining coverage semantics: composite-valued predicates, mixed

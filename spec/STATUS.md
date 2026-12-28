@@ -62,9 +62,9 @@ edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
-and declarations without instances create no monitors. Event paths bind when
-waits/rules begin; rebinding during an active attempt and indexed temporal
-paths (TMP-04) remain gaps. A top-level `detach` whose operand needs more
+and declarations without instances create no monitors. Event paths, indexed
+ones included, bind where an attempt starts and an attempt keeps its binding
+(TMP-04; [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#rebinding-and-indexed-paths)). A top-level `detach` whose operand needs more
 than the current sampling point does not succeed; `delay` and `exec` parse
 and report specific E0120 diagnostics (TMP-06).
 Simulator-side `@sim` triggers sample at virtual cycle boundaries: single

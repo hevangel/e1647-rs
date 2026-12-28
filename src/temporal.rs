@@ -1142,6 +1142,20 @@ impl RuleMonitor {
     /// use the context's recorded samples when available; callback-only
     /// callers supply their own evaluation policy.
     pub fn observe(&mut self, log: &[State], callbacks: &EvalCallbacks) -> Result<bool, EvalError> {
+        self.observe_attempts(log, callbacks, &|_| true)
+    }
+
+    /// [`RuleMonitor::observe`] for a monitor that does not start new
+    /// attempts in every cycle: an attempt (a match of the whole rule, or
+    /// of the left side of `=>`) is started only in a cycle for which
+    /// `may_start` holds. Attempts already started run to their end, so a
+    /// rebound rule keeps the old binding for the old attempts (TMP-04).
+    pub fn observe_attempts(
+        &mut self,
+        log: &[State],
+        callbacks: &EvalCallbacks,
+        may_start: &dyn Fn(u64) -> bool,
+    ) -> Result<bool, EvalError> {
         let from = self.consumed_index();
         let detached_rhs = match self {
             RuleMonitor::Yield { rhs, .. } => contains_detach(rhs),
@@ -1151,6 +1165,9 @@ impl RuleMonitor {
             // A tight match ending at `index`: every start position.
             let match_ends_here = |te: &TemporalExpr| -> Result<bool, EvalError> {
                 for start in 0..=index {
+                    if !may_start(log[start].point().0) {
+                        continue;
+                    }
                     let window = &log[start..=index];
                     if holds_tight(te, window, Attempt::fresh(window), callbacks)? {
                         return Ok(true);
@@ -1179,7 +1196,9 @@ impl RuleMonitor {
                         {
                             rhs_starts.push(start);
                         }
-                        if holds_tight(lhs, window, Attempt::fresh(window), callbacks)? {
+                        if may_start(log[start].point().0)
+                            && holds_tight(lhs, window, Attempt::fresh(window), callbacks)?
+                        {
                             lhs_starts.push(start);
                         }
                     }
@@ -1239,6 +1258,15 @@ impl RuleMonitor {
             RuleMonitor::Invariant { violated, .. } => Ok(*violated),
             RuleMonitor::Yield { .. } => Ok(false),
             RuleMonitor::SucceedRequired { .. } => Ok(false),
+        }
+    }
+
+    /// For a success-required rule, whether it has succeeded; `None` for
+    /// the other shapes.
+    pub fn succeeded(&self) -> Option<bool> {
+        match self {
+            RuleMonitor::SucceedRequired { succeeded, .. } => Some(*succeeded),
+            _ => None,
         }
     }
 
