@@ -222,8 +222,15 @@ impl<'a> Interp<'a> {
         ty: &'a ElaboratedType,
         field_types: &[(String, TypeExpr)],
         constraints: &[Expr],
+        chosen: &BTreeSet<String>,
     ) -> Result<Option<ConnectedSet>, ExecError> {
-        let generated: BTreeSet<&str> = field_types.iter().map(|(name, _)| name.as_str()).collect();
+        // A chosen_from target takes an existing object (GEN-08), so it is
+        // an input of the solve like a `!` field.
+        let generated: BTreeSet<&str> = field_types
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .filter(|name| !chosen.contains(*name))
+            .collect();
         let mut set = ConnectedSet::default();
         // Whole-object equalities between paths of one struct type. An
         // object that is not generated here (`!`) is the representative.
@@ -280,7 +287,9 @@ impl<'a> Interp<'a> {
         for constraint in constraints {
             member_paths(constraint, &mut pending);
         }
-        pending.retain(|path| generated.contains(path[0].as_str()));
+        pending.retain(|path| {
+            generated.contains(path[0].as_str()) || chosen.contains(path[0].as_str())
+        });
         for path in set.aliases.keys().chain(set.aliases.values()) {
             if generated.contains(path[0].as_str())
                 && let Some(object) = self.connected_object(ty, &path[..1])
@@ -308,7 +317,8 @@ impl<'a> Interp<'a> {
             let Some(owner) = self.connected_object(ty, owners) else {
                 continue;
             };
-            if let Some(object) = self.connected_object(ty, &owners[..1]) {
+            let input = chosen.contains(&owners[0]);
+            if !input && let Some(object) = self.connected_object(ty, &owners[..1]) {
                 set.fields.insert(owners[0].clone(), object.name.clone());
             }
             for length in 1..=owners.len() {
@@ -319,6 +329,9 @@ impl<'a> Interp<'a> {
                 let Some(object) = self.connected_object(ty, &prefix) else {
                     continue;
                 };
+                if input {
+                    continue;
+                }
                 for keep in &object.constraints {
                     if keep.is_bind || keep.is_soft {
                         continue;
@@ -338,6 +351,17 @@ impl<'a> Interp<'a> {
             if field.no_gen || field.range_gen || field.is_const || field.is_static {
                 continue;
             }
+            if input {
+                // The chosen element's current value is a constant.
+                if let Some(owner) = self.object_at(index, owners)
+                    && let Some(Value::Int(value)) = self.instances[owner].get(leaf)
+                    && let Ok(value) = i64::try_from(*value)
+                {
+                    let variable = canonical(&set.aliases, &path).join(".");
+                    bounds.insert(variable, (value, value));
+                }
+                continue;
+            }
             let range = if matches!(field.ty, TypeExpr::Named { .. }) {
                 self.generation_int_range(&field.ty)?
                     .and_then(|(low, high)| Some((low.try_into().ok()?, high.try_into().ok()?)))
@@ -354,7 +378,8 @@ impl<'a> Interp<'a> {
                 set.leaves.push((path, variable));
             }
         }
-        if set.fields.is_empty() && set.aliases.is_empty() {
+        let reads_leaves = !bounds.is_empty();
+        if set.fields.is_empty() && set.aliases.is_empty() && !reads_leaves {
             return Ok(None);
         }
         // The object's own integer fields join under their names.
@@ -363,7 +388,7 @@ impl<'a> Interp<'a> {
                 bounds.insert(name.clone(), range);
             }
         }
-        if !set.leaves.is_empty() {
+        if reads_leaves {
             for expr in &mut exprs {
                 self.fold_solver_integer_constants(expr);
             }

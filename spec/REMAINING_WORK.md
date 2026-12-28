@@ -12,9 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 47 completed GEN-02 (list sums and permutations) and
-GEN-04 (connected field sets): 98 of 140 tasks (70.0%) are checked and the
-85% goal needs 119, 21 more.
+**Progress.** Wave 47 completed GEN-02 (list sums and permutations),
+GEN-04 (connected field sets) and GEN-08 (`chosen_from`): 99 of 140 tasks
+(70.7%) are checked and the 85% goal needs 119, 20 more.
 Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
@@ -754,11 +754,16 @@ limits.
   `tests/fixtures/keep-forms/`. Value constraints on unit types below `sys`
   still gate nothing because those unit instances are not generated; that
   gap moved to GEN-13.
-- [ ] **GEN-08 (M) — Complete `chosen_from` participation.** Support target
+- [x] **GEN-08 (M) — Complete `chosen_from` participation.** Support target
   constraints, including pointer-equality forms currently reporting E0402,
   and integrate the target with the generation field set. **Depends:**
   GEN-04. **Done when:** target and co-constraints are solved together
-  rather than by post-filtering only.
+  rather than by post-filtering only. Wave 47: after 100 failed attempts,
+  or at once when an equality binds another field to the target, the
+  element is chosen first and the other fields are solved around it;
+  pointer comparisons on the target are evaluated instead of reporting
+  E0402. A list drawn by the same `gen` is only filtered. Tests:
+  `tests/chosen_from.rs`.
 - [ ] **GEN-09 (M) — Widen range-generated-field reduced sets.** Handle the
   constraint shapes currently rejected with E0317. **Depends:** GEN-02.
   **Done when:** supported reduced-set algebra and fallback behavior are

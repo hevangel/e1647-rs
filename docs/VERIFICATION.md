@@ -6953,3 +6953,7 @@ the e runtime's 32-bit methods.
   objects, whole-object equalities (generated, bound to existing objects
   and on a `gen` path), independently active `when` views and contradictory
   cases. Native behaviour only.
+- GEN-08 (wave 47, complete): `tests/chosen_from.rs` solves other fields
+  around a chosen element, binds and compares whole targets and reports
+  E0417 for impossible choices. It replaces the E0402 pointer-equality
+  test. Native behaviour only.

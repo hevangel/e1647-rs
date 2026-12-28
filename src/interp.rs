@@ -53,9 +53,13 @@
 //! (declared in the structs along the path) are evaluated with each
 //! candidate bound, and one satisfying element is picked uniformly with
 //! the seeded RNG. An empty list, or no satisfying element, is a
-//! generation contradiction (`E0417`). Pointer-equality constraints on
-//! the target are an unsupported shape (`E0402`); there is no ICFS
-//! machinery in this stage for the target to participate in.
+//! generation contradiction (`E0417`). Inside `gen` of the enclosing
+//! instance, a failed choice redraws the other fields, and after 100
+//! failures (at once when a whole-object equality binds another field to
+//! the target) the element is chosen first and the other fields are solved
+//! around it, its integer leaves being constants (GEN-08). Comparisons of
+//! the target as a whole object are evaluated like any other constraint.
+//! A list that the same `gen` draws is only filtered.
 //!
 //! Range-generated (`~`) fields (clause 6.9.7) are excluded from that
 //! sampling like `!` fields: after the other fields are concrete, each
@@ -5562,20 +5566,6 @@ impl<'a> Interp<'a> {
             ));
         };
         let items = list.items.borrow().clone();
-        // Pointer-equality (and the other whole-object identity and
-        // type-narrowing comparisons) on the target are unsupported
-        // 10.5.8 shapes — reported instead of silently ignored.
-        for (_, keep) in other {
-            if let Some(shape) = constraint_compares_target_whole(&keep.expr, slot_remaining) {
-                return Err(self.error(
-                    "E0402",
-                    format!(
-                        "chosen_from: a {shape} constraint on the target '{target_text}' is not supported (10.5.8)"
-                    ),
-                    span,
-                ));
-            }
-        }
         let original = self.instances[target_instance]
             .get(target_field)
             .cloned()
@@ -7975,6 +7965,7 @@ impl<'a> Interp<'a> {
             joint,
         )? {
             let domains = self.draw_selects(&base_domains);
+            let mut unfitted = false;
             for (name, field_ty) in &field_types {
                 match assignment.iter().find(|(assigned, _)| assigned == name) {
                     Some((_, value)) => {
@@ -8002,19 +7993,29 @@ impl<'a> Interp<'a> {
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
-                self.gen_chosen_from(
+                match self.gen_chosen_from(
                     index,
                     std::slice::from_ref(field),
                     list_expr,
                     &other,
                     false,
                     type_span,
-                )?;
+                ) {
+                    Ok(()) => {}
+                    Err(ExecError::Diagnostic(diagnostic)) if diagnostic.code == "E0417" => {
+                        unfitted = true;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             // A selected `when` view takes the solver's answer even when
             // its domains or arithmetic differ from the interpreter's, so
             // the interpreter checks the candidate before it is kept.
-            if !joint
+            if unfitted {
+                if let Some(checkpoint) = &checkpoint {
+                    self.restore_generation_candidate(index, checkpoint);
+                }
+            } else if !joint
                 || self.generation_candidate_matches(
                     &predicates,
                     Some(&mut frame),
@@ -8041,7 +8042,26 @@ impl<'a> Interp<'a> {
         };
         let partial = self.partial_solver_problem(&field_types, &plain_constraints)?;
         let mut gave_up = false;
-        let connected = self.connected_set(index, ty, &field_types, &plain_constraints)?;
+        let mut connected =
+            self.connected_set(index, ty, &field_types, &plain_constraints, &chosen_names)?;
+        // GEN-08: a list that generation does not redraw lets a target be
+        // assigned first, so the other fields are solved around it.
+        let generated_names: BTreeSet<String> = field_types
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| !chosen_names.contains(name))
+            .collect();
+        let targets_assignable_first = !chosen_specs.is_empty()
+            && chosen_specs.iter().all(|(_, list)| {
+                rgf_field_refs(list, &generated_names).is_empty()
+                    && rgf_field_refs(list, &chosen_names).is_empty()
+            });
+        let targets_bound = connected.as_ref().is_some_and(|set| {
+            set.aliases
+                .iter()
+                .any(|(from, to)| chosen_names.contains(&from[0]) || chosen_names.contains(&to[0]))
+        });
+        let mut no_element = None;
         // Below a pinned sub-object the solver is asked at once, so that
         // the attempts of nested levels do not multiply.
         let connected_after = if self.connected_depth > 0 {
@@ -8097,10 +8117,20 @@ impl<'a> Interp<'a> {
                     _ => {}
                 }
             }
+            // GEN-08: give each target an element of its list before the
+            // other fields are solved. Plain sampling and filtering get
+            // the first attempts.
+            let preassigned = targets_assignable_first
+                && (targets_bound || attempt >= PARTIAL_SOLVE_AFTER)
+                && self.preassign_chosen_targets(index, type_name, &chosen_specs)?;
+            if preassigned {
+                connected =
+                    self.connected_set(index, ty, &field_types, &plain_constraints, &chosen_names)?;
+            }
             // GEN-04: one solve over the fields and sub-object leaves.
             let mut solution = BTreeMap::new();
             if let Some(problem) = connected.as_ref().and_then(|set| set.problem.as_ref())
-                && attempt >= connected_after
+                && (preassigned || attempt >= connected_after)
                 && attempt % 2 == 0
                 && connected_failures < UNIT_TREE_ATTEMPTS
             {
@@ -8118,8 +8148,9 @@ impl<'a> Interp<'a> {
                         }
                         solution.insert(var.name.clone(), value);
                     }
-                } else {
-                    // Searching again would cost the same budget.
+                } else if !preassigned {
+                    // Searching again would cost the same budget. Another
+                    // chosen element poses another problem.
                     connected_failures = UNIT_TREE_ATTEMPTS;
                 }
             }
@@ -8181,13 +8212,13 @@ impl<'a> Interp<'a> {
                 };
                 self.set_generated_field(index, type_name, name, value);
             }
-            if let Some(set) = &connected {
-                self.bind_connected(index, type_name, set);
-            }
             // Clause 10.5.8: assign each chosen_from target now — the
             // other fields carry their sampled values, so the constraints
             // co-constraining paths through the target and another field
             // evaluate meaningfully.
+            if let Some(set) = &connected {
+                self.bind_connected(index, type_name, set);
+            }
             for (field, list_expr) in &chosen_specs {
                 let other =
                     self.chosen_from_other_constraints(index, std::slice::from_ref(field), soft);
@@ -8199,14 +8230,32 @@ impl<'a> Interp<'a> {
                         .filter(|keep| expr_extends_path(&keep.expr, std::slice::from_ref(field)))
                         .map(|keep| (index, keep.clone())),
                 );
-                self.gen_chosen_from(
-                    index,
-                    std::slice::from_ref(field),
-                    list_expr,
-                    &other,
-                    false,
-                    type_span,
-                )?;
+                let chosen = if preassigned {
+                    self.chosen_target_holds(&other, type_span)
+                } else {
+                    self.gen_chosen_from(
+                        index,
+                        std::slice::from_ref(field),
+                        list_expr,
+                        &other,
+                        false,
+                        type_span,
+                    )
+                    .map(|()| true)
+                };
+                match chosen {
+                    Ok(true) => {}
+                    Ok(false) => unsolved = true,
+                    // No element fits these values of the other fields;
+                    // the next attempt draws them again.
+                    Err(ExecError::Diagnostic(diagnostic))
+                        if diagnostic.code == "E0417" && targets_assignable_first =>
+                    {
+                        no_element = Some(diagnostic);
+                        unsolved = true;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if !unsolved
                 && self.generation_candidate_matches(
@@ -8225,11 +8274,62 @@ impl<'a> Interp<'a> {
                 self.restore_generation_candidate(index, checkpoint);
             }
         }
+        if let Some(diagnostic) = no_element {
+            return Err(ExecError::Diagnostic(diagnostic));
+        }
         Err(self.error(
             "E0407",
             format!("no solution found for the constraints of '{type_name}' after 1000 attempts"),
             type_span,
         ))
+    }
+
+    /// Give every chosen_from target a random element of its list
+    /// (GEN-08); `false` when a list is empty or is not a list, which
+    /// [`Interp::gen_chosen_from`] diagnoses.
+    fn preassign_chosen_targets(
+        &mut self,
+        index: usize,
+        type_name: &str,
+        chosen_specs: &[(String, Expr)],
+    ) -> Result<bool, ExecError> {
+        for (field, list_expr) in chosen_specs {
+            let Value::List(list) = self.eval(list_expr, &mut Frame::default(), Some(index))?
+            else {
+                return Ok(false);
+            };
+            let item = {
+                let items = list.items.borrow();
+                if items.is_empty() {
+                    return Ok(false);
+                }
+                items[self.rng.below(items.len() as u128) as usize].clone()
+            };
+            self.set_generated_field(index, type_name, field, item);
+        }
+        Ok(true)
+    }
+
+    /// Whether the constraints on an already assigned target hold.
+    fn chosen_target_holds(
+        &mut self,
+        other: &[(usize, KeepConstraint)],
+        span: crate::ast::Span,
+    ) -> Result<bool, ExecError> {
+        for (instance, keep) in other {
+            match self.eval(&keep.expr, &mut Frame::default(), Some(*instance))? {
+                Value::Bool(true) => {}
+                Value::Bool(false) => return Ok(false),
+                _ => {
+                    return Err(self.error(
+                        "E0402",
+                        "constraint did not evaluate to a boolean",
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// A new object of `type_name` generated under `pins` (GEN-04).
@@ -26673,47 +26773,6 @@ fn expr_extends_path(expr: &Expr, prefix: &[String]) -> bool {
             items.iter().any(|item| expr_extends_path(item, prefix))
         }
         _ => false,
-    }
-}
-
-/// Whether the constraint compares the chosen_from target as a whole
-/// object — either operand of an equality, identity or list-identity
-/// comparison, or the tested expression of an `is a` — a
-/// pointer-equality or like-narrowing constraint on the target, which
-/// the 10.5.8 protocol of this stage does not support (E0402). Returns
-/// the unsupported family's name for the diagnostic; `None` when the
-/// constraint does not touch the target whole (paths *through* it,
-/// `p.x == q.y`, are ordinary constraints).
-fn constraint_compares_target_whole(expr: &Expr, target: &[String]) -> Option<&'static str> {
-    let whole_path =
-        |expr: &Expr| constraint_path_segments(expr).is_some_and(|segments| segments == target);
-    match expr {
-        Expr::Binary { op, lhs, rhs, .. } => {
-            if matches!(
-                op,
-                BinaryOp::Eq
-                    | BinaryOp::NotEq
-                    | BinaryOp::IdentityEq
-                    | BinaryOp::IdentityNe
-                    | BinaryOp::ListPtrEq
-                    | BinaryOp::ListPtrNe
-            ) && (whole_path(lhs) || whole_path(rhs))
-            {
-                return Some("pointer-equality");
-            }
-            constraint_compares_target_whole(lhs, target)
-                .or_else(|| constraint_compares_target_whole(rhs, target))
-        }
-        Expr::IsA { expr: inner, .. } => {
-            if whole_path(inner) {
-                return Some("type-narrowing");
-            }
-            constraint_compares_target_whole(inner, target)
-        }
-        Expr::Unary { expr: inner, .. } | Expr::Paren { expr: inner, .. } => {
-            constraint_compares_target_whole(inner, target)
-        }
-        _ => None,
     }
 }
 
