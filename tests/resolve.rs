@@ -732,7 +732,7 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
         for (name, ty) in &table {
             assert_eq!(
                 m.enumerand_type_name(name),
-                Some(ty.as_str()),
+                (!ambiguous.contains(name)).then_some(ty.as_str()),
                 "{}: {name}",
                 path.display()
             );
@@ -771,13 +771,16 @@ fn composed_enumeral_lookups_match_the_former_typing_table() {
 }
 
 #[test]
-fn enumerands_declared_by_two_types_are_ambiguous_and_take_the_last_type() {
+fn enumerands_declared_by_two_types_bind_by_the_expected_type() {
     let parsed = parse("type a: [x, y]; type b: [y, z];");
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
     let m = ResolveModel::from_composed_types(&elaborated.types);
     assert!(m.is_enumerand_ambiguous("y"));
     assert!(!m.is_enumerand_ambiguous("x"));
-    assert_eq!(m.enumerand_type_name("y"), Some("b"));
+    assert_eq!(m.enumerand_type_name("y"), None);
+    assert_eq!(m.bind_enumerand("y", Some("b")), Some("b"));
+    assert_eq!(m.bind_enumerand("y", Some("a")), Some("a"));
+    assert_eq!(m.bind_enumerand("y", None), Some("a"));
     assert_eq!(m.enumerand_type_name("x"), Some("a"));
     assert!(m.is_enumeral_type("a") && m.is_enumeral_type("b"));
 }

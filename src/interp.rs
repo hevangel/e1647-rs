@@ -4686,7 +4686,7 @@ impl<'a> Interp<'a> {
                 let Expr::Call { callee, args, .. } = call else {
                     return Err(self.error("E0402", "start expects a method call", *span));
                 };
-                let hints = if args.iter().any(expr_needs_context) {
+                let hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else {
                     Vec::new()
@@ -4763,7 +4763,7 @@ impl<'a> Interp<'a> {
                 let Expr::Call { callee, args, .. } = call else {
                     return Err(self.error("E0402", "compute expects a method call", *span));
                 };
-                let hints = if args.iter().any(expr_needs_context) {
+                let hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else {
                     Vec::new()
@@ -4827,7 +4827,8 @@ impl<'a> Interp<'a> {
                 let mut matched: Option<(Option<usize>, &Vec<Stmt>)> = None;
                 'arms: for (arm_index, (alternatives, body)) in arms.iter().enumerate() {
                     for alternative in alternatives {
-                        let alt_value = self.eval(alternative, frame, me)?;
+                        let hint = value_enum_hint(&value);
+                        let alt_value = self.eval_with_hint(hint, alternative, frame, me)?;
                         if matches!(
                             self.apply_binary(
                                 BinaryOp::Eq,
@@ -10762,7 +10763,7 @@ impl<'a> Interp<'a> {
         if !self.has_instance_method(&type_name, name) {
             return Ok(None);
         }
-        let hints = if args.iter().any(expr_needs_context) {
+        let hints = if self.args_need_context(args) {
             self.call_arg_hints(callee, args.len(), frame, me)
         } else {
             Vec::new()
@@ -17237,8 +17238,8 @@ impl<'a> Interp<'a> {
                 }
             }
             crate::ast::InSetExpr::Range(low, high) => {
-                let low = self.set_literal_bound(low, frame, me, span)?;
-                let high = self.set_literal_bound(high, frame, me, span)?;
+                let low = self.set_literal_bound(None, low, frame, me, span)?;
+                let high = self.set_literal_bound(None, high, frame, me, span)?;
                 intervals.push((low, high));
             }
             // A mixed literal (`[3, 7 .. 9]`): the union of its parts.
@@ -17275,12 +17276,13 @@ impl<'a> Interp<'a> {
     /// One set-literal bound: an integer, boolean or enumerand index.
     fn set_literal_bound(
         &mut self,
+        hint: Option<TypeExpr>,
         expr: &Expr,
         frame: &mut Frame,
         me: Option<usize>,
         span: crate::ast::Span,
     ) -> Result<i128, ExecError> {
-        let value = self.eval_with_hint(None, expr, frame, me)?;
+        let value = self.eval_with_hint(hint, expr, frame, me)?;
         match &value {
             Value::Int(v) => Ok(*v),
             Value::Bool(b) => Ok(*b as i128),
@@ -17321,8 +17323,10 @@ impl<'a> Interp<'a> {
                 Ok(values)
             }
             crate::ast::InSetExpr::Range(low, high) => {
-                let low_value = self.eval(low, frame, me)?;
-                let high_value = self.eval(high, frame, me)?;
+                let mut low_value = self.eval(low, frame, me)?;
+                let mut high_value = self.eval(high, frame, me)?;
+                self.retype_bare_enumeral(low, &mut low_value, &high_value);
+                self.retype_bare_enumeral(high, &mut high_value, &low_value);
                 if let (
                     Value::Enum {
                         type_name: low_type,
@@ -21876,7 +21880,17 @@ impl<'a> Interp<'a> {
                     }
                 }
                 let types: &[crate::elab::ElaboratedType] = self.types;
-                if let Some(owner) = self.names.composed_enumerand_owners(name).next() {
+                // The declared type the context asks for picks among
+                // several declaring types, as in the type pass.
+                let expected = self
+                    .expected_type
+                    .as_ref()
+                    .and_then(|ty| self.resolved_hint_type(ty, 0));
+                let expected = match &expected {
+                    Some(TypeExpr::Named { name, .. }) => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(owner) = self.names.bind_enumerand(name, expected) {
                     return Ok(Value::Enum {
                         type_name: owner.to_owned(),
                         name: name.clone(),
@@ -22085,7 +22099,7 @@ impl<'a> Interp<'a> {
                 // use it, and best-effort: a builtin or unknown callee
                 // contributes no hints (the call itself reports its own
                 // error).
-                let hints = if args.iter().any(expr_needs_context) {
+                let hints = if self.args_need_context(args) {
                     self.call_arg_hints(callee, args.len(), frame, me)
                 } else { Vec::new() };
                 let mut values = Vec::with_capacity(args.len());
@@ -22457,7 +22471,15 @@ impl<'a> Interp<'a> {
                             l = sized_literal_vector(lhs).map_or(l, Value::Mvl);
                         }
                     }
-                    if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                    if matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::NotEq
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                    ) {
                         self.retype_bare_enumeral(lhs, &mut l, &r);
                         self.retype_bare_enumeral(rhs, &mut r, &l);
                     }
@@ -22720,14 +22742,14 @@ impl<'a> Interp<'a> {
                             // the left does not consume a distinct set member.
                             let mut candidates = Vec::with_capacity(items.len());
                             for item in items {
-                                candidates.push(self.eval_with_hint(None, item, frame, me)?);
+                                candidates.push(self.eval_with_hint(value_enum_hint(&value), item, frame, me)?);
                             }
                             let values = list.items.borrow().clone();
                             self.list_membership(&values, &candidates, false, *span)?
                         } else {
                             let mut found = false;
                             for item in items {
-                                let item_value = self.eval_with_hint(None, item, frame, me)?;
+                                let item_value = self.eval_with_hint(value_enum_hint(&value), item, frame, me)?;
                                 if self.membership_equal(&value, &item_value, *span)? {
                                     found = true;
                                     break;
@@ -22737,8 +22759,9 @@ impl<'a> Interp<'a> {
                         }
                     }
                     crate::ast::InSetExpr::Range(low, high) => {
-                        let low = self.set_literal_bound(low, frame, me, *span)?;
-                        let high = self.set_literal_bound(high, frame, me, *span)?;
+                        let hint = value_enum_hint(&value);
+                        let low = self.set_literal_bound(hint.clone(), low, frame, me, *span)?;
+                        let high = self.set_literal_bound(hint, high, frame, me, *span)?;
                         self.set_membership(&value, &[(low, high)], *span)?
                     }
                     // A mixed literal (`[3, 7 .. 9]`): membership in the
@@ -23703,6 +23726,15 @@ impl<'a> Interp<'a> {
     /// or the callee cannot be resolved — the call itself reports its
     /// own error in those cases). The inference context for an untyped
     /// `evaluate { ... }` in an argument (4.17.7).
+    /// Whether evaluating a call's arguments can use the parameter types:
+    /// an untyped `evaluate`/`new`, or a bare enumerand several types declare.
+    fn args_need_context(&self, args: &[Expr]) -> bool {
+        args.iter().any(|arg| {
+            expr_needs_context(arg)
+                || matches!(arg, Expr::Ident { name, .. } if self.names.is_enumerand_ambiguous(name))
+        })
+    }
+
     fn call_arg_hints(
         &self,
         callee: &Expr,
@@ -28868,6 +28900,17 @@ fn type_set_key(ty: &TypeExpr) -> Option<String> {
 
 /// Context lookup is only needed for an untyped contextual expression.
 /// Typed expression bodies establish their own scopes and are barriers here.
+/// The context type an enumerated value gives the names compared with it.
+fn value_enum_hint(value: &Value) -> Option<TypeExpr> {
+    match value {
+        Value::Enum { type_name, .. } => Some(TypeExpr::Named {
+            name: type_name.clone(),
+            span: origin_span(),
+        }),
+        _ => None,
+    }
+}
+
 fn expr_needs_context(expr: &Expr) -> bool {
     match expr {
         Expr::Evaluate { ty, .. } | Expr::New { ty, .. } => ty.is_none(),
