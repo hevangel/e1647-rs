@@ -43,7 +43,7 @@ fn assert_set_is_exact(constraints: &str, holds: impl Fn(u32) -> bool) {
 fn negation_implication_and_split_conjunctions_reduce_exactly() {
     assert_set_is_exact("keep !(a > 3);", |a| a <= 3);
     assert_set_is_exact("keep not (a < 3 || a > 9);", |a| (3..=9).contains(&a));
-    assert_set_is_exact("keep a > 3 => a > 9;", |a| !(a > 3) || a > 9);
+    assert_set_is_exact("keep a > 3 => a > 9;", |a| a <= 3 || a > 9);
     assert_set_is_exact("keep b == 5 => (a > 3 && a != 7);", |a| a > 3 && a != 7);
 }
 
