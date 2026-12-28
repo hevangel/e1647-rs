@@ -405,10 +405,11 @@ impl<'a> TypeChecker<'a> {
                     || self.field_of(ty, event).is_some_and(|field| {
                         matches!(&field.ty, TypeExpr::Named { name, .. } if name == "event")
                     })
-                    || ty
-                        .ports
-                        .iter()
-                        .any(|port| port.is_event && port.name == event)
+                    || self
+                        .names
+                        .composed_port_index(&ty.name, event)
+                        .and_then(|position| ty.ports.get(position))
+                        .is_some_and(|port| port.is_event)
                     || self
                         .names
                         .composed_static_index(&ty.name, namespace, event)
