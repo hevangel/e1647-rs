@@ -170,6 +170,11 @@ Scalar/list/reference aliases default through their declared representation.
 Defaulting more than 64 aliases reports a bounded diagnostic; cyclic default
 chains are rejected by that bound.
 
+Wave 48: an enumerand that several types declare takes the type the context
+expects, in the type pass and at run time; `E0741` also covers casts such as
+`red.as_a(int)`, member receivers and `red == red`. A temporal `keep`
+constraint reports `E0743` (GEN-12); it is not solved.
+
 Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
 path that names no declared event (event definitions, `on`, `expect`,
 `assume`, TCM sampling events, `wait`, `sync`, `emit`); `E0741` for a bare
