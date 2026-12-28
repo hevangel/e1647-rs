@@ -12,7 +12,8 @@ Still ahead of the code: a typed IR, and simulator bindings beyond the
 xezim bridge (VHPI among them). Shadow models for name resolution
 (`src/resolve.rs`) and event timelines (`src/timeline.rs`) exist with unit
 tests. One name-resolution model per program is shared by the checker,
-elaboration and interpreter and answers some of their lookups (TS-01 is
+elaboration and interpreter. Checking and elaboration take declarations
+from it (TS-12); value uses and run-time identity do not yet (TS-01 is
 partial). The timeline model drives temporal
 execution: the global `temporal_log` was retired in wave 38 and monitors
 read through timeline cursors. The library compiles for wasm32; a
