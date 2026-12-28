@@ -61,6 +61,11 @@
 //! The built-in set kind retains no scalar-domain information; full
 //! set/numeric domain rules still need further work.
 //!
+//! Every value use is bound through [`crate::resolve::uses`], which
+//! follows the runtime's frame: a local stays bound after its block, so a
+//! use that a declaration may or may not have reached has no definite kind
+//! unless every candidate agrees. [`bind_value_uses`] returns the bindings.
+//!
 //! ## Diagnostic codes
 //!
 //! - `E0220` a definite value stored into a definite target it cannot
@@ -561,15 +566,12 @@ impl<'a> TypeChecker<'a> {
         let Expr::Ident { name, span } = inner else {
             return;
         };
-        if !self.names.is_enumerand_ambiguous(name)
-            || self.defines.contains_key(name)
-            || self.frame.get(name).is_some()
-            || self.me_field(name).is_some()
-            || self
-                .me_type
-                .or(self.static_context)
-                .is_some_and(|owner| self.bare_static_field(owner, name).is_some())
-        {
+        if !self.names.is_enumerand_ambiguous(name) {
+            return;
+        }
+        // Only a use that binds to the enumerands themselves has no type.
+        let enumerands = self.names.composed_enumerand_bindings(name);
+        if self.lookup(name).0 != UseTarget::Ambiguous(enumerands) {
             return;
         }
         let candidates: Vec<String> = self
@@ -2190,17 +2192,6 @@ impl<'a> TypeChecker<'a> {
         let position = self.names.composed_static_index(owner, namespace, name)?;
         let field = self.elaborated.static_fields.get(owner)?.get(position)?;
         Some(self.type_of(&field.ty))
-    }
-
-    fn bare_static_field(&self, owner: &str, name: &str) -> Option<Ty> {
-        let mut owner = owner;
-        for _ in 0..64 {
-            if let Some(kind) = self.static_field(owner, name) {
-                return Some(kind);
-            }
-            owner = self.find_type(owner)?.base.as_deref()?;
-        }
-        None
     }
 
     /// Prefer the declaration over an extension that precedes it in the file.
