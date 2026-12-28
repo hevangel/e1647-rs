@@ -788,6 +788,17 @@ struct Frame {
     clock: Option<String>,
 }
 
+fn restore_binding(frame: &mut Frame, name: &str, value: Option<Value>, ty: Option<TypeExpr>) {
+    match value {
+        Some(value) => frame.locals.insert(name.to_owned(), value),
+        None => frame.locals.remove(name),
+    };
+    match ty {
+        Some(ty) => frame.local_types.insert(name.to_owned(), ty),
+        None => frame.local_types.remove(name),
+    };
+}
+
 struct InstanceRule {
     // Dynamic rules monitor one contiguous activation interval.
     view: Option<String>,
@@ -927,9 +938,10 @@ enum Flow {
 /// loop body is re-entered mid-iteration (the condition is re-checked
 /// only when the iteration completes, exactly like the `while` model
 /// this generalizes). Value-expression calls add a saved evaluation tree
-/// and a synthetic call level to the same path. Scoped evaluate/constructor
-/// actions, list callbacks, generation/observation, `on` blocks and check
-/// failure actions retain the atomic model.
+/// and a synthetic call level to the same path; list callbacks use the same
+/// tree, so completed items are not re-evaluated. Scoped evaluate/constructor
+/// actions, generation/observation, `on` blocks and check failure actions
+/// retain the atomic model.
 #[derive(Debug, Clone)]
 enum Child {
     Evaluation(Box<StatementEvaluation>),
@@ -1396,7 +1408,7 @@ struct Interp<'a> {
     /// Set while a coroutine turn executes: statement walks record
     /// their descent for the resume path.
     tracing: bool,
-    /// Atomic regions (scoped action/list callbacks, static methods, `on`
+    /// Atomic regions (scoped actions, static methods, `on`
     /// blocks, and the permanently atomic boundaries of
     /// [`AtomicBoundary`]): no suspension. Waits keep the inline spin
     /// except inside an [`AtomicBoundary`], where they are `E0425`.
@@ -1690,10 +1702,6 @@ enum AtomicBoundary {
     /// A temporal expression's sampled operands (`true(...)`, `rise(...)`,
     /// numeric repeat bounds; 12.1.1) at a sampling point (EX-12).
     TemporalSampling,
-    /// Per-item expressions of the list pseudo-methods (`apply`, `has`,
-    /// `sort`, `sum`, ...; clause 27) run to completion over one list
-    /// snapshot (EX-03).
-    ListCallback,
     /// A temporal expression's `exec` action block, run at a success.
     TemporalExec,
 }
@@ -1706,7 +1714,6 @@ impl AtomicBoundary {
             AtomicBoundary::CheckFailure => "a 'check that' failure action (16.3.2.1)",
             AtomicBoundary::RuleFailure => "an expect/assume failure action (11.4)",
             AtomicBoundary::TemporalSampling => "temporal sampling (12.1)",
-            AtomicBoundary::ListCallback => "a list pseudo-method item expression (clause 27)",
             AtomicBoundary::TemporalExec => "a temporal 'exec' action block",
         }
     }
@@ -15569,19 +15576,35 @@ impl<'a> Interp<'a> {
             },
         );
         let result = self.eval(expr, frame, me);
+        // A suspension captured the frame with this item's bindings; the
+        // statement re-executes, so save the outer bindings instead.
+        let mut suspended = match result {
+            Err(ExecError::Suspend) => self.pending_suspension.as_mut(),
+            _ => None,
+        };
         for (name, value, ty) in previous {
-            if let Some(value) = value {
-                frame.locals.insert(name.to_owned(), value);
-            } else {
-                frame.locals.remove(name);
+            if let Some(pending) = suspended.as_deref_mut() {
+                restore_binding(&mut pending.frame, name, value.clone(), ty.clone());
             }
-            if let Some(ty) = ty {
-                frame.local_types.insert(name.to_owned(), ty);
-            } else {
-                frame.local_types.remove(name);
-            }
+            restore_binding(frame, name, value, ty);
         }
         result
+    }
+
+    /// The list traversal's snapshot (clause 27), taken once per statement
+    /// evaluation: a callback that suspends resumes over the same items,
+    /// whatever happened to the list meanwhile (EX-03).
+    fn list_snapshot(&mut self, list: &ListValue) -> Result<Vec<Value>, ExecError> {
+        let copy = self.eval_action(|_| {
+            Ok(Value::List(ListValue {
+                items: Rc::new(RefCell::new(list.items.borrow().clone())),
+                element: list.element.clone(),
+            }))
+        })?;
+        let Value::List(copy) = copy else {
+            unreachable!("the snapshot node holds a list");
+        };
+        Ok(copy.items.borrow().clone())
     }
 
     /// Clause 27.4.2: map an expression over a snapshot into a fresh list.
@@ -15604,7 +15627,7 @@ impl<'a> Interp<'a> {
             frame,
             me,
         );
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut mapped = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             let value = self.eval_list_item(expr, item, index, frame, me)?;
@@ -15642,7 +15665,7 @@ impl<'a> Interp<'a> {
         let [expr] = args else {
             return Err(self.error("E0402", "split() expects one item expression", span));
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut groups: Vec<Vec<Value>> = Vec::new();
         let mut previous_key = None;
         for (index, item) in items.into_iter().enumerate() {
@@ -15712,7 +15735,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let Some(expr) = args.first() else {
             return self.list_extreme(&items, name, span);
         };
@@ -15758,7 +15781,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let item_count = items.len() as i128;
         let from_end = matches!(name, "last" | "last_index");
         let mut matches = Vec::new();
@@ -15858,11 +15881,12 @@ impl<'a> Interp<'a> {
             }
             None => true,
         };
-        let old_size = if keep_old {
-            list.items.borrow().len()
+        let kept = if keep_old {
+            self.list_snapshot(list)?
         } else {
-            0
+            Vec::new()
         };
+        let old_size = kept.len();
         if size_value <= old_size {
             list.items.borrow_mut().truncate(size_value);
             return Ok(Value::Void);
@@ -15898,9 +15922,7 @@ impl<'a> Interp<'a> {
                 size.span(),
             )
         })?;
-        if keep_old {
-            resized.extend_from_slice(&list.items.borrow());
-        }
+        resized.extend(kept);
         for _ in old_size..size_value {
             let value = match filler {
                 Some(expr) => self.eval_with_hint(element_type.clone(), expr, frame, me)?,
@@ -15940,7 +15962,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut distinct: Vec<(Value, Option<Value>)> = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
             let (key, original) = match args.first() {
@@ -16011,7 +16033,7 @@ impl<'a> Interp<'a> {
         } else {
             args.first()
         };
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         let mut keyed = Vec::with_capacity(items.len());
         let mut key_kind = None;
         for (index, item) in items.into_iter().enumerate() {
@@ -16161,7 +16183,7 @@ impl<'a> Interp<'a> {
                 span,
             ));
         }
-        let items = list.items.borrow().clone();
+        let items = self.list_snapshot(list)?;
         if items.is_empty() && matches!(name, "max_value" | "min_value") {
             let element = list
                 .element
@@ -21144,13 +21166,11 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.within_boundary(AtomicBoundary::ListCallback, |this| {
-                            if name == "apply" {
-                                this.call_list_apply(&list, args, frame, me, *span)
-                            } else {
-                                this.call_list_split(&list, args, frame, me, *span)
-                            }
-                        });
+                        return if name == "apply" {
+ self.call_list_apply(&list, args, frame, me, *span)
+ } else {
+ self.call_list_split(&list, args, frame, me, *span)
+ };
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -21159,7 +21179,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_resize(&list, object, args, frame, me, *span));
+                        return self.call_list_resize(&list, object, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -21169,7 +21189,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_query(&list, name, args, frame, me, *span));
+                        return self.call_list_query(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -21179,12 +21199,12 @@ impl<'a> Interp<'a> {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
                         if matches!(name.as_str(), "all_different" | "unique") {
-                            return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_distinct(&list, name, args, frame, me, *span));
+                            return self.call_list_distinct(&list, name, args, frame, me, *span);
                         }
                         if matches!(name.as_str(), "sort" | "sort_by_field") {
-                            return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_sort(&list, name, args, frame, me, *span));
+                            return self.call_list_sort(&list, name, args, frame, me, *span);
                         }
-                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_extreme(&list, name, args, frame, me, *span));
+                        return self.call_list_extreme(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }
@@ -21198,7 +21218,7 @@ impl<'a> Interp<'a> {
                 {
                     let receiver = self.eval(object, frame, me)?;
                     if let Value::List(list) = receiver {
-                        return self.within_boundary(AtomicBoundary::ListCallback, |this| this.call_list_aggregate(&list, name, args, frame, me, *span));
+                        return self.call_list_aggregate(&list, name, args, frame, me, *span);
                     }
                     extreme_receiver = Some(receiver);
                 }

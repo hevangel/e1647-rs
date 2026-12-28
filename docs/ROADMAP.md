@@ -5,7 +5,7 @@ milestones remain partial. Recent work adds conservative type checking
 (including coverage options and nested expression/temporal traversal),
 bounded polynomial constraint solving and streaming temporal rule monitors. Remaining work includes full name
 resolution/type inference, general temporal sampling timelines, continuations for scoped
-action/list callbacks, the remaining coverage options,
+actions, the remaining coverage options,
 general constraint solving, differential qualification, HDL event
 ordering and broader browser qualification. Completed migration checkboxes do
 not imply full language support or IEEE conformance.
@@ -234,7 +234,8 @@ in the same pull request that lands the work.
       recursive helpers and blocking resource calls. Scheduled instance
       calls in value expressions retain completed operands, receivers,
       arguments and results across suspension, including runtime-resolved
-      receivers. Scoped action/list callbacks and observation remain atomic
+      receivers. List callbacks resume after a
+      suspension (EX-03); scoped actions and observation remain atomic
       (classified in the
       [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix)) —
       simulator time units for
@@ -611,7 +612,8 @@ in the same pull request that lands the work.
       also carry evaluation continuations through assignments, conditions,
       arguments, receivers, returns, print parts and loop headers. Completed
       operator/formatting results do not replay. Scoped evaluate/constructor
-      actions, list callbacks, static methods and `on` blocks remain atomic;
+      actions, static methods and `on` blocks remain atomic (list callbacks
+      resume, EX-03);
       generation, coverage observation and check/expect failure actions are
       permanently atomic with `E0425`/`E0228` (EX-04); see the
       [suspension legality matrix](ARCHITECTURE.md#suspension-legality-matrix). Combined execution/typing fixtures verify saved parameter

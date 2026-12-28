@@ -1,11 +1,10 @@
 use std::{fs, path::Path};
 
-/// EX-03: list pseudo-method item expressions are permanently atomic. A
-/// `wait`/`sync` reached through a called method is `E0425`, a clause 33
-/// blocking call is `E0421`, and neither commits a partial result. The
-/// positive fixture shows each item evaluated exactly once, in order, with
-/// the receiver list unchanged. Each fixture pins diagnostics
-/// (`.expected`) and output (`.out`).
+/// EX-03: list pseudo-method item expressions resume after a legal
+/// suspension (`wait`, `sync`, a clause 33 blocking call reached through a
+/// method) without replaying completed items, over the snapshot taken at
+/// entry. Inside an atomic region a wait stays `E0425`. Each fixture pins
+/// diagnostics (`.expected`) and output (`.out`).
 #[test]
 fn list_callback_fixtures() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/list-callbacks");

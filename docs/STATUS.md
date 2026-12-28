@@ -149,7 +149,8 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   each body, and a suspended repeat-until condition resumes after its body.
   Operator/formatting callbacks completed before a later suspension do not
   replay. Runtime-resolved instance receivers use the same call engine.
-  Scoped evaluate/constructor actions, list callbacks, static methods and
+  List callbacks resume at the same item over the same snapshot (EX-03).
+  Scoped evaluate/constructor actions, static methods and
   on blocks remain atomic; `E0210` checks every statement depth of an
   `on` block, including `repeat ... until` bodies (EX-08) and the bodies
   of `evaluate { .. }` and `new ... with { .. }` (EX-09), including those
@@ -547,8 +548,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 46,
-93 of its 139 tasks (66.9%) are checked; the 85% goal needs 119, a gap of
-26 tasks.
+94 of its 139 tasks (67.6%) are checked; the 85% goal needs 119, a gap of
+25 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

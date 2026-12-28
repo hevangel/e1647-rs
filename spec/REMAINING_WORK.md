@@ -13,7 +13,7 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
-in CI: 93 of 139 tasks (66.9%) are checked and the 85% goal needs 119, 26
+in CI and completed EX-03: 94 of 139 tasks (67.6%) are checked and the 85% goal needs 119, 25
 more. Wave 45 completed GEN-01 (solver and interpreter integer
 semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) were checked. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
@@ -982,17 +982,15 @@ Sources: `docs/STATUS.md` (“Execution”), `docs/ROADMAP.md` (M3),
   bodies (never direct `wait`/`sync`/`return` in `evaluate`, which is
   E0123), legal constructor waits/resource calls, and ordinary static-call
   suspensions resume exactly once with their scoped state intact.
-- [ ] **EX-03 (L) — Add continuations for list callbacks.** Preserve
+- [x] **EX-03 (L) — Add continuations for list callbacks.** Preserve
   traversal position, bindings and mutation semantics across legal
   suspensions in expression-taking list routines. **Depends:** EX-01.
   **Done when:** callback suspension cannot replay completed items or corrupt
-  the list snapshot. Wave 36 (partial): list callbacks are permanently
-  atomic through `AtomicBoundary::ListCallback`; `wait`/`sync` reached
-  from a callback through a method report E0425 and a blocking clause 33
-  call reports E0421 (`tests/list_callbacks.rs`, fixtures
-  `tests/fixtures/list-callbacks/`). The done-when requires suspension
-  with a preserved traversal position, which needs continuations, so it is
-  not met and the task stays open.
+  the list snapshot. Wave 46: the atomic list-callback boundary is gone.
+  `wait`, `sync` and clause 33 blocking calls reached through a method or TCM
+  resume the traversal at the same item, over a snapshot saved with the
+  statement's evaluation tree (`tests/list_callbacks.rs`, fixtures
+  `tests/fixtures/list-callbacks/`). Other atomic regions keep their rules.
 - [x] **EX-04 (M) — Handle observation and failure-action boundaries.**
   Implement legal continuations, or permanent atomic behavior with precise
   diagnostics, for generation/coverage observation and check-failure
