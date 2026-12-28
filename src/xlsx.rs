@@ -91,11 +91,8 @@ fn shared_strings(xml: &str) -> Result<Vec<String>, String> {
                 "rPh" => phonetic = phonetic.saturating_sub(1),
                 _ => {}
             },
-            Event::Text(text) => {
-                if in_text {
-                    current.push_str(&text);
-                }
-            }
+            Event::Text(text) if in_text => current.push_str(&text),
+            Event::Text(_) => {}
         }
     }
     Ok(strings)
@@ -159,11 +156,8 @@ fn sheet_rows(xml: &str, shared: &[String]) -> Result<Vec<Row>, String> {
                 "v" | "t" => in_value = true,
                 _ => {}
             },
-            Event::Text(text) => {
-                if in_value {
-                    value.push_str(&text);
-                }
-            }
+            Event::Text(text) if in_value => value.push_str(&text),
+            Event::Text(_) => {}
             Event::End(name) => match name.as_str() {
                 "v" | "t" => in_value = false,
                 "c" => {
