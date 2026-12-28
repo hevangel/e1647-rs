@@ -238,6 +238,14 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   - the interpreter walks its own scope order for locals and fields, runtime
     storage and event identity are keyed by strings, and fallback removal
     (slice 6) is incomplete: TS-13.
+  State after wave 51 (TS-01 itself was not changed): `typing.rs` still
+  keeps locals in a stack of name-keyed maps (`locals`), declared local
+  types keyed by scope depth and name (`declared_locals`) and narrowing
+  invalidation by name (`binding_writes`), and `infer_ident` walks its own
+  order (`me`, captures, defines, predefined constants, locals, `me` fields,
+  bare statics, enumerands). Composed, `when`-view and template-instance
+  copies of a body share source spans, so a binding for a use has to be
+  chosen per composed receiver type, not per span alone.
 - [ ] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
   Report the failure cases listed in the Diagnostics section of
   [NAME_RESOLUTION.md](NAME_RESOLUTION.md) from the shared model: unresolved
