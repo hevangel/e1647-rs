@@ -329,6 +329,17 @@ These are implementation decisions (TMP-06); no conformance is claimed.
   fires. The actions are atomic: a `wait` or `sync` written there is `E0902`,
   and one reached through a call is `E0425`.
 
+## `cycle` at the start of a wait (TMP-13)
+
+A temporal wait starts after the current cycle's occurrence, so that cycle
+never completes a `cycle`: `wait {cycle}` resumes in the next cycle and
+`wait {[2]*cycle}` two cycles later, like `wait cycle` and `wait [2]*cycle`.
+Under `@event`, an occurrence emitted before the wait does not close a
+`cycle` of that event, while a later one in the same cycle does. Event atoms
+are unchanged: `emit e; wait @e` still completes at once. `delay(n)` counts
+time from the start of the wait and is unchanged. This is an implementation
+decision; no conformance is claimed.
+
 ## Default clock of a TCM
 
 In the body of an `@event` TCM, `event` (bound to the instance's physical

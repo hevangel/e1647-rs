@@ -55,7 +55,9 @@ event is its own sampling point, while propositions and edges are sampled
 once per cycle. Sampling points follow emission
 order, a sequence match ends at the end of its path, and temporal atoms
 under an explicit `@event` are sampled over that event's periods. In an
-`@event` TCM that event is the default clock of `wait` and `sync`. History
+`@event` TCM that event is the default clock of `wait` and `sync`. A braced
+`cycle` wait is as long as the plain spelling: the cycle a wait starts in
+never completes a `cycle` (TMP-13). History
 keeps operand results, never variables, read when the sampling event occurs
 ([TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#value-history-tmp-02)). The
 remaining edge gaps are MVL/custom-numeric edges and static

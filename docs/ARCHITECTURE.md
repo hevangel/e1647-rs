@@ -633,7 +633,8 @@ disposable workers (see
   `@event` TCM supplies that event as the default clock of its `wait` and
   `sync` actions
   ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). History keeps operand results, never variables (TMP-02).
-  A temporal wait
+  The occurrence
+  of `cycle` that precedes a wait does not complete it (TMP-13). A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
   (unsupported edge values/clocks, unresolvable bounds) report `E0402` honestly.
   `sync` (13.2.3) parses in bare and TE forms — the bare form

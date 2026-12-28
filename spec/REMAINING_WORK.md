@@ -12,8 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 44 ticked TMP-10 after its live fixture passed in CI: 88
-of 139 tasks (63.3%) are checked and the 85% goal needs 119, 31 more.
+**Progress.** Wave 44 ticked TMP-10 after its live fixture passed in CI and
+completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
+and the 85% goal needs 119, 30 more.
 Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
 still open) and added TMP-13, so 87 of 139 tasks (62.6%) were checked. Wave 42 completed TMP-04 (event rebinding and indexed temporal
 paths), TMP-06 (`detach`, `delay`, `exec`) and TMP-02 (value history), and
@@ -1226,12 +1227,15 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   share a point until one already in it repeats), with both orders pinned in
   `tests/fixtures/temporal-samecycle/order.*`. Events that share a point are
   simultaneous.
-- [ ] **TMP-13 (S): Agree on the length of a braced repeat wait.**
+- [x] **TMP-13 (S): Agree on the length of a braced repeat wait.**
   `wait {[2]*cycle}` resumes after 1 cycle while `wait [2]*cycle` resumes
   after 2: a temporal wait counts the current cycle as the first point of its
   match, so `wait {cycle}` also completes in the cycle it starts. **Done when:** both spellings, and a braced `cycle` sequence, resume
   after the same number of cycles under the default and an explicit clock,
-  pinned by fixtures.
+  pinned by fixtures. Wave 44: the cycle a temporal wait starts in no longer
+  completes a `cycle`, under the global clock, a TCM's `@event` clock and
+  `wait {..} @event` (`tests/fixtures/temporal-braced/`). `delay` is
+  unchanged.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots

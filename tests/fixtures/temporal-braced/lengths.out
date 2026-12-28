@@ -1,0 +1,28 @@
+step 0
+step 1
+step 2
+clocked numeric [2]
+clocked braced [2]
+numeric [2]
+braced [2]
+braced @tick_e [2]
+step 3
+clocked numeric cycle
+clocked braced cycle
+numeric cycle
+braced cycle
+braced @tick_e cycle
+step 4
+step 5
+clocked braced sequence
+braced sequence
+braced @tick_e sequence
+step 6
+clocked braced @other_e
+braced @sys.any
+step 7
+step 8
+step 9
+step 10
+step 11
+step 12

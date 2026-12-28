@@ -305,6 +305,9 @@ pub struct PathScope {
     /// Occurrences emitted up to this emission order precede the attempt
     /// and are not sampled.
     pub after: Option<i128>,
+    /// Set for a `wait`: the cycle it started in and the last occurrence
+    /// emitted before it. Neither completes a `cycle` (TMP-13).
+    pub started: Option<(u64, Option<i128>)>,
 }
 
 /// The timelines a path is read from: event timelines keyed by event
@@ -394,12 +397,16 @@ fn materialize(
             occurred.sort();
             let mut points = Vec::new();
             let mut current = State::at(cycle, 0);
-            for (_, key) in occurred {
+            for (order, key) in occurred {
                 if current.holds(key) {
                     let next = State::at(cycle, current.point().1 + 1);
                     points.push(std::mem::replace(&mut current, next));
                 }
                 current.record(key);
+                let before = scope
+                    .and_then(|scope| scope.started?.1)
+                    .is_some_and(|last| order <= last);
+                current.set_stale(key, before);
             }
             points.push(current);
             points
@@ -439,6 +446,13 @@ fn materialize(
         share_cycle_view(&mut points);
         let count = points.len();
         for (index, mut point) in points.into_iter().enumerate() {
+            if scope
+                .and_then(|scope| scope.started)
+                .map(|(cycle, _)| cycle)
+                == Some(point.point().0)
+            {
+                point.set_starting();
+            }
             point.set_more_in_cycle(index + 1 < count);
             states.push(point);
         }
@@ -471,6 +485,7 @@ fn share_cycle_view(points: &mut [State]) {
         for (key, _) in point.occurrence_counts() {
             if seen.insert(key.to_owned()) {
                 last_of_cycle[index].insert(key.to_owned());
+                view.set_stale(key, point.is_stale(key));
             }
         }
     }
@@ -631,6 +646,7 @@ mod tests {
             events: BTreeSet::from(["a".to_owned()]),
             context: 7,
             after: None,
+            started: None,
         });
         let path = cursor.sync(&sources, 0, 1, 1);
         assert_eq!(path[0].occurrence_count(&["a".to_owned()]), 1);
