@@ -1623,9 +1623,10 @@ pub fn collect_clocked_propositions<'te>(
 ) {
     match te {
         TemporalExpr::Sampled { te: inner, event } => {
-            if let (TemporalExpr::True { expr }, Some(path)) = (&**inner, clock_path(event)) {
-                out.push((path.join("."), expr));
-            }
+            out.extend(match (&**inner, clock_path(event)) {
+                (TemporalExpr::True { expr }, Some(path)) => Some((path.join("."), expr)),
+                _ => None,
+            });
         }
         _ => {
             for child in te.children() {
