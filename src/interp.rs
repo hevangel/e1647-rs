@@ -18747,6 +18747,13 @@ impl<'a> Interp<'a> {
             let last = self.clock_samples(clock).last()?;
             Some(crate::timeline::emission_order(last))
         });
+        let emitted = scope
+            .events
+            .iter()
+            .filter_map(|key| self.clock_samples(key).last())
+            .map(crate::timeline::emission_order)
+            .max();
+        scope.started = Some((start as u64, emitted));
         self.temporal_wait_sampling
             .entry(context)
             .and_modify(|sampling| {
@@ -26963,6 +26970,7 @@ fn path_scope(te: &crate::ast::TemporalExpr, context: u64) -> crate::timeline::P
         events,
         context,
         after: None,
+        started: None,
     }
 }
 

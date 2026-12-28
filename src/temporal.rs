@@ -48,6 +48,11 @@ pub struct State {
     view: Option<std::rc::Rc<State>>,
     /// In such a cycle, the events whose last occurrence is this point.
     last_of_cycle: std::collections::BTreeSet<String>,
+    /// A point of the cycle a `wait` started in: its every-cycle
+    /// occurrence is already past (TMP-13).
+    starting: bool,
+    /// Events whose occurrence at this point preceded that `wait`.
+    stale: std::collections::BTreeSet<String>,
 }
 
 impl State {
@@ -61,6 +66,22 @@ impl State {
 
     pub fn point(&self) -> (u64, u32) {
         self.point
+    }
+
+    pub(crate) fn set_starting(&mut self) {
+        self.starting = true;
+    }
+
+    pub(crate) fn set_stale(&mut self, key: &str, stale: bool) {
+        if stale {
+            self.stale.insert(key.to_owned());
+        } else {
+            self.stale.remove(key);
+        }
+    }
+
+    pub(crate) fn is_stale(&self, key: &str) -> bool {
+        self.stale.contains(key)
     }
 
     pub fn set_more_in_cycle(&mut self, more: bool) {
@@ -411,6 +432,9 @@ struct Attempt<'s> {
     /// Nothing of the attempt precedes the slice: a `delay` starting here
     /// elapses from the slice's first state, not from the one before it.
     head: bool,
+    /// Inside a `delay`, which counts time units from the state the
+    /// attempt starts in and not occurrences of `cycle`.
+    timed: bool,
 }
 
 impl<'s> Attempt<'s> {
@@ -419,6 +443,7 @@ impl<'s> Attempt<'s> {
             states,
             at: 0,
             head: true,
+            timed: false,
         }
     }
 
@@ -435,6 +460,15 @@ impl<'s> Attempt<'s> {
             states: self.states,
             at: self.at + by,
             head: self.head && by == 0,
+            timed: self.timed,
+        }
+    }
+
+    /// The attempt inside a repeat of `kind` over `n` periods.
+    fn within(self, kind: RepeatKind, n: usize) -> Self {
+        Attempt {
+            timed: self.timed || (kind == RepeatKind::Delay && n > 0),
+            ..self
         }
     }
 }
@@ -550,7 +584,8 @@ fn holds_clocked(
     match atom {
         TemporalExpr::Group(inner) => holds_clocked(inner, clock, states, attempt, callbacks),
         TemporalExpr::EventRef { path } => Ok(states.iter().any(|state| state.occurs(path))),
-        TemporalExpr::Cycle => Ok(true),
+        // `cycle` never closes on an occurrence that preceded the wait.
+        TemporalExpr::Cycle => Ok(!close.is_stale(&clock.join("."))),
         TemporalExpr::True { .. } | TemporalExpr::EdgeSample { .. } => {
             let sample = close.sample_point(clock);
             let key = clock.join(".");
@@ -608,7 +643,10 @@ fn holds_tight(
         // whatever is left of the cycle the preceding match ended in
         // (TMP-03, see `PathCursor`). With one point per cycle this is a
         // single state.
-        crate::ast::TemporalExpr::Cycle => Ok(is_one_cycle(states)),
+        // A `wait` starts after its cycle's occurrence, so that cycle does
+        // not count.
+        crate::ast::TemporalExpr::Cycle => Ok(is_one_cycle(states)
+            && (attempt.timed || !states.last().is_some_and(|close| close.starting))),
         // A proposition holds at the state where it is evaluated
         // (12.2.4).
         crate::ast::TemporalExpr::True { expr } => {
@@ -724,7 +762,7 @@ fn holds_tight(
             RepeatKind::Fixed | RepeatKind::Delay => {
                 let n = repeat_count(*kind, low.as_ref(), states.first(), attempt, callbacks)?;
                 let unrolled = unroll(inner, n);
-                holds_tight(&unrolled, states, attempt, callbacks)
+                holds_tight(&unrolled, states, attempt.within(*kind, n), callbacks)
             }
             // `~[l..h]*te` — a true-match repeat holds when the
             // sub-expression holds over k consecutive states for some
@@ -984,13 +1022,17 @@ fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
         crate::ast::TemporalExpr::Sampled { te, event } => match clock_path(event) {
             // Nothing is decided between two occurrences of the clock.
             Some(clock) => states.last().is_some_and(|close| {
-                !close.occurs(clock) || (is_sample(te) && close.sample_point(clock).more_in_cycle)
+                !close.occurs(clock)
+                    || (is_cycle(te) && close.is_stale(&clock.join(".")))
+                    || (is_sample(te) && close.sample_point(clock).more_in_cycle)
             }),
             None => unsampled(te, states),
         },
         crate::ast::TemporalExpr::Group(te) | crate::ast::TemporalExpr::Exec { te, .. } => {
             unsampled(te, states)
         }
+        // Nor is `not cycle` decided on an occurrence that is already past.
+        crate::ast::TemporalExpr::Cycle => states.last().is_some_and(|close| close.starting),
         _ => states.last().is_some_and(|close| off_clock(te, close)),
     }
 }
@@ -1022,6 +1064,13 @@ fn is_atom(te: &TemporalExpr) -> bool {
         TemporalExpr::EventRef { .. } | TemporalExpr::IndexedEventRef { .. } => true,
         TemporalExpr::Cycle => true,
         _ => is_sample(te),
+    }
+}
+
+fn is_cycle(te: &TemporalExpr) -> bool {
+    match te {
+        TemporalExpr::Group(inner) | TemporalExpr::Exec { te: inner, .. } => is_cycle(inner),
+        _ => matches!(te, TemporalExpr::Cycle),
     }
 }
 
@@ -1072,10 +1121,12 @@ fn seq_holds(
             // last state reads the path's last sample.
             let sample = states.first().or(attempt.states.last());
             let bound = |expr: Option<&crate::ast::Expr>| repeat_bound(expr, sample, callbacks);
-            let (low, high) = if matches!(kind, RepeatKind::Fixed | RepeatKind::Delay) {
+            if matches!(kind, RepeatKind::Fixed | RepeatKind::Delay) {
                 let n = repeat_count(*kind, low.as_ref(), sample, attempt, callbacks)?;
-                (n, n)
-            } else {
+                let spliced = splice(std::slice::from_ref(&**inner), n);
+                return seq_holds(&spliced, states, attempt.within(*kind, n), callbacks);
+            }
+            let (low, high) = {
                 let low = match low.as_ref() {
                     Some(expr) => bound(Some(expr))?,
                     None => 0,
