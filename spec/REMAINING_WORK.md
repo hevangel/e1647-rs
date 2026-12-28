@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 41, 84 of 138 tasks (60.9%) are checked. Wave 41
+**Progress.** Wave 42 has completed TMP-04 (event rebinding and indexed
+temporal paths): 85 of 138 tasks (61.6%) are checked. After wave 41 it was 84
+of 138 (60.9%). Wave 41
 completed TMP-01 (a TCM's sampling event is the default clock of its body).
 Wave 40
 completed TMP-11, TMP-12, HDL-03, LANG-29 and LANG-03 and advanced TMP-01
@@ -1123,11 +1125,16 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md). Propositions and edges are
   still sampled once per cycle (value history is TMP-02), and the order
   between different events of one cycle is TMP-12. TMP-01 remains open.
-- [ ] **TMP-04 (M) — Support active event-reference rebinding and indexed
+- [x] **TMP-04 (M) — Support active event-reference rebinding and indexed
   temporal paths.** Rebind safely during active attempts and parse/execute
   the remaining indexed path forms. **Depends:** TMP-01. **Done when:**
   rebinding has defined old/new-attempt semantics and indexed paths agree
-  with the current event-receiver model.
+  with the current event-receiver model. Wave 42: an attempt binds its event
+  paths where it starts and keeps them; rules re-bind for new attempts, and
+  indexed receivers (also in TCM sampling events and static list fields) use
+  the same event keys as `emit`. A rule keeps at most 64 bindings (`E0900`).
+  Rules are in [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md); fixtures in
+  `tests/fixtures/temporal-rebind/`.
 - [ ] **TMP-05 (M) — Complete edge types and static legality.** Support MVL
   and custom-numeric edges and static edge-width checks. **Depends:** TS-06,
   LANG-01. **Done when:** unsupported edge operands are diagnosed before
