@@ -384,7 +384,10 @@ impl<'a> TypeChecker<'a> {
             .iter()
             .filter(|ty| self.base_root(&ty.name) == root)
             .any(|ty| {
-                ty.events.iter().any(|entry| entry.name == event)
+                let namespace = crate::resolve::Namespace::Event;
+                self.names
+                    .composed_member_index(&ty.name, namespace, event)
+                    .is_some()
                     // `emit <cover group>` samples a group whose event has
                     // no declaration of its own.
                     || ty.covers.iter().any(|group| group.name == event)
@@ -398,10 +401,9 @@ impl<'a> TypeChecker<'a> {
                         .iter()
                         .any(|port| port.is_event && port.name == event)
                     || self
-                        .elaborated
-                        .static_events
-                        .get(&ty.name)
-                        .is_some_and(|events| events.iter().any(|entry| entry.name == event))
+                        .names
+                        .composed_static_index(&ty.name, namespace, event)
+                        .is_some()
             })
     }
 

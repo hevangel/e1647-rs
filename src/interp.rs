@@ -348,8 +348,8 @@
 //! the one-cycle implicit sync of the stand-alone model.
 
 use crate::ast::{
-    BinaryOp, DeclarationKind, EventDecl, Expr, Field, KeepConstraint, MethodDecl, OnDecl,
-    ScalarBase, Stmt, TypeExpr, UnaryOp, WhenQualifier,
+    BinaryOp, DeclarationKind, Expr, Field, KeepConstraint, MethodDecl, OnDecl, ScalarBase, Stmt,
+    TypeExpr, UnaryOp, WhenQualifier,
 };
 use crate::diagnostic::Diagnostic;
 use crate::elab::Elaborated;
@@ -1595,7 +1595,6 @@ struct Interp<'a> {
     /// store key is the same name.
     static_fields: &'a BTreeMap<String, Vec<Field>>,
     static_methods: &'a BTreeMap<String, Vec<MethodDecl>>,
-    static_events: &'a BTreeMap<String, Vec<EventDecl>>,
     static_ons: &'a BTreeMap<String, Vec<OnDecl>>,
     /// The annotation types (clause 35.2) by name with their
     /// `repeatable` flag: `new` of one is rejected (E0402) and the
@@ -2263,7 +2262,6 @@ fn run_inner_ucd(
         statics: BTreeMap::new(),
         static_fields: &elaborated.static_fields,
         static_methods: &elaborated.static_methods,
-        static_events: &elaborated.static_events,
         static_ons: &elaborated.static_ons,
         annotation_types: &elaborated.annotation_types,
         method_types: &elaborated.method_types,
@@ -21281,10 +21279,9 @@ impl<'a> Interp<'a> {
         // check is the backstop for the documented gaps (statics inside
         // template bodies).
         let declared = self
-            .static_events
-            .get(type_name)
-            .is_some_and(|events| events.iter().any(|event| event.name == event_name));
-        if !declared {
+            .names
+            .composed_static_index(type_name, Namespace::Event, event_name);
+        if declared.is_none() {
             return Err(self.error(
                 "E0401",
                 format!("unknown static event '{type_name}::{event_name}'"),
@@ -24649,15 +24646,25 @@ impl<'a> Interp<'a> {
             .any(|method| method.name == name && !method.is_static)
     }
 
-    /// The composed events of `ty` from the first one named `name`.
-    fn events_from(
+    /// Whether `ty` declares an instance event or event port `name` at
+    /// or after the `(events, ports)` positions given (a `when` view
+    /// skips the members it inherits).
+    fn declares_event_from(
         &self,
-        ty: &'a crate::elab::ElaboratedType,
+        ty: &crate::elab::ElaboratedType,
         name: &str,
-    ) -> &'a [crate::ast::EventDecl] {
-        self.names
-            .composed_member_index(&ty.name, Namespace::Event, name)
-            .map_or(&[], |first| &ty.events[first..])
+        (events, ports): (usize, usize),
+    ) -> bool {
+        let first_event = self
+            .names
+            .composed_member_index(&ty.name, Namespace::Event, name);
+        first_event.is_some_and(|first| {
+            ty.events[first.max(events)..]
+                .iter()
+                .any(|event| !event.is_static && event.name == name)
+        }) || ty.ports[ports..]
+            .iter()
+            .any(|port| port.is_event && port.name == name)
     }
 
     /// Position of the field `name` in a composed type's field list,
@@ -24816,15 +24823,8 @@ impl<'a> Interp<'a> {
     ) -> Result<(), ExecError> {
         let name = path.rsplit('.').next().unwrap_or(path);
         let nominal = &self.instances[owner].type_name;
-        let has_event = |ty: &crate::elab::ElaboratedType| {
-            ty.events
-                .iter()
-                .any(|event| !event.is_static && event.name == name)
-                || ty
-                    .ports
-                    .iter()
-                    .any(|port| port.is_event && port.name == name)
-        };
+        let has_event =
+            |ty: &crate::elab::ElaboratedType| self.declares_event_from(ty, name, (0, 0));
         let mut inactive = false;
         for ty in self.types.iter().filter(|ty| has_event(ty)) {
             if &ty.name == nominal || self.active_when_view(owner, ty) {
@@ -24844,24 +24844,18 @@ impl<'a> Interp<'a> {
 
     fn registered_event_key(&self, owner: usize, name: &str, scope: Option<&str>) -> String {
         let nominal = &self.instances[owner].type_name;
-        let declares = |event: &crate::ast::EventDecl| !event.is_static && event.name == name;
-        if self.type_named(nominal).is_some_and(|ty| {
-            self.events_from(ty, name).iter().any(declares)
-                || ty
-                    .ports
-                    .iter()
-                    .any(|port| port.is_event && port.name == name)
-        }) {
+        if self
+            .type_named(nominal)
+            .is_some_and(|ty| self.declares_event_from(ty, name, (0, 0)))
+        {
             return instance_event_key(owner, name);
         }
         let declarations = self.types.iter().enumerate().filter(|(_, ty)| {
             !ty.when_of.is_empty()
                 && self.type_is_a(&ty.name, nominal)
                 && self.when_parent(ty).is_some_and(|parent| {
-                    ty.events[parent.events.len()..].iter().any(declares)
-                        || ty.ports[parent.ports.len()..]
-                            .iter()
-                            .any(|port| port.is_event && port.name == name)
+                    let added = (parent.events.len(), parent.ports.len());
+                    self.declares_event_from(ty, name, added)
                 })
         });
         let view = scope

@@ -1691,7 +1691,11 @@ pub fn elaborate_with(
         static_ons: static_registry(declarations),
     };
     names.adopt_composed(&result.types);
-    names.declare_composed_statics(&result.static_fields, &result.static_methods);
+    names.declare_composed_statics(
+        &result.static_fields,
+        &result.static_methods,
+        &result.static_events,
+    );
     result.names = std::sync::Arc::new(names);
     result.diagnostics.extend(coverage_constant_diagnostics);
     result

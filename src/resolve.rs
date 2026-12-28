@@ -180,6 +180,7 @@ struct ComposedType {
 struct StaticMembers {
     fields: MemberIndex,
     methods: MemberIndex,
+    events: MemberIndex,
 }
 
 /// Member name to its binding and position in the declaring list (the
@@ -980,16 +981,20 @@ impl ResolveModel {
     }
 
     /// Add the static registries to the composed layer: each type's static
-    /// fields and methods, indexed apart from instance members and keeping
+    /// fields, methods and events, indexed apart from instance members and keeping
     /// their declaration bindings.
     pub fn declare_composed_statics(
         &mut self,
         fields: &BTreeMap<String, Vec<crate::ast::Field>>,
         methods: &BTreeMap<String, Vec<MethodDecl>>,
+        events: &BTreeMap<String, Vec<crate::ast::EventDecl>>,
     ) {
         let declared = DeclaredSpans::collect(self);
-        let owners: std::collections::BTreeSet<&String> =
-            fields.keys().chain(methods.keys()).collect();
+        let owners: std::collections::BTreeSet<&String> = fields
+            .keys()
+            .chain(methods.keys())
+            .chain(events.keys())
+            .collect();
         for owner in owners {
             let scope = self.push_scope(self.root(), ScopeKind::Static);
             let own = self.type_scope(owner);
@@ -1024,6 +1029,22 @@ impl ResolveModel {
                 });
                 let statics = self.composed_statics.entry(owner.clone()).or_default();
                 let entry = statics.methods.entry(method.name.clone());
+                entry.or_insert((id, position));
+            }
+            for (position, event) in events.get(owner).into_iter().flatten().enumerate() {
+                let found = declared.find(own, BindingKind::Event, &event.name, event.name_span);
+                let id = found.unwrap_or_else(|| {
+                    self.declare(
+                        scope,
+                        Namespace::Event,
+                        BindingKind::Event,
+                        &event.name,
+                        event.name_span,
+                        None,
+                    )
+                });
+                let statics = self.composed_statics.entry(owner.clone()).or_default();
+                let entry = statics.events.entry(event.name.clone());
                 entry.or_insert((id, position));
             }
         }
@@ -1082,7 +1103,7 @@ impl ResolveModel {
     }
 
     /// Position of the static member `name` declared by `type_name` itself
-    /// in its static field (value) or static method (method) registry.
+    /// in its static field (value), method or event registry.
     pub fn composed_static_index(
         &self,
         type_name: &str,
@@ -1093,7 +1114,8 @@ impl ResolveModel {
         let members = match namespace {
             Namespace::Value => &statics.fields,
             Namespace::Method => &statics.methods,
-            Namespace::Type | Namespace::Event => return None,
+            Namespace::Event => &statics.events,
+            Namespace::Type => return None,
         };
         Some(members.get(name)?.1)
     }

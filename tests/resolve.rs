@@ -1235,7 +1235,11 @@ fn composed_static_lookups_match_the_former_scans() {
         let parsed = parse(source);
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
         let mut m = ResolveModel::from_composed_types(&elaborated.types);
-        m.declare_composed_statics(&elaborated.static_fields, &elaborated.static_methods);
+        m.declare_composed_statics(
+            &elaborated.static_fields,
+            &elaborated.static_methods,
+            &elaborated.static_events,
+        );
         // Every static owner is covered, composed type or not.
         for owner in elaborated
             .static_fields
@@ -1252,6 +1256,16 @@ fn composed_static_lookups_match_the_former_scans() {
                     m.composed_static_index(owner, Namespace::Value, &field.name),
                     first,
                     "{}: {owner} static {position}",
+                    path.display()
+                );
+            }
+        }
+        for (owner, events) in &elaborated.static_events {
+            for event in events {
+                assert_eq!(
+                    m.composed_static_index(owner, Namespace::Event, &event.name),
+                    events.iter().position(|e| e.name == event.name),
+                    "{}: {owner} static event",
                     path.display()
                 );
             }
