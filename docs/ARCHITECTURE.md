@@ -648,12 +648,12 @@ disposable workers (see
   sampling. `emit` also samples the cover groups (clause 14) of the
   instance whose event fired, recording item values into the
   `src/coverage.rs` buckets; `run --coverage` prints the report.
-  `gen <obj>` gates the object with the enclosing instance's
-  constraints that reference it (10.3.6-10.3.7's connected field sets, v1):
-  depth-two paths rebase (`p.v == select { .. }` → `v == select
-  { .. }`) so when-view distribution policies drive generation;
-  constraints that do not rebase (other roots, deeper paths,
-  whole-object equalities) drop until full CFS scoping lands.
+  `gen` of a struct path gates the object with every enclosing instance's
+  constraints over the path (10.3.6-10.3.7's connected field sets). They
+  rebase one field at a time (`p.v == select { .. }` → `v == select
+  { .. }`), with sibling and parent values as literals, and each is then
+  checked as written in its owner. Sibling objects are not solved jointly,
+  and whole-object equalities are only checked (GEN-04).
   `instance_constraints` adds an instance's active `when` views'
   constraints (nested views included) to explicit `gen p`, `gen o.p`,
   scalar `gen` and `chosen_from` co-constraints, skipping views the

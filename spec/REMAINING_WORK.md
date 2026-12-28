@@ -695,6 +695,15 @@ limits.
   depth-two `gen <obj>` path rebasing with complete CFS construction and
   enforcement. **Depends:** GEN-01. **Done when:** arbitrary supported paths,
   sibling scopes and whole-object equalities participate in generation.
+  Wave 45 (still open): `gen` of a struct path of any depth solves under
+  every enclosing instance's constraints over that path, rebased one field
+  at a time with sibling and parent values as literals, then checks each as
+  written and regenerates (32 attempts, then E0407). Before, a constraint
+  reading a sibling (`keep p.v < q.v` on `gen x.p`) was silently ignored.
+  Tests: `tests/connected_paths.rs`. Remaining: fields of sibling objects
+  are not solved jointly (`keep p.v + q.v == 10` on `gen` of the parent is
+  left to sampling), and whole-object equalities are only checked, never
+  solved.
 - [x] **GEN-05 (M) — Complete soft-constraint policy.** Honor individual
   soft priorities and select compatible subsets instead of relaxing all soft
   constraints together. **Done when:** priority ordering and conflicting
