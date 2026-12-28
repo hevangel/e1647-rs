@@ -30,6 +30,11 @@ extend sys {
         compute inner();
         wait cycle;
         out("back on clk\n");
+        wait detach(@a);
+        out("detached a\n");
+        // A negation is decided only where `clk` occurs.
+        wait not {@a; @b};
+        out("not a b\n");
     };
     mark(n: uint) is {
         out("mark ", n, "\n");
@@ -96,6 +101,15 @@ extend sys {
         emit other;
         wait cycle;
         mark(17);
+        emit clk;
+        wait cycle;
+        mark(18);
+        emit a;
+        emit clk;
+        wait cycle;
+        mark(19);
+        wait cycle;
+        mark(20);
         emit clk;
         wait cycle;
     };

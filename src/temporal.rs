@@ -15,14 +15,13 @@
 //!   sequences, `=>` yield, `and`/`or`/`not`/`fail`/`eventually`,
 //!   fixed, true-match and first-match repeats, sampling and grouping,
 //!   recorded `change/rise/fall(exp)` scalar edge results, and
-//!   `detach(te)` on the single timeline (the operand's own attempts
-//!   start with the enclosing attempt, see [`Attempt`]; its sampling is
-//!   the inherited context sampling, so a distinct detached clock waits
-//!   on TMP-01's event-specific timelines like every explicit sampling);
+//!   `detach(te)` (the operand's own attempts start with the enclosing
+//!   attempt, see [`Attempt`]; so a top-level detached operand that
+//!   needs more than the last state does not succeed, TMP-06);
 //! - not evaluated: edges without a supported recorded sample
 //!   ([`EvalError::EdgeSample`]); `delay(exp)` (no simulation-time
 //!   units in the virtual-cycle run loop) and `te exec { .. }` (needs
-//!   per-attempt success instants from TMP-01 monitor cursors) are
+//!   per-attempt success instants from the monitor cursors) are
 //!   recognized by the parser and rejected with a precise `E0120`.
 //!
 //! Semantics are documented per function against their subclauses.
@@ -478,6 +477,10 @@ fn push_clock(te: &TemporalExpr, clock: Option<&TemporalExpr>) -> TemporalExpr {
         TemporalExpr::Fail(inner) => TemporalExpr::Fail(push(inner)),
         TemporalExpr::Eventually(inner) => TemporalExpr::Eventually(push(inner)),
         TemporalExpr::Group(inner) => TemporalExpr::Group(push(inner)),
+        // An atom detached onto the enclosing clock is the atom itself.
+        TemporalExpr::Detach(inner) if clock.is_some() && is_atom(inner) => {
+            push_clock(inner, clock)
+        }
         TemporalExpr::Detach(inner) => TemporalExpr::Detach(push(inner)),
         TemporalExpr::Repeat {
             kind,
@@ -761,6 +764,25 @@ fn unsampled(te: &TemporalExpr, states: &[State]) -> bool {
             None => unsampled(te, states),
         },
         crate::ast::TemporalExpr::Group(te) => unsampled(te, states),
+        _ => states.last().is_some_and(|close| off_clock(te, close)),
+    }
+}
+
+/// Whether every atom of the composite `te` has an explicit or default
+/// clock and none of those clocks occurs at `close`, so nothing about
+/// `te` is decided there.
+fn off_clock(te: &TemporalExpr, close: &State) -> bool {
+    match te {
+        TemporalExpr::Sampled { event, .. } => {
+            clock_path(event).is_some_and(|clock| !close.occurs(clock))
+        }
+        TemporalExpr::Sequence { items } => {
+            !items.is_empty() && items.iter().all(|item| off_clock(item, close))
+        }
+        TemporalExpr::And(a, b) | TemporalExpr::Or(a, b) => {
+            off_clock(a, close) && off_clock(b, close)
+        }
+        TemporalExpr::Group(te) | TemporalExpr::Repeat { te, .. } => off_clock(te, close),
         _ => false,
     }
 }
