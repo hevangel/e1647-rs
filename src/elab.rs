@@ -1068,9 +1068,12 @@ pub fn elaborate_with(
                 unit_attributes: Vec::new(),
                 implements: Vec::new(),
                 interface_bases: Vec::new(),
-                enumerals: declaration
-                    .members
-                    .iter()
+                // `extend <type>: [..];` appends in load order (EX-14).
+                enumerals: std::iter::once(declaration)
+                    .chain(declarations.iter().filter(|other| {
+                        other.kind == DeclarationKind::Extend && other.name == declaration.name
+                    }))
+                    .flat_map(|declaration| &declaration.members)
                     .filter_map(|member| match member {
                         Member::Enumeral(enumeral) => Some(enumeral.clone()),
                         _ => None,

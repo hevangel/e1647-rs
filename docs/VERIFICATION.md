@@ -6964,3 +6964,7 @@ the e runtime's 32-bit methods.
 - GEN-11 (wave 47, complete): `tests/joint_bounds.rs` solves joint indexes
   over 16 and 64 slots and six guards, and pins E0980 past 64 slots and
   eight guards. Native behaviour only.
+- EX-14 (wave 47, complete): `tests/sequence_kinds.rs` extends enumerated
+  types, selects and runs sequence kinds and pins E0206, E0981 and the
+  unknown-kind case. Native behaviour only; not compared with a reference
+  simulator.

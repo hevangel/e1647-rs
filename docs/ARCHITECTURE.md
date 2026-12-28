@@ -1073,8 +1073,11 @@ limits live in the PR bodies and the module headers.
   `get_next_item()` (and there are no `@sim` triggers or pending reruns) the
   run phase ends; a `do` that is never completed ends at the cycle budget
   (E0409). A body without a sampling event cannot block, so its `do` only
-  generates. Sequence kinds need enumerated type extension, which is not
-  implemented (EX-14). The recognized
+  generates. Each sequence has a `kind` field of its `_kind_t` type
+  (EX-14): `extend <type>: [..];` adds variants, `when KIND'kind` blocks
+  hold their members, `do s keeping { .kind == KIND }` selects one, the
+  started sequence is `MAIN` and a sub-sequence softly avoids `MAIN`. A
+  nested field of the sequence's own type starts NULL. The recognized
   2019 library surface that has no model yet reports E0419 from the
   `UNIMPLEMENTED_2019` table.
 - **Tables (26, 32.3)** — `src/tables.rs` is a token pre-pass between

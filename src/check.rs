@@ -258,6 +258,7 @@ pub fn check_declarations_with(
     // against (T2.1–T2.3): per type name, the static fields, methods
     // and events its base declaration and `extend` blocks declare.
     let static_members = static_member_names(declarations);
+    check_enum_extensions(declarations, &mut diagnostics);
     // The `typeof()` resolution scope (5.9): every declaration's fields
     // by name, so a member path (`typeof(x.n)`) resolves through the
     // named type's field table. `when`-declared fields contribute too.
@@ -1792,6 +1793,62 @@ fn unit_instance_type(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) ->
         TypeExpr::WhenQualified { base, .. } => unit_instance_type(base, kinds),
         TypeExpr::List { element, .. } => unit_instance_type(element, kinds),
         _ => None,
+    }
+}
+
+/// `extend <type>: [..];` (EX-14) adds to an enumerated type only, and
+/// no enumeral the type or an earlier extension already has.
+fn check_enum_extensions(declarations: &[Declaration], diagnostics: &mut Vec<Diagnostic>) {
+    let enumerals = |declaration: &Declaration| {
+        declaration
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                Member::Enumeral(enumeral) => Some(enumeral.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut declared: BTreeMap<&str, BTreeSet<String>> = declarations
+        .iter()
+        .filter(|declaration| {
+            declaration.kind == DeclarationKind::Type && declaration.underlying.is_none()
+        })
+        .map(|declaration| {
+            let names = enumerals(declaration).into_iter().map(|e| e.name);
+            (declaration.name.as_str(), names.collect())
+        })
+        .collect();
+    for declaration in declarations {
+        let added = enumerals(declaration);
+        if declaration.kind != DeclarationKind::Extend || added.is_empty() {
+            continue;
+        }
+        let Some(names) = declared.get_mut(declaration.name.as_str()) else {
+            diagnostics.push(Diagnostic::new(
+                "E0981",
+                format!(
+                    "'{}' is not an enumerated type, so it takes no '[..]' extension",
+                    declaration.name
+                ),
+                declaration.name_span.0,
+                declaration.name_span.1,
+            ));
+            continue;
+        };
+        for enumeral in added {
+            if !names.insert(enumeral.name.clone()) {
+                diagnostics.push(Diagnostic::new(
+                    "E0206",
+                    format!(
+                        "duplicate enumeral '{}' in type '{}'",
+                        enumeral.name, declaration.name
+                    ),
+                    enumeral.name_span.0,
+                    enumeral.name_span.1,
+                ));
+            }
+        }
     }
 }
 

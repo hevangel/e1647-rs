@@ -540,8 +540,8 @@ reading, nothing else.
   of a nested path enforces enclosing and sibling constraints, sibling
   sub-objects are solved together and whole-object equalities bind one
   object (GEN-04).
-- Sequence kinds such as `extend s_seq_kind_t: [INC]` (EX-14; the driver
-  handshake and sub-sequences run, EX-05), automatic
+- When-qualified extensions such as `extend INC'kind s_seq` (the qualifier
+  is ignored; write `when INC'kind` inside `extend s_seq`), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
   sockets, the legacy `.xls` format, vendor coverage-database interchange (the
@@ -552,8 +552,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
-101 of its 140 tasks (72.1%) are checked; the 85% goal needs 119, a gap of
-18 tasks.
+102 of its 140 tasks (72.9%) are checked; the 85% goal needs 119, a gap of
+17 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
