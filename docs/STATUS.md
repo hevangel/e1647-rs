@@ -503,9 +503,9 @@ reading, nothing else.
   Sampling points follow emission order, events that share a point are
   simultaneous, and a sequence match ends at the end of its path. Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
-  and arbitrary variable snapshots
-  (TMP-02) remain
-  unsupported. `detach`,
+  remain
+  unsupported. History keeps operand results only, read at the sampling
+  event's occurrence (TMP-02). `detach`,
   `delay` (in virtual cycles) and `exec` execute (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
   expect rules and temporal waits read through timeline cursors; a

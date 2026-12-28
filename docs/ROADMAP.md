@@ -600,9 +600,8 @@ in the same pull request that lands the work.
       Template value arguments substitute into temporal waits, syncs and
       rules, including failure actions and rules on matching template
       extensions. Each same-cycle occurrence of an event is its own
-      sampling point; sampling points follow emission order. This is
-      expression-result history, not arbitrary variable snapshots
-      (TMP-02). MVL/custom-numeric edges, static edge-width checks and
+      sampling point; sampling points follow emission order. History keeps
+      operand results, read at the sampling event's occurrence (TMP-02). MVL/custom-numeric edges, static edge-width checks and
       general event-specific and per-instance histories remain gaps.
       Suspension re-enters compound
       statements, including `if`/`case`/`for`/`for each`/`repeat until`;

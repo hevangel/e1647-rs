@@ -632,8 +632,7 @@ disposable workers (see
   under an explicit `@event` are sampled over that event's periods. An
   `@event` TCM supplies that event as the default clock of its `wait` and
   `sync` actions
-  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). Arbitrary variable snapshots (TMP-02) are the other remaining temporal
-  boundary.
+  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). History keeps operand results, never variables (TMP-02).
   A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
   (unsupported edge values/clocks, unresolvable bounds) report `E0402` honestly.
@@ -879,8 +878,8 @@ Two diagnostics explain most of the current boundary behavior:
   Scheduled instance value calls now retain expression/callee continuations,
   including runtime-resolved receivers. Temporal histories are kept per
   event and per wait or rule. Finite real edge samples are retained;
-  non-finite real samples are not. Arbitrary variable snapshots rather than
-  expression-result history (TMP-02), and MVL/custom-numeric edges plus static
+  non-finite real samples are not. History keeps operand
+  results rather than variable snapshots (TMP-02). MVL/custom-numeric edges plus static
   edge-width legality (TMP-05) remain gaps. Dotted physical event identity
   is resolved. Precise e/HDL event ordering remains unfinished.
 - The remaining coverage semantics: composite-valued predicates, mixed

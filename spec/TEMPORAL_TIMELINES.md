@@ -240,7 +240,8 @@ Limits:
 
 - Order between two events that share a sampling point is not
   represented.
-- Expression values are not re-sampled per occurrence (TMP-02).
+- Expression values are not re-sampled per occurrence: a cycle has one
+  result per operand (see value history below).
 
 A sequence holds tightly only when its last item ends at the last state of
 the path (TMP-11). A repeat item with a zero count takes no state.
@@ -256,11 +257,52 @@ up to and including the next one.
 - An event atom succeeds at the end of the period when the event occurred
   anywhere in it, once per period. `cycle @q` is one period of `q`, so
   `[2]*@a @q` needs `a` in two consecutive periods.
-- A proposition or edge is read where the period ends, with the values of
-  that cycle (TMP-02). Neither it nor its `not` or `fail` holds between
-  occurrences of the clock.
+- A proposition or edge is read when the clock occurs and holds where the
+  period ends (see value history below). Neither it nor its `not` or `fail`
+  holds between occurrences of the clock.
 - An occurrence counts only within the attempt: one that precedes the
   start of a wait or the end of the preceding sequence item is not sampled.
+
+## Value history (TMP-02)
+
+These are implementation decisions; no conformance is claimed.
+
+History holds operand results, never variables. For each rule or pending
+wait a sample keeps the Boolean result of a `true(..)`, the integer of a
+repeat bound or `delay`, and the result of an edge routine. An edge also keeps
+the one previous scalar it compares with. No list, struct or variable is
+copied, and no expression can read an older value of one.
+
+When an operand is read:
+
+- Under an explicit `@event`, including a TCM's default clock, at the first
+  occurrence of the event in the cycle that the rule or wait sees, when it is
+  emitted and before its `on` blocks and waiters run. Later occurrences in
+  the same cycle reuse that result. A rule or wait created after the
+  occurrence reads the operand when it is first checked.
+- On the cycle clock, for a rule at the cycle close and for a wait when the
+  waiting TCM takes its turn.
+
+What a later change does:
+
+- A recorded result never changes. Writing a variable, adding to or clearing
+  a list, or writing a struct field affects later samples only.
+- An operand is evaluated through references: a list or struct alias reads
+  the shared object's contents at the sampling point, and rebinding a field
+  changes which object later samples read.
+- A wait's operands see the locals of the waiting method's frame.
+- Edge routines compare Boolean, integer, enumeral and finite real values.
+  Another operand, such as a list, cannot be evaluated: the rule reports
+  that and a wait is `E0402`.
+
+Resource bounds:
+
+- At most one result per operand, per rule or wait, per cycle.
+- A wait's samples are released when it completes or is abandoned, and a
+  temporal wait that stays unsatisfied for 1,000 cycles is `E0409`.
+- A rule keeps its samples until it fires or the run ends. The run's cycle
+  budget (5,000 cycles, `E0409`) bounds that history.
+- A rule has at most 64 event bindings (`E0900`).
 
 ## detach, delay and exec
 

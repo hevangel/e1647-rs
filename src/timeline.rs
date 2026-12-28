@@ -50,6 +50,9 @@ pub struct Probe {
     /// occurrence of the sampling event in the probe's cycle on the
     /// clock's own timeline. `None` for the global cycle clock.
     pub clock: Option<SampleId>,
+    /// The key of the explicit sampling event whose occurrences the
+    /// operand is read at; `None` for the global cycle clock.
+    pub event: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,7 @@ impl Probe {
     /// (and edge routine) match; a later value replaces the earlier one.
     fn same_slot(&self, other: &Probe) -> bool {
         self.expr == other.expr
+            && self.event == other.event
             && match (&self.kind, &other.kind) {
                 (ProbeKind::Boolean(_), ProbeKind::Boolean(_))
                 | (ProbeKind::Numeric(_), ProbeKind::Numeric(_)) => true,
@@ -74,8 +78,8 @@ impl Probe {
 }
 
 /// A value captured at a sampling point. The runtime's full `Value` type
-/// is intentionally not referenced here; TMP-02 defines the value-history
-/// contract.
+/// is intentionally not referenced here: temporal history keeps operand
+/// results only (spec/TEMPORAL_TIMELINES.md, value history).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SampleValue {
     Bool(bool),
@@ -421,7 +425,9 @@ fn materialize(
                         ProbeKind::Numeric(_) => point.record_probe(*context, probe),
                         ProbeKind::Edge(routine, value) => {
                             let none = value.map(|_| false);
-                            point.record_edge(*context, routine, &probe.expr, none);
+                            let mut probe = probe.clone();
+                            probe.kind = ProbeKind::Edge(routine, none);
+                            point.record_probe(*context, &probe);
                         }
                     }
                 }
@@ -549,6 +555,7 @@ mod tests {
 
     fn probe(value: Option<bool>) -> Probe {
         Probe {
+            event: None,
             expr: Expr::IntLiteral {
                 text: "1".to_owned(),
                 span: (
