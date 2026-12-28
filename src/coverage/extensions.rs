@@ -76,6 +76,31 @@ fn display_name(item: &CoverItemDecl) -> String {
     }
 }
 
+/// The options of `using also (a = .., b = ..)` without the parentheses
+/// that group the whole list.
+fn ungrouped(tokens: &[Token]) -> &[Token] {
+    let symbol = |token: &Token, expected: &str| matches!(&token.kind, TokenKind::Punctuation(p) if p == expected);
+    let [first, inner @ .., last] = tokens else {
+        return tokens;
+    };
+    if !symbol(first, "(") || !symbol(last, ")") {
+        return tokens;
+    }
+    // The first `(` must be the one the last `)` closes.
+    let mut depth = 0usize;
+    for token in inner {
+        if symbol(token, "(") {
+            depth += 1;
+        } else if symbol(token, ")") {
+            let Some(outer) = depth.checked_sub(1) else {
+                return tokens;
+            };
+            depth = outer;
+        }
+    }
+    inner
+}
+
 /// Fold every `using also` entry into its target item; returns the
 /// placement diagnostics.
 pub(crate) fn fold_using_also(types: &mut [ElaboratedType]) -> Vec<Diagnostic> {
@@ -170,7 +195,7 @@ fn fold_entry(
             item,
         ));
     }
-    let entries: Vec<&[Token]> = option_entries(&item.using[1..]).collect();
+    let entries: Vec<&[Token]> = option_entries(ungrouped(&item.using[1..])).collect();
     if entries.is_empty() {
         return Err(error(
             "'using also' requires at least one option (14.6)",

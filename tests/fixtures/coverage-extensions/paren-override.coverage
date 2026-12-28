@@ -1,0 +1,4 @@
+sys.cg samples=4 grade=0.500
+n buckets=2 graded=2 grade=0.500 samples=3 weight=3 per_instance=true
+  low [0..1] goal=2 hits=1 excluded=false
+  high [2..3] goal=2 hits=2 excluded=false
