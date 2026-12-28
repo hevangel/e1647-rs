@@ -4127,9 +4127,10 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
         // `@name.member` names an annotation type's API method (clause
         // 35.4) — likewise a legal reference, not an unknown root.
         Expr::AnnotationTypeRef { .. } => {}
-        // `<list>.all_different(it)` (clause 27): `it` is bound to each
-        // item, and the receiver names the fields being constrained.
-        Expr::Call { callee, args, .. } if matches!(callee.as_ref(), Expr::MemberAccess { name, .. } if name == "all_different") =>
+        // `<list>.all_different(it)` and `<list>.sum(..)` (clause 27): `it`
+        // and `index` are bound to each item, and the receiver names the
+        // fields being constrained.
+        Expr::Call { callee, args, .. } if matches!(callee.as_ref(), Expr::MemberAccess { name, .. } if name == "all_different" || name == "sum") =>
         {
             if let Expr::MemberAccess { object, .. } = callee.as_ref() {
                 match object.as_ref() {
@@ -4141,11 +4142,15 @@ fn collect_root_identifiers(expr: &Expr, roots: &mut Vec<(String, crate::ast::Sp
                     receiver => collect_root_identifiers(receiver, roots),
                 }
             }
+            let mut item_roots = Vec::new();
             for arg in args {
-                if !matches!(arg, Expr::Ident { name, .. } if name == "it") {
-                    collect_root_identifiers(arg, roots);
-                }
+                collect_root_identifiers(arg, &mut item_roots);
             }
+            roots.extend(
+                item_roots
+                    .into_iter()
+                    .filter(|(name, _)| name != "it" && name != "index"),
+            );
         }
         Expr::Call { args, .. } => {
             for arg in args {
