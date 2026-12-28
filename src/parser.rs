@@ -3846,11 +3846,13 @@ impl Parser {
         if self.eat_punct("(") {
             let mut items = Vec::new();
             let mut group_op: Option<String> = None;
+            let mut or_before = Vec::new();
             loop {
                 items.push(self.parse_edge_sample()?);
                 let op = if self.eat_keyword("and") {
                     "and"
                 } else if self.eat_keyword("or") {
+                    or_before.push(items.len());
                     "or"
                 } else {
                     break;
@@ -3876,6 +3878,7 @@ impl Parser {
                 cycle,
                 items,
                 group_op,
+                or_before,
             });
         }
         let mut items = Vec::new();
@@ -3891,6 +3894,7 @@ impl Parser {
             cycle,
             items,
             group_op: None,
+            or_before: Vec::new(),
         })
     }
 

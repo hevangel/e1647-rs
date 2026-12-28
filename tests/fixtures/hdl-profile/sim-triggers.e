@@ -8,12 +8,16 @@ extend sys {
     event level is true('sim_triggers.count' == 2) @sim;
     event guarded is (rise('sim_triggers.clk') and true('sim_triggers.en' == 1)) @sim;
     event either is (fall('sim_triggers.a') or true('sim_triggers.b' == 0)) @sim;
+    -- `and` binds tighter than `or`: (rise and level) or fall.
+    event mixed is (rise('sim_triggers.clk') and true('sim_triggers.en' == 1)
+        or fall('sim_triggers.b')) @sim;
     !n: uint;
     on any_edge { out("step ", n, ": any_edge\n"); };
     on every { out("step ", n, ": every\n"); };
     on level { out("step ", n, ": level\n"); };
     on guarded { out("step ", n, ": guarded\n"); };
     on either { out("step ", n, ": either\n"); };
+    on mixed { out("step ", n, ": mixed\n"); };
     drive(a: uint, b: uint, en: uint, clk: uint) @sys.any is {
         'sim_triggers.a' = a;
         'sim_triggers.b' = b;

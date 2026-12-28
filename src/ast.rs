@@ -362,6 +362,9 @@ pub struct EventTrigger {
     /// stored in the items, the combination operator here: `and`, `or`,
     /// or `mixed` when the group joins its items with both.
     pub group_op: Option<String>,
+    /// The positions in `items` that a group's `or` precedes; `and` binds
+    /// tighter, so they separate the alternatives of the guard.
+    pub or_before: Vec<usize>,
 }
 
 /// One sampled item of an [`EventTrigger`]: `@p_smp.clk` on its own or a
