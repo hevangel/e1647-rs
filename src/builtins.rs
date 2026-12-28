@@ -15,7 +15,8 @@ pub const BUILTIN_UNITS: &[&str] = &["sys"];
 /// external SystemVerilog simulator through the VPI bridge
 /// ([`crate::hdl`], the compose `mixed` service): `hdl_load` elaborates a
 /// design, `hdl_set`/`hdl_get` assign and read signals by hierarchical
-/// path, `hdl_run` advances time, `hdl_finish` ends the simulation.
+/// path, `hdl_run` advances time, `hdl_sync` ties it to the virtual cycle,
+/// `hdl_finish` ends the simulation.
 pub const BUILTIN_ROUTINES: &[&str] = &[
     // Clause 29.9: keyword category/options are handled before value
     // dispatch. The implemented categories are cover, print and memory
@@ -28,6 +29,7 @@ pub const BUILTIN_ROUTINES: &[&str] = &[
     "hdl_set",
     "hdl_get",
     "hdl_run",
+    "hdl_sync",
     "hdl_finish",
     // `dut_error`/`error` report a check failure and count it; the run
     // continues, as in Specman.

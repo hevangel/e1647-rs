@@ -1329,6 +1329,9 @@ struct Interp<'a> {
     depth: usize,
     /// Where signal values come from: a live simulator session (spawned
     /// by `hdl_load`) or the injected per-cycle test seam.
+    /// Ticks the simulator runs at each virtual cycle boundary, set by
+    /// `hdl_sync` (HDL-02).
+    hdl_sync: Option<u64>,
     hdl: Option<crate::hdl::SignalSource>,
     /// Virtual simulation time in cycles, advanced by `wait` statements.
     cycle: u64,
@@ -2094,6 +2097,7 @@ fn run_inner_ucd(
         output: String::new(),
         depth: 0,
         hdl,
+        hdl_sync: None,
         cycle: 0,
         wait_budget: WAIT_BUDGET,
         emitted: std::collections::BTreeSet::new(),
@@ -16558,7 +16562,21 @@ impl<'a> Interp<'a> {
         for _ in 0..cycles {
             self.sample_rule_values();
             self.sample_wait_edge_values();
+            self.run_synchronized_hdl();
             self.cycle = self.cycle.saturating_add(1);
+        }
+    }
+
+    /// Advance a synchronized simulator across one cycle boundary (HDL-02).
+    /// A failure is reported once and ends the synchronization.
+    fn run_synchronized_hdl(&mut self) {
+        let (Some(ticks), Some(hdl)) = (self.hdl_sync, self.hdl.as_mut()) else {
+            return;
+        };
+        if let Err(message) = hdl.run(ticks) {
+            self.hdl_sync = None;
+            let diagnostic = self.error("E0408", message, origin_span());
+            self.pending_diagnostics.push(diagnostic);
         }
     }
 
@@ -20249,6 +20267,7 @@ impl<'a> Interp<'a> {
                 };
                 match session {
                     Ok(session) => {
+                        self.hdl_sync = None;
                         self.hdl = Some(crate::hdl::SignalSource::Real(session));
                         Ok(Value::Void)
                     }
@@ -20328,10 +20347,38 @@ impl<'a> Interp<'a> {
                 if self.hdl.is_none() {
                     return Err(not_loaded());
                 }
+                if self.hdl_sync.is_some() {
+                    return Err(self.error(
+                        "E0920",
+                        "'hdl_run' cannot be called while 'hdl_sync' advances the simulator",
+                        span,
+                    ));
+                }
                 match self.hdl.as_mut().unwrap().run(delay as u64) {
                     Ok(()) => Ok(Value::Void),
                     Err(msg) => Err(self.error("E0408", msg, span)),
                 }
+            }
+            "hdl_sync" => {
+                let [ticks] = values.as_slice() else {
+                    return Err(self.error(
+                        "E0402",
+                        format!("'hdl_sync' expects 1 argument, got {}", values.len()),
+                        span,
+                    ));
+                };
+                let Some(ticks) = as_i64(ticks).filter(|&ticks| ticks > 0) else {
+                    return Err(self.error(
+                        "E0402",
+                        "hdl_sync expects a positive number of ticks per cycle",
+                        span,
+                    ));
+                };
+                if self.hdl.is_none() {
+                    return Err(not_loaded());
+                }
+                self.hdl_sync = Some(ticks as u64);
+                Ok(Value::Void)
             }
             "hdl_finish" => {
                 if !values.is_empty() {
@@ -20341,6 +20388,7 @@ impl<'a> Interp<'a> {
                         span,
                     ));
                 }
+                self.hdl_sync = None;
                 if let Some(mut session) = self.hdl.take() {
                     session
                         .finish_checked()
@@ -28306,5 +28354,108 @@ mod soft_policy_tests {
         let keeps = [keep("1", false)];
         let refs: Vec<_> = keeps.iter().collect();
         assert_eq!(generation_constraint_passes(&refs).count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod hdl_sync_tests {
+    use super::*;
+
+    /// A test-only backend whose `count` advances with simulated time. A
+    /// run of 9 ticks fails.
+    struct Ticking(Rc<RefCell<(u64, Vec<String>)>>);
+
+    impl crate::hdl::Simulator for Ticking {
+        fn load(_: &str, _: &str) -> Result<Self, String> {
+            Err("test-only backend".to_owned())
+        }
+        fn name(&self) -> &'static str {
+            "ticking-test"
+        }
+        fn set(&mut self, path: &str, value: i64) -> Result<(), String> {
+            self.0.borrow_mut().1.push(format!("set {path} {value}"));
+            Ok(())
+        }
+        fn get(&mut self, path: &str) -> Result<i128, String> {
+            let mut state = self.0.borrow_mut();
+            state.1.push(format!("get {path}"));
+            Ok(i128::from(state.0))
+        }
+        fn run(&mut self, ticks: u64) -> Result<(), String> {
+            if ticks == 9 {
+                return Err("simulator stopped".to_owned());
+            }
+            let mut state = self.0.borrow_mut();
+            state.0 += ticks;
+            state.1.push(format!("run {ticks}"));
+            Ok(())
+        }
+        fn finish_checked(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn run_ticking(body: &str) -> (RunResult, Vec<String>) {
+        let source = format!("<'\nextend sys {{ {body} }};\n'>\n");
+        let parsed = crate::parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = crate::elab::elaborate(&parsed.declarations);
+        let state = Rc::new(RefCell::new((0, Vec::new())));
+        let result = run_inner(
+            &elaborated,
+            1,
+            &crate::solve::Solver::Auto,
+            Some(crate::hdl::SignalSource::Real(Box::new(Ticking(
+                Rc::clone(&state),
+            )))),
+        );
+        let log = state.borrow().1.clone();
+        (result, log)
+    }
+
+    /// HDL-02: writes of a cycle reach the simulator before it runs to the
+    /// next boundary, and the next cycle reads the result.
+    #[test]
+    fn each_cycle_boundary_runs_the_simulator_once() {
+        let (result, log) = run_ticking(
+            "run() is also { hdl_sync(5); 'top.a' = 1; wait cycle; out('top.t', \"\\n\"); \
+             'top.a' = 0; wait [2]*cycle; out('top.t', \"\\n\"); };",
+        );
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "5\n15\n");
+        assert_eq!(
+            log,
+            [
+                "set top.a 1",
+                "run 5",
+                "get top.t",
+                "set top.a 0",
+                "run 5",
+                "run 5",
+                "get top.t"
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_hdl_run_is_rejected_while_synchronized() {
+        let (result, log) = run_ticking("run() is also { hdl_sync(2); hdl_run(1); };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0920");
+        assert!(log.is_empty(), "{log:?}");
+    }
+
+    #[test]
+    fn a_failing_synchronized_step_is_reported_once() {
+        let (result, _) = run_ticking("run() is also { hdl_sync(9); wait [3]*cycle; };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0408");
+    }
+
+    #[test]
+    fn hdl_sync_needs_a_positive_tick_count() {
+        let (result, _) = run_ticking("run() is also { hdl_sync(0); };");
+        assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
+        assert_eq!(result.diagnostics[0].code, "E0402");
     }
 }

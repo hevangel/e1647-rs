@@ -103,7 +103,7 @@ SITES = {
     ("src/interp.rs", "E0405", 10): (
         "call_hdl",
         "An hdl_* name with no implementation",
-        "Non-goal/defensive: BUILTIN_ROUTINES admits only the five implemented "
+        "Non-goal/defensive: BUILTIN_ROUTINES admits only the six implemented "
         "hdl_* names, so an arbitrary suffix does not reach this arm.",
     ),
     ("src/interp.rs", "E0405", 11): (
