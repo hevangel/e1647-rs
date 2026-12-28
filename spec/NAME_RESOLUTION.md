@@ -244,6 +244,33 @@ and recorded in the task docs. Required cases:
   `enumerand_type_name` answers only for unambiguous names, so the type
   pass no longer picks a different type from the interpreter.
 
+### Wave 50: one lookup category at a time
+
+Each category below now takes its by-name declaration lookups from the
+shared model. TS-01 stays open.
+
+| Category | Moved to the model | Still outside it |
+|---|---|---|
+| Events | instance and static event declaration checks (interpreter and type pass); the static event registry is indexed | run-time event identity is a string key; `on` blocks, monitors and timelines match by that key |
+| Ports | port by name on an instance (nominal type and `when` views), with `PortInfo::name_span` linking to the declaration | type-level `keep bind` collection and `classify_keep` compare names within one type; `elab.rs` port checks; bound sets are keyed by port name |
+| Static registries | static fields, methods and events in the interpreter and type pass, and inherited static method owners | the static value store is keyed by type and field name; `elab.rs` conformance checks scan the registry |
+| Templates | template declaration by name in elaboration | `check.rs` keeps its own template map; the elaborator's composed-type indices are string lookups |
+| Fields | composed field by name in the type pass; `when`-view field slots | run-time storage is `(name, value)` pairs; `elab.rs` and `check.rs` scan member lists |
+| Methods | method layers and typed method lookup | `is_static`/`modifier` selection compares names inside the layer; the E0401 static-call hint scans all types; `elab.rs` composition |
+| Bare identifiers | inline field enumerals | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter |
+| Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited |
+| Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) |
+| Temporary models | `typeof()` uses one composed-field view per elaboration | that view is still separate from the shared model; declaration checks run by `parser::parse` build their own |
+
+A static unknown-identifier diagnostic needs more than
+`unresolved_use_references`. Over the `tests/fixtures/` and `examples/`
+files that pass parsing and declaration checks, it lists 2607 references
+with 103 distinct names, mostly predefined routines, constants, message
+levels and coverage option words. The model needs a namespace of
+predefined names, and scopes for `it`, `index`, `result` and capture
+variables, before an unresolved reference can be an error. Some fixtures
+also require unknown names to stay unchecked.
+
 ## Test matrix
 
 - lexical shadowing: parameters, locals, loop variables, `it`, `inst`;

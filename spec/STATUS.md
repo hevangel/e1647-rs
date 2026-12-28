@@ -175,6 +175,9 @@ expects, in the type pass and at run time; `E0741` also covers casts such as
 `red.as_a(int)`, member receivers and `red == red`. A temporal `keep`
 constraint reports `E0743` (GEN-12); it is not solved.
 
+Wave 50: in a list literal and in `add`, `add0`, `push`, `push0` and
+`insert` arguments, a shared enumerand takes the list's element type.
+
 Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
 path that names no declared event (event definitions, `on`, `expect`,
 `assume`, TCM sampling events, `wait`, `sync`, `emit`); `E0741` for a bare

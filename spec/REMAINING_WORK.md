@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 49 completed STD-01 (TLM is an explicit exclusion,
+**Progress.** Wave 50 advanced TS-01 (lookup categories moved to the
+shared binding model; still open): 104 of 140 tasks (74.3%) are checked and
+the 85% goal needs 119, 15 more. Wave 49 completed STD-01 (TLM is an explicit exclusion,
 `E0744`) and advanced TS-01 (diagnostics name the imported file they are in;
 still open): 104 of 140 tasks (74.3%) are checked and the 85% goal needs 119,
 15 more. Wave 48 advanced TS-01 (shared enumerands bind by the expected
@@ -202,30 +204,25 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   event), `E0741` (ambiguous bare enumerand in an untyped `var` initializer
   or output argument) and `E0742` (repeated event without `is only`), all
   from the type pass over the shared model's composed types. The task stays
-  open. Remaining for the done-when:
+  open. Wave 50 moved the by-name declaration lookups for events, ports,
+  static registries, templates, fields, method layers and inline
+  enumerals to the shared model, and fixed list literals and
+  `add`/`push`/`insert` arguments binding a shared enumerand to the first
+  declaring type. The per-category table is in
+  [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Remaining for the done-when:
   - the checker and interpreter share one `ResolveModel` instance but not one
     binding decision per name: the interpreter walks its own scope order for
-    bare identifiers, and `src/interp.rs`, `src/typing.rs`, `src/elab.rs` and
-    `src/check.rs` still find members, ports, method layers, event and static
-    registries, templates and interfaces by comparing names. Recorded
-    value-use references are not consumed;
-  - wave 48: a shared enumerand binds to the expected type in both the type
-    pass and the interpreter (variables, fields, arguments, results,
-    comparisons, case arms, membership and ranges), and `E0741` also covers
-    casts, member receivers and two ambiguous operands
-    (`tests/name_binding.rs`). Positions not on that list (for example
-    `keep` constraints and built-in arguments) still take the first
-    declaring type silently;
+    locals and fields, and recorded value-use references are not consumed;
+  - `elab.rs` composition and port checks and `check.rs` member scans still
+    compare names;
+  - set literals, predefined-method arguments other than the list mutators
+    above and `keep` forms have not been audited for shared enumerands;
   - unknown identifiers in methods are reported when executed (`E0401`), not
     statically;
-  - since wave 49 every diagnostic from an imported file (parse, checking,
-    elaboration, typing and run time) names that file, in the CLI and in
-    browser bundles (`tests/name_binding.rs`);
-  - `elab.rs` builds a temporary composed-field index for `typeof()`, and
-    `parser::parse` builds its own model for the per-file pass;
+  - the `typeof()` field view and the per-file pass in `parser::parse` are
+    still separate models;
   - runtime storage and event identity are keyed by strings, and fallback
-    removal (slice 6 in [NAME_RESOLUTION.md](NAME_RESOLUTION.md)) is
-    incomplete.
+    removal (slice 6) is incomplete.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
