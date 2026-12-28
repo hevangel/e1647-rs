@@ -12,7 +12,11 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 50 advanced TS-01 (lookup categories moved to the
+**Progress.** TS-01 was split into TS-01, TS-11, TS-12 and TS-13 (planning
+only; nothing was implemented or ticked). The total moved from 140 to 143 and
+the checked share from 104 of 140 (74.3%) to 104 of 143 (72.7%). The whole
+1.6-point drop comes from restructuring. The 85% goal now needs 122 checked,
+18 more (before the split: 119, 15 more). Wave 50 advanced TS-01 (lookup categories moved to the
 shared binding model; still open): 104 of 140 tasks (74.3%) are checked and
 the 85% goal needs 119, 15 more. Wave 49 completed STD-01 (TLM is an explicit exclusion,
 `E0744`) and advanced TS-01 (diagnostics name the imported file they are in;
@@ -54,22 +58,22 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 43 tasks are open
-30 of them have at least one unchecked dependency, and 14 have all
-dependencies met (TS-01, LANG-11, LANG-17, GEN-02, GEN-04, EX-14, COV-01,
-HDL-01, WEB-03, WEB-06, QUAL-01, STD-01, STD-03, STD-06).
-Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
-Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
-COV-10 and EX-07; WEB-03 (an independent security review); WEB-06 (errno on
-wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name audit
-that needs a lawful source). If every other open task were completed, the
-ceiling would be 129 of 140 (92.1%), so 85% is reachable only by finishing
-nearly all repo-internal work, including the large chain behind TS-01 (21
-open tasks depend on it, directly or transitively). Of the 14 tasks ready
-now, 9 are repo-internal and 5 (QUAL-01, WEB-03, WEB-06, LANG-11, LANG-17)
-are blocked externally. COV-01 also lacks a lawful source for `never`, STD-03
-for its remaining message-manager and transaction-recording parts, and
-HDL-01 needs an independently available VHPI simulator.
+**What blocks 85%.** Counted from this file's task list: 39 tasks are open,
+27 of them have at least one unchecked dependency, and 12 have all
+dependencies met. Of those 12, 7 are repo-internal (TS-01, TS-12, COV-01,
+HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally (QUAL-01,
+WEB-03, WEB-06, LANG-11, LANG-17). TS-01 still has 21 open tasks behind it,
+directly or transitively, and TS-02 has 17.
+Eleven open tasks wait on things outside the repository:
+QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
+QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security review);
+WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source); and LANG-11
+(a name audit that needs a lawful source). If every other open task were
+completed, the ceiling would be 132 of 143 (92.3%), so 85% is still
+reachable, but it takes 18 of the 28 repo-internal open tasks. COV-01 also
+lacks a lawful source for `never`, STD-03 for its remaining message-manager
+and transaction-recording parts, and HDL-01 needs an independently available
+VHPI simulator. Without those three the ceiling is 129 of 143 (90.2%).
 
 ## How to use this plan
 
@@ -111,8 +115,9 @@ A task is complete only when all of the following hold:
 The safest order is foundations first, then semantics, then integration and
 qualification:
 
-1. **Type/name foundations:** TS-01 → TS-02/TS-03; TS-04 through TS-10 can
-   then narrow their conservative fallbacks.
+1. **Type/name foundations:** TS-01 → TS-02/TS-03, and TS-12 → TS-04; TS-05
+   through TS-10 then narrow their conservative fallbacks. TS-11 follows
+   TS-01, and TS-13 follows TS-01 and TS-12.
 2. **Generation:** GEN-01 before widening solver domains; GEN-04 and GEN-10
    before claiming general connected generation.
 3. **Execution/temporal:** EX-01 defines which suspensions are legal; TMP-01
@@ -130,12 +135,21 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
 `docs/ARCHITECTURE.md` (“Remaining boundaries”),
 `docs/ROADMAP.md` (M1 symbol-resolution item).
 
-- [ ] **TS-01 (L) — Implement a full name-resolution pass.** Resolve type,
+- [ ] **TS-01 (M): Bind every value use in the type pass.** First of the four
+  parts of the former "implement a full name-resolution pass" task; TS-11,
+  TS-12 and TS-13 hold the rest of that scope. Together they resolve type,
   field, method, parameter, local, enumeral, static, imported and qualified
-  names once, with scopes, instead of relying on the current distributed
-  conservative lookups. **Done when:** ambiguous and unresolved names have
-  defined diagnostics and the checker/runtime share the same binding model.
-  Design: [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Wave 3 lands the
+  names once, with scopes, instead of relying on distributed conservative
+  lookups. This part gives each value use in method bodies, constraints and
+  temporal and coverage expressions one binding from the shared model,
+  including predefined names and the `it`, `index`, `result` and capture
+  variables. **Done when:** `typing.rs` takes the declaration of each local,
+  parameter, field, static and enumerand use from that binding instead of
+  its own name-keyed scopes; every value use in the `tests/fixtures/` and
+  `examples/` files that pass parsing and declaration checks is resolved,
+  ambiguous or listed as unresolved with a reason; and differential tests
+  show the bindings follow the interpreter's shadowing and lifetime rules.
+  History from before the split follows. Design: [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Wave 3 lands the
   shadow scope/binding model in `src/resolve.rs` with namespace, shadowing
   and ambiguity tests; it is not wired into checking or execution. Wave 5
   adds declaration-driven scope construction and cross-check tests for
@@ -209,34 +223,65 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   enumerals to the shared model, and fixed list literals and
   `add`/`push`/`insert` arguments binding a shared enumerand to the first
   declaring type. The per-category table is in
-  [NAME_RESOLUTION.md](NAME_RESOLUTION.md). Remaining for the done-when:
-  - the checker and interpreter share one `ResolveModel` instance but not one
-    binding decision per name: the interpreter walks its own scope order for
-    locals and fields, and recorded value-use references are not consumed;
-  - `elab.rs` composition and port checks and `check.rs` member scans still
-    compare names;
-  - set literals, predefined-method arguments other than the list mutators
-    above and `keep` forms have not been audited for shared enumerands;
-  - unknown identifiers in methods are reported when executed (`E0401`), not
-    statically;
-  - the `typeof()` field view and the per-file pass in `parser::parse` are
-    still separate models;
-  - runtime storage and event identity are keyed by strings, and fallback
-    removal (slice 6) is incomplete.
+  [NAME_RESOLUTION.md](NAME_RESOLUTION.md). The remaining work listed after
+  wave 50 is divided as follows:
+  - value-use references are recorded but not consumed by the type pass:
+    TS-01;
+  - unknown identifiers are reported when executed (`E0401`), and set
+    literals, predefined-method arguments other than the list mutators and
+    `keep` forms are not audited for shared enumerands: TS-11;
+  - `elab.rs` composition and port checks and `check.rs` member scans
+    compare names, and the `typeof()` field view and the per-file pass in
+    `parser::parse` are separate models: TS-12;
+  - the interpreter walks its own scope order for locals and fields, runtime
+    storage and event identity are keyed by strings, and fallback removal
+    (slice 6) is incomplete: TS-13.
+- [ ] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
+  Report the failure cases listed in the Diagnostics section of
+  [NAME_RESOLUTION.md](NAME_RESOLUTION.md) from the shared model: unresolved
+  and ambiguous names, qualified members the named type does not declare,
+  static/instance misuse, rejected duplicates and missing imports. Audit set
+  literals, predefined-method arguments and `keep` forms for shared
+  enumerands. **Depends:** TS-01. **Done when:** ambiguous and unresolved
+  names have defined diagnostics with fixtures, including imported names
+  resolved through module scopes; names that are not statically provable
+  stay conservative; and the audited forms bind the same enumerand in the
+  checker and at run time.
+- [ ] **TS-12 (M): Resolve declaration and composition lookups through the
+  shared model.** Replace the name comparisons in `elab.rs` composition
+  (composed-type indices, `when`-view synthesis, template, interface,
+  registry and port lookups) and in `check.rs` member, template and
+  signature-source scans. Fold the `typeof()` field view and the per-file
+  pass in `parser::parse` into the model. **Done when:** checking and
+  elaboration take type, member, template, interface, static and port
+  declarations from the shared model, no separate or temporary model
+  remains, and existing diagnostics keep their codes and spans.
+- [ ] **TS-13 (L): Run the interpreter on binding identities.** Use the
+  binding chosen for each name for locals, fields, methods, events, ports and
+  statics, key runtime member, static and event lookups by `BindingId` and
+  instance, and remove the fallbacks (slices 5 and 6). **Depends:** TS-01,
+  TS-12. **Done when:** the checker and runtime share the same binding model
+  and binding decision for every name, the ad-hoc string resolution is gone,
+  and the test matrix in [NAME_RESOLUTION.md](NAME_RESOLUTION.md) passes.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
-  locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
+  locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01
+  (inference attaches a type to the declaration behind each use, so it needs
+  the value bindings, not the runtime adoption).
   **Done when:** inference is not limited to the currently supported context
   shapes and unknown kinds are exceptional rather than routine.
 - [ ] **TS-03 (L) — Complete flow-sensitive and operand narrowing.** Cover
   arbitrary joins, rebinding, loop-carried values, tested operands and
-  pre-elaboration type-expression checks. **Depends:** TS-01, TS-02.
+  pre-elaboration type-expression checks. **Depends:** TS-01 (narrowing facts
+  must follow a binding and its lifetime instead of a spelled name), TS-02.
   **Done when:** guarded and unguarded paths agree with runtime binding
   lifetimes and ambiguous joins remain conservative without false positives.
 - [ ] **TS-04 (M) — Implement full signature equivalence.** Compare interface
   requirements and composed extensions across aliases, symbolic/ranged
   bounds, substituted templates and conditional/template-only
-  implementations. **Depends:** TS-01, TS-02. **Done when:** definite
+  implementations. **Depends:** TS-02, TS-12 (the comparison looks up aliases,
+  interfaces and implementing methods by name scans in `check.rs` and never
+  reads a local or runtime binding). **Done when:** definite
   mismatches are diagnosed before execution and missing implementations no
   longer depend solely on the runtime E0414 path.
 - [ ] **TS-05 (M) — Track set scalar domains and real membership.** Add
@@ -357,12 +402,16 @@ Sources: `docs/ROADMAP.md` (M1), `docs/ARCHITECTURE.md`
   substitution, cycle/depth bounds, backtick names and CLI import order.
 - [ ] **LANG-06 (L) — Model the literal `global` struct.** Implement global
   storage and path-less `global` name resolution, including the restrictions
-  on static members and extensions. **Depends:** TS-01. **Done when:**
+  on static members and extensions. **Depends:** TS-01 (`global` is the last
+  step of the bare-name lookup order, so value uses must bind through the
+  model first). **Done when:**
   `global` is a real object, not only a recorded name-resolution ordering.
 - [ ] **LANG-07 (L) — Complete template composition.** Validate actual
   categories where required, support template `when` instances, allow the
   full supported extension-member set and propagate applied extensions to
-  subtype views. **Depends:** TS-01, TS-04. **Done when:** substitution,
+  subtype views. **Depends:** TS-04, TS-12 (the work sits in `elab.rs` template
+  matching and `when`-view synthesis, whose lookups TS-12 moves to the
+  model). **Done when:** substitution,
   extension matching and `when` composition agree across nested templates.
 - [x] **LANG-08 (M) — Implement full string-match patterns.** Support the
   standard meta-character and `/.../` pattern forms currently rejected by
@@ -1749,8 +1798,11 @@ structs already landed.
   `tests/fixtures/message-config/{messagef,messagef-max-count,messagef-missing-argument,non-level-string,non-level-integer}`.
 - [ ] **STD-04 (L, candidate) — Implement the full reflection model.** Add
   `rf_*` values, definition elements and the `rf_manager` singleton behind a
-  coherent API. **Depends:** TS-01. **Done when:** reflection queries work
-  over the elaborated model rather than returning E0419 stubs.
+  coherent API. No remaining name-resolution dependency: the elaborated types
+  and the declaration identity of their composed, inherited, `when`-view and
+  template-instance members already exist in `Elaborated::names`. **Done
+  when:** reflection queries work over the elaborated model rather than
+  returning E0419 stubs.
 - [ ] **STD-05 (M, candidate) — Complete the reflection iterator surface.**
   Implement unit/port iterator constructors, port traversal,
   `skip_field`, `skip_instance` and `with_ports`. **Depends:** STD-04.

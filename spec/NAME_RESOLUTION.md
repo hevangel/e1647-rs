@@ -1,8 +1,9 @@
-# Name-resolution design (TS-01)
+# Name-resolution design (TS-01, TS-11, TS-12, TS-13)
 
-This is the implementation design for task **TS-01** in
-[REMAINING_WORK.md](REMAINING_WORK.md). It is a design, not a claim that the
-pass exists. The goal is one binding model shared by checking, elaboration
+This is the implementation design for tasks **TS-01**, **TS-11**, **TS-12**
+and **TS-13** in [REMAINING_WORK.md](REMAINING_WORK.md). They were one task,
+TS-01, until it was split so that dependents wait only for the part they
+need. It is a design, not a claim that the pass exists. The goal is one binding model shared by checking, elaboration
 and runtime lookup, replacing the current collection of conservative
 lookups.
 
@@ -247,20 +248,21 @@ and recorded in the task docs. Required cases:
 ### Wave 50: one lookup category at a time
 
 Each category below now takes its by-name declaration lookups from the
-shared model. TS-01 stays open.
+shared model. All four sub-tasks stay open; the last column names the owner
+of what is still outside the model.
 
-| Category | Moved to the model | Still outside it |
-|---|---|---|
-| Events | instance and static event declaration checks (interpreter and type pass); the static event registry is indexed | run-time event identity is a string key; `on` blocks, monitors and timelines match by that key |
-| Ports | port by name on an instance (nominal type and `when` views), with `PortInfo::name_span` linking to the declaration | type-level `keep bind` collection and `classify_keep` compare names within one type; `elab.rs` port checks; bound sets are keyed by port name |
-| Static registries | static fields, methods and events in the interpreter and type pass, and inherited static method owners | the static value store is keyed by type and field name; `elab.rs` conformance checks scan the registry |
-| Templates | template declaration by name in elaboration | `check.rs` keeps its own template map; the elaborator's composed-type indices are string lookups |
-| Fields | composed field by name in the type pass; `when`-view field slots | run-time storage is `(name, value)` pairs; `elab.rs` and `check.rs` scan member lists |
-| Methods | method layers and typed method lookup | `is_static`/`modifier` selection compares names inside the layer; the E0401 static-call hint scans all types; `elab.rs` composition |
-| Bare identifiers | inline field enumerals | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter |
-| Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited |
-| Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) |
-| Temporary models | `typeof()` uses one composed-field view per elaboration | that view is still separate from the shared model; declaration checks run by `parser::parse` build their own |
+| Category | Moved to the model | Still outside it | Owner |
+|---|---|---|---|
+| Events | instance and static event declaration checks (interpreter and type pass); the static event registry is indexed | run-time event identity is a string key; `on` blocks, monitors and timelines match by that key | TS-13 |
+| Ports | port by name on an instance (nominal type and `when` views), with `PortInfo::name_span` linking to the declaration | type-level `keep bind` collection and `classify_keep` compare names within one type; `elab.rs` port checks; bound sets are keyed by port name | TS-12 (checks), TS-13 (bound sets) |
+| Static registries | static fields, methods and events in the interpreter and type pass, and inherited static method owners | the static value store is keyed by type and field name; `elab.rs` conformance checks scan the registry | TS-12 (conformance scans), TS-13 (value store) |
+| Templates | template declaration by name in elaboration | `check.rs` keeps its own template map; the elaborator's composed-type indices are string lookups | TS-12 |
+| Fields | composed field by name in the type pass; `when`-view field slots | run-time storage is `(name, value)` pairs; `elab.rs` and `check.rs` scan member lists | TS-12 (member scans), TS-13 (storage) |
+| Methods | method layers and typed method lookup | `is_static`/`modifier` selection compares names inside the layer; the E0401 static-call hint scans all types; `elab.rs` composition | TS-12 (composition, hint), TS-13 (layer selection) |
+| Bare identifiers | inline field enumerals | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-01 (type pass), TS-13 (interpreter) |
+| Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited | TS-11 |
+| Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) | TS-11 |
+| Temporary models | `typeof()` uses one composed-field view per elaboration | that view is still separate from the shared model; declaration checks run by `parser::parse` build their own | TS-12 |
 
 A static unknown-identifier diagnostic needs more than
 `unresolved_use_references`. Over the `tests/fixtures/` and `examples/`
@@ -284,10 +286,20 @@ also require unknown names to stay unchecked.
 - physical event identity across bare/dotted/alias paths;
 - unresolved and ambiguous names with stable diagnostics.
 
-## Completion criteria for TS-01
+## Sub-tasks and completion criteria
 
-TS-01 is complete when the resolver is the single source of binding
-identity for checker, elaboration and runtime; ambiguous and unresolved
-names are explicit; the migration fallbacks are gone; and the tests above
-pass without changing the honest claims about inference (TS-02/TS-03) or
-signature equivalence (TS-04).
+The done-when text of each task is in
+[REMAINING_WORK.md](REMAINING_WORK.md).
+
+| Task | Part of the design | Needs | Tasks that wait on it directly |
+|---|---|---|---|
+| TS-01 | value-use binding and its adoption by the type pass (slice 3) | nothing | TS-02, TS-03, LANG-06, TS-11, TS-13 |
+| TS-11 | the Diagnostics section and the enumerand audit | TS-01 | none |
+| TS-12 | declaration and composition lookups (slice 4), one model | nothing | TS-04, LANG-07, TS-13 |
+| TS-13 | runtime adoption and fallback removal (slices 5 and 6) | TS-01, TS-12 | none |
+
+The whole design is complete when all four are: the resolver is the single
+source of binding identity for checker, elaboration and runtime; ambiguous
+and unresolved names are explicit; the migration fallbacks are gone; and the
+tests above pass without changing the honest claims about inference
+(TS-02/TS-03) or signature equivalence (TS-04).
