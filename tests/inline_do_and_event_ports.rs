@@ -197,7 +197,7 @@ fn sampled_event_port_edges_reach_bound_ports() {
 fn simple_port_read_of_an_mvl_state_without_a_level_is_a_one_bit_vector() {
     // HDL-03: a port read of an MVL X is a 1-bit vector, where the earlier
     // integer-only transport failed with E0408. A two-state MVL level
-    // still reads as its integer. `hdl_get` stays integer-only.
+    // still reads as its integer. `hdl_get` reads the same way (HDL-09).
     let mut signals = InjectedSignals::new();
     signals
         .at_mvl("top.d", 0, Mvl::H)
@@ -209,12 +209,6 @@ fn simple_port_read_of_an_mvl_state_without_a_level_is_a_one_bit_vector() {
          out(hdl_get(\"top.d\"), \"\\n\");\n    };\n};\n",
         signals,
     );
-    assert_eq!(result.output, "1\n1'bx\n");
-    assert_eq!(result.diagnostics.len(), 1, "{:?}", result.diagnostics);
-    assert_eq!(result.diagnostics[0].code, "E0408");
-    assert!(
-        result.diagnostics[0].message.contains("MVL_X"),
-        "{:?}",
-        result.diagnostics
-    );
+    assert_eq!(result.output, "1\n1'bx\n1'bx\n");
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
 }

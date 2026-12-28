@@ -1432,7 +1432,12 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   the session. **Depends:** HDL-03. **Done when:** `hdl_get` and `hdl_set`
   carry wider values, the three states have a defined write mapping or a
   documented permanent rejection, and a signal wider than 256 bits is read,
-  or rejected without ending the session, each with transport fixtures.
+  or rejected without ending the session, each with transport fixtures. Wave
+  44: `hdl_get`/`hdl_set` carry what `'path'` carries, `MVL_U`/`W`/`N` writes
+  are permanently rejected, and a signal wider than 256 bits is refused
+  without ending the session (owned transport double and injected twins).
+  Pending: the live `mvl`, `wide`, `overflow` and `wider` cases have not yet
+  run in the `check-hdl-profile` CI job.
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

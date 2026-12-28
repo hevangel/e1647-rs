@@ -612,9 +612,16 @@ impl HdlSession {
         valid_signal_path(path)?;
         let limit = self.require_vector_capability("read")?;
         let deadline = Instant::now() + self.timeout;
+        let reply = self
+            .send(&format!("GETV {path}"))
+            .and_then(|()| self.expect(&["VECT"], deadline, &mut 0));
+        if let Err(error) = &reply
+            && is_width_refusal(error)
+        {
+            return Err(error.clone());
+        }
         let result = (|| {
-            self.send(&format!("GETV {path}"))?;
-            let line = self.expect(&["VECT"], deadline, &mut 0)?;
+            let line = reply?;
             let (width, digits) = line
                 .strip_prefix("VECT ")
                 .and_then(|rest| rest.split_once(' '))
@@ -642,10 +649,14 @@ impl HdlSession {
         }
         let digits = vector_wire_digits(value)?;
         let deadline = Instant::now() + self.timeout;
-        let result = (|| {
-            self.send(&format!("SETV {path} {} {digits}", value.width()))?;
-            self.expect(&["OK"], deadline, &mut 0).map(|_| ())
-        })();
+        let result = self
+            .send(&format!("SETV {path} {} {digits}", value.width()))
+            .and_then(|()| self.expect(&["OK"], deadline, &mut 0).map(|_| ()));
+        if let Err(error) = &result
+            && is_width_refusal(error)
+        {
+            return result;
+        }
         self.complete_exchange(result)
     }
 
@@ -1328,6 +1339,12 @@ fn narrow_integer(vector: &MvlVector) -> Option<i128> {
     })
 }
 
+/// The bridge's refusal of a signal wider than it transports (HDL-09). It
+/// answers before touching the signal, so the session stays usable.
+fn is_width_refusal(error: &str) -> bool {
+    error.starts_with("ERR vector signal width ")
+}
+
 /// Parse a vector's wire digits: one character per bit, most significant
 /// first, from `0 1 x z u w l h n` (either case). 1..=[`MAX_VECTOR_WIDTH`]
 /// digits.
@@ -1598,6 +1615,9 @@ mod tests {
             } else if let Some(path) = line.strip_prefix("GETV ") {
                 match (mode.as_str(), path) {
                     ("vect-bad", _) => reply("VECT 3 0101"),
+                    (_, "top.huge") => {
+                        reply("ERR vector signal width must be from 1 to 256 bits");
+                    }
                     (_, "top.small") => reply("VECT 4 0101"),
                     (_, "top.big") => reply("VECT 9 010101010"),
                     (_, "top.digits") => reply("VECT 2 0q"),
@@ -1611,7 +1631,9 @@ mod tests {
                     format!("top.wide 8 {}0", "1".repeat(7)),
                     format!("top.word 32 1{}", "0".repeat(31)),
                 ];
-                if expected.iter().any(|line| line == rest) {
+                if rest.starts_with("top.huge ") {
+                    reply("ERR vector signal width must be from 1 to 256 bits");
+                } else if expected.iter().any(|line| line == rest) {
                     reply("OK");
                 } else {
                     reply(&format!("ERR owned unexpected SETV {rest}"));
@@ -1836,6 +1858,26 @@ mod tests {
             let error = session.set_integer(path, value).unwrap_err();
             assert!(error.contains("does not fit"), "{error}");
         }
+        session.finish_checked().unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn owned_too_wide_signals_are_refused_without_ending_the_session() {
+        let mut session = fixture_session("integer-writes");
+        let refusals = [
+            session.get_vector("top.huge").map(|_| ()),
+            session.get_value("top.huge").map(|_| ()),
+            session.set_integer("top.huge", 1),
+            session.set_vector("top.huge", &parse_vector("01")),
+        ];
+        for refusal in refusals {
+            assert_eq!(
+                refusal.unwrap_err(),
+                "ERR vector signal width must be from 1 to 256 bits"
+            );
+        }
+        session.set_integer("top.wide", 5).unwrap();
         session.finish_checked().unwrap();
     }
 

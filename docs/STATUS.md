@@ -447,10 +447,11 @@ Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
 public finish path is gone. Simple ports also carry packed
 four-state vectors, with E0800 for a width mismatch, and so do `'path'`
-expressions; `hdl_get` and `hdl_set` remain 32-bit integers. The CI profile
+expressions, `hdl_get` and `hdl_set` (HDL-09; live cases await CI). The CI profile
 runs the vector path against live xezim. Integer writes to ports and `'path'`
 expressions above 32 bits go through `SETV`; their live `port-write` case
-passes in CI. Remaining bridge limits are HDL-09.
+passes in CI. `MVL_U`/`W`/`N` writes and signals wider than 256 bits are
+permanently rejected.
 E1647_XEZIM_WAVE enables optional wave instrumentation. `hdl_sync(ticks)`
 runs the simulator at every e cycle boundary (HDL-02; its live case awaits
 CI). Explicit `hdl_run`

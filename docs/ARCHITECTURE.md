@@ -751,8 +751,8 @@ disposable workers (see
   bridge errors, drop and checked finish; non-Unix retains the
   direct-child-only fallback. Checked finish observes BYE and process status;
   the CLI reports failure as E0408, and the legacy error-ignoring public
-  finish path is removed. `hdl_get` and `hdl_set` transfer signed 32-bit
-  integers. Simple ports and `'path'` expressions also carry packed four-state
+  finish path is removed. Simple ports, `'path'` expressions, `hdl_get` and
+  `hdl_set` carry integers and packed four-state
   vectors through `CAPS`/`GETV`/`SETV` (E0800 for a port width mismatch), a
   path the CI profile runs against live xezim. An integer write reads the
   signal's width with `GETV` and uses `SET` or `SETV` accordingly

@@ -11,7 +11,7 @@ fn hdl_profile_frontend_fixtures() {
         .filter(|path| path.extension().is_some_and(|ext| ext == "e"))
         .collect();
     files.sort();
-    assert_eq!(files.len(), 11);
+    assert_eq!(files.len(), 12);
     for path in files {
         let parsed = e1647::parser::parse(&fs::read_to_string(&path).unwrap());
         let elaborated = e1647::elab::elaborate(&parsed.declarations);
@@ -67,6 +67,50 @@ fn sim_trigger_profile_matches_its_injected_history() {
         result.output,
         fs::read_to_string(root.join("sim-triggers.out")).unwrap()
     );
+}
+
+/// HDL-09: injected-history twins of the live `mvl`, `wide` and `wider`
+/// profile cases, over the profile's initial values.
+#[test]
+fn value_limit_profiles_match_their_injected_histories() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hdl-profile");
+    for name in ["mvl", "wide", "wider"] {
+        let source: String = fs::read_to_string(root.join(format!("{name}.e")))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.contains("hdl_load("))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let parsed = e1647::parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let vector = |digits: &str| e1647::hdl::parse_vector_digits(digits).unwrap();
+        let mut signals = e1647::hdl::InjectedSignals::new();
+        signals
+            .at_vector("profile.unknown_bits", 0, vector("xz01"))
+            .at_vector("profile.wide", 0, vector(&"0".repeat(64)))
+            .at_vector("wider_profile.huge_bus", 0, vector(&"0".repeat(300)))
+            .at("wider_profile.narrow", 0, 42);
+        let result = e1647::interp::run_with_signals(&elaborated, 1, signals);
+        let rendered: String = result
+            .diagnostics
+            .iter()
+            .map(|d| format!("{}\n", d.render()))
+            .collect();
+        let expected = fs::read_to_string(root.join(format!("{name}.run.expected"))).unwrap();
+        // Removing the load line moves a diagnostic up one line.
+        let message = |text: &str| {
+            text.split_once(": ")
+                .map(|(_, rest)| rest.to_owned())
+                .unwrap_or_default()
+        };
+        assert_eq!(message(&rendered), message(&expected), "{name}");
+        assert_eq!(
+            result.output,
+            fs::read_to_string(root.join(format!("{name}.out"))).unwrap(),
+            "{name}"
+        );
+    }
 }
 
 /// HDL-02: the injected-history twin of the live `sync` profile case. The

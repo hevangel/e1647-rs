@@ -1,0 +1,1 @@
+6:13: error[E0408]: ERR vector signal width must be from 1 to 256 bits
