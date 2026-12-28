@@ -42,20 +42,22 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 50 tasks are open.
-34 of them have at least one unchecked dependency, and 16 have all
-dependencies met (TS-01, GEN-01, EX-03, EX-05, LANG-11, LANG-17, COV-01,
-HDL-01, HDL-02, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03, STD-06).
+**What blocks 85%.** Counted from this file's task list: 44 tasks are open.
+30 of them have at least one unchecked dependency, and 14 have all
+dependencies met (TS-01, LANG-11, LANG-17, GEN-02, GEN-04, EX-14, COV-01,
+HDL-01, WEB-03, WEB-06, QUAL-01, STD-01, STD-03, STD-06).
 Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
 Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
 COV-10 and EX-07; WEB-03 (an independent security review); WEB-06 (errno on
 wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name audit
 that needs a lawful source). If every other open task were completed, the
-ceiling would be 128 of 139 (92.1%), so 85% is reachable only by finishing
+ceiling would be 129 of 140 (92.1%), so 85% is reachable only by finishing
 nearly all repo-internal work, including the large chain behind TS-01 (21
-open tasks depend on it, directly or transitively). Of the 16 tasks ready
-now, 12 are repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are
-blocked externally. COV-01 also lacks a lawful source for `never`.
+open tasks depend on it, directly or transitively). Of the 14 tasks ready
+now, 9 are repo-internal and 5 (QUAL-01, WEB-03, WEB-06, LANG-11, LANG-17)
+are blocked externally. COV-01 also lacks a lawful source for `never`, STD-03
+for its remaining message-manager and transaction-recording parts, and
+HDL-01 needs an independently available VHPI simulator.
 
 ## How to use this plan
 
