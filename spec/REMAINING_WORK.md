@@ -1184,7 +1184,11 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   trigger are not wired (found by TMP-08). **Depends:** TMP-08, TMP-01.
   **Done when:** each form has injected-history tests and a live-HDL
   fixture under `tests/fixtures/hdl-profile/`, or a precise documented
-  rejection with a pinned diagnostic.
+  rejection with a pinned diagnostic. Wave 42: a group mixing `and` and `or`
+  is sampled (`and` binds first), with an injected-history test and a new
+  step in the `sim-triggers` profile case; a trigger combining `@sim` with
+  other events is rejected with `E0903` and a pinned test. Pending: the
+  `check-hdl-profile` CI job has not yet run the extended live fixture.
 - [x] **TMP-11 (M): Require a sequence match to end at the path end.** A
   sequence counts as matched when its items are used up even if states
   remain, so a sequence on the left of `=>` opens obligations at later
