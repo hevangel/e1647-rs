@@ -1,0 +1,3 @@
+6:24: error[E0741]: ambiguous enumerated value 'RED': declared by 'ca' (line 2, column 11) and 'cb' (line 3, column 11); use a typed variable or field
+7:15: error[E0741]: ambiguous enumerated value 'RED': declared by 'ca' (line 2, column 11) and 'cb' (line 3, column 11); use a typed variable or field
+8:14: error[E0741]: ambiguous enumerated value 'RED': declared by 'ca' (line 2, column 11) and 'cb' (line 3, column 11); use a typed variable or field

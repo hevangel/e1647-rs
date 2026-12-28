@@ -6,7 +6,7 @@ unit node_u {
     expect eventually @ready else { failed = failed + 1; };
     expect eventually true(level == id) else dut_error("wrong expression owner");
 };
-struct never_created_s { expect eventually @missing else dut_error("uninstantiated rule"); };
+struct never_created_s { event missing; expect eventually @missing else dut_error("uninstantiated rule"); };
 extend sys {
     a: node_u is instance;
     b: node_u is instance;

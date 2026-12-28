@@ -27013,7 +27013,7 @@ fn sampling_event_key(sampling: &crate::ast::TemporalExpr) -> Option<String> {
     }
 }
 
-fn is_every_cycle_event(path: &str) -> bool {
+pub(crate) fn is_every_cycle_event(path: &str) -> bool {
     matches!(
         path,
         "sys.any" | "any" | "sys.new_time" | "new_time" | "sim"

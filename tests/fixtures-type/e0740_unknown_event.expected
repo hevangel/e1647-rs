@@ -1,0 +1,7 @@
+7:5: error[E0740]: unknown event 'nosuch_trigger' in 'sys'
+9:5: error[E0740]: unknown event 'nosuch_on' in 'sys'
+10:5: error[E0740]: unknown event 'nosuch_expect' in 'sys'
+11:5: error[E0740]: unknown event 'nosuch_clock' in 'sys'
+12:9: error[E0740]: unknown event 'nosuch_wait' in 'sys'
+13:9: error[E0740]: unknown event 'nosuch_member' in 's'
+14:9: error[E0740]: unknown event 'nosuch_emit' in 'sys'

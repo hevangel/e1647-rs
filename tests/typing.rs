@@ -659,7 +659,7 @@ interface shape_i {\n    area(): real;\n};\n\
 struct impl_s implementing shape_i {\n    area(): real is { return 1.0; };\n};\n\
 type colors: [red, green, blue];\n\
 template box_t of (T: type) {\n    item: T;\n};\n\
-struct whened_s {\n    kind: colors;\n    tone: uint;\n    when red'kind {\n        depth: uint;\n        show() is {\n            // The when view's own fields and the base's fields resolve.\n            tone = depth + 1;\n        };\n    };\n    on ev_reset {\n        tone = 0;\n    };\n};\n\
+struct whened_s {\n    kind: colors;\n    tone: uint;\n    event ev_reset;\n    when red'kind {\n        depth: uint;\n        show() is {\n            // The when view's own fields and the base's fields resolve.\n            tone = depth + 1;\n        };\n    };\n    on ev_reset {\n        tone = 0;\n    };\n};\n\
 extend sys {\n    ev_reset: event;\n    run() is also {\n        // Enumerals coerce to ints.\n        var c: colors = red;\n        var n: int = c + 1;\n\
         // NULL unifies with object kinds.\n        var d: derived_s;\n        d = NULL;\n\
         // The like chain accepts the derived value in the base slot.\n        var b: base_s = new derived_s;\n\

@@ -313,6 +313,9 @@ struct TypeChecker<'a> {
     return_ty: Option<&'a TypeExpr>,
     /// The enclosing composed type (the `me`/`self` receiver).
     me_type: Option<&'a str>,
+    /// Span of the declaration or statement whose temporal expression is
+    /// being traversed: event paths carry no span of their own.
+    event_span: Option<crate::ast::Span>,
     diagnostics: Vec<Diagnostic>,
     /// Runtime lookup resolves defines before locals and fields.
     defines: &'a BTreeMap<String, Expr>,
@@ -334,6 +337,7 @@ impl<'a> TypeChecker<'a> {
             binding_writes: Vec::new(),
             return_ty: None,
             me_type: None,
+            event_span: None,
             diagnostics: Vec::new(),
             defines,
         }
@@ -341,6 +345,183 @@ impl<'a> TypeChecker<'a> {
 
     fn error(&self, code: &'static str, message: String, span: crate::ast::Span) -> Diagnostic {
         Diagnostic::new(code, message, span.0, span.1)
+    }
+
+    /// Report once per source span: inherited and `when`-view copies of a
+    /// member are traversed again.
+    fn report_once(&mut self, code: &'static str, message: String, span: crate::ast::Span) {
+        let diagnostic = self.error(code, message, span);
+        let seen = self.diagnostics.iter().any(|earlier| {
+            earlier.code == code
+                && (earlier.start, earlier.end) == (diagnostic.start, diagnostic.end)
+        });
+        if !seen {
+            self.diagnostics.push(diagnostic);
+        }
+    }
+
+    /// The top of a composed type's `like`/`when` base chain.
+    fn base_root<'s>(&'s self, name: &'s str) -> &'s str {
+        let mut current = name;
+        for _ in 0..self.types.len() {
+            match self.find_type(current).and_then(|ty| ty.base.as_deref()) {
+                Some(base) => current = base,
+                None => break,
+            }
+        }
+        current
+    }
+
+    /// Whether `event` names an event or event port of `owner` or of any
+    /// type sharing its base chain. Sibling subtypes are accepted, because
+    /// which view is active is a run-time fact (E0413).
+    fn family_has_event(&self, owner: &str, event: &str) -> bool {
+        let root = self.base_root(owner);
+        self.types
+            .iter()
+            .filter(|ty| self.base_root(&ty.name) == root)
+            .any(|ty| {
+                ty.events.iter().any(|entry| entry.name == event)
+                    // `emit <cover group>` samples a group whose event has
+                    // no declaration of its own.
+                    || ty.covers.iter().any(|group| group.name == event)
+                    // The `name: event` field spelling is accepted too.
+                    || ty.fields.iter().any(|field| {
+                        field.name == event
+                            && matches!(&field.ty, TypeExpr::Named { name, .. } if name == "event")
+                    })
+                    || ty
+                        .ports
+                        .iter()
+                        .any(|port| port.is_event && port.name == event)
+                    || self
+                        .elaborated
+                        .static_events
+                        .get(&ty.name)
+                        .is_some_and(|events| events.iter().any(|entry| entry.name == event))
+            })
+    }
+
+    /// `E0740`: an event path that names no declared event. A receiver
+    /// whose type is not statically known stays unchecked, as do HDL (`$`)
+    /// paths, `global` paths and the predefined every-cycle events.
+    fn check_event_path(&mut self, path: &[String], span: crate::ast::Span) {
+        let joined = path.join(".");
+        if joined.contains('$')
+            || joined == "cycle"
+            || joined.starts_with("global.")
+            || crate::interp::is_every_cycle_event(&joined)
+        {
+            return;
+        }
+        let Some((event, receivers)) = path.split_last() else {
+            return;
+        };
+        if let Some((type_name, member)) = event.split_once("::") {
+            if receivers.is_empty()
+                && self.find_type(type_name).is_some()
+                && !self.family_has_event(type_name, member)
+            {
+                let message = format!("unknown event '{type_name}::{member}'");
+                self.report_once("E0740", message, span);
+            }
+            return;
+        }
+        let Some(mut owner) = self.me_type.or(self.static_context).map(str::to_owned) else {
+            return;
+        };
+        for (position, segment) in receivers.iter().enumerate() {
+            if position == 0 && segment == "me" {
+                continue;
+            }
+            if position == 0 && segment == "sys" {
+                owner = segment.clone();
+                continue;
+            }
+            let next = match self.local(segment).filter(|_| position == 0) {
+                Some(Ty::Object(name)) => Some(name.clone()),
+                Some(_) => None,
+                None => self
+                    .find_type(&owner)
+                    .and_then(|ty| ty.fields.iter().find(|field| field.name == *segment))
+                    .and_then(|field| match self.type_of(&field.ty) {
+                        Ty::Object(name) => Some(name),
+                        _ => None,
+                    }),
+            };
+            match next {
+                Some(name) => owner = name,
+                None => return,
+            }
+        }
+        if self.find_type(&owner).is_some() && !self.family_has_event(&owner, event) {
+            let message = format!("unknown event '{event}' in '{owner}'");
+            self.report_once("E0740", message, span);
+        }
+    }
+
+    /// [`Self::check_event_path`] for an event written as an expression
+    /// (a TCM sampling event or an `emit` target).
+    fn check_event_expr(&mut self, expr: &Expr, span: crate::ast::Span) {
+        let mut path = Vec::new();
+        if event_segments(expr, &mut path) {
+            self.check_event_path(&path, span);
+        }
+    }
+
+    fn check_on_events(&mut self, on: &crate::ast::OnDecl) {
+        match &on.type_qualified {
+            Some(type_name) => {
+                if let Some(event) = on.path.last() {
+                    self.check_event_path(&[format!("{type_name}::{event}")], on.span);
+                }
+            }
+            None => self.check_event_path(&on.path, on.span),
+        }
+    }
+
+    /// `E0741`: a bare enumerand that several enumerated types declare,
+    /// written where nothing supplies a type.
+    fn check_untyped_enumerand(&mut self, expr: &Expr) {
+        let mut inner = expr;
+        while let Expr::Paren { expr, .. } = inner {
+            inner = expr;
+        }
+        let Expr::Ident { name, span } = inner else {
+            return;
+        };
+        if !self.names.is_enumerand_ambiguous(name)
+            || self.defines.contains_key(name)
+            || self.local(name).is_some()
+            || self.me_field(name).is_some()
+            || self
+                .me_type
+                .or(self.static_context)
+                .is_some_and(|owner| self.bare_static_field(owner, name).is_some())
+        {
+            return;
+        }
+        let candidates: Vec<String> = self
+            .names
+            .composed_enumerand_owners(name)
+            .map(|owner| {
+                let declared = self
+                    .find_type(owner)
+                    .and_then(|ty| ty.enumerals.iter().find(|entry| entry.name == *name));
+                match declared {
+                    Some(entry) => {
+                        let at = entry.name_span.0;
+                        format!("'{owner}' (line {}, column {})", at.line, at.column)
+                    }
+                    None => format!("'{owner}'"),
+                }
+            })
+            .collect();
+        let message = format!(
+            "ambiguous enumerated value '{name}': declared by {}; use a typed variable or field",
+            candidates.join(" and ")
+        );
+        self.report_once("E0741", message, *span);
     }
 
     fn push_scope(&mut self) {
@@ -804,6 +985,8 @@ impl<'a> TypeChecker<'a> {
             Stmt::VarDecl { name, ty, init, .. } => {
                 if let Some(ty) = ty {
                     self.check_type_expr(ty);
+                } else if let Some(init) = init {
+                    self.check_untyped_enumerand(init);
                 }
                 let declared = ty.as_ref().map(|ty| self.type_of(ty));
                 let inferred = if let Some(init) = init {
@@ -846,6 +1029,14 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Stmt::ExprStmt { expr, .. } => {
+                if let Expr::Call { callee, args, .. } = expr
+                    && matches!(&**callee, Expr::Ident { name, .. }
+                        if matches!(name.as_str(), "out" | "outf" | "append"))
+                {
+                    for arg in args {
+                        self.check_untyped_enumerand(arg);
+                    }
+                }
                 self.infer(expr);
             }
             Stmt::Return { value, .. } => {
@@ -943,6 +1134,7 @@ impl<'a> TypeChecker<'a> {
             }
             Stmt::Print { exprs, .. } => {
                 for expr in exprs {
+                    self.check_untyped_enumerand(expr);
                     self.infer(expr);
                 }
             }
@@ -952,15 +1144,26 @@ impl<'a> TypeChecker<'a> {
             Stmt::Wait { cycles, .. } => {
                 self.infer(cycles);
             }
-            Stmt::Emit { target, .. } => {
+            Stmt::Emit { target, span } => {
+                let mut bare = target;
+                while let Expr::Paren { expr, .. } = bare {
+                    bare = expr;
+                }
+                if matches!(bare, Expr::Ident { .. }) {
+                    self.check_event_expr(bare, *span);
+                }
                 self.infer(target);
             }
             Stmt::Start { call, .. } | Stmt::Compute { call, .. } => {
                 self.infer(call);
             }
-            Stmt::WaitTemporal { te, .. } => self.check_temporal(te),
-            Stmt::Sync { te, .. } => {
+            Stmt::WaitTemporal { te, span } => {
+                self.event_span = Some(*span);
+                self.check_temporal(te);
+            }
+            Stmt::Sync { te, span } => {
                 if let Some(te) = te {
+                    self.event_span = Some(*span);
                     self.check_temporal(te);
                 }
             }
@@ -1463,7 +1666,12 @@ impl<'a> TypeChecker<'a> {
                     self.infer(object);
                 }
             }
-            TemporalExpr::EventRef { .. } | TemporalExpr::Cycle => {}
+            TemporalExpr::EventRef { path } => {
+                if let Some(span) = self.event_span {
+                    self.check_event_path(path, span);
+                }
+            }
+            TemporalExpr::Cycle => {}
         }
     }
 
@@ -2568,6 +2776,7 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
         for constraint in &t.constraints {
             checker.infer(&constraint.expr);
         }
+        check_event_declarations(&mut checker, t);
         let mut coverage_kinds = BTreeMap::<String, BTreeMap<String, Ty>>::new();
         for group in &t.covers {
             for item in &group.items {
@@ -2616,14 +2825,19 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 checker.check_body(&on.body);
                 checker.me_type = Some(&t.name);
             } else {
+                checker.check_on_events(on);
                 checker.check_body(&on.body);
             }
         }
         for rule in &t.expects {
+            checker.event_span = Some(rule.span);
             checker.check_temporal(&rule.te);
             checker.check_body(&rule.else_body);
         }
         for method in &t.methods {
+            if let Some(event) = &method.tcm_event {
+                checker.check_event_expr(event, method.name_span);
+            }
             if method.is_static {
                 if registered_static_member(
                     elaborated,
@@ -2664,11 +2878,61 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
     for (owner, ons) in &elaborated.static_ons {
         checker.static_context = Some(owner);
         for on in ons {
+            checker.check_on_events(on);
             checker.check_body(&on.body);
         }
     }
     checker.static_context = None;
     checker.diagnostics
+}
+
+/// The dotted segments of an event written as an expression; `false` for
+/// forms that are not a plain path (calls, indexes and the like).
+fn event_segments(expr: &Expr, path: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Paren { expr, .. } => event_segments(expr, path),
+        Expr::Ident { name, .. } => {
+            path.push(name.clone());
+            true
+        }
+        Expr::MemberAccess { object, name, .. } => {
+            let plain = event_segments(object, path);
+            path.push(name.clone());
+            plain
+        }
+        Expr::StaticAccess {
+            type_name, member, ..
+        } => {
+            path.push(format!("{type_name}::{member}"));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Event definitions of one composed type: `E0742` for a repeated
+/// declaration that does not say `is only`, and `E0740` for the events its
+/// triggers sample.
+fn check_event_declarations<'a>(checker: &mut TypeChecker<'a>, t: &'a ElaboratedType) {
+    for (position, event) in t.events.iter().enumerate() {
+        let overrides = event
+            .trigger
+            .as_ref()
+            .is_some_and(|trigger| trigger.modifier.as_deref() == Some("only"));
+        // `when` views may combine sibling declarations of one name.
+        let repeated = t.when_of.is_empty()
+            && !overrides
+            && t.events[..position]
+                .iter()
+                .any(|earlier| earlier.name == event.name && earlier.is_static == event.is_static);
+        if repeated {
+            let message = format!("duplicate event '{}' in '{}'", event.name, t.name);
+            checker.report_once("E0742", message, event.name_span);
+        }
+        for item in event.trigger.iter().flat_map(|trigger| &trigger.items) {
+            checker.check_event_path(&item.path, event.span);
+        }
+    }
 }
 
 /// The value of a slice bound that is a plain integer literal.
