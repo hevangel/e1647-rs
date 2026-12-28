@@ -8,10 +8,12 @@ fast wait cycle
 cycle 5
 cycle 6
 slow wait cycle
+fast a then b
 cycle 7
 cycle 8
 fast wait [2]
 cycle 9
+slow a then b
 cycle 10
 fast sync
 cycle 11

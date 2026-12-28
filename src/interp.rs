@@ -18351,7 +18351,10 @@ impl<'a> Interp<'a> {
                 observed: 0,
                 path: crate::timeline::PathCursor::scoped(scope),
             });
-        let result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        let mut result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        if clock.is_some() && matches!(result, Ok(Flow::Normal)) {
+            result = self.charge_zero_time(start, span).map(|()| Flow::Normal);
+        }
         if matches!(result, Ok(Flow::Suspend))
             && let Some(pending) = &mut self.pending_suspension
         {
@@ -18372,6 +18375,25 @@ impl<'a> Interp<'a> {
     /// cycles, since nothing could emit the event while they spin.
     fn default_clock(&self, frame: &Frame) -> Option<String> {
         frame.clock.clone().filter(|_| self.suspend_eligible())
+    }
+
+    /// An action under a default clock can complete in the cycle it
+    /// started, on a later occurrence of the clock. Charge the cycle
+    /// budget for it, so TCMs that keep emitting each other's clock end
+    /// with `E0409` instead of looping within one cycle.
+    fn charge_zero_time(&mut self, start: usize, span: crate::ast::Span) -> Result<(), ExecError> {
+        if self.cycle as usize != start {
+            return Ok(());
+        }
+        if self.wait_budget == 0 {
+            return Err(self.error(
+                "E0409",
+                format!("cycle budget exceeded at cycle {}", self.cycle),
+                span,
+            ));
+        }
+        self.wait_budget -= 1;
+        Ok(())
     }
 
     /// Every occurrence so far of the event `key`, in emission order.
@@ -18427,6 +18449,7 @@ impl<'a> Interp<'a> {
         let key = (coroutine, span.0.byte, start, me);
         if self.clock_samples(clock).len() as u64 >= target {
             self.clocked_waits.remove(&key);
+            self.charge_zero_time(start, span)?;
             return Ok(Flow::Normal);
         }
         self.clocked_waits.insert(key, target);
