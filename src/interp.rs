@@ -21923,17 +21923,13 @@ impl<'a> Interp<'a> {
                     });
                 }
                 // Inline enumeral lists on fields: `[imm, reg]` etc.
-                for t in types {
-                    for field in &t.fields {
-                        if let TypeExpr::InlineEnum { names, .. } = &field.ty
-                            && names.iter().any(|n| n == name)
-                        {
-                            return Ok(Value::Enum {
-                                type_name: inline_enum_key(names),
-                                name: name.clone(),
-                            });
-                        }
-                    }
+                if let Some((ty, field)) = self.names.inline_enumerand_field(name)
+                    && let TypeExpr::InlineEnum { names, .. } = &types[ty].fields[field].ty
+                {
+                    return Ok(Value::Enum {
+                        type_name: inline_enum_key(names),
+                        name: name.clone(),
+                    });
                 }
                 // Message-verbosity levels — the fallback when nothing in
                 // the program declares a same-named enumerand (a declared

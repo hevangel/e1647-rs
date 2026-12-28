@@ -159,6 +159,9 @@ pub struct ResolveModel {
     /// Enumerands of the composed `type` declarations by name, one entry
     /// per declaring type in elaborated order, with the owning type.
     composed_enumerands: BTreeMap<String, Vec<(BindingId, String)>>,
+    /// Enumerands of inline field enumerals (`f: [a, b]`) by name: the
+    /// composed type and field position of the first field listing it.
+    composed_inline_enumerands: BTreeMap<String, (usize, usize)>,
     /// Template declarations by name: the position of the first one in
     /// the declaration list the model was built from.
     templates: BTreeMap<String, usize>,
@@ -247,6 +250,7 @@ impl ResolveModel {
             composed: BTreeMap::new(),
             composed_statics: BTreeMap::new(),
             composed_enumerands: BTreeMap::new(),
+            composed_inline_enumerands: BTreeMap::new(),
             templates: BTreeMap::new(),
         }
     }
@@ -962,6 +966,12 @@ impl ResolveModel {
                 );
                 let entry = composed.fields.entry(field.name.clone());
                 entry.or_insert((id, position));
+                if let TypeExpr::InlineEnum { names, .. } = &field.ty {
+                    for name in names {
+                        let entry = self.composed_inline_enumerands.entry(name.clone());
+                        entry.or_insert((type_index, position));
+                    }
+                }
             }
             for (position, method) in ty.methods.iter().enumerate() {
                 let id = adopt(
@@ -1148,6 +1158,12 @@ impl ResolveModel {
             Namespace::Type => return None,
         };
         Some(members.get(name)?.1)
+    }
+
+    /// The first composed field whose inline enumeral list holds `name`,
+    /// as `(type position, field position)`.
+    pub fn inline_enumerand_field(&self, name: &str) -> Option<(usize, usize)> {
+        self.composed_inline_enumerands.get(name).copied()
     }
 
     /// The type that declares an enumerand binding.

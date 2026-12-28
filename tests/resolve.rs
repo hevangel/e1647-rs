@@ -1490,3 +1490,38 @@ fn template_declaration_lookups_match_the_former_scan() {
     });
     assert!(checked > 10, "{checked}");
 }
+
+/// Inline field enumerals (TS-01): the model names the field the former
+/// scan over the composed types found.
+#[test]
+fn inline_enumerand_lookups_match_the_former_scan() {
+    let mut checked = 0;
+    for_each_fixture_source(|path, source| {
+        let parsed = parse(source);
+        let elaborated = e1647::elab::elaborate(&parsed.declarations);
+        let types = &elaborated.types;
+        let inline = |ty: usize, field: usize| match &types[ty].fields[field].ty {
+            e1647::ast::TypeExpr::InlineEnum { names, .. } => Some(names),
+            _ => None,
+        };
+        let positions: Vec<(usize, usize)> = (0..types.len())
+            .flat_map(|ty| (0..types[ty].fields.len()).map(move |field| (ty, field)))
+            .collect();
+        for &(ty, field) in &positions {
+            for name in inline(ty, field).into_iter().flatten() {
+                let former = positions
+                    .iter()
+                    .find(|&&(t, f)| inline(t, f).is_some_and(|names| names.contains(name)))
+                    .copied();
+                assert_eq!(
+                    elaborated.names.inline_enumerand_field(name),
+                    former,
+                    "{}: {name}",
+                    path.display()
+                );
+                checked += 1;
+            }
+        }
+    });
+    assert!(checked > 0);
+}
