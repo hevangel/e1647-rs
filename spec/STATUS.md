@@ -264,6 +264,11 @@ it is kept. A joint solve too large to search reports E0407 "no solution
 found" rather than "unsatisfiable". Different backends may pick different
 solutions for the same seed.
 
+`keep {a; b; c}.all_different(it)` and `keep <list>.all_different(it)`
+constrain generation (GEN-02). A constraint list too wide for exact solving
+takes checked solver candidates after 100 failed samples, within the search
+budget; beyond it `gen` reports E0407.
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional

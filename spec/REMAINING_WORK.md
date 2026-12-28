@@ -667,7 +667,16 @@ limits.
   current capped-domain/product restrictions for supported linear and
   polynomial problems and add global constraint forms. **Depends:** GEN-01.
   **Done when:** wide problems either solve within documented resource
-  bounds or fall back without changing semantics.
+  bounds or fall back without changing semantics. Wave 45 (still open):
+  `keep {a; b; c}.all_different(it)` over fields and literals decomposes
+  into pairwise disequalities, and `keep <list>.all_different(it)` draws
+  distinct scalar items. A wide problem that is not precision-safe now gets
+  solver candidates, which the interpreter checks, after 100 failed samples.
+  Resource bounds: 1000 samples, 200,000 search candidates, a 2^20
+  enumeration product, 64 disjunction branches, total degree 4 and 64
+  `all_different` items. Remaining: other global forms (sums over lists,
+  permutations) and polynomial problems over wide domains, which the search
+  rarely solves.
 - [ ] **GEN-03 (L) — Generalize division and modulo.** Extend beyond bounded
   quotient/remainder shapes to general divisor expressions and negative
   operands. **Depends:** GEN-01. **Done when:** truncating-division
