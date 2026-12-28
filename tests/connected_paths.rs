@@ -84,9 +84,9 @@ fn a_method_generating_its_own_field_honours_sibling_constraints() {
 fn an_unsatisfiable_connected_path_reports_no_solution() {
     for keep in [
         "keep m.x.v < m.y.v; keep m.y.v == 0",
-        // Regenerating `m.x` in place cannot make it the same object as
-        // its sibling.
-        "keep m.x == m.y",
+        // The equality binds `m.x` to its sibling, which is not redrawn
+        // and does not satisfy the rest.
+        "keep m.x == m.y; keep m.x.v > 10",
     ] {
         let source = format!(
             "{LEAF}struct top {{ m: mid; {keep}; }};\n\
@@ -105,4 +105,94 @@ fn a_path_through_a_scalar_is_still_rejected() {
          extend sys {{ run() is also {{ var t: top; gen t; gen t.m.x.v.z; }}; }};"
     );
     assert_eq!(run(&source, 1).1, ["E0402"]);
+}
+
+const WIDE: &str = "struct leaf { v: uint(bits: 16); w: uint(bits: 16); keep w < v; };\n\
+                    struct mid { x: leaf; y: leaf; };\n";
+
+fn assert_generated(members: &str, predicate: &str) {
+    assert_all_true(&format!(
+        "{WIDE}struct top {{ {members} }};\n\
+         extend sys {{ run() is also {{ var t: top; gen t; out({predicate}); }}; }};"
+    ));
+}
+
+// Sampling alone does not hit these: they need one solve over the leaves of
+// the sibling objects and their own constraints.
+#[test]
+fn sibling_objects_are_solved_together() {
+    assert_generated(
+        "p: leaf; q: leaf; a: uint(bits: 16);\n\
+         keep p.v + q.v == 1000; keep q.v > p.v; keep a == p.w + 7;",
+        "t.p.v + t.q.v == 1000 and t.q.v > t.p.v and t.a == t.p.w + 7 \
+         and t.p.w < t.p.v and t.q.w < t.q.v",
+    );
+    assert_generated(
+        "m: mid; n: mid; keep m.x.v + m.y.v + n.x.v == 70000; keep n.y.w == m.x.w;",
+        "t.m.x.v + t.m.y.v + t.n.x.v == 70000 and t.n.y.w == t.m.x.w",
+    );
+}
+
+#[test]
+fn a_whole_object_equality_binds_one_object() {
+    assert_generated(
+        "p: leaf; q: leaf; keep p == q; keep p.v > 500; keep q.v < 520;",
+        "t.p == t.q and t.q.v > 500 and t.q.v < 520",
+    );
+    assert_generated(
+        "m: mid; n: mid; keep m.x == n.y; keep n.y.v == 4000; keep m.y == m.x;",
+        "t.m.x == t.n.y and t.m.y == t.m.x and t.m.x.v == 4000",
+    );
+    assert_generated(
+        "p: leaf; q: leaf; keep p != q; keep p.v == q.v;",
+        "t.p != t.q and t.p.v == t.q.v",
+    );
+}
+
+#[test]
+fn a_whole_object_equality_takes_an_existing_object() {
+    assert_all_true(&format!(
+        "{WIDE}struct top {{ !r: leaf; p: leaf; keep p == r; }};\n\
+         extend sys {{ run() is also {{\n\
+           var t: top = new; var l: leaf = new; l.v = 12; t.r = l; gen t;\n\
+           out(t.p == l and t.p.v == 12);\n\
+         }}; }};"
+    ));
+    assert_all_true(&format!(
+        "{WIDE}struct top {{ m: mid; keep m.x == m.y; }};\n\
+         extend sys {{ run() is also {{\n\
+           var t: top; gen t; var kept: leaf = t.m.y; var v: uint = kept.v;\n\
+           gen t.m.x; out(t.m.x == kept and t.m.y.v == v);\n\
+         }}; }};"
+    ));
+}
+
+#[test]
+fn contradictory_sibling_constraints_report_no_solution() {
+    for keeps in [
+        "keep p.v + q.v == 10; keep p.v > 20",
+        "keep p == q; keep p.v < q.v",
+    ] {
+        let source = format!(
+            "{WIDE}struct top {{ p: leaf; q: leaf; {keeps}; }};\n\
+             extend sys {{ run() is also {{ var t: top; gen t; out(\"generated\"); }}; }};"
+        );
+        let (output, codes) = run(&source, 1);
+        assert_eq!(output, "", "{keeps}");
+        assert_eq!(codes, ["E0407"], "{keeps}");
+    }
+}
+
+#[test]
+fn when_views_take_part_in_the_connected_set() {
+    assert_all_true(&format!(
+        "{WIDE}struct one {{ k: [a, b]; p: leaf; q: leaf; x: uint(bits: 16); keep k == a;\n\
+           when a'k {{ keep p.v + q.v == 1000; keep x == p.v; }}; }};\n\
+         struct two {{ k: [c, d]; j: [e, f]; p: leaf; q: leaf; keep k == c; keep j == e;\n\
+           when c'k {{ keep p.v + q.v == 1000; }}; when e'j {{ keep q.v == 77; }}; }};\n\
+         extend sys {{ run() is also {{\n\
+           var t: one; gen t; out(t.p.v + t.q.v == 1000 and t.x == t.p.v, \"\\n\");\n\
+           var u: two; gen u; out(u.p.v + u.q.v == 1000 and u.q.v == 77);\n\
+         }}; }};"
+    ));
 }

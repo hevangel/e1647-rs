@@ -6949,3 +6949,7 @@ the e runtime's 32-bit methods.
   zero divisors, and checks generation around them.
 - GEN-04 (partial): `tests/connected_paths.rs` covers deep paths, sibling
   reads, a method's own `gen` and E0407 for unsatisfiable connections.
+- GEN-04 (wave 47, complete): the same file adds jointly solved sibling
+  objects, whole-object equalities (generated, bound to existing objects
+  and on a `gen` path), independently active `when` views and contradictory
+  cases. Native behaviour only.
