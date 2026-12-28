@@ -99,11 +99,9 @@
 //! - `E0320` an annotation type extended (`extend @name`/`extend
 //!   name`) or inherited from (`like`) (clause 35.2)
 //! - `E0321` an annotation type used in the module that declares it —
-//!   raised by [`check_annotation_module_scope`], which the parser
-//!   calls once per file: every file is one module in this
-//!   implementation (an imported file is spliced as whole
-//!   declarations), so the same-file restriction must be evaluated
-//!   before the multi-file merge (clause 35.2)
+//!   raised by [`check_annotation_module_scope`], run once per module
+//!   of the shared model: every file is one module in this
+//!   implementation (clause 35.2)
 //! - `E0140` an annotation attached to a `when` block (clause 35.3) —
 //!   raised by the parser, which sees the attachment directly
 //!
@@ -618,14 +616,12 @@ fn member_annotations(member: &Member) -> &[crate::ast::Annotation] {
     }
 }
 
-/// Clause 35.2: a newly declared annotation type cannot be used in the
-/// module that declares it — only from the next module. In this
-/// implementation every file is one module (the CLI splices an imported
-/// file's whole declarations before the importing file's own, so a
-/// merged-set check could not tell the files apart), and the parser
-/// calls this pass once per file, where the file boundary is known: any
-/// use of an annotation type declared in the same file — as a type
-/// (field, method parameter/return, local `var`) or as an attachment —
+/// Clause 35.2: an annotation type shall not be used in the module that
+/// declares it. Imports splice an imported file's whole declarations
+/// before the importing file's own, so the file boundary is read from the
+/// module of each declaration in the shared model. Any use of an
+/// annotation type declared in the same module — as a type (field, method
+/// parameter/return, local `var`) or as an attachment —
 /// is reported once per type at its first use (`E0321`). Extend/like
 /// targets of an annotation type are the E0320 domain, not uses here;
 /// `new` of one is a run-time error (E0402).

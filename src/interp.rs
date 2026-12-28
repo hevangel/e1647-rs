@@ -3313,17 +3313,10 @@ fn resolve_method_blocks<'a>(
         .filter(|method| method.name == name)
         .collect();
     if blocks.is_empty() {
-        if let Some(owner) = types.iter().find(|ty| {
-            ty.methods
-                .iter()
-                .any(|method| method.is_static && method.name == name)
-        }) {
+        if let Some(owner) = names.first_static_method_owner(name) {
             return Err(ExecError::new(
                 "E0401",
-                format!(
-                    "static method '{name}' on '{}' must be called as {}::{name}",
-                    owner.name, owner.name
-                ),
+                format!("static method '{name}' on '{owner}' must be called as {owner}::{name}"),
                 span.0,
                 span.1,
             ));

@@ -162,6 +162,8 @@ pub struct ResolveModel {
     /// Enumerands of inline field enumerals (`f: [a, b]`) by name: the
     /// composed type and field position of the first field listing it.
     composed_inline_enumerands: BTreeMap<String, (usize, usize)>,
+    /// The first composed type with a static method of each name.
+    static_method_owners: BTreeMap<String, String>,
     /// Template declarations by name: the position of the first one in
     /// the declaration list the model was built from.
     templates: BTreeMap<String, usize>,
@@ -259,6 +261,7 @@ impl ResolveModel {
             composed_statics: BTreeMap::new(),
             composed_enumerands: BTreeMap::new(),
             composed_inline_enumerands: BTreeMap::new(),
+            static_method_owners: BTreeMap::new(),
             templates: BTreeMap::new(),
             declarations: Default::default(),
             pending: BTreeMap::new(),
@@ -997,6 +1000,10 @@ impl ResolveModel {
                 );
                 let entry = composed.methods.entry(method.name.clone());
                 entry.or_insert((id, position));
+                if method.is_static {
+                    let entry = self.static_method_owners.entry(method.name.clone());
+                    entry.or_insert_with(|| ty.name.clone());
+                }
                 if method.modifier.is_none() {
                     let entry = composed.prototypes.entry(method.name.clone());
                     entry.or_insert(position);
@@ -1353,6 +1360,12 @@ impl ResolveModel {
     /// model uses (composed layer only).
     pub fn enumerand_ordinal(&self, type_name: &str, name: &str) -> Option<usize> {
         Some(self.composed.get(type_name)?.enumerands.get(name)?.1)
+    }
+
+    /// The first composed type whose method list holds a static method
+    /// `name`, for the "call it as `Type::name`" hint.
+    pub fn first_static_method_owner(&self, name: &str) -> Option<&str> {
+        self.static_method_owners.get(name).map(String::as_str)
     }
 
     /// Position, in the composed type `type_name`'s method list, of the
