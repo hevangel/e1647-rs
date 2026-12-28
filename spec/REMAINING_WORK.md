@@ -12,9 +12,10 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 45 completed GEN-01 (solver and interpreter integer
-semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) are checked and the 85% goal needs 119,
-28 more. Wave 44 ticked TMP-10 after its live fixture passed in CI and
+**Progress.** Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
+in CI: 93 of 139 tasks (66.9%) are checked and the 85% goal needs 119, 26
+more. Wave 45 completed GEN-01 (solver and interpreter integer
+semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) were checked. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
 and the 85% goal needs 119, 30 more.
 Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
@@ -1439,15 +1440,16 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   `Simulator` trait/registry backend and its qualification profile. **Done
   when:** an independently available VHPI simulator passes an explicit,
   documented profile; xezim remains unaffected.
-- [ ] **HDL-02 (L) — Coordinate e and HDL schedulers automatically.** Define
+- [x] **HDL-02 (L) — Coordinate e and HDL schedulers automatically.** Define
   the synchronization contract for events, time and run control instead of
   requiring explicit `hdl_run` boundaries. **Depends:** TMP-01, TMP-03,
   HDL-04. **Done when:** mixed e/SystemVerilog tests demonstrate the
   documented ordering without manual scheduling assumptions. Wave 44:
   `hdl_sync(ticks)` runs the simulator at every virtual cycle boundary, with
   the contract in [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
-  Native order tests and an injected-history twin pass. Pending: the live
-  `sync` profile case has not yet run in the `check-hdl-profile` CI job.
+  Native order tests and an injected-history twin pass. The live `sync`
+  profile case passed in CI job `check-hdl-profile` at 39c9236 (runs
+  52207676116 and 52207674482).
 - [x] **HDL-03 (L) — Generalize signal transport.** Support packed vectors
   and MVL values beyond the signed 32-bit profile, including X/Z read/write
   semantics. **Depends:** LANG-01. **Done when:** widths, direction and
@@ -1469,7 +1471,7 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   52181589744 and 52181586779), with the `vector` fixture. The remaining
   bridge limits are HDL-09. See
   [HDL_QUALIFICATION.md](../docs/HDL_QUALIFICATION.md).
-- [ ] **HDL-09 (M): Lift the remaining bridge value limits.** `hdl_get` and
+- [x] **HDL-09 (M): Lift the remaining bridge value limits.** `hdl_get` and
   `hdl_set` are integer only and limited to 32 bits, `MVL_U`, `MVL_W` and
   `MVL_N` cannot be written, and reading a signal wider than 256 bits ends
   the session. **Depends:** HDL-03. **Done when:** `hdl_get` and `hdl_set`
@@ -1479,8 +1481,8 @@ Sources: `docs/HDL_QUALIFICATION.md`, `docs/ROADMAP.md` (M4),
   44: `hdl_get`/`hdl_set` carry what `'path'` carries, `MVL_U`/`W`/`N` writes
   are permanently rejected, and a signal wider than 256 bits is refused
   without ending the session (owned transport double and injected twins).
-  Pending: the live `mvl`, `wide`, `overflow` and `wider` cases have not yet
-  run in the `check-hdl-profile` CI job.
+  The live `mvl`, `wide`, `overflow` and `wider` cases passed in CI job
+  `check-hdl-profile` at 39c9236 (runs 52207676116 and 52207674482).
 - [x] **HDL-04 (M) — Define precise e/HDL event ordering.** Resolve
   read-after-drive/clock-step behavior and document the sampling point at
   each scheduler boundary. **Done when:** event ordering is specified and

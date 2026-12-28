@@ -447,14 +447,13 @@ Reserved design output cannot forge a bridge reply without the session tag.
 Checked shutdown reports transport/process failures; the older error-ignoring
 public finish path is gone. Simple ports also carry packed
 four-state vectors, with E0800 for a width mismatch, and so do `'path'`
-expressions, `hdl_get` and `hdl_set` (HDL-09; live cases await CI). The CI profile
+expressions, `hdl_get` and `hdl_set` (HDL-09). The CI profile
 runs the vector path against live xezim. Integer writes to ports and `'path'`
 expressions above 32 bits go through `SETV`; their live `port-write` case
 passes in CI. `MVL_U`/`W`/`N` writes and signals wider than 256 bits are
 permanently rejected.
 E1647_XEZIM_WAVE enables optional wave instrumentation. `hdl_sync(ticks)`
-runs the simulator at every e cycle boundary (HDL-02; its live case awaits
-CI). Explicit `hdl_run`
+runs the simulator at every e cycle boundary (HDL-02). Explicit `hdl_run`
 resumes at the target tick's writable post-NBA checkpoint. Default cargo tests cover transport and
 frontend mechanics. A separate CI job builds the current Dockerfile and runs
 the real profile, retaining owned evidence and image identity. The Dockerfile
@@ -547,9 +546,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 45,
-91 of its 139 tasks (65.5%) are checked; the 85% goal needs 119, a gap of
-28 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 46,
+93 of its 139 tasks (66.9%) are checked; the 85% goal needs 119, a gap of
+26 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
