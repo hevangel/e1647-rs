@@ -13,8 +13,9 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 47 completed GEN-02 (list sums and permutations),
-GEN-04 (connected field sets) and GEN-08 (`chosen_from`): 99 of 140 tasks
-(70.7%) are checked and the 85% goal needs 119, 20 more.
+GEN-04 (connected field sets), GEN-08 (`chosen_from`) and GEN-09 (reduced
+sets): 100 of 140 tasks (71.4%) are checked and the 85% goal needs 119, 19
+more.
 Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
@@ -764,10 +765,15 @@ limits.
   pointer comparisons on the target are evaluated instead of reporting
   E0402. A list drawn by the same `gen` is only filtered. Tests:
   `tests/chosen_from.rs`.
-- [ ] **GEN-09 (M) — Widen range-generated-field reduced sets.** Handle the
+- [x] **GEN-09 (M) — Widen range-generated-field reduced sets.** Handle the
   constraint shapes currently rejected with E0317. **Depends:** GEN-02.
   **Done when:** supported reduced-set algebra and fallback behavior are
-  explicitly tested.
+  explicitly tested. Wave 47: `not` and same-field implications join the
+  interval algebra, conjunctions over several fields are split, and other
+  single-field shapes are evaluated over types of at most 65536 values.
+  E0317 remains for relations between two range-generated fields, wider
+  types under those shapes, and `select` or bitwise operators. Tests:
+  `tests/range_generated.rs`.
 - [x] **GEN-10 (M) — Enforce enclosing `when`-block constraints.** Apply the
   selected view's enclosing constraints in addition to determinant fields.
   **Done when:** branch selection cannot bypass a constraint attached to the

@@ -1027,7 +1027,10 @@ limits live in the PR bodies and the module headers.
   fields like `!` fields; after the other fields are concrete, each
   rgf field's reduced set is the intersection over its supported
   constraint shapes of the implied intervals (shape tree: `&&`
-  intersects, `||` unions, implications contribute per guard); the
+  intersects, `||` unions, implications contribute per guard, `not`
+  complements). Constraints outside that algebra are split into conjuncts,
+  and a single-field conjunct over a type of at most 65536 values is
+  evaluated value by value (GEN-09); the
   concrete value is the set's minimum; per-instance `RgfState`
   metadata backs `rgf=` and the 29.13 routines.
 - **chosen_from (10.5.8)** — `Expr::ChosenFrom` (the `read_only`
