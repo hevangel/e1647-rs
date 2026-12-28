@@ -6939,3 +6939,6 @@ the e runtime's 32-bit methods.
 - The `solver-pumpkin` tests ran locally on rustc 1.92.0 with
   `--ignore-rust-version` (a dependency declares 1.95).
 - Native behaviour only; not compared with a reference simulator.
+- GEN-02 (partial): `tests/global_constraints.rs` covers `all_different`
+  over fields and lists, wide linear sums, and E0407 for impossible and
+  out-of-budget problems.

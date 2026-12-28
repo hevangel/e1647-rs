@@ -1207,6 +1207,9 @@ struct GenerationDomains {
     /// priority (latest declared) first. Each generation attempt draws
     /// them afresh (see [`Interp::draw_selects`]).
     selects: Vec<SelectPlan>,
+    /// List fields under `keep <list>.all_different(it)`, whose items are
+    /// drawn without repetition.
+    distinct: BTreeSet<String>,
     /// Values a select draw fixed for bool and enum fields.
     fixed: BTreeMap<String, Value>,
 }
@@ -1255,6 +1258,15 @@ type IntegerDomains = BTreeMap<String, Vec<(i128, i128)>>;
 
 const DEFAULT_GENERATED_LIST_MAX: i128 = 3;
 const MAX_GENERATED_LIST_LENGTH: i128 = 65_536;
+/// The part of a `keep` list the sampler asks the solver for.
+struct PartialProblem {
+    problem: crate::solve::Problem,
+    /// The solver's arithmetic matches the interpreter's.
+    exact: bool,
+    /// An `Unsat` of the solver may be reported.
+    unsat_final: bool,
+}
+
 /// Rejection attempts before the sampler asks the solver for the
 /// translatable part of a constraint list (GEN-16).
 const PARTIAL_SOLVE_AFTER: usize = 100;
@@ -7813,6 +7825,7 @@ impl<'a> Interp<'a> {
             Vec::new()
         };
         let partial = self.partial_solver_problem(&field_types, &plain_constraints)?;
+        let mut gave_up = false;
         for attempt in 0..1000 {
             let domains = self.draw_selects(&base_domains);
             let mut alternative_domains =
@@ -7820,9 +7833,15 @@ impl<'a> Interp<'a> {
             // Plain rejection sampling gets the first attempts, so shapes
             // it solves keep their draws; the solver steers the integer
             // fields once the constraint list proved hard to hit by luck.
-            if let Some((problem, unsat_final)) =
-                partial.as_ref().filter(|_| attempt >= PARTIAL_SOLVE_AFTER)
-            {
+            // An inexact candidate may fail the interpreter's check, so
+            // sampling keeps every other attempt.
+            if let Some(PartialProblem {
+                problem,
+                exact,
+                unsat_final,
+            }) = partial.as_ref().filter(|partial| {
+                attempt >= PARTIAL_SOLVE_AFTER && (partial.exact || (!gave_up && attempt % 2 == 0))
+            }) {
                 let seed = self.next_solve_seed();
                 let outcome = match self.solver.solve(problem, seed) {
                     crate::solve::SolveOutcome::Unsupported => {
@@ -7837,6 +7856,12 @@ impl<'a> Interp<'a> {
                         for (var, value) in problem.vars.iter().zip(values) {
                             alternative_domains.insert(var.name.clone(), vec![(value, value)]);
                         }
+                    }
+                    crate::solve::SolveOutcome::Unsupported | crate::solve::SolveOutcome::Unsat
+                        if !*exact && !*unsat_final =>
+                    {
+                        // Searching again would cost the same budget.
+                        gave_up = true;
                     }
                     crate::solve::SolveOutcome::Unsat if *unsat_final => {
                         return Err(self.error(
@@ -8552,7 +8577,7 @@ impl<'a> Interp<'a> {
         &self,
         field_types: &[(String, TypeExpr)],
         constraints: &[Expr],
-    ) -> Result<Option<(crate::solve::Problem, bool)>, ExecError> {
+    ) -> Result<Option<PartialProblem>, ExecError> {
         let Some((bounds, solver_constraints)) = self.solver_inputs(field_types, constraints)?
         else {
             return Ok(None);
@@ -8564,7 +8589,12 @@ impl<'a> Interp<'a> {
         ) else {
             return Ok(None);
         };
-        if skipped == 0 || !crate::solve::precision_safe(&problem) {
+        // A fully translated, precision-safe list was already solved
+        // exactly. A problem that is not precision-safe (wide domains) is
+        // still worth solving: its answer is only a candidate, and the
+        // interpreter checks every constraint on it.
+        let exact = crate::solve::precision_safe(&problem);
+        if exact && skipped == 0 {
             return Ok(None);
         }
         // Whether an `Unsat` of the translated part holds over the full
@@ -8573,7 +8603,11 @@ impl<'a> Interp<'a> {
         // exact.
         let unsat_final = unsat_verdict(&problem, &solver_constraints, &bounds, field_types)
             == crate::solve::SolveOutcome::Unsat;
-        Ok(Some((problem, unsat_final)))
+        Ok(Some(PartialProblem {
+            problem,
+            exact,
+            unsat_final,
+        }))
     }
 
     /// The backend seed for the next `try_solve_fields` or joint sibling
@@ -8707,6 +8741,20 @@ impl<'a> Interp<'a> {
         match expr {
             Expr::InSet { element, set, .. } => {
                 self.narrow_membership_domain(element, set, negated, domains);
+            }
+            Expr::Call { callee, args, .. }
+                if !negated
+                    && matches!(args.as_slice(), [] | [Expr::Ident { .. }])
+                    && args
+                        .iter()
+                        .all(|arg| matches!(arg, Expr::Ident { name, .. } if name == "it")) =>
+            {
+                if let Expr::MemberAccess { object, name, .. } = callee.as_ref()
+                    && name == "all_different"
+                    && let Some(list) = own_field_name(object)
+                {
+                    domains.distinct.insert(list.to_string());
+                }
             }
             // A negated compound expression can allow values from either
             // branch. Its individual leaves cannot narrow the domain.
@@ -9583,7 +9631,11 @@ impl<'a> Interp<'a> {
                     pick -= high - low + 1;
                 }
             }
-            return self.sample_list(&element, length as usize);
+            let list = self.sample_list(&element, length as usize)?;
+            if domains.distinct.contains(field) {
+                self.make_items_distinct(&list, &element)?;
+            }
+            return Ok(list);
         }
         if let Some(value) = domains.fixed.get(field) {
             return Ok(value.clone());
@@ -9591,7 +9643,36 @@ impl<'a> Interp<'a> {
         if let Some(range) = domains.integers.get(field) {
             return self.sample_int_in(ty, range);
         }
-        self.sample_type(ty)
+        let value = self.sample_type(ty)?;
+        if domains.distinct.contains(field)
+            && let Some(TypeExpr::List { element, .. }) = self.resolved_hint_type(ty, 0)
+        {
+            self.make_items_distinct(&value, &element)?;
+        }
+        Ok(value)
+    }
+
+    /// Redraw repeated scalar items of a generated list. A list that cannot
+    /// be made distinct keeps repeats, and the constraint rejects it.
+    fn make_items_distinct(&mut self, list: &Value, element: &TypeExpr) -> Result<(), ExecError> {
+        let Value::List(list) = list else {
+            return Ok(());
+        };
+        let length = list.items.borrow().len();
+        let mut redraws = length.saturating_mul(64).saturating_add(1024);
+        let mut seen = BTreeSet::new();
+        for position in 0..length {
+            let mut item = list.items.borrow()[position].clone();
+            if !matches!(item, Value::Int(_) | Value::Bool(_) | Value::Enum { .. }) {
+                return Ok(());
+            }
+            while !seen.insert(format!("{item:?}")) && redraws > 0 {
+                redraws -= 1;
+                item = self.sample_type(element)?;
+            }
+            list.items.borrow_mut()[position] = item;
+        }
+        Ok(())
     }
 
     fn sample_list(&mut self, element: &TypeExpr, length: usize) -> Result<Value, ExecError> {
@@ -24793,10 +24874,15 @@ fn generation_target(expr: &Expr) -> Option<GenerationTarget<'_>> {
     if name != "size" || !args.is_empty() {
         return None;
     }
-    match object.as_ref() {
-        Expr::Ident { name, .. } => Some(GenerationTarget::ListLength(name)),
+    own_field_name(object).map(GenerationTarget::ListLength)
+}
+
+/// The field named by `field`, `me.field` or `self.field`.
+fn own_field_name(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Ident { name, .. } => Some(name),
         Expr::MemberAccess { object, name, .. } if matches!(object.as_ref(), Expr::Ident { name, .. } if name == "me" || name == "self") => {
-            Some(GenerationTarget::ListLength(name))
+            Some(name)
         }
         _ => None,
     }

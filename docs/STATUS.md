@@ -532,7 +532,8 @@ reading, nothing else.
   bounded seeded search and a partial-problem path in the default build
   (the Pumpkin backend was not exercised). Solver `Unsat` over the 31-bit
   domain of an unsized `int`/`uint` is no longer reported unless it holds
-  over the full type (GEN-01).
+  over the full type (GEN-01). `all_different` constrains generation and
+  wide linear problems take checked solver candidates (GEN-02, open).
 - The sequence driver handshake (`do`/`get_next_item`/`item_done`) and
   sub-sequences (EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.

@@ -709,6 +709,8 @@ fn wrap_free(
             recurse(lhs) && recurse(rhs) && (!arithmetic || fits(expr))
         }
         Expr::InSet { element, .. } => recurse(element),
+        // Fields and literals compared pairwise: no arithmetic.
+        _ if all_different_items(expr).is_some() => true,
         // Anything else is not translated, so it proves nothing.
         _ => false,
     }
@@ -793,12 +795,65 @@ fn translate_bool(
     {
         return translate_bool(inner, bounds).and_then(negate_node);
     }
+    if let Some(items) = all_different_items(expr) {
+        return translate_all_different(items, bounds);
+    }
     if let Expr::InSet { element, set, .. } = expr
         && let Some(node) = translate_membership(element, set, bounds)
     {
         return node;
     }
     translate_comparison(expr, bounds)
+}
+
+/// Items of an `all_different` over more of them are left to sampling: the
+/// decomposition posts one disequality per pair.
+const MAX_ALL_DIFFERENT_ITEMS: usize = 64;
+
+/// The items of the global constraint `{a; b; ...}.all_different(it)` (the
+/// key may be omitted); `None` for any other expression.
+fn all_different_items(expr: &Expr) -> Option<&[Expr]> {
+    let Expr::Call { callee, args, .. } = expr else {
+        return None;
+    };
+    let Expr::MemberAccess { object, name, .. } = callee.as_ref() else {
+        return None;
+    };
+    let Expr::ListConcat { items, .. } = object.as_ref() else {
+        return None;
+    };
+    let plain_key = match args.as_slice() {
+        [] => true,
+        [Expr::Ident { name, .. }] => name == "it",
+        _ => false,
+    };
+    (name == "all_different" && plain_key).then_some(items)
+}
+
+/// Pairwise disequalities. Items must be fields or literals, which the
+/// interpreter compares by value, without a shared operand context.
+fn translate_all_different(
+    items: &[Expr],
+    bounds: &BTreeMap<String, (i64, i64)>,
+) -> Result<BoolNode, TranslationError> {
+    if items.len() > MAX_ALL_DIFFERENT_ITEMS || !items.iter().all(is_leaf) {
+        return Err(TranslationError::Unsupported(
+            "all_different needs at most 64 field or literal items",
+        ));
+    }
+    let mut pairs = Vec::new();
+    for (position, lhs) in items.iter().enumerate() {
+        for rhs in &items[position + 1..] {
+            let differ = Expr::Binary {
+                op: crate::ast::BinaryOp::NotEq,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(rhs.clone()),
+                span: lhs.span(),
+            };
+            pairs.push(translate_comparison(&differ, bounds)?);
+        }
+    }
+    Ok(BoolNode::All(pairs))
 }
 
 /// A bracket-literal membership `element in [...]`; `None` for a general
