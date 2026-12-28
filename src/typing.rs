@@ -17,7 +17,10 @@
 //! - indexing a definitely non-list value (E0222);
 //! - an operator applied to definitely incompatible operand kinds
 //!   (string against a number, an object in arithmetic — E0223),
-//!   including invalid list-index and membership operand kinds.
+//!   including invalid list-index and membership operand kinds;
+//! - an event path naming no declared event (E0740), a bare enumerand
+//!   that several types declare where nothing supplies a type (E0741),
+//!   and an event declared twice without `is only` (E0742).
 //!
 //! Declared parameter kinds are visible in their method bodies, and
 //! `var x := expression` keeps an inferable initializer kind (clause 18).

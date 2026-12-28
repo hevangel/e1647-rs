@@ -157,6 +157,18 @@ Scalar/list/reference aliases default through their declared representation.
 Defaulting more than 64 aliases reports a bounded diagnostic; cyclic default
 chains are rejected by that bound.
 
+Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
+path that names no declared event (event definitions, `on`, `expect`,
+`assume`, TCM sampling events, `wait`, `sync`, `emit`); `E0741` for a bare
+enumerand that several enumerated types declare, written as an untyped `var`
+initializer or a `print`/`out`/`outf`/`append` argument; `E0742` for an
+event declared twice in one type without `is only`. `E0740` accepts events,
+event ports, `name: event` fields and coverage group names of any type on the
+same `like`/`when` base chain, and skips coverage sampling events, HDL (`$`)
+paths, `global` paths and receivers of unknown type. An ambiguous enumerand in
+another position that supplies no type is still resolved without a
+diagnostic.
+
 ## String matching, checks and soft constraints
 
 `~` and `!~` evaluate native patterns (case-insensitive whole-string match,

@@ -83,7 +83,11 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   the target it is stored into (E0220), a member a known when-less
   receiver does not have (E0221), indexing a non-list (E0222), an
   operator on incompatible operand kinds (E0223) — anything uncertain
-  stays silent. Traversal includes nested membership/casts/slices/tables,
+  stays silent. The same pass reports an event path that names no declared
+  event (E0740; receivers of unknown type, HDL paths and coverage event
+  names stay unchecked), a bare enumerand several types declare in an
+  untyped `var` initializer or a `print`/`out`/`outf`/`append` argument
+  (E0741), and a repeated event declaration without `is only` (E0742). Traversal includes nested membership/casts/slices/tables,
   scoped `evaluate` and `new ... with` bodies, all statement value children,
   and temporal rule/wait proposition and repeat-bound expressions. Explicit
   `evaluate`, bit-slice and `in_table` results retain known kinds. Known
@@ -533,9 +537,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 41,
-84 of its 138 tasks (60.9%) are checked; the 85% goal needs 118, a gap of
-34 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 43,
+87 of its 139 tasks (62.6%) are checked; the 85% goal needs 119, a gap of
+32 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

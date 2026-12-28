@@ -129,8 +129,9 @@ preserve static-call context across suspension.
 ## Diagnostics
 
 Reuse existing diagnostics where their meaning matches. New resolution
-failures should be allocated in the E02xx range before implementation and
-recorded in the migration/task docs. Required cases:
+failures are allocated from `E0740` (wave 43: `E0740` unknown event name,
+`E0741` ambiguous enumerand with no type context, `E0742` duplicate event)
+and recorded in the task docs. Required cases:
 
 - unresolved name, with namespace and scope in the message;
 - ambiguous name, listing candidate spans;

@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 42 completed TMP-04 (event rebinding and indexed temporal
+**Progress.** Wave 43 advanced TS-01 (name diagnostics `E0740`-`E0742`;
+still open) and added TMP-13, so 87 of 139 tasks (62.6%) are checked and the
+85% goal needs 119, 32 more. Wave 42 completed TMP-04 (event rebinding and indexed temporal
 paths), TMP-06 (`detach`, `delay`, `exec`) and TMP-02 (value history), and
 advanced TMP-10 (pending a CI run of its live-HDL fixture): 87 of 138 tasks
 (63.0%) are checked. After wave 41 it was 84
@@ -34,20 +36,20 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 51 tasks are open.
-34 of them have at least one unchecked dependency, and 17 have all
+**What blocks 85%.** Counted from this file's task list: 52 tasks are open.
+34 of them have at least one unchecked dependency, and 18 have all
 dependencies met (TS-01, GEN-01, EX-03, EX-05, LANG-11, LANG-17, TMP-10,
-COV-01, HDL-01, HDL-02, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03,
+TMP-13, COV-01, HDL-01, HDL-02, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03,
 STD-06).
 Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
 Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
 COV-10 and EX-07; WEB-03 (an independent security review); WEB-06 (errno on
 wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name audit
 that needs a lawful source). If every other open task were completed, the
-ceiling would be 127 of 138 (92.0%), so 85% is reachable only by finishing
+ceiling would be 128 of 139 (92.1%), so 85% is reachable only by finishing
 nearly all repo-internal work, including the large chain behind TS-01 (21
-open tasks depend on it, directly or transitively). Of the 17 tasks ready
-now, 13 are repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are
+open tasks depend on it, directly or transitively). Of the 18 tasks ready
+now, 14 are repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are
 blocked externally.
 
 ## How to use this plan
@@ -179,23 +181,29 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   tests. All `.e` files under `tests/fixtures/`, `examples/` and
   `qualification/probes/` gave identical `parse`, `elab` and `run` output
   and exit codes (`--seed 7`, 2595 invocations) before and after.
-  Remaining for the done-when:
-  - resolver-owned diagnostics for unresolved and ambiguous names. Value-use
-    references are recorded but nothing consumes them, so ambiguity found by
-    the resolver (for example two imports declaring one name) is not
-    reported and E0203/E0204/E0401 still come from the callers' own lookups;
-  - name comparisons outside the model: by a `.name ==` count, 57 lines in
-    `src/interp.rs`, 33 in `src/typing.rs`, 25 in `src/elab.rs` and 15 in
-    `src/check.rs` (not all of them name resolution), including method-layer
-    selection, `when`-view family scans, ports, static method and event
-    registries, and template and interface lookups;
-  - `elab.rs` still builds a temporary composed-field index for
-    `typeof()` (`from_composed_fields`), and `parser::parse` builds its own
-    model for the per-file well-formedness pass;
-  - runtime storage and event identity are still keyed by strings, not by
-    `BindingId`;
-  - fallback removal (slice 6 in
-    [NAME_RESOLUTION.md](NAME_RESOLUTION.md)) is incomplete.
+  Wave 43 closes silent gaps: `E0740` (event path naming no declared
+  event), `E0741` (ambiguous bare enumerand in an untyped `var` initializer
+  or output argument) and `E0742` (repeated event without `is only`), all
+  from the type pass over the shared model's composed types. The task stays
+  open. Remaining for the done-when:
+  - the checker and interpreter share one `ResolveModel` instance but not one
+    binding decision per name: the interpreter walks its own scope order for
+    bare identifiers, and `src/interp.rs`, `src/typing.rs`, `src/elab.rs` and
+    `src/check.rs` still find members, ports, method layers, event and static
+    registries, templates and interfaces by comparing names. Recorded
+    value-use references are not consumed;
+  - ambiguity outside the positions `E0741` covers is resolved silently, and
+    the checker takes the last declaring type where the interpreter takes the
+    first;
+  - unknown identifiers in methods are reported when executed (`E0401`), not
+    statically;
+  - two imported files declaring one type are reported (`E0201`), but the
+    diagnostic is attributed to the entry file instead of the declaring file;
+  - `elab.rs` builds a temporary composed-field index for `typeof()`, and
+    `parser::parse` builds its own model for the per-file pass;
+  - runtime storage and event identity are keyed by strings, and fallback
+    removal (slice 6 in [NAME_RESOLUTION.md](NAME_RESOLUTION.md)) is
+    incomplete.
 - [ ] **TS-02 (L) — Add typed IR and general inference.** Implement
   bidirectional and interprocedural inference for untyped parameters,
   locals, `evaluate`/`new` contexts and expression results. **Depends:** TS-01.
@@ -1216,6 +1224,12 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   share a point until one already in it repeats), with both orders pinned in
   `tests/fixtures/temporal-samecycle/order.*`. Events that share a point are
   simultaneous.
+- [ ] **TMP-13 (S): Agree on the length of a braced repeat wait.**
+  `wait {[2]*cycle}` resumes after 1 cycle while `wait [2]*cycle` resumes
+  after 2: a temporal wait counts the current cycle as the first point of its
+  match, so `wait {cycle}` also completes in the cycle it starts. **Done when:** both spellings, and a braced `cycle` sequence, resume
+  after the same number of cycles under the default and an explicit clock,
+  pinned by fixtures.
 - [x] **TMP-09 (S) — Reconcile temporal documentation.** Correct the
   ARCHITECTURE real-edge wording to match the implemented finite-real
   sampling, and distinguish expression history from variable snapshots
