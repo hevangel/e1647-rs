@@ -273,6 +273,10 @@ Quotients and remainders with any divisor expression solve with truncation
 toward zero (GEN-03). A generation candidate that divides by zero is
 rejected; a constant zero divisor reports E0403.
 
+`gen` of a nested struct path applies and checks the constraints of every
+enclosing instance over that path, including those reading sibling fields
+(GEN-04). Sibling objects are not solved jointly.
+
 ## List queries
 
 List extrema `min`, `max`, `min_index` and `max_index` accept an optional

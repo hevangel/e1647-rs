@@ -4804,25 +4804,20 @@ impl<'a> Interp<'a> {
         }
         // A struct instance is randomized in place, recursively — under
         // the enclosing instance's constraints that reference it
-        // (10.3.6-10.3.7's connected field sets, v1: depth-2 paths).
+        // (10.3.6-10.3.7's connected field sets).
         if let Value::Object(index) = current {
-            // The enclosing instance's active `when` views contribute
-            // their constraints too (GEN-10).
-            let enclosing = if slot_is_local {
-                Vec::new()
-            } else {
-                self.instance_constraints(me_index, None, |view, names| {
-                    self.view_field_holds_object(me_index, view, name, names, index)
-                })
-            };
-            let mut rebased =
-                rebase_constraints(enclosing, name, |name| self.is_generation_constant(name));
+            let mut extra = Vec::new();
             for keep in keeping {
                 let mut keep = keep.clone();
                 self.resolve_keeping_expr(&mut keep.expr, index, frame, me_index)?;
-                rebased.push(keep);
+                extra.push(keep);
             }
-            self.gen_object(index, &rebased)?;
+            if slot_is_local {
+                self.gen_object(index, &extra)?;
+            } else {
+                let path = std::slice::from_ref(name);
+                self.gen_connected(&[me_index], path, index, extra, span)?;
+            }
             return Ok(Flow::Normal);
         }
         if !keeping.is_empty() {
@@ -5127,8 +5122,8 @@ impl<'a> Interp<'a> {
     /// local) followed by field names. A clause 10.5.8 chosen_from
     /// governing the path assigns a list element to the target slot;
     /// without one, a struct-typed final field is randomized in place
-    /// under the parent type's constraints that reference it (10.3.6 to
-    /// 10.3.7's connected field sets, v1: depth-2 paths).
+    /// under every enclosing instance's constraints over the path (10.3.6
+    /// to 10.3.7's connected field sets; see [`Interp::gen_connected`]).
     fn exec_gen_field_path(
         &mut self,
         expr: &Expr,
@@ -5198,29 +5193,138 @@ impl<'a> Interp<'a> {
             self.gen_chosen_from(instance, &remaining, &list, &other, true, span)?;
             return Ok(());
         }
-        // Plain generation of the final field: single-segment paths only —
-        // the deeper enclosing-constraint scoping needs full CFS support.
-        let [field] = rest else {
+        // Plain generation of the final field, under the constraints of
+        // every instance along the path that reach it.
+        if walk_remaining.is_empty() {
             return Err(self.error(
                 "E0402",
-                "gen of a field path deeper than one segment is only supported for a chosen_from target (10.5.8)",
+                "gen of a field path needs a field after the instance",
                 span,
             ));
-        };
-        let Some(Value::Object(target_index)) = self.instances[base].get(field).cloned() else {
-            return Err(self.error(
-                "E0402",
-                format!("gen of field '{field}' requires a struct-typed field"),
-                span,
-            ));
-        };
-        let enclosing = self.instance_constraints(base, None, |view, names| {
-            self.view_field_holds_object(base, view, field, names, target_index)
-        });
-        let rebased =
-            rebase_constraints(enclosing, field, |name| self.is_generation_constant(name));
-        self.gen_object(target_index, &rebased)?;
-        Ok(())
+        }
+        let mut owners = Vec::new();
+        let mut target = walk_instance;
+        for field in &walk_remaining {
+            let Some(Value::Object(next)) = self.instances[target].get(field).cloned() else {
+                return Err(self.error(
+                    "E0402",
+                    format!("gen of field '{field}' requires a struct-typed field"),
+                    span,
+                ));
+            };
+            owners.push(target);
+            target = next;
+        }
+        self.gen_connected(&owners, &walk_remaining, target, Vec::new(), span)
+    }
+
+    /// Generate `target`, reached from `owners[0]` through the fields
+    /// `path` (`owners[k]` holds `path[k]`). Every constraint of an owner
+    /// over the rest of the path is rebased, one field at a time, onto the
+    /// target; other values it reads (sibling fields, say) enter as
+    /// literals. Each such constraint is then checked as written in its
+    /// owner, and the target is regenerated while one fails (GEN-04).
+    fn gen_connected(
+        &mut self,
+        owners: &[usize],
+        path: &[String],
+        target: usize,
+        extra: Vec<KeepConstraint>,
+        span: crate::ast::Span,
+    ) -> Result<(), ExecError> {
+        // (owner level, constraint, declaring active view)
+        let mut directed: Vec<(usize, KeepConstraint, Option<String>)> = Vec::new();
+        for (level, (&owner, field)) in owners.iter().zip(path).enumerate() {
+            let next = owners.get(level + 1).copied().unwrap_or(target);
+            let keeps = self.instance_constraints(owner, None, |view, names| {
+                self.view_field_holds_object(owner, view, field, names, next)
+            });
+            for keep in keeps {
+                if !keep.is_bind && expr_extends_path(&keep.expr, &path[level..]) {
+                    let view = self.declaring_active_view(owner, keep);
+                    directed.push((level, keep.clone(), view));
+                }
+            }
+        }
+        for attempt in 0..UNIT_TREE_ATTEMPTS {
+            let mut carried: Vec<(KeepConstraint, usize, Option<&str>)> = Vec::new();
+            for (level, (&owner, field)) in owners.iter().zip(path).enumerate() {
+                carried.extend(
+                    directed
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (at, _, _))| *at == level)
+                        .map(|(id, (_, keep, view))| (keep.clone(), id, view.as_deref())),
+                );
+                carried = std::mem::take(&mut carried)
+                    .into_iter()
+                    .filter_map(|(mut keep, id, view)| {
+                        keep.expr = match rebase_expr(&keep.expr, field, &|name| {
+                            self.is_generation_constant(name)
+                        }) {
+                            Some(expr) => expr,
+                            None => self.rebase_unit_constraint(
+                                &UnitRebase {
+                                    parent: owner,
+                                    view,
+                                    child: field,
+                                    children: &[],
+                                },
+                                &keep.expr,
+                            )?,
+                        };
+                        Some((keep, id, None))
+                    })
+                    .collect();
+            }
+            let rebased: BTreeSet<usize> = carried.iter().map(|(_, id, _)| *id).collect();
+            let keeps: Vec<KeepConstraint> = carried
+                .into_iter()
+                .map(|(keep, _, _)| keep)
+                .chain(extra.iter().cloned())
+                .collect();
+            let last = attempt + 1 == UNIT_TREE_ATTEMPTS || directed.is_empty();
+            match self.gen_object(target, &keeps) {
+                Err(ExecError::Diagnostic(Diagnostic { code: "E0407", .. })) if !last => continue,
+                generated => generated?,
+            }
+            let mut holds = true;
+            for (id, (level, keep, view)) in directed.iter().enumerate() {
+                // A rebased soft constraint was weighed by the target's
+                // own soft passes; another is dropped on the last attempt.
+                if keep.is_soft && (last || rebased.contains(&id)) {
+                    continue;
+                }
+                let predicates = generation_predicates(std::slice::from_ref(&keep.expr));
+                let mut frame = Frame {
+                    method_owner: view.clone(),
+                    ..Frame::default()
+                };
+                if !self.generation_candidate_matches(
+                    &predicates,
+                    Some(&mut frame),
+                    owners[*level],
+                    keep.span,
+                )? {
+                    holds = false;
+                    break;
+                }
+            }
+            if holds {
+                return Ok(());
+            }
+            if last {
+                break;
+            }
+        }
+        Err(self.error(
+            "E0407",
+            format!(
+                "no solution found for the constraints connected to '{}'",
+                path.join(".")
+            ),
+            span,
+        ))
     }
 
     /// Walk a gen target path outermost-first, looking for the clause
@@ -26160,29 +26264,9 @@ fn value_literal(value: &Value, span: crate::ast::Span) -> Option<Expr> {
     }
 }
 
-/// A constraint rebases only when every path it references is rooted
-/// at the generated object (depth two — `prefix.field`); anything else
-/// (other roots, deeper paths, whole-object equalities) drops, because
-/// it cannot evaluate against the generated instance's frame. Full
-/// CFS scoping is a later milestone.
-fn rebase_constraints<'c>(
-    constraints: impl IntoIterator<Item = &'c KeepConstraint>,
-    prefix: &str,
-    is_constant: impl Fn(&str) -> bool,
-) -> Vec<KeepConstraint> {
-    let path = [prefix.to_owned()];
-    constraints
-        .into_iter()
-        .filter(|constraint| !constraint.is_bind && expr_extends_path(&constraint.expr, &path))
-        .filter_map(|constraint| {
-            Some(KeepConstraint {
-                expr: rebase_expr(&constraint.expr, prefix, &is_constant)?,
-                ..constraint.clone()
-            })
-        })
-        .collect()
-}
-
+/// Rebase a constraint over `prefix.field` onto the object in `prefix`;
+/// `None` when it reads anything else (see [`Interp::rebase_unit_constraint`]
+/// for that case).
 fn rebase_expr(expr: &Expr, prefix: &str, is_constant: &impl Fn(&str) -> bool) -> Option<Expr> {
     match expr {
         Expr::Binary { op, lhs, rhs, span } => Some(Expr::Binary {

@@ -6945,3 +6945,5 @@ the e runtime's 32-bit methods.
 - GEN-03: `tests/solve_semantics.rs` compares general-divisor predicates
   with the interpreter at every point of a small signed domain, including
   zero divisors, and checks generation around them.
+- GEN-04 (partial): `tests/connected_paths.rs` covers deep paths, sibling
+  reads, a method's own `gen` and E0407 for unsatisfiable connections.
