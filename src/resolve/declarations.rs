@@ -33,6 +33,8 @@ pub(super) struct DeclarationIndex {
     by_name: BTreeMap<String, Vec<usize>>,
     blocks: Vec<BlockMembers>,
     modules: Vec<usize>,
+    /// The signature of the first `method_type` of each name.
+    method_types: BTreeMap<String, MethodDecl>,
 }
 
 /// One composed type while elaboration is still producing the list.
@@ -69,6 +71,14 @@ impl DeclarationIndex {
                 .entry(declaration.name.clone())
                 .or_default()
                 .push(position);
+            if declaration.kind == DeclarationKind::MethodType
+                && let Some(Member::Method(signature)) = declaration.members.first()
+            {
+                index
+                    .method_types
+                    .entry(declaration.name.clone())
+                    .or_insert_with(|| signature.clone());
+            }
             let mut block = BlockMembers::default();
             collect_field_types(&declaration.members, &mut block.field_types);
             for (member, entry) in declaration.members.iter().enumerate() {
@@ -100,6 +110,11 @@ impl ResolveModel {
             .by_name
             .get(name)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The signature of the `method_type` `name` (9.13).
+    pub fn method_type(&self, name: &str) -> Option<&MethodDecl> {
+        self.declarations.method_types.get(name)
     }
 
     /// Every declaration named `name`, in declaration order.

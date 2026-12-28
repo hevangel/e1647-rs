@@ -1803,7 +1803,7 @@ fn coverage_enum(
     types: &[crate::elab::ElaboratedType],
     resolved: &crate::resolve::ResolveModel,
 ) -> Option<CoverageEnum> {
-    let mut ty = coverage_item_type(item, owner)?;
+    let mut ty = coverage_item_type(item, owner, resolved)?;
     for _ in 0..=64 {
         match ty {
             TypeExpr::InlineEnum { names, .. } if !names.is_empty() => {
@@ -1835,13 +1835,13 @@ fn coverage_enum(
 fn coverage_item_type<'a>(
     item: &'a CoverItemDecl,
     owner: &'a crate::elab::ElaboratedType,
+    names: &crate::resolve::ResolveModel,
 ) -> Option<&'a TypeExpr> {
     item.ty.as_ref().or_else(|| {
         let (name, _) = item.names.first()?;
-        owner
-            .fields
-            .iter()
-            .find(|field| field.name == *name)
+        names
+            .pending_field_index(&owner.name, name)
+            .and_then(|position| owner.fields.get(position))
             .map(|field| &field.ty)
     })
 }
@@ -1852,7 +1852,7 @@ fn coverage_scalar_item_type(
     types: &[crate::elab::ElaboratedType],
     resolved: &crate::resolve::ResolveModel,
 ) -> Option<TypeExpr> {
-    let mut ty = coverage_item_type(item, owner)?;
+    let mut ty = coverage_item_type(item, owner, resolved)?;
     for _ in 0..=64 {
         match ty {
             TypeExpr::Scalar { .. } => {

@@ -1677,7 +1677,7 @@ pub fn elaborate_with(
     // monomorphized types, so they join no when-synthesis or
     // monomorphization worklist; a file-declared name of the same kind
     // shadows the builtin (the synthesized entry is skipped).
-    compose_builtin_numeric_interfaces(&mut types);
+    compose_builtin_numeric_interfaces(&mut types, &mut elaborator.names);
     elaborator.names.note_composed_types(&types);
     // Item `using also` overrides (14.6) fold into their targets first, so
     // constant resolution and every later coverage stage see one item.
@@ -2008,16 +2008,7 @@ fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> 
         for port in &ty.ports {
             let Some(method) = &port.method else { continue };
             let (start, end) = method.span;
-            // The first `method_type` of the name with a signature.
-            let signature = elaborated
-                .names
-                .declarations_named(declarations, &method.type_name)
-                .filter(|d| d.kind == DeclarationKind::MethodType)
-                .find_map(|d| match d.members.first() {
-                    Some(Member::Method(signature)) => Some(signature),
-                    _ => None,
-                });
-            let Some(signature) = signature else {
+            let Some(signature) = elaborated.names.method_type(&method.type_name) else {
                 diagnostics.push(Diagnostic::new(
                     "E0430",
                     format!(
@@ -2205,7 +2196,11 @@ fn check_method_extension_contracts(
 ///
 /// Only names the file does not declare itself are synthesized — a
 /// user declaration shadows the builtin.
-fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
+fn compose_builtin_numeric_interfaces(
+    types: &mut Vec<ElaboratedType>,
+    names: &mut crate::resolve::ResolveModel,
+) {
+    names.note_composed_types(types);
     use crate::ast::{MethodDecl, Param, ScalarBase};
     let zero = crate::lexer::Position {
         byte: 0,
@@ -2263,7 +2258,7 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
         };
     let untyped = |name: &str| (name.to_owned(), None);
     let typed = |name: &str, ty: TypeExpr| (name.to_owned(), Some(ty));
-    if !types.iter().any(|t| t.name == "base_numeric_i") {
+    if names.pending_type_index("base_numeric_i").is_none() {
         let methods = vec![
             signature("set_initial_value", &[], None),
             signature(
@@ -2344,7 +2339,8 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
             span: builtin_span,
         });
     }
-    if !types.iter().any(|t| t.name == "numeric_i") {
+    names.note_composed_types(types);
+    if names.pending_type_index("numeric_i").is_none() {
         // `numeric_i`'s own operator signatures (clause 31.4), with the
         // inherited `base_numeric_i` members folded in front of them —
         // the composed form an interface elaborates to.
@@ -2441,9 +2437,9 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
                 None,
             ),
         ];
-        let mut methods: Vec<MethodDecl> = types
-            .iter()
-            .find(|t| t.name == "base_numeric_i")
+        names.note_composed_types(types);
+        let mut methods: Vec<MethodDecl> = names
+            .composed_type(types, "base_numeric_i")
             .map(|base| base.methods.clone())
             .unwrap_or_default();
         methods.extend(own);
@@ -2469,9 +2465,10 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
             span: builtin_span,
         });
     }
-    if !types
-        .iter()
-        .any(|t| t.name == "numeric_format_kind" && t.kind == DeclarationKind::Type)
+    names.note_composed_types(types);
+    if names
+        .composed_type(types, "numeric_format_kind")
+        .is_none_or(|t| t.kind != DeclarationKind::Type)
     {
         types.push(ElaboratedType {
             kind: DeclarationKind::Type,

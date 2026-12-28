@@ -196,7 +196,12 @@ fn shared_kind(left: Ty, right: Ty) -> Ty {
 /// Whether `value` may be stored into `target`. `Unknown` on either
 /// side is compatible by definition (no opinion); NULL unifies with
 /// object kinds (the null reference); the numeric family mixes.
-fn compatible(value: &Ty, target: &Ty, types: &[ElaboratedType]) -> bool {
+fn compatible(
+    value: &Ty,
+    target: &Ty,
+    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
+) -> bool {
     if !has_opinion(value) || !has_opinion(target) {
         return true;
     }
@@ -211,9 +216,9 @@ fn compatible(value: &Ty, target: &Ty, types: &[ElaboratedType]) -> bool {
     match (value, target) {
         (a, b) if a == b => true,
         (a, b) if numeric(a) && numeric(b) => true,
-        (Ty::List(a), Ty::List(b)) => compatible(a, b, types),
+        (Ty::List(a), Ty::List(b)) => compatible(a, b, types, names),
         (Ty::Object(value_name), Ty::Object(target_name)) => {
-            object_assignable(value_name, target_name, types)
+            object_assignable(value_name, target_name, types, names)
         }
         _ => false,
     }
@@ -223,11 +228,16 @@ fn compatible(value: &Ty, target: &Ty, types: &[ElaboratedType]) -> bool {
 /// struct `target_name`: the same type, the target in the value's
 /// `like` chain or implemented interfaces, or an interface-typed
 /// target whose implementing struct is the value's type (6.13).
-fn object_assignable(value_name: &str, target_name: &str, types: &[ElaboratedType]) -> bool {
+fn object_assignable(
+    value_name: &str,
+    target_name: &str,
+    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
+) -> bool {
     if value_name == target_name {
         return true;
     }
-    let find = |name: &str| types.iter().find(|t| t.name == name);
+    let find = |name: &str| types.get(names.composed_type_index(name)?);
     // Walk up from the value: the target as the value itself, a like
     // ancestor, or an implemented interface.
     let mut chain = value_name.to_owned();
@@ -392,9 +402,8 @@ impl<'a> TypeChecker<'a> {
                     // no declaration of its own.
                     || ty.covers.iter().any(|group| group.name == event)
                     // The `name: event` field spelling is accepted too.
-                    || ty.fields.iter().any(|field| {
-                        field.name == event
-                            && matches!(&field.ty, TypeExpr::Named { name, .. } if name == "event")
+                    || self.field_of(ty, event).is_some_and(|field| {
+                        matches!(&field.ty, TypeExpr::Named { name, .. } if name == "event")
                     })
                     || ty
                         .ports
@@ -520,7 +529,7 @@ impl<'a> TypeChecker<'a> {
             .map(|owner| {
                 let declared = self
                     .find_type(owner)
-                    .and_then(|ty| ty.enumerals.iter().find(|entry| entry.name == *name));
+                    .and_then(|ty| ty.enumerals.get(self.names.enumerand_ordinal(owner, name)?));
                 match declared {
                     Some(entry) => {
                         let at = entry.name_span.0;
@@ -799,11 +808,10 @@ impl<'a> TypeChecker<'a> {
     /// The declaration of method `name` on `ty`: the unmodified one, else
     /// the first (an extension that precedes the declaration).
     fn declared_method(&self, ty: &'a ElaboratedType, name: &str) -> Option<&'a MethodDecl> {
-        let methods = self.methods_from(ty, name);
-        methods
-            .iter()
-            .find(|method| method.name == name && method.modifier.is_none())
-            .or_else(|| methods.first())
+        self.names
+            .composed_prototype_index(&ty.name, name)
+            .and_then(|position| ty.methods.get(position))
+            .or_else(|| self.methods_from(ty, name).first())
     }
 
     /// The `method_type` signature a call `port$(args)` through an `out`
@@ -817,9 +825,11 @@ impl<'a> TypeChecker<'a> {
     ) -> Option<(&'a MethodDecl, &'a str, &'a str)> {
         let port_name = callee.strip_suffix('$')?;
         let ty = self.find_type(type_name)?;
-        let port = ty.ports.iter().find(|port| port.name == port_name)?;
+        let port = ty
+            .ports
+            .get(self.names.composed_port_index(&ty.name, port_name)?)?;
         let info = port.method.as_ref().filter(|info| !info.is_in)?;
-        let signature = self.elaborated.method_types.get(&info.type_name)?;
+        let signature = self.names.method_type(&info.type_name)?;
         Some((signature, port.name.as_str(), info.type_name.as_str()))
     }
 
@@ -989,7 +999,7 @@ impl<'a> TypeChecker<'a> {
     /// Report a definite mismatch, or nothing when either side has no
     /// opinion.
     fn check_assignable(&mut self, value: &Ty, target: &Ty, span: crate::ast::Span, what: &str) {
-        if !compatible(value, target, self.types) {
+        if !compatible(value, target, self.types, self.names) {
             self.diagnostics.push(self.error(
                 "E0220",
                 format!(
@@ -1796,11 +1806,12 @@ impl<'a> TypeChecker<'a> {
     fn static_method(&self, owner: &str, name: &str) -> Option<&'a MethodDecl> {
         let namespace = crate::resolve::Namespace::Method;
         let first = self.names.composed_static_index(owner, namespace, name)?;
-        let methods = self.elaborated.static_methods.get(owner)?.get(first..)?;
-        methods
-            .iter()
-            .find(|method| method.name == name && method.modifier.is_none())
-            .or_else(|| methods.first())
+        let methods = self.elaborated.static_methods.get(owner)?;
+        let position = self
+            .names
+            .static_prototype_index(owner, name)
+            .unwrap_or(first);
+        methods.get(position)
     }
 
     /// A field or method name on a known receiver kind: the field's
@@ -1828,9 +1839,7 @@ impl<'a> TypeChecker<'a> {
                 .map(|rt| self.type_of(rt))
                 .unwrap_or(Ty::Void);
         }
-        if t.events.iter().any(|event| event.name == name)
-            || t.ports.iter().any(|port| port.name == name)
-        {
+        if self.declares_event_or_port(t, name) {
             return Ty::Unknown;
         }
         // When-only members exist conditionally; a type with `when`
@@ -1856,6 +1865,15 @@ impl<'a> TypeChecker<'a> {
         Ty::Unknown
     }
 
+    /// Whether the composed type declares an event or port `name`.
+    fn declares_event_or_port(&self, ty: &ElaboratedType, name: &str) -> bool {
+        let namespace = crate::resolve::Namespace::Event;
+        self.names
+            .composed_member_index(&ty.name, namespace, name)
+            .is_some()
+            || self.names.composed_port_index(&ty.name, name).is_some()
+    }
+
     fn subtype_declares_member(&self, type_name: &str, name: &str) -> bool {
         self.types.iter().any(|ty| {
             if ty.name == type_name {
@@ -1869,16 +1887,13 @@ impl<'a> TypeChecker<'a> {
                     break;
                 }
                 base = self
-                    .types
-                    .iter()
-                    .find(|candidate| candidate.name == current)
+                    .find_type(current)
                     .and_then(|candidate| candidate.base.as_deref());
             }
             descendant
-                && (ty.fields.iter().any(|field| field.name == name)
-                    || ty.methods.iter().any(|method| method.name == name)
-                    || ty.events.iter().any(|event| event.name == name)
-                    || ty.ports.iter().any(|port| port.name == name))
+                && (self.field_of(ty, name).is_some()
+                    || !self.methods_from(ty, name).is_empty()
+                    || self.declares_event_or_port(ty, name))
         })
     }
 
@@ -1928,7 +1943,7 @@ impl<'a> TypeChecker<'a> {
 
     fn check_list_mutation_item(&mut self, item: &Ty, element: &Ty, span: crate::ast::Span) {
         if let Ty::List(inner) = item
-            && compatible(inner, element, self.types)
+            && compatible(inner, element, self.types, self.names)
         {
             return;
         }
@@ -2451,7 +2466,7 @@ impl<'a> TypeChecker<'a> {
         if !has_opinion(lhs) || !has_opinion(rhs) {
             return;
         }
-        if compatible(lhs, rhs, self.types) {
+        if compatible(lhs, rhs, self.types, self.names) {
             return;
         }
         // NULL compares against object kinds by design.
@@ -2613,9 +2628,9 @@ fn registered_static_member<'a, T>(
             return true;
         }
         let Some(base) = elaborated
-            .types
-            .iter()
-            .find(|ty| ty.name == owner)
+            .names
+            .composed_type_index(owner)
+            .and_then(|index| elaborated.types.get(index))
             .and_then(|ty| ty.base.as_deref())
         else {
             return false;
@@ -2885,10 +2900,10 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 check_method(&mut checker, method, method);
                 checker.me_type = Some(&t.name);
             } else {
-                let prototype = t
-                    .methods
-                    .iter()
-                    .find(|entry| entry.name == method.name && entry.modifier.is_none())
+                let prototype = checker
+                    .names
+                    .composed_prototype_index(&t.name, &method.name)
+                    .and_then(|position| t.methods.get(position))
                     .unwrap_or(method);
                 check_method(&mut checker, method, prototype);
             }
