@@ -99,11 +99,9 @@
 //! - `E0320` an annotation type extended (`extend @name`/`extend
 //!   name`) or inherited from (`like`) (clause 35.2)
 //! - `E0321` an annotation type used in the module that declares it —
-//!   raised by [`check_annotation_module_scope`], which the parser
-//!   calls once per file: every file is one module in this
-//!   implementation (an imported file is spliced as whole
-//!   declarations), so the same-file restriction must be evaluated
-//!   before the multi-file merge (clause 35.2)
+//!   raised by [`check_annotation_module_scope`], run once per module
+//!   of the shared model: every file is one module in this
+//!   implementation (clause 35.2)
 //! - `E0140` an annotation attached to a `when` block (clause 35.3) —
 //!   raised by the parser, which sees the attachment directly
 //!
@@ -169,40 +167,32 @@ pub fn check_declarations_with(
     declarations: &[Declaration],
     model: &crate::resolve::ResolveModel,
 ) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+    // Clause 35.2's per-module rule reads each module's annotation
+    // declarations from the shared model (E0321).
+    let mut diagnostics = check_annotation_module_scope(declarations, model);
+    let decls = Decls {
+        list: declarations,
+        model,
+    };
     let waiting_methods = waiting_method_names(declarations);
     // Single-file scope: base `struct`/`unit`/`type` declarations are the
     // visible type universe. Multiple `extend` blocks of the same target are
     // legal, so duplicates are checked only among base declarations.
     // The universe and the duplicate rule come from the shared resolver
-    // (TS-01): base declarations bind in the module scope's type namespace.
-    // Annotation declarations bind in the same namespace, so they need no
-    // separate insertion.
-    let declared = model;
+    // (TS-01): base declarations bind in the module scope's type namespace,
+    // annotation declarations included.
     diagnostics.extend(model.duplicate_type_diagnostics());
-    // The annotation types (clause 35.2): a struct-like kind in the type
-    // namespace. Their names resolve in every type position (the
-    // same-module restriction is E0321, a per-file pass — see
-    // [`check_annotation_module_scope`]); their extend/like targets are
+    // The annotation types (clause 35.2) are a struct-like kind in the
+    // type namespace. Their names resolve in every type position (the
+    // same-module restriction is E0321); their extend/like targets are
     // rejected (E0320).
-    let annotation_decls: BTreeMap<&str, &Declaration> = declarations
-        .iter()
-        .filter(|declaration| matches!(declaration.kind, DeclarationKind::Annotation { .. }))
-        .map(|declaration| (declaration.name.as_str(), declaration))
-        .collect();
-    // The interface tables (clause 6.13, 6.3): which names are
-    // interfaces, and the effective implemented-interface set per
-    // struct/unit type name (like-chain bases and extend blocks
-    // included). The E0312/E0311 checks and the statement walk's
-    // interface rules read these.
-    let interfaces: BTreeMap<&str, &Declaration> = declarations
-        .iter()
-        .filter(|declaration| declaration.kind == DeclarationKind::Interface)
-        .map(|declaration| (declaration.name.as_str(), declaration))
-        .collect();
+    // The effective implemented-interface set per struct/unit type name
+    // (clause 6.13, 6.3: like-chain bases and extend blocks included).
+    // The E0312/E0311 checks and the statement walk's interface rules
+    // read it.
     let struct_impls = struct_interface_sets(declarations);
     let iface = IfaceCtx {
-        interfaces: &interfaces,
+        decls,
         struct_impls: &struct_impls,
     };
     // The template declarations (clauses 8.2–8.6): the
@@ -210,29 +200,19 @@ pub fn check_declarations_with(
     // the file's `define` constants. A `template extend` matches
     // instances; it is not an instantiation target.
     let templates = TemplateCtx {
-        declarations,
-        names: declared,
-        templates: declarations
-            .iter()
-            .filter(|declaration| {
-                !declaration.template_params.is_empty() && declaration.template_extend.is_none()
-            })
-            .map(|declaration| (declaration.name.as_str(), declaration))
-            .collect(),
+        decls,
         defines: crate::elab::collect_defines(declarations),
     };
     let mut reported_implement_conflicts: BTreeSet<(String, String)> = BTreeSet::new();
-    check_implement_targets(declarations, &interfaces, &mut diagnostics);
+    check_implement_targets(decls, &mut diagnostics);
     check_implement_conflicts(
-        declarations,
-        &interfaces,
+        decls,
         &struct_impls,
         &mut reported_implement_conflicts,
         &mut diagnostics,
     );
     check_implementation_signatures(
-        declarations,
-        &interfaces,
+        decls,
         &struct_impls,
         &templates.defines,
         &mut reported_implement_conflicts,
@@ -247,63 +227,19 @@ pub fn check_declarations_with(
     // The names come from the shared resolver's enumerand index; a
     // differential test pins them to the former checker-local set.
     let enumerals: BTreeSet<&str> = model.enumerand_names();
-    // The declaration-kind map of the unit-instance-type restriction
-    // (E0306): which named types are `unit` declarations.
-    let kinds: BTreeMap<&str, DeclarationKind> = declarations
-        .iter()
-        .filter(|declaration| declaration.kind != DeclarationKind::Extend)
-        .map(|declaration| (declaration.name.as_str(), declaration.kind))
-        .collect();
-    // The static-member namespace a `Type::member` access resolves
-    // against (T2.1–T2.3): per type name, the static fields, methods
-    // and events its base declaration and `extend` blocks declare.
-    let static_members = static_member_names(declarations);
-    check_enum_extensions(declarations, &mut diagnostics);
-    // The `typeof()` resolution scope (5.9): every declaration's fields
-    // by name, so a member path (`typeof(x.n)`) resolves through the
-    // named type's field table. `when`-declared fields contribute too.
-    let struct_fields: BTreeMap<&str, Vec<(&str, &TypeExpr)>> = declarations
-        .iter()
-        .map(|declaration| {
-            let mut fields = Vec::new();
-            for_each_field(&declaration.members, &mut |field| {
-                fields.push((field.name.as_str(), &field.ty));
-            });
-            (declaration.name.as_str(), fields)
-        })
-        .collect();
-    // The range-generated-field tables (18.6, 29.13): per declaration
-    // name, the set of its `~` fields — the `rgf=` target rule (E0130)
-    // and the rgf routines' field argument resolve member paths against
-    // these.
-    let rgf_fields: BTreeMap<&str, BTreeSet<&str>> = declarations
-        .iter()
-        .map(|declaration| (declaration.name.as_str(), own_rgf_names(declaration)))
-        .collect();
-    for declaration in declarations {
-        check_extend_target(
-            declaration,
-            declared,
-            &interfaces,
-            &annotation_decls,
-            &mut diagnostics,
-        );
-        check_like_target(
-            declaration,
-            declared,
-            &interfaces,
-            &annotation_decls,
-            &mut diagnostics,
-        );
-        check_annotation_body(declaration, &kinds, &mut diagnostics);
-        check_annotation_repeats(declaration, &annotation_decls, &mut diagnostics);
+    check_enum_extensions(decls, &mut diagnostics);
+    for (position, declaration) in declarations.iter().enumerate() {
+        check_extend_target(declaration, decls, &mut diagnostics);
+        check_like_target(declaration, decls, &mut diagnostics);
+        check_annotation_body(declaration, decls, &mut diagnostics);
+        check_annotation_repeats(declaration, decls, &mut diagnostics);
         if declaration.kind == DeclarationKind::Interface {
             check_interface_members(declaration, &mut diagnostics);
-            check_interface_bases(declaration, &interfaces, &mut diagnostics);
-            check_interface_inherited_conflicts(declaration, &interfaces, &mut diagnostics);
+            check_interface_bases(declaration, decls, &mut diagnostics);
+            check_interface_inherited_conflicts(declaration, decls, &mut diagnostics);
         }
         if let Some(underlying) = &declaration.underlying {
-            check_named_type(underlying, declared, &templates, &mut diagnostics);
+            check_named_type(underlying, &templates, &mut diagnostics);
             check_long_subtype(
                 underlying,
                 declaration.subtype_range.is_some(),
@@ -314,54 +250,29 @@ pub fn check_declarations_with(
             check_named_subtype(
                 underlying,
                 declaration.subtype_range.is_some(),
-                &kinds,
+                decls,
                 &mut diagnostics,
             );
             // T7.1: the numeric_type's base must implement numeric_i.
-            check_numeric_type_base(declaration, &kinds, &struct_impls, &mut diagnostics);
+            check_numeric_type_base(declaration, decls, &struct_impls, &mut diagnostics);
         }
-        check_fields(
-            declaration,
-            declared,
-            &struct_fields,
-            &DeclCtx {
-                declarations,
-                templates: &templates,
-            },
-            &kinds,
-            &static_members,
-            &mut diagnostics,
-        );
+        check_fields(position, declaration, &templates, &mut diagnostics);
         check_enumerals(declaration, &mut diagnostics);
-        check_methods(
-            declaration,
-            declared,
-            &struct_fields,
-            &rgf_fields,
-            &iface,
-            &static_members,
-            &templates,
-            &mut diagnostics,
-        );
+        check_methods(position, declaration, &iface, &templates, &mut diagnostics);
         check_static_members_in_whens(declaration, &mut diagnostics);
-        check_static_method_extensions(declaration, declarations, &mut diagnostics);
+        check_static_method_extensions(declaration, decls, &mut diagnostics);
         check_failure_actions(&declaration.members, &mut diagnostics);
         check_sampled_operand_bodies(&declaration.members, &waiting_methods, &mut diagnostics);
         check_select_choice_evaluate_bodies(&declaration.members, &mut diagnostics);
         for_each_on(&declaration.members, &mut |on| {
             let mut seen: BTreeSet<&str> = BTreeSet::new();
-            let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
-            for_each_field(&declaration.members, &mut |field| {
-                own_fields.insert(field.name.as_str(), &field.ty);
-            });
+            let own_fields = model.block_field_types(position);
             let own_rgf = own_rgf_names(declaration);
             let mut locals: BTreeMap<&str, &TypeExpr> = own_fields.clone();
             let scope = StatementScope {
-                declared,
-                struct_fields: &struct_fields,
+                decls,
                 own_fields: &own_fields,
                 iface: &iface,
-                rgf_fields: &rgf_fields,
                 own_rgf: &own_rgf,
                 templates: &templates,
             };
@@ -385,7 +296,7 @@ pub fn check_declarations_with(
             if on.is_static || on.type_qualified.is_some() {
                 check_static_context_rules(&on.body, "a static 'on' block", &mut diagnostics);
             }
-            check_body_static_accesses(&on.body, &static_members, &mut diagnostics);
+            check_body_static_accesses(&on.body, decls, &mut diagnostics);
         });
         // A `keep` member inside an annotation body is already E0137
         // (not a field or method); walking its expression for the
@@ -393,10 +304,8 @@ pub fn check_declarations_with(
         if declaration.kind != DeclarationKind::Extend
             && !matches!(declaration.kind, DeclarationKind::Annotation { .. })
         {
-            let mut field_names: BTreeSet<&str> = BTreeSet::new();
-            for_each_field(&declaration.members, &mut |field| {
-                field_names.insert(field.name.as_str());
-            });
+            let field_names: BTreeSet<&str> =
+                model.block_field_types(position).into_keys().collect();
             for_each_constraint(&declaration.members, &mut |constraint| {
                 check_constraint_fields(
                     constraint,
@@ -405,7 +314,7 @@ pub fn check_declarations_with(
                     &templates.defines,
                     &mut diagnostics,
                 );
-                check_expr_static_accesses(&constraint.expr, &static_members, &mut diagnostics);
+                check_expr_static_accesses(&constraint.expr, decls, &mut diagnostics);
             });
         }
         // 10.5.8: a `chosen_from` constraint is not allowed under a
@@ -417,13 +326,7 @@ pub fn check_declarations_with(
     diagnostics
 }
 
-fn check_extend_target(
-    declaration: &Declaration,
-    declared: &crate::resolve::ResolveModel,
-    interfaces: &BTreeMap<&str, &Declaration>,
-    annotation_decls: &BTreeMap<&str, &Declaration>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_extend_target(declaration: &Declaration, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     if declaration.kind != DeclarationKind::Extend {
         return;
     }
@@ -434,7 +337,7 @@ fn check_extend_target(
     }
     // Clause 35.2: an annotation type cannot be extended — its members
     // are fixed at declaration.
-    if annotation_decls.contains_key(declaration.name.as_str()) {
+    if decls.annotation(&declaration.name).is_some() {
         diagnostics.push(Diagnostic::new(
             "E0320",
             format!(
@@ -449,7 +352,7 @@ fn check_extend_target(
     // Clause 6.13: only the interface declaration form exists here — an
     // interface has no body to extend and no `is also` composition; the
     // checker rejects `extend I` outright.
-    if interfaces.contains_key(declaration.name.as_str()) {
+    if decls.interface(&declaration.name).is_some() {
         diagnostics.push(Diagnostic::new(
             "E0124",
             "extending an interface is not supported (clause 6.13)",
@@ -458,7 +361,7 @@ fn check_extend_target(
         ));
         return;
     }
-    if !declared.is_type_declared(declaration.name.as_str())
+    if !decls.model.is_type_declared(&declaration.name)
         && !crate::builtins::is_builtin_unit(declaration.name.as_str())
         // `any_unit` is the predefined base unit whose members compose
         // into every unit (the 24.9.2.14 message hooks are extendable on
@@ -478,20 +381,14 @@ fn check_extend_target(
     }
 }
 
-fn check_like_target(
-    declaration: &Declaration,
-    declared: &crate::resolve::ResolveModel,
-    interfaces: &BTreeMap<&str, &Declaration>,
-    annotation_decls: &BTreeMap<&str, &Declaration>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_like_target(declaration: &Declaration, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     let Some(like) = &declaration.like else {
         return;
     };
     let like_span = declaration.like_span.unwrap_or(declaration.name_span);
     // Clause 35.2: an annotation type cannot be inherited from — the
     // annotation's members are fixed at declaration.
-    if annotation_decls.contains_key(like.as_str()) {
+    if decls.annotation(like).is_some() {
         diagnostics.push(Diagnostic::new(
             "E0320",
             format!("annotation type '{like}' cannot be inherited from (clause 35.2)"),
@@ -500,7 +397,7 @@ fn check_like_target(
         ));
         return;
     }
-    if interfaces.contains_key(like.as_str()) {
+    if decls.interface(like).is_some() {
         // A struct/unit cannot `like` an interface (clause 6.3: `like`
         // bases are structs and units; interfaces attach through
         // `implementing`, clause 6.13/31.4). Interfaces never enter the
@@ -514,7 +411,7 @@ fn check_like_target(
             like_span.0,
             like_span.1,
         ));
-    } else if !declared.is_type_declared(like.as_str()) && !crate::builtins::is_builtin_base(like) {
+    } else if !decls.model.is_type_declared(like) && !crate::builtins::is_builtin_base(like) {
         diagnostics.push(Diagnostic::new(
             "E0203",
             format!("unknown type '{like}' in like clause"),
@@ -538,7 +435,7 @@ fn check_like_target(
 /// the checker's leniency toward init values, not rewritten on the AST.
 fn check_annotation_body(
     declaration: &Declaration,
-    kinds: &BTreeMap<&str, DeclarationKind>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if !matches!(declaration.kind, DeclarationKind::Annotation { .. }) {
@@ -547,7 +444,7 @@ fn check_annotation_body(
     for member in &declaration.members {
         match member {
             Member::Field(field) => {
-                if !annotation_field_type_allowed(&field.ty, kinds) {
+                if !annotation_field_type_allowed(&field.ty, decls) {
                     diagnostics.push(Diagnostic::new(
                         "E0138",
                         format!(
@@ -614,7 +511,7 @@ fn check_annotation_body(
 
 /// Whether an annotation field's type is one of clause 35.2's scalar,
 /// string or set shapes.
-fn annotation_field_type_allowed(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) -> bool {
+fn annotation_field_type_allowed(ty: &TypeExpr, decls: Decls) -> bool {
     match ty {
         // Any scalar base, `string` included (Table 17).
         TypeExpr::Scalar { .. } => true,
@@ -623,7 +520,7 @@ fn annotation_field_type_allowed(ty: &TypeExpr, kinds: &BTreeMap<&str, Declarati
         // A named type is legal when it names a `type` declaration: an
         // enumerand set or a scalar subtype. Structs, units, interfaces
         // and other annotation types are not.
-        TypeExpr::Named { name, .. } => kinds.get(name.as_str()) == Some(&DeclarationKind::Type),
+        TypeExpr::Named { name, .. } => decls.kind(name) == Some(DeclarationKind::Type),
         _ => false,
     }
 }
@@ -653,35 +550,35 @@ fn annotation_member_span(member: &Member) -> crate::ast::Span {
 /// allocated for an unknown annotation type, so it is not reported.
 fn check_annotation_repeats(
     declaration: &Declaration,
-    annotation_decls: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    check_annotation_entity_repeats(&declaration.annotations, annotation_decls, diagnostics);
-    check_member_annotation_repeats(&declaration.members, annotation_decls, diagnostics);
+    check_annotation_entity_repeats(&declaration.annotations, decls, diagnostics);
+    check_member_annotation_repeats(&declaration.members, decls, diagnostics);
 }
 
 fn check_member_annotation_repeats(
     members: &[Member],
-    annotation_decls: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for member in members {
         if let Member::When(when) = member {
-            check_member_annotation_repeats(&when.members, annotation_decls, diagnostics);
+            check_member_annotation_repeats(&when.members, decls, diagnostics);
             continue;
         }
-        check_annotation_entity_repeats(member_annotations(member), annotation_decls, diagnostics);
+        check_annotation_entity_repeats(member_annotations(member), decls, diagnostics);
     }
 }
 
 fn check_annotation_entity_repeats(
     annotations: &[crate::ast::Annotation],
-    annotation_decls: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut seen_non_repeatable: BTreeSet<&str> = BTreeSet::new();
     for annotation in annotations {
-        let Some(decl) = annotation_decls.get(annotation.name.as_str()) else {
+        let Some(decl) = decls.annotation(&annotation.name) else {
             continue;
         };
         let DeclarationKind::Annotation { repeatable } = decl.kind else {
@@ -719,63 +616,46 @@ fn member_annotations(member: &Member) -> &[crate::ast::Annotation] {
     }
 }
 
-/// Clause 35.2: a newly declared annotation type cannot be used in the
-/// module that declares it — only from the next module. In this
-/// implementation every file is one module (the CLI splices an imported
-/// file's whole declarations before the importing file's own, so a
-/// merged-set check could not tell the files apart), and the parser
-/// calls this pass once per file, where the file boundary is known: any
-/// use of an annotation type declared in the same file — as a type
-/// (field, method parameter/return, local `var`) or as an attachment —
+/// Clause 35.2: an annotation type shall not be used in the module that
+/// declares it. Imports splice an imported file's whole declarations
+/// before the importing file's own, so the file boundary is read from the
+/// module of each declaration in the shared model. Any use of an
+/// annotation type declared in the same module — as a type (field, method
+/// parameter/return, local `var`) or as an attachment —
 /// is reported once per type at its first use (`E0321`). Extend/like
 /// targets of an annotation type are the E0320 domain, not uses here;
 /// `new` of one is a run-time error (E0402).
-pub fn check_annotation_module_scope(declarations: &[Declaration]) -> Vec<Diagnostic> {
-    let own_annotations: BTreeSet<&str> = declarations
-        .iter()
-        .filter(|declaration| matches!(declaration.kind, DeclarationKind::Annotation { .. }))
-        .map(|declaration| declaration.name.as_str())
-        .collect();
-    if own_annotations.is_empty() {
-        return Vec::new();
-    }
-    let mut state = ModuleScopeState {
-        own_annotations,
-        reported: BTreeSet::new(),
-        diagnostics: Vec::new(),
-    };
-    for declaration in declarations {
-        state.annotation_uses(&declaration.annotations);
-        for member in &declaration.members {
-            state.member_uses(member);
+pub fn check_annotation_module_scope(
+    declarations: &[Declaration],
+    model: &crate::resolve::ResolveModel,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for module in 0..model.module_count().max(1) {
+        let members = || {
+            declarations
+                .iter()
+                .enumerate()
+                .filter(move |(position, _)| model.declaration_module(*position) == module)
+                .map(|(_, declaration)| declaration)
+        };
+        let own_annotations: BTreeSet<&str> = members()
+            .filter(|declaration| matches!(declaration.kind, DeclarationKind::Annotation { .. }))
+            .map(|declaration| declaration.name.as_str())
+            .collect();
+        if own_annotations.is_empty() {
+            continue;
         }
-        for_each_field(&declaration.members, &mut |field| {
-            state.type_uses(&field.ty);
-        });
-        for_each_method(&declaration.members, &mut |method| {
-            for param in &method.params {
-                if let Some(ty) = &param.ty {
-                    state.type_uses(ty);
-                }
-            }
-            if let Some(ty) = &method.return_type {
-                state.type_uses(ty);
-            }
-            state.statement_uses(&method.body);
-        });
-        for_each_on(&declaration.members, &mut |on| {
-            state.statement_uses(&on.body);
-        });
-        for member in &declaration.members {
-            if let Member::Expect(expect) = member {
-                for body in expect.te.exec_bodies() {
-                    state.statement_uses(body);
-                }
-                state.statement_uses(&expect.else_body);
-            }
+        let mut state = ModuleScopeState {
+            own_annotations,
+            reported: BTreeSet::new(),
+            diagnostics: Vec::new(),
+        };
+        for declaration in members() {
+            state.declaration_uses(declaration);
         }
+        diagnostics.append(&mut state.diagnostics);
     }
-    state.diagnostics
+    diagnostics
 }
 
 struct ModuleScopeState<'a> {
@@ -785,6 +665,38 @@ struct ModuleScopeState<'a> {
 }
 
 impl<'a> ModuleScopeState<'a> {
+    fn declaration_uses(&mut self, declaration: &'a Declaration) {
+        self.annotation_uses(&declaration.annotations);
+        for member in &declaration.members {
+            self.member_uses(member);
+        }
+        for_each_field(&declaration.members, &mut |field| {
+            self.type_uses(&field.ty);
+        });
+        for_each_method(&declaration.members, &mut |method| {
+            for param in &method.params {
+                if let Some(ty) = &param.ty {
+                    self.type_uses(ty);
+                }
+            }
+            if let Some(ty) = &method.return_type {
+                self.type_uses(ty);
+            }
+            self.statement_uses(&method.body);
+        });
+        for_each_on(&declaration.members, &mut |on| {
+            self.statement_uses(&on.body);
+        });
+        for member in &declaration.members {
+            if let Member::Expect(expect) = member {
+                for body in expect.te.exec_bodies() {
+                    self.statement_uses(body);
+                }
+                self.statement_uses(&expect.else_body);
+            }
+        }
+    }
+
     fn report(&mut self, name: &'a str, span: crate::ast::Span) {
         if self.own_annotations.contains(name) && self.reported.insert(name) {
             self.diagnostics.push(Diagnostic::new(
@@ -908,7 +820,7 @@ fn interface_member_span(member: &Member) -> crate::ast::Span {
 /// is what can be wrong here.
 fn check_interface_bases(
     declaration: &Declaration,
-    interfaces: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for (base, base_span) in &declaration.bases {
@@ -918,7 +830,7 @@ fn check_interface_bases(
         let Some(base_name) = base.declared_name() else {
             continue;
         };
-        if !interfaces.contains_key(base_name) {
+        if decls.interface(base_name).is_none() {
             diagnostics.push(Diagnostic::new(
                 "E0203",
                 format!("unknown interface '{base_name}' in like clause"),
@@ -960,14 +872,14 @@ fn method_signature(method: &MethodDecl) -> MethodSignature {
 /// cycles stop the walk (the elaborator reports them as E0301).
 fn interface_signature_sources<'d>(
     name: &'d str,
-    interfaces: &BTreeMap<&'d str, &'d Declaration>,
+    decls: Decls<'d>,
     stack: &mut Vec<&'d str>,
     out: &mut SignatureSources<'d>,
 ) {
     if stack.contains(&name) {
         return;
     }
-    let Some(declaration) = interfaces.get(name) else {
+    let Some(declaration) = decls.interface(name) else {
         return;
     };
     stack.push(name);
@@ -975,7 +887,7 @@ fn interface_signature_sources<'d>(
         let Some(base_name) = base.declared_name() else {
             continue;
         };
-        interface_signature_sources(base_name, interfaces, stack, out);
+        interface_signature_sources(base_name, decls, stack, out);
     }
     for member in &declaration.members {
         let Member::Method(method) = member else {
@@ -1009,7 +921,7 @@ fn conflicting_signature_sources<'s>(
 /// (interface, method), at the interface's own name.
 fn check_interface_inherited_conflicts(
     declaration: &Declaration,
-    interfaces: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if declaration.bases.is_empty() {
@@ -1021,7 +933,7 @@ fn check_interface_inherited_conflicts(
         let Some(base_name) = base.declared_name() else {
             continue;
         };
-        interface_signature_sources(base_name, interfaces, &mut stack, &mut sources);
+        interface_signature_sources(base_name, decls, &mut stack, &mut sources);
     }
     for (method_name, entries) in &sources {
         if conflicting_signature_sources(entries).is_some() {
@@ -1092,12 +1004,8 @@ fn struct_interface_sets(declarations: &[Declaration]) -> BTreeMap<&str, Vec<Str
 /// Every name in an `implementing` clause must declare an interface
 /// (clause 6.3/31.4). A name that is not an interface would silently
 /// contribute nothing to the composed set — reported instead of ignored.
-fn check_implement_targets(
-    declarations: &[Declaration],
-    interfaces: &BTreeMap<&str, &Declaration>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for declaration in declarations {
+fn check_implement_targets(decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
+    for declaration in decls.list {
         if declaration.implements.is_empty() {
             continue;
         }
@@ -1112,7 +1020,7 @@ fn check_implement_targets(
             let Some(interface_name) = interface.declared_name() else {
                 continue;
             };
-            if !interfaces.contains_key(interface_name)
+            if decls.interface(interface_name).is_none()
                 && !crate::builtins::is_builtin_interface(interface_name)
             {
                 diagnostics.push(Diagnostic::new(
@@ -1134,13 +1042,12 @@ fn check_implement_targets(
 /// contributing declaration's name — the fixture contract observes this
 /// pass, so the check lives here rather than in `elab.rs`'s composition.
 fn check_implement_conflicts(
-    declarations: &[Declaration],
-    interfaces: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     struct_impls: &BTreeMap<&str, Vec<String>>,
     reported: &mut BTreeSet<(String, String)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for declaration in declarations {
+    for declaration in decls.list {
         if declaration.implements.is_empty() {
             continue;
         }
@@ -1158,12 +1065,7 @@ fn check_implement_conflicts(
         let mut sources: SignatureSources = BTreeMap::new();
         let mut stack = Vec::new();
         for interface_name in set {
-            interface_signature_sources(
-                interface_name.as_str(),
-                interfaces,
-                &mut stack,
-                &mut sources,
-            );
+            interface_signature_sources(interface_name.as_str(), decls, &mut stack, &mut sources);
         }
         for (method_name, entries) in &sources {
             let Some((a, b)) = conflicting_signature_sources(entries) else {
@@ -1184,18 +1086,15 @@ fn check_implement_conflicts(
     }
 }
 
-fn signature_type_alias<'a>(
-    ty: &TypeExpr,
-    declarations: &'a [Declaration],
-) -> Option<&'a Declaration> {
+fn signature_type_alias<'a>(ty: &TypeExpr, decls: Decls<'a>) -> Option<&'a Declaration> {
     let TypeExpr::Named { name, .. } = ty else {
         return None;
     };
-    declarations.iter().find(|declaration| {
-        declaration.name == *name
-            && declaration.kind == DeclarationKind::Type
-            && declaration.underlying.is_some()
-    })
+    decls
+        .model
+        .first_declaration(decls.list, name, |declaration| {
+            declaration.kind == DeclarationKind::Type && declaration.underlying.is_some()
+        })
 }
 
 fn signature_scalar_shape(
@@ -1232,7 +1131,7 @@ struct IntegerSignature {
 
 fn signature_integer_domain(
     ty: &TypeExpr,
-    declarations: &[Declaration],
+    decls: Decls,
     constant: &impl Fn(&Expr) -> Option<crate::elab::Const>,
     depth: usize,
 ) -> Option<IntegerSignature> {
@@ -1240,13 +1139,9 @@ fn signature_integer_domain(
     if depth >= 64 {
         return None;
     }
-    if let Some(alias) = signature_type_alias(ty, declarations) {
-        let mut domain = signature_integer_domain(
-            alias.underlying.as_ref()?,
-            declarations,
-            constant,
-            depth + 1,
-        )?;
+    if let Some(alias) = signature_type_alias(ty, decls) {
+        let mut domain =
+            signature_integer_domain(alias.underlying.as_ref()?, decls, constant, depth + 1)?;
         if let Some((low, high)) = &alias.subtype_range {
             let (crate::elab::Const::Int(low), crate::elab::Const::Int(high)) =
                 (constant(low)?, constant(high)?)
@@ -1286,33 +1181,33 @@ fn signature_integer_domain(
 pub(crate) fn signature_type_differs(
     left: &TypeExpr,
     right: &TypeExpr,
-    declarations: &[Declaration],
+    decls: Decls,
     defines: &BTreeMap<String, Expr>,
     depth: usize,
 ) -> bool {
     if depth >= 64 {
         return false;
     }
-    let left_alias = signature_type_alias(left, declarations);
-    let right_alias = signature_type_alias(right, declarations);
+    let left_alias = signature_type_alias(left, decls);
+    let right_alias = signature_type_alias(right, decls);
     if let Some(underlying) = left_alias
         .filter(|alias| alias.subtype_range.is_none())
         .and_then(|alias| alias.underlying.as_ref())
     {
-        return signature_type_differs(underlying, right, declarations, defines, depth + 1);
+        return signature_type_differs(underlying, right, decls, defines, depth + 1);
     }
     if let Some(underlying) = right_alias
         .filter(|alias| alias.subtype_range.is_none())
         .and_then(|alias| alias.underlying.as_ref())
     {
-        return signature_type_differs(left, underlying, declarations, defines, depth + 1);
+        return signature_type_differs(left, underlying, decls, defines, depth + 1);
     }
     let constant = |expr: &Expr| crate::elab::eval_const_expr(expr, &BTreeMap::new(), defines, 0);
     if left_alias.is_some() || right_alias.is_some() {
         return matches!(
             (
-                signature_integer_domain(left, declarations, &constant, depth),
-                signature_integer_domain(right, declarations, &constant, depth),
+                signature_integer_domain(left, decls, &constant, depth),
+                signature_integer_domain(right, decls, &constant, depth),
             ),
             (Some(a), Some(b)) if a != b
         );
@@ -1334,15 +1229,14 @@ pub(crate) fn signature_type_differs(
             a != b || matches!((aw, bw), (Some(a), Some(b)) if a != b)
         }
         (TypeExpr::List { element: a, .. }, TypeExpr::List { element: b, .. }) => {
-            signature_type_differs(a, b, declarations, defines, depth + 1)
+            signature_type_differs(a, b, decls, defines, depth + 1)
         }
         (TypeExpr::Scalar { .. }, TypeExpr::List { .. })
         | (TypeExpr::List { .. }, TypeExpr::Scalar { .. }) => true,
         (TypeExpr::Named { name: a, .. }, TypeExpr::Named { name: b, .. }) => {
             let nominal = |name: &str| {
-                declarations.iter().any(|d| {
-                    d.name == name
-                        && d.underlying.is_none()
+                let nominal_kind = |d: &Declaration| {
+                    d.underlying.is_none()
                         && matches!(
                             d.kind,
                             DeclarationKind::Struct
@@ -1350,7 +1244,11 @@ pub(crate) fn signature_type_differs(
                                 | DeclarationKind::Interface
                                 | DeclarationKind::Type
                         )
-                })
+                };
+                decls
+                    .model
+                    .first_declaration(decls.list, name, nominal_kind)
+                    .is_some()
             };
             a != b && nominal(a) && nominal(b)
         }
@@ -1364,7 +1262,7 @@ pub(crate) fn signature_type_differs(
         ) if a == b && aa.len() == ba.len() => aa
             .iter()
             .zip(ba)
-            .any(|(a, b)| signature_type_differs(a, b, declarations, defines, depth + 1)),
+            .any(|(a, b)| signature_type_differs(a, b, decls, defines, depth + 1)),
         (TypeExpr::Value { expr: a, .. }, TypeExpr::Value { expr: b, .. }) => {
             match (constant(a), constant(b)) {
                 (Some(a), Some(b)) => a != b,
@@ -1377,9 +1275,9 @@ pub(crate) fn signature_type_differs(
                 TypeExpr::Scalar { .. } => Some("scalar"),
                 TypeExpr::List { .. } => Some("list"),
                 TypeExpr::InlineEnum { .. } => Some("enum"),
-                TypeExpr::Named { name, .. } => declarations
-                    .iter()
-                    .find(|d| d.name == *name && d.kind != DeclarationKind::Extend)
+                TypeExpr::Named { name, .. } => decls
+                    .model
+                    .first_declaration(decls.list, name, |d| d.kind != DeclarationKind::Extend)
                     .and_then(|d| {
                         if d.underlying.is_some() {
                             None
@@ -1402,19 +1300,19 @@ pub(crate) fn signature_type_differs(
 
 fn interface_method_requirements<'a>(
     name: &'a str,
-    interfaces: &BTreeMap<&'a str, &'a Declaration>,
+    decls: Decls<'a>,
     seen: &mut BTreeSet<&'a str>,
     out: &mut Vec<(&'a str, &'a MethodDecl)>,
 ) {
     if !seen.insert(name) {
         return;
     }
-    let Some(interface) = interfaces.get(name) else {
+    let Some(interface) = decls.interface(name) else {
         return;
     };
     for (base, _) in &interface.bases {
         if let Some(name) = base.declared_name() {
-            interface_method_requirements(name, interfaces, seen, out);
+            interface_method_requirements(name, decls, seen, out);
         }
     }
     for member in &interface.members {
@@ -1428,68 +1326,52 @@ fn interface_method_requirements<'a>(
 /// Missing methods remain the runtime E0414 case; conditional/template-only
 /// implementations are not asserted to be definitely present here.
 fn check_implementation_signatures(
-    declarations: &[Declaration],
-    interfaces: &BTreeMap<&str, &Declaration>,
+    decls: Decls,
     struct_impls: &BTreeMap<&str, Vec<String>>,
     defines: &BTreeMap<String, Expr>,
     reported: &mut BTreeSet<(String, String)>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for (name, implemented) in struct_impls {
-        let Some(owner) = declarations.iter().find(|d| {
-            d.name == *name
-                && matches!(
-                    d.kind,
-                    DeclarationKind::Struct | DeclarationKind::Unit | DeclarationKind::Extend
-                )
-                && d.template_params.is_empty()
+        let Some(owner) = decls.model.first_declaration(decls.list, name, |d| {
+            matches!(
+                d.kind,
+                DeclarationKind::Struct | DeclarationKind::Unit | DeclarationKind::Extend
+            ) && d.template_params.is_empty()
                 && d.template_extend.is_none()
         }) else {
             continue;
         };
-        let chain = like_chain(declarations, name);
-        let methods: Vec<_> = chain
-            .iter()
-            .flat_map(|ty| {
-                declarations
-                    .iter()
-                    .filter(move |d| d.name == *ty && d.template_extend.is_none())
-            })
-            .flat_map(|d| &d.members)
-            .filter_map(|m| {
-                if let Member::Method(m) = m {
-                    Some(m)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let chain = like_chain(decls, name);
+        // The first implementation of `method` along the chain.
+        let implementation = |method: &str| {
+            chain
+                .iter()
+                .flat_map(|ty| decls.model.declaration_positions(ty))
+                .filter(|&&position| decls.list[position].template_extend.is_none())
+                .flat_map(|&position| decls.model.block_methods(decls.list, position, method))
+                .find(|m| m.modifier.is_none())
+        };
         let mut requirements = Vec::new();
         let mut seen = BTreeSet::new();
         for interface in implemented {
-            interface_method_requirements(interface, interfaces, &mut seen, &mut requirements);
+            interface_method_requirements(interface, decls, &mut seen, &mut requirements);
         }
         for (interface, required) in requirements {
-            let method = methods
-                .iter()
-                .copied()
-                .find(|m| m.name == required.name && m.modifier.is_none());
-            let Some(method) = method else {
+            let Some(method) = implementation(&required.name) else {
                 continue;
             };
             let params_differ =
                 method.params.len() != required.params.len()
                     || method.params.iter().zip(&required.params).any(|(a, b)| {
                         match (&a.ty, &b.ty) {
-                            (Some(a), Some(b)) => {
-                                signature_type_differs(a, b, declarations, defines, 0)
-                            }
+                            (Some(a), Some(b)) => signature_type_differs(a, b, decls, defines, 0),
                             (None, None) => false,
                             _ => true,
                         }
                     });
             let returns_differ = match (&method.return_type, &required.return_type) {
-                (Some(a), Some(b)) => signature_type_differs(a, b, declarations, defines, 0),
+                (Some(a), Some(b)) => signature_type_differs(a, b, decls, defines, 0),
                 (None, None) => false,
                 _ => true,
             };
@@ -1502,23 +1384,13 @@ fn check_implementation_signatures(
     }
 }
 
-/// The shared single-file context of the member checks: the
-/// declarations and the template bounding context (clauses 8.5.2–8.5.4)
-/// the field checks read alongside the kind map.
-struct DeclCtx<'d> {
-    declarations: &'d [Declaration],
-    templates: &'d TemplateCtx<'d>,
-}
-
 fn check_fields(
+    position: usize,
     declaration: &Declaration,
-    declared: &crate::resolve::ResolveModel,
-    struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
-    decl_ctx: &DeclCtx,
-    kinds: &BTreeMap<&str, DeclarationKind>,
-    static_members: &BTreeMap<&str, StaticNames>,
+    templates: &TemplateCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let decls = templates.decls;
     // Field names may repeat across `when` branches (each subtype variant
     // carries its own field set, possibly shadowing the base field), so
     // only the top-level scope participates in the duplicate check.
@@ -1539,22 +1411,19 @@ fn check_fields(
     // The declaration's own fields are the `typeof()` scope of its field
     // types (5.9): a field type may name any sibling field, `when`
     // branches included.
-    let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
-    for_each_field(&declaration.members, &mut |field| {
-        own_fields.insert(field.name.as_str(), &field.ty);
-    });
+    let own_fields = decls.model.block_field_types(position);
     // An annotation body's fields are implicitly `const` (clause 35.2):
     // the generated-field prefix rules that assume instance generation
     // do not apply; the annotation-specific restrictions are this
     // module's `check_annotation_body`.
     let annotation_body = matches!(declaration.kind, DeclarationKind::Annotation { .. });
     for_each_field(&declaration.members, &mut |field| {
-        check_named_type(&field.ty, declared, decl_ctx.templates, diagnostics);
+        check_named_type(&field.ty, templates, diagnostics);
         check_long_subtype(&field.ty, false, diagnostics);
         let scope = TypeScope {
             locals: &own_fields,
             own_fields: &own_fields,
-            struct_fields,
+            decls,
         };
         check_type_static_types(&field.ty, &scope, diagnostics);
         if let TypeExpr::Scalar {
@@ -1566,14 +1435,14 @@ fn check_fields(
             check_width(width, diagnostics);
         }
         check_field_prefixes(field, annotation_body, diagnostics);
-        check_range_gen_field(field, kinds, diagnostics);
+        check_range_gen_field(field, decls, diagnostics);
         if !annotation_body {
-            check_unit_instance_static_field(field, kinds, diagnostics);
-            check_unit_inline_field(field, kinds, diagnostics);
-            check_keyed_list_key(&field.ty, decl_ctx.declarations, diagnostics);
+            check_unit_instance_static_field(field, decls, diagnostics);
+            check_unit_inline_field(field, decls, diagnostics);
+            check_keyed_list_key(&field.ty, decls, diagnostics);
         }
         if let Some(init) = &field.init {
-            check_expr_static_accesses(init, static_members, diagnostics);
+            check_expr_static_accesses(init, decls, diagnostics);
         }
     });
 }
@@ -1688,12 +1557,8 @@ fn check_field_prefixes(field: &Field, annotation_body: bool, diagnostics: &mut 
 /// `E0316`. (`real`/`string`/`time` are rejected with the non-scalars:
 /// the v1 reduced-set model is integer-interval based, and none of the
 /// three has a representable full value set in it.)
-fn check_range_gen_field(
-    field: &Field,
-    kinds: &BTreeMap<&str, DeclarationKind>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    if !field.range_gen || rgf_scalar_type(&field.ty, kinds) {
+fn check_range_gen_field(field: &Field, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
+    if !field.range_gen || rgf_scalar_type(&field.ty, decls) {
         return;
     }
     diagnostics.push(Diagnostic::new(
@@ -1711,7 +1576,7 @@ fn check_range_gen_field(
 /// range over: an integer base, `bool`, an inline enumeral list, a
 /// when-qualified spelling of one of those, or a named clause-5 `type`
 /// declaration (enumeral or numeric-subtype).
-fn rgf_scalar_type(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) -> bool {
+fn rgf_scalar_type(ty: &TypeExpr, decls: Decls) -> bool {
     match ty {
         TypeExpr::Scalar { base, .. } => matches!(
             base,
@@ -1725,8 +1590,8 @@ fn rgf_scalar_type(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) -> bo
                 | ScalarBase::Bool
         ),
         TypeExpr::InlineEnum { .. } => true,
-        TypeExpr::Named { name, .. } => kinds.get(name.as_str()) == Some(&DeclarationKind::Type),
-        TypeExpr::WhenQualified { base, .. } => rgf_scalar_type(base, kinds),
+        TypeExpr::Named { name, .. } => decls.kind(name) == Some(DeclarationKind::Type),
+        TypeExpr::WhenQualified { base, .. } => rgf_scalar_type(base, decls),
         _ => false,
     }
 }
@@ -1737,13 +1602,13 @@ fn rgf_scalar_type(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) -> bo
 /// to the type and exists with zero instances (`E0306`).
 fn check_unit_instance_static_field(
     field: &Field,
-    kinds: &BTreeMap<&str, DeclarationKind>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if !field.is_static {
         return;
     }
-    if let Some(unit_name) = unit_instance_type(&field.ty, kinds) {
+    if let Some(unit_name) = unit_instance_type(&field.ty, decls) {
         diagnostics.push(Diagnostic::new(
             "E0306",
             format!(
@@ -1758,15 +1623,11 @@ fn check_unit_instance_static_field(
 
 /// `is inline` marks a struct field generated in place; a unit-typed
 /// field is a unit instance or reference and may not carry it (`E0230`).
-fn check_unit_inline_field(
-    field: &Field,
-    kinds: &BTreeMap<&str, DeclarationKind>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_unit_inline_field(field: &Field, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     if !field.is_inline {
         return;
     }
-    if let Some(unit_name) = unit_instance_type(&field.ty, kinds) {
+    if let Some(unit_name) = unit_instance_type(&field.ty, decls) {
         diagnostics.push(Diagnostic::new(
             "E0230",
             format!(
@@ -1782,23 +1643,23 @@ fn check_unit_inline_field(
 /// The unit-instance type a type expression denotes, if any: a named
 /// `unit` (or a builtin unit such as `sys`), through a when-qualified
 /// spelling, or as a list element.
-fn unit_instance_type(ty: &TypeExpr, kinds: &BTreeMap<&str, DeclarationKind>) -> Option<String> {
+fn unit_instance_type(ty: &TypeExpr, decls: Decls) -> Option<String> {
     match ty {
         TypeExpr::Named { name, .. }
-            if kinds.get(name.as_str()) == Some(&DeclarationKind::Unit)
+            if decls.kind(name) == Some(DeclarationKind::Unit)
                 || crate::builtins::is_builtin_unit(name) =>
         {
             Some(name.clone())
         }
-        TypeExpr::WhenQualified { base, .. } => unit_instance_type(base, kinds),
-        TypeExpr::List { element, .. } => unit_instance_type(element, kinds),
+        TypeExpr::WhenQualified { base, .. } => unit_instance_type(base, decls),
+        TypeExpr::List { element, .. } => unit_instance_type(element, decls),
         _ => None,
     }
 }
 
 /// `extend <type>: [..];` (EX-14) adds to an enumerated type only, and
 /// no enumeral the type or an earlier extension already has.
-fn check_enum_extensions(declarations: &[Declaration], diagnostics: &mut Vec<Diagnostic>) {
+fn check_enum_extensions(decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     let enumerals = |declaration: &Declaration| {
         declaration
             .members
@@ -1809,22 +1670,19 @@ fn check_enum_extensions(declarations: &[Declaration], diagnostics: &mut Vec<Dia
             })
             .collect::<Vec<_>>()
     };
-    let mut declared: BTreeMap<&str, BTreeSet<String>> = declarations
-        .iter()
-        .filter(|declaration| {
-            declaration.kind == DeclarationKind::Type && declaration.underlying.is_none()
-        })
-        .map(|declaration| {
-            let names = enumerals(declaration).into_iter().map(|e| e.name);
-            (declaration.name.as_str(), names.collect())
-        })
-        .collect();
-    for declaration in declarations {
+    // Enumerals each extended type has gained so far.
+    let mut declared: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for declaration in decls.list {
         let added = enumerals(declaration);
         if declaration.kind != DeclarationKind::Extend || added.is_empty() {
             continue;
         }
-        let Some(names) = declared.get_mut(declaration.name.as_str()) else {
+        let target = decls
+            .model
+            .last_declaration(decls.list, &declaration.name, |d| {
+                d.kind == DeclarationKind::Type && d.underlying.is_none()
+            });
+        let Some(target) = target else {
             diagnostics.push(Diagnostic::new(
                 "E0981",
                 format!(
@@ -1836,6 +1694,9 @@ fn check_enum_extensions(declarations: &[Declaration], diagnostics: &mut Vec<Dia
             ));
             continue;
         };
+        let names = declared
+            .entry(declaration.name.as_str())
+            .or_insert_with(|| enumerals(target).into_iter().map(|e| e.name).collect());
         for enumeral in added {
             if !names.insert(enumeral.name.clone()) {
                 diagnostics.push(Diagnostic::new(
@@ -1876,23 +1737,17 @@ fn check_enumerals(declaration: &Declaration, diagnostics: &mut Vec<Diagnostic>)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_methods(
+    position: usize,
     declaration: &Declaration,
-    declared: &crate::resolve::ResolveModel,
-    struct_fields: &BTreeMap<&str, Vec<(&str, &TypeExpr)>>,
-    rgf_fields: &BTreeMap<&str, BTreeSet<&str>>,
     iface: &IfaceCtx,
-    static_members: &BTreeMap<&str, StaticNames>,
     templates: &TemplateCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let decls = templates.decls;
     // The declaration's own fields join every method's `typeof()` scope
     // (5.9); the method's parameters shadow them.
-    let mut own_fields: BTreeMap<&str, &TypeExpr> = BTreeMap::new();
-    for_each_field(&declaration.members, &mut |field| {
-        own_fields.insert(field.name.as_str(), &field.ty);
-    });
+    let own_fields = decls.model.block_field_types(position);
     // The declaration's own range-generated fields: the `rgf=` target
     // rule (E0130) and the clause 29.13 rgf routines' field argument
     // resolve bare names against this set.
@@ -1915,18 +1770,18 @@ fn check_methods(
                 ));
             }
             if let Some(ty) = &param.ty {
-                check_named_type(ty, declared, templates, diagnostics);
+                check_named_type(ty, templates, diagnostics);
                 check_long_subtype(ty, false, diagnostics);
                 locals.insert(param.name.as_str(), ty);
             }
         }
         if let Some(return_type) = &method.return_type {
-            check_named_type(return_type, declared, templates, diagnostics);
+            check_named_type(return_type, templates, diagnostics);
             check_long_subtype(return_type, false, diagnostics);
             let scope = TypeScope {
                 locals: &locals,
                 own_fields: &own_fields,
-                struct_fields,
+                decls,
             };
             check_type_static_types(return_type, &scope, diagnostics);
         }
@@ -1934,11 +1789,9 @@ fn check_methods(
             &method.body,
             &mut seen,
             &StatementScope {
-                declared,
-                struct_fields,
+                decls,
                 own_fields: &own_fields,
                 iface,
-                rgf_fields,
                 own_rgf: &own_rgf,
                 templates,
             },
@@ -1952,11 +1805,9 @@ fn check_methods(
             &method.body,
             &locals,
             &StatementScope {
-                declared,
-                struct_fields,
+                decls,
                 own_fields: &own_fields,
                 iface,
-                rgf_fields,
                 own_rgf: &own_rgf,
                 templates,
             },
@@ -1972,7 +1823,7 @@ fn check_methods(
                 diagnostics,
             );
         }
-        check_body_static_accesses(&method.body, static_members, diagnostics);
+        check_body_static_accesses(&method.body, decls, diagnostics);
     });
 }
 
@@ -2089,7 +1940,7 @@ fn check_static_context_statements(
 /// reach is visited exactly once.
 fn check_body_static_accesses(
     statements: &[Stmt],
-    static_members: &BTreeMap<&str, StaticNames>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for_each_stmt_exprs(statements, &mut |expr| {
@@ -2100,17 +1951,13 @@ fn check_body_static_accesses(
             ..
         } = expr
         {
-            check_static_access(type_name, member, *span, static_members, diagnostics);
+            check_static_access(type_name, member, *span, decls, diagnostics);
         }
     });
 }
 
 /// Validate the `Type::member` accesses of one expression.
-fn check_expr_static_accesses(
-    expr: &Expr,
-    static_members: &BTreeMap<&str, StaticNames>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_expr_static_accesses(expr: &Expr, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     for_each_sub_expr(expr, &mut |expr| {
         if let Expr::StaticAccess {
             type_name,
@@ -2119,7 +1966,7 @@ fn check_expr_static_accesses(
             ..
         } = expr
         {
-            check_static_access(type_name, member, *span, static_members, diagnostics);
+            check_static_access(type_name, member, *span, decls, diagnostics);
         }
     });
 }
@@ -2134,10 +1981,10 @@ fn check_static_access(
     type_name: &str,
     member: &str,
     span: crate::ast::Span,
-    static_members: &BTreeMap<&str, StaticNames>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Some(names) = static_members.get(type_name) else {
+    let Some(names) = decls.static_names(type_name) else {
         return;
     };
     if !names.contains(member) {
@@ -2220,7 +2067,7 @@ fn check_static_members_in_whens(declaration: &Declaration, diagnostics: &mut Ve
 /// (`E0309`) once per offending block.
 fn check_static_method_extensions(
     declaration: &Declaration,
-    declarations: &[Declaration],
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for member in &declaration.members {
@@ -2230,19 +2077,18 @@ fn check_static_method_extensions(
         if !method.is_static || method.modifier.is_none() {
             continue;
         }
-        let chain = like_chain(declarations, &declaration.name);
+        let chain = like_chain(decls, &declaration.name);
         let declares_static = |ty: &str| {
-            declarations
+            decls
+                .model
+                .declaration_positions(ty)
                 .iter()
-                .filter(|d| d.name == ty && !is_global_pseudo(d))
-                .any(|d| {
-                    d.members.iter().any(|member| {
-                        matches!(
-                            member,
-                            Member::Method(m)
-                                if m.is_static && m.name == method.name && m.modifier.is_none()
-                        )
-                    })
+                .filter(|&&position| !is_global_pseudo(&decls.list[position]))
+                .any(|&position| {
+                    decls
+                        .model
+                        .block_methods(decls.list, position, &method.name)
+                        .any(|m| m.is_static && m.modifier.is_none())
                 })
         };
         let declaring = chain.into_iter().find(|ty| declares_static(ty));
@@ -2274,14 +2120,14 @@ fn is_global_pseudo(declaration: &Declaration) -> bool {
 /// The `like` chain of a type: `[type, parent, grandparent, ...]`
 /// reversed to root-most first, cycle-safe (a cycle is elaboration's
 /// E0301, not this walk's business).
-fn like_chain<'a>(declarations: &'a [Declaration], type_name: &'a str) -> Vec<&'a str> {
+fn like_chain<'a>(decls: Decls<'a>, type_name: &'a str) -> Vec<&'a str> {
     let mut chain = vec![type_name];
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     seen.insert(type_name);
     let mut cursor = type_name;
-    while let Some(base) = declarations
-        .iter()
-        .find(|d| d.name == cursor && d.kind != DeclarationKind::Extend)
+    while let Some(base) = decls
+        .model
+        .first_declaration(decls.list, cursor, |d| d.kind != DeclarationKind::Extend)
         .and_then(|d| d.like.as_deref())
     {
         if !seen.insert(base) {
@@ -2313,29 +2159,73 @@ impl<'a> StaticNames<'a> {
     }
 }
 
-fn static_member_names<'a>(declarations: &'a [Declaration]) -> BTreeMap<&'a str, StaticNames<'a>> {
-    let mut names: BTreeMap<&'a str, StaticNames<'a>> = BTreeMap::new();
-    for declaration in declarations {
-        if is_global_pseudo(declaration) {
-            continue;
-        }
-        let entry = names.entry(declaration.name.as_str()).or_default();
-        for member in &declaration.members {
-            match member {
-                Member::Field(field) if field.is_static => {
-                    entry.fields.insert(field.name.as_str());
+/// The context of every by-name declaration lookup: the declaration list
+/// and the shared model built from it (TS-12).
+#[derive(Clone, Copy)]
+pub(crate) struct Decls<'d> {
+    pub(crate) list: &'d [Declaration],
+    pub(crate) model: &'d crate::resolve::ResolveModel,
+}
+
+impl<'d> Decls<'d> {
+    fn interface(self, name: &str) -> Option<&'d Declaration> {
+        self.model.interface_declaration(self.list, name)
+    }
+
+    fn annotation(self, name: &str) -> Option<&'d Declaration> {
+        self.model.last_declaration(self.list, name, |d| {
+            matches!(d.kind, DeclarationKind::Annotation { .. })
+        })
+    }
+
+    /// The kind of the type `name` declares.
+    fn kind(self, name: &str) -> Option<DeclarationKind> {
+        self.model
+            .last_declaration(self.list, name, |d| d.kind != DeclarationKind::Extend)
+            .map(|d| d.kind)
+    }
+
+    /// The template `name`. A `template extend` is not an instantiation
+    /// target: its entries match, they do not bind a new instance.
+    fn template(self, name: &str) -> Option<&'d Declaration> {
+        self.model.last_declaration(self.list, name, |d| {
+            !d.template_params.is_empty() && d.template_extend.is_none()
+        })
+    }
+
+    /// The static members `Type::member` can name in `type_name`; `None`
+    /// when no declaration has that name.
+    fn static_names(self, type_name: &str) -> Option<StaticNames<'d>> {
+        let mut names: Option<StaticNames> = None;
+        for declaration in self.model.declarations_named(self.list, type_name) {
+            if is_global_pseudo(declaration) {
+                continue;
+            }
+            let entry = names.get_or_insert_with(StaticNames::default);
+            for member in &declaration.members {
+                match member {
+                    Member::Field(field) if field.is_static => {
+                        entry.fields.insert(field.name.as_str());
+                    }
+                    Member::Method(method) if method.is_static => {
+                        entry.methods.insert(method.name.as_str());
+                    }
+                    Member::Event(event) if event.is_static => {
+                        entry.events.insert(event.name.as_str());
+                    }
+                    _ => {}
                 }
-                Member::Method(method) if method.is_static => {
-                    entry.methods.insert(method.name.as_str());
-                }
-                Member::Event(event) if event.is_static => {
-                    entry.events.insert(event.name.as_str());
-                }
-                _ => {}
             }
         }
+        names
     }
-    names
+
+    /// Whether `field` is a `~` field of the last block named `type_name`.
+    fn is_rgf_field(self, type_name: &str, field: &str) -> bool {
+        self.model
+            .last_declaration(self.list, type_name, |_| true)
+            .is_some_and(|d| own_rgf_names(d).contains(field))
+    }
 }
 
 /// The keyed-list key restrictions (clause 5.2.11): the key may not be
@@ -2346,11 +2236,7 @@ fn static_member_names<'a>(declarations: &'a [Declaration]) -> BTreeMap<&'a str,
 /// whole-element key (`key:it`) is a struct key and stays legal. This
 /// subset's type grammar has no set type spelling, so the list shape
 /// is the one this check can see.
-fn check_keyed_list_key(
-    ty: &TypeExpr,
-    declarations: &[Declaration],
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_keyed_list_key(ty: &TypeExpr, decls: Decls, diagnostics: &mut Vec<Diagnostic>) {
     let TypeExpr::List {
         element,
         key: Some(key),
@@ -2368,16 +2254,9 @@ fn check_keyed_list_key(
     else {
         return;
     };
-    let element_field = declarations
-        .iter()
-        .filter(|d| d.name == element_name.as_str())
-        .flat_map(|d| {
-            d.members.iter().filter_map(|member| match member {
-                Member::Field(field) => Some(field),
-                _ => None,
-            })
-        })
-        .find(|field| field.name == field_name);
+    let element_field = decls
+        .model
+        .top_level_field(decls.list, element_name, field_name);
     let Some(element_field) = element_field else {
         return;
     };
@@ -2995,11 +2874,9 @@ fn reject_atomic_waits(
 /// target rule (18.6, E0130): per declaration name, the set of its
 /// range-generated field names, plus the enclosing declaration's own.
 struct StatementScope<'a> {
-    declared: &'a crate::resolve::ResolveModel,
-    struct_fields: &'a BTreeMap<&'a str, Vec<(&'a str, &'a TypeExpr)>>,
+    decls: Decls<'a>,
     own_fields: &'a BTreeMap<&'a str, &'a TypeExpr>,
     iface: &'a IfaceCtx<'a>,
-    rgf_fields: &'a BTreeMap<&'a str, BTreeSet<&'a str>>,
     own_rgf: &'a BTreeSet<&'a str>,
     templates: &'a TemplateCtx<'a>,
 }
@@ -3008,13 +2885,13 @@ struct StatementScope<'a> {
 /// interface-assignment rule (clause 5.4.4.4): which names are
 /// interfaces, and whether a struct type implements one.
 struct IfaceCtx<'a> {
-    interfaces: &'a BTreeMap<&'a str, &'a Declaration>,
+    decls: Decls<'a>,
     struct_impls: &'a BTreeMap<&'a str, Vec<String>>,
 }
 
 impl<'a> IfaceCtx<'a> {
     fn is_interface(&self, name: &str) -> bool {
-        self.interfaces.contains_key(name)
+        self.decls.interface(name).is_some()
     }
 
     /// Whether struct type `struct_name` implements interface `iface`:
@@ -3041,7 +2918,7 @@ impl<'a> IfaceCtx<'a> {
             if current == target {
                 return true;
             }
-            if let Some(declaration) = self.interfaces.get(current.as_str()) {
+            if let Some(declaration) = self.decls.interface(&current) {
                 for (base, _) in &declaration.bases {
                     if let Some(base_name) = base.declared_name() {
                         stack.push(base_name.to_owned());
@@ -3084,12 +2961,12 @@ fn check_statements<'a>(
                     ));
                 }
                 if let Some(ty) = ty {
-                    check_named_type(ty, scope.declared, scope.templates, diagnostics);
+                    check_named_type(ty, scope.templates, diagnostics);
                     check_long_subtype(ty, false, diagnostics);
                     let type_scope = TypeScope {
                         locals,
                         own_fields: scope.own_fields,
-                        struct_fields: scope.struct_fields,
+                        decls: scope.decls,
                     };
                     check_type_static_types(ty, &type_scope, diagnostics);
                     check_interface_var_initializer(ty, init, scope, diagnostics);
@@ -3200,7 +3077,7 @@ fn check_statements<'a>(
 struct TypeScope<'a> {
     locals: &'a BTreeMap<&'a str, &'a TypeExpr>,
     own_fields: &'a BTreeMap<&'a str, &'a TypeExpr>,
-    struct_fields: &'a BTreeMap<&'a str, Vec<(&'a str, &'a TypeExpr)>>,
+    decls: Decls<'a>,
 }
 
 /// The static type of a `typeof()`/`typeof_item()` argument against the
@@ -3224,11 +3101,11 @@ fn static_type_of(expr: &Expr, scope: &TypeScope) -> Option<TypeExpr> {
             // table; the chain recurses (`a.b.c`).
             let base = static_type_of(object, scope)?;
             let type_name = struct_like_name(&base)?;
-            let fields = scope.struct_fields.get(type_name.as_str())?;
-            fields
-                .iter()
-                .find(|(field, _)| *field == name.as_str())
-                .map(|(_, ty)| (*ty).clone())
+            scope
+                .decls
+                .model
+                .declared_field_type(&type_name, name)
+                .cloned()
         }
         // A literal's static type is its predefined scalar base; the
         // unsized and sized numeric literals are `int` at this stage.
@@ -3352,15 +3229,9 @@ fn rgf_target_through_type(ty: &TypeExpr, rest: &[&str], scope: &StatementScope)
         return Some(false);
     }
     let type_name = struct_like_name(ty)?;
-    let fields = scope.struct_fields.get(type_name.as_str())?;
-    let (_, field_ty) = fields.iter().find(|(field, _)| *field == rest[0])?;
+    let field_ty = scope.decls.model.declared_field_type(&type_name, rest[0])?;
     if rest.len() == 1 {
-        return Some(
-            scope
-                .rgf_fields
-                .get(type_name.as_str())
-                .is_some_and(|set| set.contains(rest[0])),
-        );
+        return Some(scope.decls.is_rgf_field(&type_name, rest[0]));
     }
     rgf_target_through_type(field_ty, &rest[1..], scope)
 }
@@ -3465,15 +3336,11 @@ fn check_type_static_types(ty: &TypeExpr, scope: &TypeScope, diagnostics: &mut V
     }
 }
 
-fn check_named_type(
-    ty: &TypeExpr,
-    declared: &crate::resolve::ResolveModel,
-    templates: &TemplateCtx,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+fn check_named_type(ty: &TypeExpr, templates: &TemplateCtx, diagnostics: &mut Vec<Diagnostic>) {
     match ty {
         TypeExpr::Named { name, span } => {
-            if !declared.is_type_declared(name.as_str()) && !crate::builtins::is_builtin_type(name)
+            if !templates.decls.model.is_type_declared(name)
+                && !crate::builtins::is_builtin_type(name)
             {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
@@ -3483,14 +3350,10 @@ fn check_named_type(
                 ));
             }
         }
-        TypeExpr::List { element, .. } => {
-            check_named_type(element, declared, templates, diagnostics)
-        }
+        TypeExpr::List { element, .. } => check_named_type(element, templates, diagnostics),
         // A when-qualified type resolves if its base resolves (6.7 —
         // the subtype itself is checked at elaboration).
-        TypeExpr::WhenQualified { base, .. } => {
-            check_named_type(base, declared, templates, diagnostics)
-        }
+        TypeExpr::WhenQualified { base, .. } => check_named_type(base, templates, diagnostics),
         // A template instantiation checks its template name, each
         // argument, and — clause 8.5 — the actuals against the
         // declaration's parameters: a value actual must be a constant
@@ -3498,7 +3361,7 @@ fn check_named_type(
         // comply with the parameter's category (8.5.3), and the whole
         // instance must satisfy the declaration's `conditions`.
         TypeExpr::TemplateRef { name, args, span } => {
-            if !declared.is_type_declared(name.as_str()) {
+            if !templates.decls.model.is_type_declared(name) {
                 diagnostics.push(Diagnostic::new(
                     "E0203",
                     format!("unknown template '{name}'"),
@@ -3510,7 +3373,7 @@ fn check_named_type(
             // constant, not a type — a `define` reference there is not
             // an unknown-type error (the constant check is
             // `check_template_instance`'s E0313).
-            let value_positions: Vec<bool> = match templates.templates.get(name.as_str()) {
+            let value_positions: Vec<bool> = match templates.decls.template(name) {
                 Some(template) => template
                     .template_params
                     .iter()
@@ -3527,7 +3390,7 @@ fn check_named_type(
                 if value_positions.get(index).copied().unwrap_or(false) && names_define {
                     continue;
                 }
-                check_named_type(arg, declared, templates, diagnostics);
+                check_named_type(arg, templates, diagnostics);
             }
             check_template_instance(name, args, *span, templates, diagnostics);
         }
@@ -3544,14 +3407,10 @@ fn check_named_type(
     }
 }
 
-/// The template declarations (by name), the file's declarations and
-/// `define` constants the instantiation-site checks read (clauses
-/// 8.5.2–8.5.4). A `template extend` is not an instantiation target —
-/// its entries match, they do not bind a new instance.
+/// The declarations and `define` constants the instantiation-site checks
+/// read (clauses 8.5.2–8.5.4).
 struct TemplateCtx<'d> {
-    declarations: &'d [Declaration],
-    names: &'d crate::resolve::ResolveModel,
-    templates: BTreeMap<&'d str, &'d Declaration>,
+    decls: Decls<'d>,
     defines: BTreeMap<String, Expr>,
 }
 
@@ -3569,13 +3428,13 @@ fn check_template_instance(
     templates: &TemplateCtx,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Some(template) = templates.templates.get(name) else {
+    let Some(template) = templates.decls.template(name) else {
         return;
     };
     let mut queue = Vec::new();
     let Some(binding) = crate::elab::bind_template_actuals(
-        templates.declarations,
-        templates.names,
+        templates.decls.list,
+        templates.decls.model,
         template,
         args,
         &templates.defines,
@@ -3599,7 +3458,7 @@ fn check_template_instance(
                             crate::elab::value_constant_matches_type(
                                 &value,
                                 scalar,
-                                templates.declarations,
+                                templates.decls.list,
                             )
                         })
                 });
@@ -3628,7 +3487,9 @@ fn check_template_instance(
                 // where a type is expected is its own mismatch.
                 let category = param.category.as_deref().unwrap_or("type");
                 let is_value = matches!(actual, TypeExpr::Value { .. });
-                if is_value || !crate::elab::actual_in_category(actual, category, templates.names) {
+                if is_value
+                    || !crate::elab::actual_in_category(actual, category, templates.decls.model)
+                {
                     let rendered = actual.render();
                     diagnostics.push(Diagnostic::new(
                         "E0315",
@@ -3655,6 +3516,7 @@ fn check_template_instance(
             &binding.types,
             &binding.values,
             &templates.defines,
+            templates.decls.model,
             &mut condition_queue,
         );
         if matches!(
@@ -3768,7 +3630,7 @@ fn check_long_subtype(ty: &TypeExpr, ranged: bool, diagnostics: &mut Vec<Diagnos
 /// to. Reported as `E0132` at the numeric_type's name.
 fn check_numeric_type_base(
     declaration: &Declaration,
-    kinds: &BTreeMap<&str, DeclarationKind>,
+    decls: Decls,
     struct_impls: &BTreeMap<&str, Vec<String>>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -3783,7 +3645,7 @@ fn check_numeric_type_base(
         return;
     };
     let is_struct = matches!(
-        kinds.get(base),
+        decls.kind(base),
         Some(DeclarationKind::Struct | DeclarationKind::Unit)
     );
     let implements_numeric_i = struct_impls
@@ -3823,7 +3685,7 @@ fn check_numeric_type_base(
 fn check_named_subtype(
     underlying: &TypeExpr,
     ranged: bool,
-    kinds: &BTreeMap<&str, DeclarationKind>,
+    decls: Decls,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let TypeExpr::Named { name, span } = underlying else {
@@ -3832,7 +3694,7 @@ fn check_named_subtype(
     if !ranged {
         return;
     }
-    let what = if kinds.get(name.as_str()) == Some(&DeclarationKind::NumericType) {
+    let what = if decls.kind(name) == Some(DeclarationKind::NumericType) {
         format!("custom numeric type '{name}'")
     } else {
         format!("'{name}'")

@@ -12,8 +12,10 @@ Still ahead of the code: a typed IR, and simulator bindings beyond the
 xezim bridge (VHPI among them). Shadow models for name resolution
 (`src/resolve.rs`) and event timelines (`src/timeline.rs`) exist with unit
 tests. One name-resolution model per program is shared by the checker,
-elaboration and interpreter and answers some of their lookups (TS-01 is
-partial). The timeline model drives temporal
+elaboration and interpreter. Checking and elaboration take declarations
+from it (TS-12), and the type pass binds every value use through it
+(TS-01, `src/resolve/uses.rs`); run-time identity does not use it yet
+(TS-13). The timeline model drives temporal
 execution: the global `temporal_log` was retired in wave 38 and monitors
 read through timeline cursors. The library compiles for wasm32; a
 browser sandbox API for single sources and multi-file bundles runs in
@@ -228,7 +230,7 @@ disposable workers (see
   traversal also reports E0221-E0223. Unknown kinds, define constants and
   composite-valued sources remain conservative. Group extensions use the
   final effective options. Scopes are discarded before checking methods
-  and other types. This does not add complete name resolution or type
+  and other types. This does not add complete type
   checking for every option/expression form. Supported option syntax and
   unit scopes are checked during elaboration. Typed method parameters bind within their method scope.
   Local `var x := e` declarations retain known initializer kinds,
@@ -862,7 +864,7 @@ Two diagnostics explain most of the current boundary behavior:
 
 ## Remaining boundaries (the detailed behavior inventory is in STATUS.md):
 
-- Full name resolution, signatures, flow-sensitive/bidirectional inference,
+- Static name diagnostics, signatures, flow-sensitive/bidirectional inference,
   operand narrowing and pre-elaboration type-expression checking. Explicit
   guard binding facts and retained type-expression scopes are implemented.
   The conservative

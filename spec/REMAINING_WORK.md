@@ -12,7 +12,11 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** TS-01 was split into TS-01, TS-11, TS-12 and TS-13 (planning
+**Progress.** Wave 52 completed TS-01 (every value use is bound in the type
+pass): 106 of 143 tasks (74.1%) are checked and the 85% goal needs 122, 16
+more. Wave 51 completed TS-12 (declaration and composition lookups
+through the shared model): 105 of 143 tasks (73.4%) are checked and the 85%
+goal needs 122, 17 more. Before it, TS-01 was split into TS-01, TS-11, TS-12 and TS-13 (planning
 only; nothing was implemented or ticked). The total moved from 140 to 143 and
 the checked share from 104 of 140 (74.3%) to 104 of 143 (72.7%). The whole
 1.6-point drop comes from restructuring. The 85% goal now needs 122 checked,
@@ -58,19 +62,19 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 39 tasks are open,
-27 of them have at least one unchecked dependency, and 12 have all
-dependencies met. Of those 12, 7 are repo-internal (TS-01, TS-12, COV-01,
-HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally (QUAL-01,
-WEB-03, WEB-06, LANG-11, LANG-17). TS-01 still has 21 open tasks behind it,
-directly or transitively, and TS-02 has 17.
+**What blocks 85%.** Counted from this file's task list: 37 tasks are open,
+23 of them have at least one unchecked dependency, and 14 have all
+dependencies met. Of those 14, 9 are repo-internal (TS-02, TS-11, TS-13,
+LANG-06, COV-01, HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally
+(QUAL-01, WEB-03, WEB-06, LANG-11, LANG-17). TS-02 has 17 open tasks behind
+it, directly or transitively.
 Eleven open tasks wait on things outside the repository:
 QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
 QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security review);
 WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source); and LANG-11
 (a name audit that needs a lawful source). If every other open task were
 completed, the ceiling would be 132 of 143 (92.3%), so 85% is still
-reachable, but it takes 18 of the 28 repo-internal open tasks. COV-01 also
+reachable, but it takes 16 of the 26 repo-internal open tasks. COV-01 also
 lacks a lawful source for `never`, STD-03 for its remaining message-manager
 and transaction-recording parts, and HDL-01 needs an independently available
 VHPI simulator. Without those three the ceiling is 129 of 143 (90.2%).
@@ -135,7 +139,7 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
 `docs/ARCHITECTURE.md` (“Remaining boundaries”),
 `docs/ROADMAP.md` (M1 symbol-resolution item).
 
-- [ ] **TS-01 (M): Bind every value use in the type pass.** First of the four
+- [x] **TS-01 (M): Bind every value use in the type pass.** First of the four
   parts of the former "implement a full name-resolution pass" task; TS-11,
   TS-12 and TS-13 hold the rest of that scope. Together they resolve type,
   field, method, parameter, local, enumeral, static, imported and qualified
@@ -231,11 +235,26 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
     literals, predefined-method arguments other than the list mutators and
     `keep` forms are not audited for shared enumerands: TS-11;
   - `elab.rs` composition and port checks and `check.rs` member scans
-    compare names, and the `typeof()` field view and the per-file pass in
-    `parser::parse` are separate models: TS-12;
+    compared names, and the `typeof()` field view and the per-file pass in
+    `parser::parse` were separate models: TS-12, completed in wave 51;
   - the interpreter walks its own scope order for locals and fields, runtime
     storage and event identity are keyed by strings, and fallback removal
     (slice 6) is incomplete: TS-13.
+  Completed in wave 52: `src/resolve/uses.rs` holds the locals of the
+  running body under the interpreter's frame rules, and the type pass takes
+  the binding of every value use from it and from the composed model,
+  per receiver type, in place of its own name-keyed scopes.
+  `typing::bind_value_uses` returns the table, including predefined names,
+  `it`, `index`, `result`, captures, loop items and coverage sources.
+  `tests/value_uses.rs` checks that every value use in the `tests/fixtures/`
+  and `examples/` files that pass parsing and declaration checks is
+  resolved, ambiguous or unresolved with a reason (names no declaration
+  supplies are listed by file), and compares bindings with what the
+  interpreter reads. A local stays bound after its block, as at run time, so
+  a use that a declaration may or may not have reached is ambiguous.
+  `parse`, `elab` and `run` output and exit codes over the `.e` files of
+  `tests/fixtures/`, `examples/` and `qualification/probes/` were identical
+  before and after (`--seed 7`, 2706 invocations).
 - [ ] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
   Report the failure cases listed in the Diagnostics section of
   [NAME_RESOLUTION.md](NAME_RESOLUTION.md) from the shared model: unresolved
@@ -247,7 +266,7 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   resolved through module scopes; names that are not statically provable
   stay conservative; and the audited forms bind the same enumerand in the
   checker and at run time.
-- [ ] **TS-12 (M): Resolve declaration and composition lookups through the
+- [x] **TS-12 (M): Resolve declaration and composition lookups through the
   shared model.** Replace the name comparisons in `elab.rs` composition
   (composed-type indices, `when`-view synthesis, template, interface,
   registry and port lookups) and in `check.rs` member, template and
@@ -255,7 +274,23 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   pass in `parser::parse` into the model. **Done when:** checking and
   elaboration take type, member, template, interface, static and port
   declarations from the shared model, no separate or temporary model
-  remains, and existing diagnostics keep their codes and spans.
+  remains, and existing diagnostics keep their codes and spans. Completed in
+  wave 51. `ResolveModel` indexes declarations by name, each block's members
+  and each declaration's module (`src/resolve/declarations.rs`), and indexes
+  composed types while elaboration produces them. `check.rs`, `elab.rs`, the
+  type pass, the coverage constant and schema code and the interpreter's
+  static-call hint query it. `from_composed_fields` and the empty model of
+  template conditions are gone. `parser::parse` returns the model its checks
+  read (`ParseResult::names`, `ParseResult::elaborate`), and source bundles
+  check against the module model of their loaded files. E0321 runs from the
+  model's modules instead of once per parse. `parse`, `elab` and
+  `run --seed 7` gave identical output and exit codes before and after over
+  every `.e` file under `tests/fixtures/`, `examples/` and
+  `qualification/probes/` (2706 invocations). Name matching that stays
+  inside one member list or one composed type is not a declaration lookup and
+  remains: duplicate detection (E0202, E0206, E0302, E0303, E0742) and the
+  pairing of a `keep p.hdl_path() == ".."`, `pack_options()` or
+  `per_inst_cover()` constraint with a port or field of the same block.
 - [ ] **TS-13 (L): Run the interpreter on binding identities.** Use the
   binding chosen for each name for locals, fields, methods, events, ports and
   statics, key runtime member, static and event lookups by `BindingId` and

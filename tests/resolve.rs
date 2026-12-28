@@ -902,7 +902,8 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
     for (path, declarations) in fixture_programs() {
         let elaborated = e1647::elab::elaborate(&declarations);
         let types = &elaborated.types;
-        let fields = ResolveModel::from_composed_fields(types);
+        let mut fields = ResolveModel::new();
+        fields.note_composed_types(types);
         let enums = ResolveModel::from_composed_types(types);
         // What elaboration reads before the composed layer is adopted.
         let declared = ResolveModel::from_declarations(&declarations);
@@ -1524,4 +1525,54 @@ fn inline_enumerand_lookups_match_the_former_scan() {
         }
     });
     assert!(checked > 0);
+}
+
+#[test]
+fn parse_hands_its_model_to_elaboration() {
+    let parsed = e1647::parser::parse(
+        "<'\nstruct base_s { f: int; };\nstruct derived_s like base_s { g: int; };\n'>",
+    );
+    assert!(parsed.diagnostics.is_empty());
+    assert!(parsed.names.is_some());
+    let elaborated = parsed.elaborate();
+    assert_eq!(elaborated.names.pending_type_index("derived_s"), Some(1));
+    assert_eq!(
+        elaborated.names.pending_field_index("derived_s", "g"),
+        Some(1)
+    );
+}
+
+#[test]
+fn annotation_module_scope_is_read_from_the_model() {
+    let files = [
+        ("lib.e", "<'\nannotation @note { text: string; };\n'>"),
+        (
+            "main.e",
+            "<'\nimport lib;\n@note(text = \"ok\")\nstruct s { f: int; };\n'>",
+        ),
+    ];
+    let load = |entry: &str, source: &str| {
+        e1647::imports::load(entry, source, |_, candidate| {
+            files
+                .iter()
+                .find(|(file, _)| *file == candidate)
+                .map(|(file, text)| ((*file).to_owned(), (*text).to_owned()))
+        })
+    };
+    let check = |loaded: &e1647::imports::Loaded| {
+        let names = ResolveModel::from_loaded(loaded);
+        e1647::check::check_declarations_with(&loaded.declarations, &names)
+            .into_iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>()
+    };
+    let loaded = load("main.e", files[1].1);
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert!(check(&loaded).is_empty());
+    // Declared and used in one module.
+    let loaded = load(
+        "own.e",
+        "<'\nannotation @note { text: string; };\n@note(text = \"no\")\nstruct s { f: int; };\n'>",
+    );
+    assert_eq!(check(&loaded), ["E0321"]);
 }

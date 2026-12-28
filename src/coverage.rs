@@ -1162,11 +1162,12 @@ pub fn build_with_config(
     elaborated: &crate::elab::Elaborated,
     config: &CoverageConfig,
 ) -> Vec<TypeCoverage> {
-    build_types(&elaborated.types, config)
+    build_types(&elaborated.types, &elaborated.names, config)
 }
 
 pub(crate) fn build_types(
     types: &[crate::elab::ElaboratedType],
+    names: &crate::resolve::ResolveModel,
     config: &CoverageConfig,
 ) -> Vec<TypeCoverage> {
     // 14.2's NOTE (see [`CoverageConfig::mode`]).
@@ -1188,7 +1189,7 @@ pub(crate) fn build_types(
             let items: Vec<CoverItemData> = decl
                 .items
                 .iter()
-                .filter_map(|item| build_item(item, config, &options, ty, types))
+                .filter_map(|item| build_item(item, config, &options, ty, types, names))
                 .collect();
             let derived = build_derived(decl, config);
             groups.push(CoverGroupData {
@@ -1219,7 +1220,7 @@ pub(crate) fn build_types(
                 base.items.extend(
                     decl.items
                         .iter()
-                        .filter_map(|item| build_item(item, config, options, ty, types)),
+                        .filter_map(|item| build_item(item, config, options, ty, types, names)),
                 );
                 base.derived.extend(build_derived(decl, config));
             }
@@ -1399,6 +1400,7 @@ fn build_item(
     group_options: &GroupOptions,
     owner: &crate::elab::ElaboratedType,
     types: &[crate::elab::ElaboratedType],
+    names: &crate::resolve::ResolveModel,
 ) -> Option<CoverItemData> {
     if item.kind != CoverItemKind::Item {
         // Cross/transition schemas are built separately below.
@@ -1424,8 +1426,8 @@ fn build_item(
         .ok()
         .flatten()
         .unwrap_or(group_options.radix);
-    let enum_domain = coverage_enum(item, owner, types);
-    let scalar_type = coverage_scalar_item_type(item, owner, types);
+    let enum_domain = coverage_enum(item, owner, types, names);
+    let scalar_type = coverage_scalar_item_type(item, owner, types, names);
     let real = matches!(
         &scalar_type,
         Some(TypeExpr::Scalar {
@@ -1799,8 +1801,9 @@ fn coverage_enum(
     item: &CoverItemDecl,
     owner: &crate::elab::ElaboratedType,
     types: &[crate::elab::ElaboratedType],
+    resolved: &crate::resolve::ResolveModel,
 ) -> Option<CoverageEnum> {
-    let mut ty = coverage_item_type(item, owner)?;
+    let mut ty = coverage_item_type(item, owner, resolved)?;
     for _ in 0..=64 {
         match ty {
             TypeExpr::InlineEnum { names, .. } if !names.is_empty() => {
@@ -1810,7 +1813,7 @@ fn coverage_enum(
                 });
             }
             TypeExpr::Named { name, .. } => {
-                let declared = types.iter().find(|ty| ty.name == *name)?;
+                let declared = resolved.composed_type(types, name)?;
                 if !declared.enumerals.is_empty() {
                     return Some(CoverageEnum {
                         type_name: name.clone(),
@@ -1832,13 +1835,13 @@ fn coverage_enum(
 fn coverage_item_type<'a>(
     item: &'a CoverItemDecl,
     owner: &'a crate::elab::ElaboratedType,
+    names: &crate::resolve::ResolveModel,
 ) -> Option<&'a TypeExpr> {
     item.ty.as_ref().or_else(|| {
         let (name, _) = item.names.first()?;
-        owner
-            .fields
-            .iter()
-            .find(|field| field.name == *name)
+        names
+            .pending_field_index(&owner.name, name)
+            .and_then(|position| owner.fields.get(position))
             .map(|field| &field.ty)
     })
 }
@@ -1847,21 +1850,21 @@ fn coverage_scalar_item_type(
     item: &CoverItemDecl,
     owner: &crate::elab::ElaboratedType,
     types: &[crate::elab::ElaboratedType],
+    resolved: &crate::resolve::ResolveModel,
 ) -> Option<TypeExpr> {
-    let mut ty = coverage_item_type(item, owner)?;
+    let mut ty = coverage_item_type(item, owner, resolved)?;
     for _ in 0..=64 {
         match ty {
             TypeExpr::Scalar { .. } => {
                 return Some(
-                    constants::scalar_type(types, &owner.name, ty).unwrap_or_else(|| ty.clone()),
+                    constants::scalar_type(types, resolved, &owner.name, ty)
+                        .unwrap_or_else(|| ty.clone()),
                 );
             }
             TypeExpr::Named { name, .. } => {
-                ty = types
-                    .iter()
-                    .find(|entry| {
-                        entry.name == *name && entry.kind == crate::ast::DeclarationKind::Type
-                    })?
+                ty = resolved
+                    .composed_type(types, name)
+                    .filter(|entry| entry.kind == crate::ast::DeclarationKind::Type)?
                     .underlying
                     .as_ref()?;
             }
@@ -2697,6 +2700,7 @@ fn validate_source_graph(
 /// so inherited and extended groups use the same scope as execution.
 pub(crate) fn validate_types(
     types: &[crate::elab::ElaboratedType],
+    names: &crate::resolve::ResolveModel,
     defines: &BTreeMap<String, Expr>,
 ) -> Vec<crate::diagnostic::Diagnostic> {
     let mut diagnostics = Vec::new();
@@ -2730,9 +2734,9 @@ pub(crate) fn validate_types(
                 }
             };
             if let Some(scope) = &options.unit_scope {
-                if !types
-                    .iter()
-                    .any(|ty| &ty.name == scope && ty.kind == crate::ast::DeclarationKind::Unit)
+                if names
+                    .composed_type(types, scope)
+                    .is_none_or(|ty| ty.kind != crate::ast::DeclarationKind::Unit)
                 {
                     diagnostics.push(crate::diagnostic::Diagnostic::new(
                         "E0224",
@@ -2772,7 +2776,7 @@ pub(crate) fn validate_types(
                 if item.kind == CoverItemKind::Item
                     && let Some(tokens) = option_value(&item.using, "ranges")
                 {
-                    let scalar_type = coverage_scalar_item_type(item, ty, types);
+                    let scalar_type = coverage_scalar_item_type(item, ty, types, names);
                     let unsupported = match &scalar_type {
                         Some(TypeExpr::Scalar {
                             base: ScalarBase::String,
@@ -2785,7 +2789,7 @@ pub(crate) fn validate_types(
                     } else if let Err(diagnostic) = parse_ranges(
                         &item.using,
                         CoverageRadix::default(),
-                        coverage_enum(item, ty, types).as_ref(),
+                        coverage_enum(item, ty, types, names).as_ref(),
                         matches!(
                             scalar_type,
                             Some(TypeExpr::Scalar {

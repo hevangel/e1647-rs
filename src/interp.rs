@@ -3313,17 +3313,10 @@ fn resolve_method_blocks<'a>(
         .filter(|method| method.name == name)
         .collect();
     if blocks.is_empty() {
-        if let Some(owner) = types.iter().find(|ty| {
-            ty.methods
-                .iter()
-                .any(|method| method.is_static && method.name == name)
-        }) {
+        if let Some(owner) = names.first_static_method_owner(name) {
             return Err(ExecError::new(
                 "E0401",
-                format!(
-                    "static method '{name}' on '{}' must be called as {}::{name}",
-                    owner.name, owner.name
-                ),
+                format!("static method '{name}' on '{owner}' must be called as {owner}::{name}"),
                 span.0,
                 span.1,
             ));
@@ -12912,7 +12905,7 @@ impl<'a> Interp<'a> {
                 mode: true,
                 ..config.clone()
             };
-            self.coverage = crate::coverage::build_types(self.types, &schema_config);
+            self.coverage = crate::coverage::build_types(self.types, self.names, &schema_config);
             self.apply_per_inst_for_struct();
             self.overall_grade = None;
         }
@@ -23493,7 +23486,7 @@ impl<'a> Interp<'a> {
             .or(self.static_context.as_deref())
             .unwrap_or("");
         let resolve = |owner: &str, ty: &TypeExpr| {
-            crate::coverage::constant_scalar_type(self.types, owner, ty)
+            crate::coverage::constant_scalar_type(self.types, self.names, owner, ty)
                 .unwrap_or_else(|| ty.clone())
         };
         match expr {
@@ -26336,6 +26329,11 @@ const MAX_UINT_VALUE: i128 = (1i128 << 32) - 1;
 const UNDEF: i128 = -1;
 
 /// Named numeric constants used in ordinary expressions and select choices.
+/// Whether `name` is a predefined check effect (16.3.6).
+pub(crate) fn is_check_effect(name: &str) -> bool {
+    CHECK_EFFECT_NAMES.contains(&name)
+}
+
 pub(crate) fn predefined_constant(name: &str) -> Option<i128> {
     match name {
         "MAX_UINT" => Some((1i128 << 32) - 1),

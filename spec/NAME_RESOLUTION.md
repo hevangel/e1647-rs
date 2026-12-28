@@ -245,24 +245,47 @@ and recorded in the task docs. Required cases:
   `enumerand_type_name` answers only for unambiguous names, so the type
   pass no longer picks a different type from the interpreter.
 
+### Wave 52: value uses (TS-01)
+
+`typing.rs` takes the binding of every value use from `resolve::uses` and
+the composed layer. The declaration layer's block scopes (`resolve_use`)
+are not the rule here, because the interpreter keeps one flat frame per
+method, `on` block or `exec` block:
+
+- a local, loop item or `is a` binding stays bound after its block, and
+  shadows fields, statics and enumerands once its declaration has run;
+- where it may or may not have run (a branch, a loop body that reads it
+  before the declaration, a zero-iteration loop), the use is ambiguous
+  between the local and what the name would otherwise reach;
+- `evaluate` results, list-routine `it`/`index` and `do .. keeping` scopes
+  are restored afterwards; `new .. with` and each new body start empty.
+
+`UseTable` adds bindings for predefined names, defines, captures, `result`,
+`inst` and coverage sources after the model's ids. A use is recorded per
+composed receiver type, since inherited, `when`-view and template copies
+share source positions. Constants that elaboration folds and template
+bodies with no instance take the declaration layer's resolution. The
+remaining reasons for an unresolved use are in `resolve/uses.rs`; TS-11
+turns them into diagnostics where that is provable.
+
 ### Wave 50: one lookup category at a time
 
-Each category below now takes its by-name declaration lookups from the
-shared model. All four sub-tasks stay open; the last column names the owner
-of what is still outside the model.
+Each category below takes its by-name declaration lookups from the shared
+model. TS-12 is complete (wave 51); the last column names the owner of what
+is still outside the model.
 
 | Category | Moved to the model | Still outside it | Owner |
 |---|---|---|---|
 | Events | instance and static event declaration checks (interpreter and type pass); the static event registry is indexed | run-time event identity is a string key; `on` blocks, monitors and timelines match by that key | TS-13 |
-| Ports | port by name on an instance (nominal type and `when` views), with `PortInfo::name_span` linking to the declaration | type-level `keep bind` collection and `classify_keep` compare names within one type; `elab.rs` port checks; bound sets are keyed by port name | TS-12 (checks), TS-13 (bound sets) |
-| Static registries | static fields, methods and events in the interpreter and type pass, and inherited static method owners | the static value store is keyed by type and field name; `elab.rs` conformance checks scan the registry | TS-12 (conformance scans), TS-13 (value store) |
-| Templates | template declaration by name in elaboration | `check.rs` keeps its own template map; the elaborator's composed-type indices are string lookups | TS-12 |
-| Fields | composed field by name in the type pass; `when`-view field slots | run-time storage is `(name, value)` pairs; `elab.rs` and `check.rs` scan member lists | TS-12 (member scans), TS-13 (storage) |
-| Methods | method layers and typed method lookup | `is_static`/`modifier` selection compares names inside the layer; the E0401 static-call hint scans all types; `elab.rs` composition | TS-12 (composition, hint), TS-13 (layer selection) |
-| Bare identifiers | inline field enumerals | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-01 (type pass), TS-13 (interpreter) |
+| Ports | port by name on an instance (nominal type and `when` views), with `PortInfo::name_span` linking to the declaration; `elab.rs` and type-pass port checks (wave 51) | `classify_keep` and type-level `keep bind` collection compare names at run time; bound sets are keyed by port name | TS-13 |
+| Static registries | static fields, methods and events in the interpreter and type pass, inherited static method owners, `elab.rs` conformance scans and static prototypes (wave 51) | the static value store is keyed by type and field name | TS-13 |
+| Templates | template declaration by name in elaboration and `check.rs`; composed types indexed as elaboration produces them (wave 51) | none for declaration lookups | done |
+| Fields | composed field by name in the type pass, elaboration and coverage constants; `when`-view field slots; block members in `check.rs` (wave 51) | run-time storage is `(name, value)` pairs | TS-13 |
+| Methods | method layers, typed method lookup, prototypes and the static-call hint (wave 51) | `is_static`/`modifier` selection compares names inside the layer at run time | TS-13 |
+| Bare identifiers | inline field enumerals; every value use in the type pass (wave 52) | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-13 |
 | Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited | TS-11 |
 | Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) | TS-11 |
-| Temporary models | `typeof()` uses one composed-field view per elaboration | that view is still separate from the shared model; declaration checks run by `parser::parse` build their own | TS-12 |
+| Temporary models | wave 51 removed the `typeof()` field view and the empty model of template conditions; `parser::parse` returns the model its checks read | `elab::elaborate` and `check::check_declarations` build a model for a caller that has none | done |
 
 A static unknown-identifier diagnostic needs more than
 `unresolved_use_references`. Over the `tests/fixtures/` and `examples/`
@@ -272,6 +295,14 @@ levels and coverage option words. The model needs a namespace of
 predefined names, and scopes for `it`, `index`, `result` and capture
 variables, before an unresolved reference can be an error. Some fixtures
 also require unknown names to stay unchecked.
+
+Wave 51 completed TS-12. `src/resolve/declarations.rs` holds the queries:
+declaration positions by name, block members, the module of each
+declaration and the composed types indexed during elaboration. Queries that
+return declarations take the list the model was built from. Where a
+duplicate name changed which declaration a former table kept, the query
+keeps that rule (`first_declaration` or `last_declaration`), so diagnostics
+on erroneous sources do not move.
 
 ## Test matrix
 

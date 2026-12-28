@@ -2281,20 +2281,37 @@ fn evaluate_parses_type_variable_and_body() {
 // `main.rs`; the library surface has no import driver of its own).
 
 /// The composed two-module file: `imported`'s declarations splice in
-/// first (the CLI's load order), the per-file module-scope pass has run
-/// inside each `parse_unchecked`, and the well-formedness pass runs
-/// once over the merged set.
+/// first (the CLI's load order), the per-file module-scope pass sees each
+/// file as its own module, and the well-formedness pass runs once over the
+/// merged set.
 fn parse_two_modules(imported: &str, source: &str) -> e1647::parser::ParseResult {
     let imported = e1647::parser::parse_unchecked(imported);
     let own = e1647::parser::parse_unchecked(source);
-    let mut declarations = imported.declarations;
-    declarations.extend(own.declarations);
+    // Two files are two modules: the model carries which declarations
+    // came from which, as `imports::load` records it.
+    let boundary = imported.declarations.len();
+    let mut loaded = e1647::imports::Loaded::default();
+    loaded.declarations = imported.declarations;
+    loaded.declarations.extend(own.declarations);
+    loaded.modules = [
+        ("imported.e", 0..boundary),
+        ("own.e", boundary..loaded.declarations.len()),
+    ]
+    .map(|(file, declarations)| e1647::imports::LoadedModule {
+        file: file.to_owned(),
+        declarations,
+        imports: Vec::new(),
+    })
+    .into();
+    let names = e1647::resolve::ResolveModel::from_loaded(&loaded);
+    let declarations = loaded.declarations;
     let mut diagnostics = imported.diagnostics;
     diagnostics.extend(own.diagnostics);
-    diagnostics.extend(e1647::check::check_declarations(&declarations));
+    diagnostics.extend(e1647::check::check_declarations_with(&declarations, &names));
     e1647::parser::ParseResult {
         declarations,
         diagnostics,
+        names: Some(names),
     }
 }
 

@@ -178,6 +178,14 @@ constraint reports `E0743` (GEN-12); it is not solved.
 Wave 50: in a list literal and in `add`, `add0`, `push`, `push0` and
 `insert` arguments, a shared enumerand takes the list's element type.
 
+Value uses (TS-01, wave 52): the type pass binds each one as the runtime
+finds it. A local stays bound after the block that declared it, so a later
+use of the name reads the local, not a field, once the declaration has run.
+Where the pass cannot tell whether it ran, the use has a definite kind only
+if every candidate has that kind. A port read by name is no longer treated
+as a same-named enumerand (`E0741`). Unknown names are still reported when
+executed (`E0401`; TS-11).
+
 Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
 path that names no declared event (event definitions, `on`, `expect`,
 `assume`, TCM sampling events, `wait`, `sync`, `emit`); `E0741` for a bare

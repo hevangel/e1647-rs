@@ -839,9 +839,9 @@ impl<'a> Composed<'a> {
 struct Elaborator<'a> {
     declarations: &'a [Declaration],
     /// The declaration layer of the binding model.
-    names: &'a crate::resolve::ResolveModel,
-    base_by_name: BTreeMap<&'a str, usize>,
-    extends_by_target: BTreeMap<&'a str, Vec<usize>>,
+    /// The shared model: every declaration lookup goes through it, and the
+    /// composed types are indexed in it as they are produced.
+    names: crate::resolve::ResolveModel,
     diagnostics: Vec<Diagnostic>,
     reported_fields: BTreeSet<&'a str>,
     reported_methods: BTreeSet<&'a str>,
@@ -860,38 +860,19 @@ pub fn elaborate(declarations: &[Declaration]) -> Elaborated {
 /// returned in [`Elaborated::names`].
 pub fn elaborate_with(
     declarations: &[Declaration],
-    mut names: crate::resolve::ResolveModel,
+    names: crate::resolve::ResolveModel,
 ) -> Elaborated {
-    let mut base_by_name: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut template_extends_by_target: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut annotation_types: BTreeMap<String, bool> = BTreeMap::new();
     let mut method_types: BTreeMap<String, MethodDecl> = BTreeMap::new();
-    for (index, declaration) in declarations.iter().enumerate() {
+    for declaration in declarations {
         match declaration.kind {
-            DeclarationKind::Extend => {
-                // A template extension (8.2) applies per instance at
-                // monomorphization (8.3's NOTE 3) — the template's own
-                // composed members stay extension-free, and a
-                // non-matching instance does not get the extension.
-                if declaration.template_extend.is_some() {
-                    template_extends_by_target
-                        .entry(declaration.name.as_str())
-                        .or_default()
-                        .push(index);
-                } else {
-                    extends_by_target
-                        .entry(declaration.name.as_str())
-                        .or_default()
-                        .push(index);
-                }
-            }
-            DeclarationKind::Struct
+            // `extend` blocks, template extensions and composing bases
+            // are looked up in the shared model as they are needed.
+            DeclarationKind::Extend
+            | DeclarationKind::Struct
             | DeclarationKind::Unit
             | DeclarationKind::Type
-            | DeclarationKind::NumericType => {
-                base_by_name.insert(declaration.name.as_str(), index);
-            }
+            | DeclarationKind::NumericType => {}
             // An interface is not a `like`-composable struct base (the
             // checker rejects `struct S like I` and `extend I`); it
             // composes through its own arm below.
@@ -917,25 +898,26 @@ pub fn elaborate_with(
     // Compose the part of each chain above a parameterized edge
     // after the concrete base has been instantiated. Mark ordinary
     // descendants too, so none copy an incomplete nominal base.
-    let mut deferred_bases: BTreeSet<&str> = base_by_name
+    let composing: Vec<&Declaration> = declarations
         .iter()
-        .filter_map(|(&name, &index)| {
-            matches!(
-                declarations[index].like_type,
-                Some(TypeExpr::TemplateRef { .. })
-            )
-            .then_some(name)
-        })
+        .enumerate()
+        .filter(|(position, d)| names.composing_position(declarations, &d.name) == Some(*position))
+        .map(|(_, d)| d)
+        .collect();
+    let mut deferred_bases: BTreeSet<&str> = composing
+        .iter()
+        .filter(|d| matches!(d.like_type, Some(TypeExpr::TemplateRef { .. })))
+        .map(|d| d.name.as_str())
         .collect();
     loop {
         let previous = deferred_bases.len();
-        for (&name, &index) in &base_by_name {
-            if declarations[index]
+        for declaration in &composing {
+            if declaration
                 .like
                 .as_deref()
                 .is_some_and(|base| deferred_bases.contains(base))
             {
-                deferred_bases.insert(name);
+                deferred_bases.insert(declaration.name.as_str());
             }
         }
         if deferred_bases.len() == previous {
@@ -944,9 +926,7 @@ pub fn elaborate_with(
     }
     let mut elaborator = Elaborator {
         declarations,
-        names: &names,
-        base_by_name,
-        extends_by_target,
+        names,
         diagnostics: Vec::new(),
         reported_fields: BTreeSet::new(),
         reported_methods: BTreeSet::new(),
@@ -1006,14 +986,15 @@ pub fn elaborate_with(
                 let implements = render_implements(
                     &composed.implements,
                     declarations,
-                    &names,
+                    &elaborator.names,
                     &defines,
                     &mut queue,
                 );
                 let mut base = declaration.like.clone();
                 if deferred && declaration.template_params.is_empty() {
                     if let Some(like @ TypeExpr::TemplateRef { .. }) = &declaration.like_type {
-                        let mut ctx = Subst::new(declarations, &names, &defines, &mut queue);
+                        let mut ctx =
+                            Subst::new(declarations, &elaborator.names, &defines, &mut queue);
                         let actual = substitute_type(like, &mut ctx);
                         if let TypeExpr::TemplateRef { name, args, .. } = actual {
                             base = Some(crate::ast::template_instance_name(&name, &args));
@@ -1082,9 +1063,12 @@ pub fn elaborate_with(
                 interface_bases: Vec::new(),
                 // `extend <type>: [..];` appends in load order (EX-14).
                 enumerals: std::iter::once(declaration)
-                    .chain(declarations.iter().filter(|other| {
-                        other.kind == DeclarationKind::Extend && other.name == declaration.name
-                    }))
+                    .chain(
+                        elaborator
+                            .names
+                            .declarations_named(declarations, &declaration.name)
+                            .filter(|other| other.kind == DeclarationKind::Extend),
+                    )
                     .flat_map(|declaration| &declaration.members)
                     .filter_map(|member| match member {
                         Member::Enumeral(enumeral) => Some(enumeral.clone()),
@@ -1134,6 +1118,7 @@ pub fn elaborate_with(
                 fold_interface_methods(
                     &declaration.name,
                     declarations,
+                    &elaborator.names,
                     &mut stack,
                     &mut seen,
                     &mut methods,
@@ -1221,7 +1206,7 @@ pub fn elaborate_with(
     // method bodies and `implementing` entries, and grows with the
     // references substitution uncovers.
     for entry in &mut types {
-        substitute_entry(entry, declarations, &names, &defines, &mut queue);
+        substitute_entry(entry, declarations, &elaborator.names, &defines, &mut queue);
     }
     let mut done: BTreeSet<String> = types.iter().map(|t| t.name.clone()).collect();
     let mut reported_extension_arity: BTreeSet<usize> = BTreeSet::new();
@@ -1232,7 +1217,10 @@ pub fn elaborate_with(
         if budget == 0 {
             break;
         }
-        let Some(template) = names.template_declaration(declarations, &template_name) else {
+        let Some(template) = elaborator
+            .names
+            .template_declaration(declarations, &template_name)
+        else {
             // Not a template (or the reference targets a template
             // extension's name): mark the written spelling done so the
             // same occurrence does not retry.
@@ -1243,9 +1231,14 @@ pub fn elaborate_with(
         // (8.3's trailing-omission rule with 8.5.4's derived defaults).
         // A parameter with neither is not provided for — the instance
         // is skipped, honestly.
-        let Some(binding) =
-            bind_template_actuals(declarations, &names, template, &args, &defines, &mut queue)
-        else {
+        let Some(binding) = bind_template_actuals(
+            declarations,
+            &elaborator.names,
+            template,
+            &args,
+            &defines,
+            &mut queue,
+        ) else {
             continue;
         };
         let canonical = crate::ast::template_instance_name(&template_name, &binding.actuals);
@@ -1264,7 +1257,7 @@ pub fn elaborate_with(
             let mut stack: Vec<String> = Vec::new();
             let mut ctx = Subst {
                 declarations,
-                names: &names,
+                names: &elaborator.names,
                 types: binding.types.clone(),
                 values: binding.values.clone(),
                 defines: &defines,
@@ -1286,6 +1279,7 @@ pub fn elaborate_with(
                 fold_interface_methods(
                     &base_name,
                     declarations,
+                    &elaborator.names,
                     &mut stack,
                     &mut seen,
                     &mut methods,
@@ -1333,7 +1327,7 @@ pub fn elaborate_with(
         if template.kind == DeclarationKind::NumericType {
             let mut ctx = Subst {
                 declarations,
-                names: &names,
+                names: &elaborator.names,
                 types: binding.types.clone(),
                 values: binding.values.clone(),
                 defines: &defines,
@@ -1366,16 +1360,16 @@ pub fn elaborate_with(
             });
             continue;
         }
+        let mut stack = Vec::new();
+        let composed = elaborator.compose(template.name.as_str(), &mut stack);
         let mut ctx = Subst {
             declarations,
-            names: &names,
+            names: &elaborator.names,
             types: binding.types.clone(),
             values: binding.values.clone(),
             defines: &defines,
             queue: &mut queue,
         };
-        let mut stack = Vec::new();
-        let composed = elaborator.compose(template.name.as_str(), &mut stack);
         let mut fields = Vec::new();
         for (field, _) in composed.fields {
             let mut owned = field.clone();
@@ -1448,10 +1442,10 @@ pub fn elaborate_with(
         // extension's own formals (its tags may differ from the
         // template's) and append; a non-matching one does not apply
         // at all.
-        let extension_indices = template_extends_by_target
-            .get(template.name.as_str())
-            .cloned()
-            .unwrap_or_default();
+        let extension_indices =
+            elaborator
+                .names
+                .extension_positions(declarations, &template.name, true);
         for extension_index in extension_indices {
             let extension = &declarations[extension_index];
             let Some(spec) = &extension.template_extend else {
@@ -1477,7 +1471,7 @@ pub fn elaborate_with(
                 &spec.entries,
                 &binding.actuals,
                 declarations,
-                &names,
+                &elaborator.names,
                 &defines,
             ) else {
                 continue;
@@ -1491,7 +1485,7 @@ pub fn elaborate_with(
                 let mut queue = Vec::new();
                 let mut extension_ctx = Subst {
                     declarations,
-                    names: &names,
+                    names: &elaborator.names,
                     types: extension_types.clone(),
                     values: extension_values.clone(),
                     defines: &defines,
@@ -1509,7 +1503,7 @@ pub fn elaborate_with(
             let mut extension_queue = Vec::new();
             let mut extension_ctx = Subst {
                 declarations,
-                names: &names,
+                names: &elaborator.names,
                 types: extension_types,
                 values: extension_values,
                 defines: &defines,
@@ -1580,7 +1574,7 @@ pub fn elaborate_with(
         // (enqueued above, materialized by the worklist).
         let mut base_ctx = Subst {
             declarations,
-            names: &names,
+            names: &elaborator.names,
             types: binding.types.clone(),
             values: binding.values.clone(),
             defines: &defines,
@@ -1629,8 +1623,9 @@ pub fn elaborate_with(
         concrete_instances.push(instance);
     }
     elaborator.compose_parameterized_bases(&mut types, &parameterized_bases);
-    elaborator.synthesize_when_views(&mut types, &names, initial_views, &mut when_budget);
-    elaborator.synthesize_when_views(&mut types, &names, concrete_instances, &mut when_budget);
+    elaborator.names.note_composed_types(&types);
+    elaborator.synthesize_when_views(&mut types, initial_views, &mut when_budget);
+    elaborator.synthesize_when_views(&mut types, concrete_instances, &mut when_budget);
     // 6.7 with 5.9: two final passes over the composed types.
     // (a) every when-qualified type spelling used in a type position
     //     names a subtype view; a spelling without a when-block view
@@ -1639,7 +1634,7 @@ pub fn elaborate_with(
     //     spelling's words resolved as the view's determinants.
     // (b) the `typeof()`/`typeof_item()` placeholders (5.9) resolve
     //     against the composed types and rewrite in place.
-    finalize_type_positions(&mut types, &names);
+    finalize_type_positions(&mut types, &mut elaborator.names);
     let defines = collect_defines(declarations);
     // Recover sequence declarations from the parser's synthesized
     // `<name>.item` / `<name>.created_driver` / `<name>.created_kind`
@@ -1682,12 +1677,17 @@ pub fn elaborate_with(
     // monomorphized types, so they join no when-synthesis or
     // monomorphization worklist; a file-declared name of the same kind
     // shadows the builtin (the synthesized entry is skipped).
-    compose_builtin_numeric_interfaces(&mut types);
+    compose_builtin_numeric_interfaces(&mut types, &mut elaborator.names);
+    elaborator.names.note_composed_types(&types);
     // Item `using also` overrides (14.6) fold into their targets first, so
     // constant resolution and every later coverage stage see one item.
     let mut coverage_constant_diagnostics = crate::coverage::fold_using_also(&mut types);
-    coverage_constant_diagnostics.extend(crate::coverage::resolve_constants(&mut types));
-    let method_layers = composed_method_layers(&types, &any_unit.methods);
+    coverage_constant_diagnostics.extend(crate::coverage::resolve_constants(
+        &mut types,
+        &elaborator.names,
+    ));
+    let method_layers = composed_method_layers(&types, &elaborator.names, &any_unit.methods);
+    let mut names = elaborator.names;
     let mut result = Elaborated {
         names: Default::default(),
         method_layers,
@@ -1719,18 +1719,19 @@ pub fn elaborate_with(
     // Keep declaration-time storage aligned with the same resolved const
     // initializer used by instance fields and coverage schemas.
     for (owner, fields) in &mut result.static_fields {
-        if let Some(ty) = result.types.iter().find(|ty| &ty.name == owner) {
-            for field in fields {
-                if let Some(composed) = ty.fields.iter().find(|candidate| {
-                    candidate.name == field.name && candidate.name_span == field.name_span
-                }) {
-                    field.init = composed.init.clone();
-                }
+        for field in fields {
+            if let Some(composed) = result
+                .names
+                .composed_field(&result.types, owner, &field.name)
+                .filter(|candidate| candidate.name_span == field.name_span)
+            {
+                field.init = composed.init.clone();
             }
         }
     }
     result.diagnostics.extend(crate::coverage::validate_types(
         &result.types,
+        &result.names,
         &result.defines,
     ));
     result
@@ -1741,13 +1742,9 @@ pub fn elaborate_with(
 
 fn composed_method_layers(
     types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
     any_unit_methods: &[(&MethodDecl, usize)],
 ) -> BTreeMap<String, Vec<std::ops::Range<usize>>> {
-    let index: BTreeMap<_, _> = types
-        .iter()
-        .enumerate()
-        .map(|(i, ty)| (ty.name.as_str(), i))
-        .collect();
     let mut layers: BTreeMap<String, Vec<std::ops::Range<usize>>> = BTreeMap::new();
     for start in 0..types.len() {
         let mut chain = Vec::new();
@@ -1758,8 +1755,7 @@ fn composed_method_layers(
             let Some(next) = types[cursor]
                 .base
                 .as_deref()
-                .and_then(|name| index.get(name))
-                .copied()
+                .and_then(|name| names.pending_type_index(name))
             else {
                 break;
             };
@@ -1772,8 +1768,7 @@ fn composed_method_layers(
             if let Some(base) = ty
                 .base
                 .as_deref()
-                .and_then(|name| index.get(name))
-                .map(|i| &types[*i])
+                .and_then(|name| names.composed_type(types, name))
                 && base.methods.len() <= ty.methods.len()
                 && base
                     .methods
@@ -1806,6 +1801,16 @@ fn composed_method_layers(
     layers
 }
 
+/// The port `name` of the composed type `ty`, from the shared model.
+fn port_info_of<'t>(
+    elaborated: &Elaborated,
+    ty: &'t ElaboratedType,
+    name: &str,
+) -> Option<&'t PortInfo> {
+    ty.ports
+        .get(elaborated.names.composed_port_index(&ty.name, name)?)
+}
+
 /// Static checks of the `keep bind(p, q)` sets between ports of one
 /// unit (9.13, LANG-26). The same rules the interpreter applies on
 /// access (LANG-22), found here without running: the bound set of a
@@ -1836,9 +1841,7 @@ fn check_bound_port_sets(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 continue;
             };
             let known = |port: &str| {
-                ty.ports
-                    .iter()
-                    .any(|info| info.name == port && info.method.is_none())
+                port_info_of(elaborated, ty, port).is_some_and(|info| info.method.is_none())
             };
             if name == "bind" && known(first) && known(second) {
                 edges.push((first, second, constraint.span));
@@ -1868,7 +1871,7 @@ fn check_bound_port_sets(elaborated: &Elaborated) -> Vec<Diagnostic> {
             done.extend(set.iter().copied());
             let infos: Vec<&PortInfo> = set
                 .iter()
-                .filter_map(|name| ty.ports.iter().find(|info| info.name == *name))
+                .filter_map(|name| port_info_of(elaborated, ty, name))
                 .collect();
             let (start, end) = *set_span;
             let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2005,7 +2008,7 @@ fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> 
         for port in &ty.ports {
             let Some(method) = &port.method else { continue };
             let (start, end) = method.span;
-            let Some(signature) = elaborated.method_types.get(&method.type_name) else {
+            let Some(signature) = elaborated.names.method_type(&method.type_name) else {
                 diagnostics.push(Diagnostic::new(
                     "E0430",
                     format!(
@@ -2018,10 +2021,14 @@ fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> 
                 continue;
             };
             let implementation_name = format!("{}$", port.name);
-            let implementation = ty
-                .methods
-                .iter()
-                .find(|candidate| candidate.name == implementation_name);
+            let implementation = elaborated
+                .names
+                .composed_member_index(
+                    &ty.name,
+                    crate::resolve::Namespace::Method,
+                    &implementation_name,
+                )
+                .and_then(|position| ty.methods.get(position));
             if !method.is_in {
                 if implementation.is_some() {
                     diagnostics.push(Diagnostic::new(
@@ -2051,7 +2058,11 @@ fn check_method_ports(elaborated: &Elaborated, declarations: &[Declaration]) -> 
             };
             let differs = |left: &Option<TypeExpr>, right: &Option<TypeExpr>| match (left, right) {
                 (Some(a), Some(b)) => {
-                    crate::check::signature_type_differs(a, b, declarations, &elaborated.defines, 0)
+                    let decls = crate::check::Decls {
+                        list: declarations,
+                        model: &elaborated.names,
+                    };
+                    crate::check::signature_type_differs(a, b, decls, &elaborated.defines, 0)
                 }
                 (None, None) => false,
                 _ => true,
@@ -2096,17 +2107,23 @@ fn check_method_extension_contracts(
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     let mut seen = BTreeSet::new();
-    for methods in elaborated
+    let names = &elaborated.names;
+    let instance = elaborated
         .types
         .iter()
-        .map(|ty| &ty.methods)
-        .chain(elaborated.static_methods.values())
-    {
+        .map(|ty| (&ty.name, false, &ty.methods));
+    let statics = elaborated
+        .static_methods
+        .iter()
+        .map(|(owner, methods)| (owner, true, methods));
+    for (owner, is_static, methods) in instance.chain(statics) {
         for extension in methods.iter().filter(|method| method.modifier.is_some()) {
-            let Some(prototype) = methods
-                .iter()
-                .find(|method| method.name == extension.name && method.modifier.is_none())
-            else {
+            let position = if is_static {
+                names.static_prototype_index(owner, &extension.name)
+            } else {
+                names.composed_prototype_index(owner, &extension.name)
+            };
+            let Some(prototype) = position.and_then(|position| methods.get(position)) else {
                 continue;
             };
             let parameters_differ =
@@ -2116,7 +2133,10 @@ fn check_method_extension_contracts(
                             (Some(a), Some(b)) => crate::check::signature_type_differs(
                                 a,
                                 b,
-                                declarations,
+                                crate::check::Decls {
+                                    list: declarations,
+                                    model: names,
+                                },
                                 &elaborated.defines,
                                 0,
                             ),
@@ -2125,9 +2145,16 @@ fn check_method_extension_contracts(
                         },
                     );
             let result_differs = match (&extension.return_type, &prototype.return_type) {
-                (Some(a), Some(b)) => {
-                    crate::check::signature_type_differs(a, b, declarations, &elaborated.defines, 0)
-                }
+                (Some(a), Some(b)) => crate::check::signature_type_differs(
+                    a,
+                    b,
+                    crate::check::Decls {
+                        list: declarations,
+                        model: names,
+                    },
+                    &elaborated.defines,
+                    0,
+                ),
                 (Some(_), None) => true,
                 (None, _) => false,
             };
@@ -2169,7 +2196,11 @@ fn check_method_extension_contracts(
 ///
 /// Only names the file does not declare itself are synthesized — a
 /// user declaration shadows the builtin.
-fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
+fn compose_builtin_numeric_interfaces(
+    types: &mut Vec<ElaboratedType>,
+    names: &mut crate::resolve::ResolveModel,
+) {
+    names.note_composed_types(types);
     use crate::ast::{MethodDecl, Param, ScalarBase};
     let zero = crate::lexer::Position {
         byte: 0,
@@ -2227,7 +2258,7 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
         };
     let untyped = |name: &str| (name.to_owned(), None);
     let typed = |name: &str, ty: TypeExpr| (name.to_owned(), Some(ty));
-    if !types.iter().any(|t| t.name == "base_numeric_i") {
+    if names.pending_type_index("base_numeric_i").is_none() {
         let methods = vec![
             signature("set_initial_value", &[], None),
             signature(
@@ -2308,7 +2339,8 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
             span: builtin_span,
         });
     }
-    if !types.iter().any(|t| t.name == "numeric_i") {
+    names.note_composed_types(types);
+    if names.pending_type_index("numeric_i").is_none() {
         // `numeric_i`'s own operator signatures (clause 31.4), with the
         // inherited `base_numeric_i` members folded in front of them —
         // the composed form an interface elaborates to.
@@ -2405,9 +2437,9 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
                 None,
             ),
         ];
-        let mut methods: Vec<MethodDecl> = types
-            .iter()
-            .find(|t| t.name == "base_numeric_i")
+        names.note_composed_types(types);
+        let mut methods: Vec<MethodDecl> = names
+            .composed_type(types, "base_numeric_i")
             .map(|base| base.methods.clone())
             .unwrap_or_default();
         methods.extend(own);
@@ -2433,9 +2465,10 @@ fn compose_builtin_numeric_interfaces(types: &mut Vec<ElaboratedType>) {
             span: builtin_span,
         });
     }
-    if !types
-        .iter()
-        .any(|t| t.name == "numeric_format_kind" && t.kind == DeclarationKind::Type)
+    names.note_composed_types(types);
+    if names
+        .composed_type(types, "numeric_format_kind")
+        .is_none_or(|t| t.kind != DeclarationKind::Type)
     {
         types.push(ElaboratedType {
             kind: DeclarationKind::Type,
@@ -2558,14 +2591,14 @@ impl RegistryKind for crate::ast::OnDecl {
 fn fold_interface_methods(
     name: &str,
     declarations: &[Declaration],
+    names: &crate::resolve::ResolveModel,
     stack: &mut Vec<String>,
     seen: &mut BTreeSet<String>,
     methods: &mut Vec<MethodDecl>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let Some(declaration) = declarations
-        .iter()
-        .find(|d| d.kind == DeclarationKind::Interface && d.name == name)
+    let Some(declaration) =
+        names.first_declaration(declarations, name, |d| d.kind == DeclarationKind::Interface)
     else {
         return;
     };
@@ -2586,7 +2619,15 @@ fn fold_interface_methods(
         let Some(base_name) = base.declared_name() else {
             continue;
         };
-        fold_interface_methods(base_name, declarations, stack, seen, methods, diagnostics);
+        fold_interface_methods(
+            base_name,
+            declarations,
+            names,
+            stack,
+            seen,
+            methods,
+            diagnostics,
+        );
     }
     for member in &declaration.members {
         let Member::Method(method) = member else {
@@ -2610,12 +2651,19 @@ impl<'a> Elaborator<'a> {
         queue: &mut Vec<(String, Vec<crate::ast::TypeExpr>)>,
     ) {
         for &builtin in crate::builtins::BUILTIN_UNITS {
-            if self.base_by_name.contains_key(builtin) {
+            if self
+                .names
+                .composing_position(self.declarations, builtin)
+                .is_some()
+            {
                 continue;
             }
-            let Some(extend_indices) = self.extends_by_target.get(builtin).cloned() else {
+            let extend_indices = self
+                .names
+                .extension_positions(self.declarations, builtin, false);
+            if extend_indices.is_empty() {
                 continue;
-            };
+            }
             let mut composed = Composed::default();
             let mut port_paths: BTreeMap<String, String> = BTreeMap::new();
             for extend_index in &extend_indices {
@@ -2632,7 +2680,7 @@ impl<'a> Elaborator<'a> {
             let implements = render_implements(
                 &composed.implements,
                 self.declarations,
-                self.names,
+                &self.names,
                 defines,
                 queue,
             );
@@ -2683,11 +2731,12 @@ impl<'a> Elaborator<'a> {
     /// composed once and injected into every unit type by [`elaborate`].
     fn compose_any_unit(&self) -> Composed<'a> {
         let mut composed = Composed::default();
-        if let Some(extend_indices) = self.extends_by_target.get("any_unit") {
-            for extend_index in extend_indices {
-                let extend = &self.declarations[*extend_index];
-                Self::push_members(extend, *extend_index, &mut composed);
-            }
+        for extend_index in self
+            .names
+            .extension_positions(self.declarations, "any_unit", false)
+        {
+            let extend = &self.declarations[extend_index];
+            Self::push_members(extend, extend_index, &mut composed);
         }
         composed
     }
@@ -2700,7 +2749,10 @@ impl<'a> Elaborator<'a> {
             let Some(name) = next.filter(|name| self.deferred_bases.contains(name)) else {
                 break;
             };
-            let base = &self.declarations[self.base_by_name[name]];
+            let Some(position) = self.names.composing_position(self.declarations, name) else {
+                break;
+            };
+            let base = &self.declarations[position];
             if base.kind == DeclarationKind::Unit && base.template_params.is_empty() {
                 return true;
             }
@@ -2718,11 +2770,7 @@ impl<'a> Elaborator<'a> {
             inherited.append(own);
             std::mem::swap(inherited, own);
         }
-        let by_name: BTreeMap<_, _> = types
-            .iter()
-            .enumerate()
-            .map(|(index, ty)| (ty.name.clone(), index))
-            .collect();
+        self.names.note_composed_types(types);
         let mut finished = BTreeSet::new();
         let mut unresolved = BTreeSet::new();
         for &start in bases.keys() {
@@ -2746,21 +2794,29 @@ impl<'a> Elaborator<'a> {
                 let Some(base) = types[cursor]
                     .base
                     .as_ref()
-                    .and_then(|base| by_name.get(base))
+                    .and_then(|base| self.names.pending_type_index(base))
                 else {
                     break;
                 };
-                cursor = *base;
+                cursor = base;
             }
             // Resolve base-first, using the substituted members of each
             // concrete base and the extensions that applied to its actuals.
             if !bases.contains_key(&cursor) || finished.contains(&cursor) {
                 for child in chain.iter().rev().copied() {
-                    let base = by_name[types[child].base.as_ref().expect("parameterized base")];
+                    let base = self
+                        .names
+                        .pending_type_index(types[child].base.as_ref().expect("parameterized base"))
+                        .expect("an indexed base");
                     let mut inherited = types[base].clone();
+                    let position = child;
                     let child = &mut types[child];
                     for field in &child.fields {
-                        if inherited.fields.iter().any(|base| base.name == field.name) {
+                        if self
+                            .names
+                            .pending_field_index(&inherited.name, &field.name)
+                            .is_some()
+                        {
                             self.diagnostics.push(Diagnostic::new(
                                 "E0302",
                                 format!(
@@ -2774,10 +2830,7 @@ impl<'a> Elaborator<'a> {
                     }
                     for method in &child.methods {
                         if method.modifier.is_none()
-                            && inherited
-                                .methods
-                                .iter()
-                                .any(|base| base.name == method.name)
+                            && self.names.pending_has_method(&inherited.name, &method.name)
                         {
                             self.diagnostics.push(Diagnostic::new(
                                 "E0303",
@@ -2804,6 +2857,7 @@ impl<'a> Elaborator<'a> {
                         .implements
                         .retain(|interface| !inherited.implements.contains(interface));
                     prepend(&mut inherited.implements, &mut child.implements);
+                    self.names.note_composed_type(position, child);
                 }
                 finished.extend(chain);
             } else {
@@ -2813,17 +2867,17 @@ impl<'a> Elaborator<'a> {
     }
 
     fn synthesize_when_views(
-        &self,
+        &mut self,
         types: &mut Vec<ElaboratedType>,
-        names: &crate::resolve::ResolveModel,
         mut worklist: Vec<usize>,
         budget: &mut usize,
     ) {
         while let Some(index) = worklist.pop() {
-            let root_base = when_root_base_name(types, index);
+            let root_base = when_root_base_name(types, &self.names, index);
             let mut branches: Vec<(WhenSubtype, Vec<Member>)> = Vec::new();
             for when in &types[index].whens {
-                let Some(subtype) = when_modifier_pairs(when, &types[index], &root_base, names)
+                let Some(subtype) =
+                    when_modifier_pairs(when, &types[index], &root_base, &self.names)
                 else {
                     continue;
                 };
@@ -2882,6 +2936,7 @@ impl<'a> Elaborator<'a> {
                         _ => {}
                     }
                 }
+                self.names.note_composed_type(types.len(), &view);
                 types.push(view);
                 worklist.push(types.len() - 1);
             }
@@ -3027,7 +3082,7 @@ impl<'a> Elaborator<'a> {
     }
 
     fn compose(&mut self, name: &'a str, stack: &mut Vec<&'a str>) -> Composed<'a> {
-        let Some(&index) = self.base_by_name.get(name) else {
+        let Some(index) = self.names.composing_position(self.declarations, name) else {
             return Composed::default();
         };
         let declaration: &'a Declaration = &self.declarations[index];
@@ -3055,10 +3110,8 @@ impl<'a> Elaborator<'a> {
         };
         Self::push_members(declaration, index, &mut composed);
         let extend_indices = self
-            .extends_by_target
-            .get(name)
-            .cloned()
-            .unwrap_or_default();
+            .names
+            .extension_positions(self.declarations, name, false);
         for extend_index in extend_indices {
             let extend = &self.declarations[extend_index];
             Self::push_members(extend, extend_index, &mut composed);
@@ -3173,16 +3226,19 @@ pub(crate) fn inherited_static_method_owner<'a>(
     None
 }
 
-fn when_root_base_name(types: &[ElaboratedType], index: usize) -> String {
+fn when_root_base_name(
+    types: &[ElaboratedType],
+    names: &crate::resolve::ResolveModel,
+    index: usize,
+) -> String {
     let mut cursor = index;
     while !types[cursor].when_of.is_empty() {
         let base = types[cursor]
             .base
             .as_deref()
             .expect("a synthesized when view always carries a base");
-        cursor = types
-            .iter()
-            .position(|ty| ty.name == base)
+        cursor = names
+            .pending_type_index(base)
             .expect("the view's base type is elaborated");
     }
     types[cursor].name.clone()
@@ -3309,7 +3365,9 @@ fn resolve_bare_words(
     for word in words {
         let word = *word;
         // A Boolean field named by the word (the bare `TRUE'good` form).
-        if let Some(field) = view.fields.iter().find(|field| field.name == word)
+        if let Some(field) = model
+            .pending_field_index(&view.name, word)
+            .and_then(|position| view.fields.get(position))
             && matches!(
                 &field.ty,
                 crate::ast::TypeExpr::Scalar {
@@ -3931,12 +3989,12 @@ pub(crate) fn substitute_condition(
     type_bindings: &BTreeMap<String, TypeExpr>,
     value_bindings: &BTreeMap<String, Expr>,
     defines: &BTreeMap<String, Expr>,
+    names: &crate::resolve::ResolveModel,
     queue: &mut Vec<(String, Vec<TypeExpr>)>,
 ) {
-    let names = crate::resolve::ResolveModel::new();
     let mut ctx = Subst {
         declarations: &[],
-        names: &names,
+        names,
         types: type_bindings.clone(),
         values: value_bindings.clone(),
         defines,
@@ -4047,7 +4105,11 @@ fn substitute_entry(
 /// The two final passes over the composed types (see the call site in
 /// [`elaborate`]): when-qualified spelling views, then `typeof()`
 /// resolution.
-fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resolve::ResolveModel) {
+fn finalize_type_positions(
+    types: &mut Vec<ElaboratedType>,
+    model: &mut crate::resolve::ResolveModel,
+) {
+    model.note_composed_types(types);
     // (a) Spelled when-qualified views. Bounded passes: a synthesized
     // view's own field types may name further spellings.
     for _ in 0..3 {
@@ -4061,7 +4123,7 @@ fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resol
         }
         let mut added = 0usize;
         for (name, words) in spellings {
-            if types.iter().any(|ty| ty.name == name) {
+            if model.pending_type_index(&name).is_some() {
                 continue;
             }
             if synthesize_spelled_view(&name, &words, types, model).is_some() {
@@ -4074,11 +4136,11 @@ fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resol
     }
     // (b) `typeof()`/`typeof_item()` resolution (5.9), in type order so
     // a field's resolved type feeds later resolutions.
-    // One member view serves the whole pass; each type's rewritten field
-    // types are written back into it.
-    let mut members = crate::resolve::ResolveModel::from_composed_fields(types);
+    // The member types are read from the shared model; each type's
+    // rewritten field types are written back into it.
+    model.note_composed_types(types);
     for index in 0..types.len() {
-        resolve_type_typeof(types, &mut members, index);
+        resolve_type_typeof(types, model, index);
     }
 }
 
@@ -4238,12 +4300,12 @@ fn synthesize_spelled_view(
     view_name: &str,
     words: &[String],
     types: &mut Vec<ElaboratedType>,
-    model: &crate::resolve::ResolveModel,
+    model: &mut crate::resolve::ResolveModel,
 ) -> Option<()> {
     let root_name = view_name.splitn(words.len() + 1, ' ').last()?.to_owned();
-    let root_index = types
-        .iter()
-        .position(|ty| ty.name == root_name && ty.kind != DeclarationKind::Type)?;
+    let root_index = model
+        .pending_type_index(&root_name)
+        .filter(|&index| types[index].kind != DeclarationKind::Type)?;
     let root = &types[root_index];
     let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
     let pairs = resolve_bare_words(&word_refs, root, model)?;
@@ -4256,6 +4318,7 @@ fn synthesize_spelled_view(
     // materialization only fills the gap, so no when composition runs
     // on top of it.
     view.whens = Vec::new();
+    model.note_composed_type(types.len(), &view);
     types.push(view);
     Some(())
 }
@@ -4291,7 +4354,7 @@ fn resolve_type_typeof(
     }
     // Methods: parameters, return type and body locals, in order, against
     // the rewritten field types.
-    names.set_composed_field_types(index, &types[index]);
+    names.note_composed_type(index, &types[index]);
     let mut new_methods = Vec::with_capacity(types[index].methods.len());
     for method in &types[index].methods {
         let mut method_env = env.clone();

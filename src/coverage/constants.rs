@@ -52,8 +52,11 @@ impl Value {
     }
 }
 
+use crate::resolve::ResolveModel;
+
 struct Resolver<'a> {
     types: &'a [ElaboratedType],
+    names: &'a ResolveModel,
     memo: BTreeMap<(String, String), Option<Value>>,
     active: BTreeSet<(String, String)>,
     diagnostics: Vec<crate::diagnostic::Diagnostic>,
@@ -67,9 +70,9 @@ impl Resolver<'_> {
         match ty {
             TypeExpr::Named { name, .. } => {
                 let underlying = self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == *name && ty.kind == crate::ast::DeclarationKind::Type)?
+                    .names
+                    .composed_type(self.types, name)
+                    .filter(|ty| ty.kind == crate::ast::DeclarationKind::Type)?
                     .underlying
                     .as_ref()?
                     .clone();
@@ -126,12 +129,8 @@ impl Resolver<'_> {
             _ => return None,
         };
         let ty = self
-            .types
-            .iter()
-            .find(|ty| ty.name == owner)?
-            .fields
-            .iter()
-            .find(|field| field.name == name)?
+            .names
+            .composed_field(self.types, owner, name)?
             .ty
             .clone();
         self.scalar_type(owner, &ty, 0)
@@ -146,10 +145,8 @@ impl Resolver<'_> {
             return None;
         }
         let value = self
-            .types
-            .iter()
-            .find(|ty| ty.name == owner)
-            .and_then(|ty| ty.fields.iter().find(|field| field.name == name))
+            .names
+            .composed_field(self.types, owner, name)
             .filter(|field| field.is_const)
             .cloned()
             .and_then(|field| {
@@ -205,12 +202,7 @@ impl Resolver<'_> {
             Expr::Ident { name, .. } => self.field(owner, name).or_else(|| {
                 // An owner field shadows a predefined constant even when its
                 // initializer is not supported or it is mutable.
-                if self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == owner)
-                    .is_some_and(|ty| ty.fields.iter().any(|field| field.name == *name))
-                {
+                if self.names.pending_field_index(owner, name).is_some() {
                     return None;
                 }
                 let value = match name.as_str() {
@@ -227,13 +219,7 @@ impl Resolver<'_> {
             Expr::StaticAccess {
                 type_name, member, ..
             } => {
-                let field = self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == *type_name)?
-                    .fields
-                    .iter()
-                    .find(|field| field.name == *member)?;
+                let field = self.names.composed_field(self.types, type_name, member)?;
                 if !field.is_static {
                     return None;
                 }
@@ -420,11 +406,7 @@ impl Resolver<'_> {
                         | "MIN_LONGINT"
                         | "MAX_LONGUINT"
                 )
-                && self
-                    .types
-                    .iter()
-                    .find(|ty| ty.name == owner)
-                    .is_some_and(|ty| ty.fields.iter().any(|field| field.name == name))
+                && self.names.pending_field_index(owner, name).is_some()
             {
                 self.diagnostics.push(crate::diagnostic::Diagnostic::new(
                     "E0224",
@@ -492,11 +474,13 @@ impl Resolver<'_> {
 
 pub(crate) fn scalar_type(
     types: &[ElaboratedType],
+    names: &ResolveModel,
     owner: &str,
     ty: &TypeExpr,
 ) -> Option<TypeExpr> {
     Resolver {
         types,
+        names,
         memo: BTreeMap::new(),
         active: BTreeSet::new(),
         diagnostics: Vec::new(),
@@ -504,9 +488,13 @@ pub(crate) fn scalar_type(
     .scalar_type(owner, ty, 0)
 }
 
-pub(crate) fn resolve(types: &mut [ElaboratedType]) -> Vec<crate::diagnostic::Diagnostic> {
+pub(crate) fn resolve(
+    types: &mut [ElaboratedType],
+    names: &ResolveModel,
+) -> Vec<crate::diagnostic::Diagnostic> {
     let mut resolver = Resolver {
         types,
+        names,
         memo: BTreeMap::new(),
         active: BTreeSet::new(),
         diagnostics: Vec::new(),
