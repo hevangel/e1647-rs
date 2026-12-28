@@ -26329,6 +26329,11 @@ const MAX_UINT_VALUE: i128 = (1i128 << 32) - 1;
 const UNDEF: i128 = -1;
 
 /// Named numeric constants used in ordinary expressions and select choices.
+/// Whether `name` is a predefined check effect (16.3.6).
+pub(crate) fn is_check_effect(name: &str) -> bool {
+    CHECK_EFFECT_NAMES.contains(&name)
+}
+
 pub(crate) fn predefined_constant(name: &str) -> Option<i128> {
     match name {
         "MAX_UINT" => Some((1i128 << 32) - 1),

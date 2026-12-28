@@ -48,6 +48,10 @@ pub enum BindingKind {
     Static,
     Template,
     Enumerand,
+    /// A predefined name, keyword variable or capture (value uses).
+    Predefined,
+    /// A `define` constant (value uses).
+    Define,
 }
 
 /// Where a type-namespace reference was written. Only type positions and
@@ -1194,6 +1198,32 @@ impl ResolveModel {
         self.composed_inline_enumerands.get(name).copied()
     }
 
+    /// The binding of the static field `name` declared by `type_name`.
+    pub fn composed_static_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
+        Some(self.composed_statics.get(type_name)?.fields.get(name)?.0)
+    }
+
+    /// The binding of the static method `name` declared by `type_name`.
+    pub fn composed_static_method_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
+        Some(self.composed_statics.get(type_name)?.methods.get(name)?.0)
+    }
+
+    /// The binding of the port `name` of the composed type.
+    pub fn composed_port_binding(&self, type_name: &str, name: &str) -> Option<BindingId> {
+        Some(self.composed.get(type_name)?.ports.get(name)?.0)
+    }
+
+    /// Every composed `type` enumerand binding of `name`, in elaborated
+    /// order.
+    pub fn composed_enumerand_bindings(&self, name: &str) -> Vec<BindingId> {
+        self.composed_enumerands
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// The type that declares an enumerand binding.
     pub fn enumerand_owner(&self, id: BindingId) -> Option<&str> {
         let binding = self.binding(id)?;
@@ -2114,6 +2144,7 @@ impl DeclaredSpans {
             BindingKind::Event => 2,
             BindingKind::Enumerand => 3,
             BindingKind::Type | BindingKind::Template => 4,
+            BindingKind::Predefined | BindingKind::Define => 5,
         }
     }
 
@@ -2174,6 +2205,7 @@ impl DeclaredSpans {
 }
 
 mod declarations;
+pub mod uses;
 
 #[cfg(test)]
 mod tests {

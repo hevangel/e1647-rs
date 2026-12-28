@@ -73,38 +73,49 @@
 use crate::ast::{DeclarationKind, Expr, MethodDecl, ScalarBase, Stmt, TypeExpr, UnaryOp};
 use crate::diagnostic::Diagnostic;
 use crate::elab::{Elaborated, ElaboratedType};
+use crate::resolve::uses::{self, Frame, UseTable, UseTarget};
+use crate::resolve::{BindingId, BindingKind, Namespace};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The bindings an `is a` guard proves for a name, with their kind.
+type Proofs = BTreeMap<String, (Vec<BindingId>, Ty)>;
 
 /// Explicit is-a bindings guaranteed on a Boolean outcome. Possible writes
 /// are retained separately: a later conditional binding can replace an earlier
 /// one even when its result does not guarantee a particular kind.
 #[derive(Default)]
 struct GuardFacts {
-    yes: BTreeMap<String, Ty>,
-    no: BTreeMap<String, Ty>,
+    yes: Proofs,
+    no: Proofs,
     writes: BTreeSet<String>,
 }
 
-fn after_guard(
-    earlier: &BTreeMap<String, Ty>,
-    later: &BTreeMap<String, Ty>,
-    writes: &BTreeSet<String>,
-) -> BTreeMap<String, Ty> {
+fn after_guard(earlier: &Proofs, later: &Proofs, writes: &BTreeSet<String>) -> Proofs {
     earlier
         .iter()
         .filter(|(name, _)| !writes.contains(*name))
         .chain(later.iter())
-        .map(|(name, kind)| (name.clone(), kind.clone()))
+        .map(|(name, proof)| (name.clone(), proof.clone()))
         .collect()
 }
 
-fn common_bindings(
-    left: &BTreeMap<String, Ty>,
-    right: &BTreeMap<String, Ty>,
-) -> BTreeMap<String, Ty> {
+fn common_bindings(left: &Proofs, right: &Proofs) -> Proofs {
     left.iter()
-        .filter(|(name, kind)| right.get(*name) == Some(*kind))
-        .map(|(name, kind)| (name.clone(), kind.clone()))
+        .filter_map(|(name, (bindings, kind))| {
+            let (others, other_kind) = right.get(name)?;
+            if other_kind != kind {
+                return None;
+            }
+            let mut bindings = bindings.clone();
+            bindings.extend(
+                others
+                    .iter()
+                    .filter(|id| !bindings.contains(id))
+                    .copied()
+                    .collect::<Vec<_>>(),
+            );
+            Some((name.clone(), (bindings, kind.clone())))
+        })
         .collect()
 }
 
@@ -314,11 +325,22 @@ struct TypeChecker<'a> {
     /// enumerands resolve through it. A bare enumerand declared by more
     /// than one enumerated type is ambiguous and names no single type.
     names: &'a crate::resolve::ResolveModel,
-    /// The scoped local variables; the last scope is innermost.
-    locals: Vec<BTreeMap<String, Ty>>,
-    /// Declared types of typed locals, keyed by scope depth, for the
-    /// width check on store (LANG-29).
-    declared_locals: BTreeMap<(usize, String), TypeExpr>,
+    /// The running body's locals, under the runtime's lifetime rules.
+    frame: Frame,
+    /// Every value use bound so far (TS-01).
+    uses: UseTable,
+    /// The kind of each local binding of the current body.
+    kinds: BTreeMap<BindingId, Ty>,
+    /// Declared types of typed locals, for the width check on store
+    /// (LANG-29).
+    declared: BTreeMap<BindingId, TypeExpr>,
+    /// The generated item's type and `it` binding inside `do .. keeping`.
+    item_scope: Option<(&'a str, BindingId)>,
+    /// Inside `new with { .. }` of an object whose type is not known.
+    unknown_receiver: bool,
+    /// A first walk of a loop body, made to learn which locals a later
+    /// iteration can see; it records nothing.
+    dry_run: bool,
     /// Append-only during traversal so nested expressions can report all
     /// possible binding writes, including repeated writes of the same name.
     binding_writes: Vec<String>,
@@ -345,8 +367,13 @@ impl<'a> TypeChecker<'a> {
             expected_kind: None,
             types,
             names,
-            locals: vec![BTreeMap::new()],
-            declared_locals: BTreeMap::new(),
+            frame: Frame::default(),
+            uses: UseTable::new(names),
+            kinds: BTreeMap::new(),
+            declared: BTreeMap::new(),
+            item_scope: None,
+            unknown_receiver: false,
+            dry_run: false,
             binding_writes: Vec::new(),
             return_ty: None,
             me_type: None,
@@ -432,6 +459,8 @@ impl<'a> TypeChecker<'a> {
         let Some((event, receivers)) = path.split_last() else {
             return;
         };
+        // A dotted path reads its root as a value.
+        let root_kind = receivers.first().map(|root| self.use_value(root, span));
         if let Some((type_name, member)) = event.split_once("::") {
             if receivers.is_empty()
                 && self.find_type(type_name).is_some()
@@ -453,8 +482,11 @@ impl<'a> TypeChecker<'a> {
                 owner = segment.clone();
                 continue;
             }
-            let next = match self.local(segment).filter(|_| position == 0) {
-                Some(Ty::Object(name)) => Some(name.clone()),
+            let local = (position == 0 && self.frame.get(segment).is_some())
+                .then(|| root_kind.clone())
+                .flatten();
+            let next = match local {
+                Some(Ty::Object(name)) => Some(name),
                 Some(_) => None,
                 None => self
                     .find_type(&owner)
@@ -515,7 +547,7 @@ impl<'a> TypeChecker<'a> {
         };
         if !self.names.is_enumerand_ambiguous(name)
             || self.defines.contains_key(name)
-            || self.local(name).is_some()
+            || self.frame.get(name).is_some()
             || self.me_field(name).is_some()
             || self
                 .me_type
@@ -547,41 +579,19 @@ impl<'a> TypeChecker<'a> {
         self.report_once("E0741", message, *span);
     }
 
-    fn push_scope(&mut self) {
-        self.locals.push(BTreeMap::new());
-    }
-
-    fn pop_scope(&mut self) {
-        let depth = self.locals.len();
-        self.declared_locals.retain(|(at, _), _| *at < depth);
-        self.locals.pop();
-    }
-
-    fn declare_local_type(&mut self, name: &str, ty: Option<&TypeExpr>) {
-        let key = (self.locals.len(), name.to_owned());
-        match ty {
-            Some(ty) => self.declared_locals.insert(key, ty.clone()),
-            None => self.declared_locals.remove(&key),
-        };
-    }
-
     /// The declared type of an assignment target or list receiver, where
     /// it is known statically: a local, a field, or an element of either.
     fn declared_type(&mut self, expr: &Expr) -> Option<TypeExpr> {
         match expr {
-            Expr::Ident { name, .. } => {
-                match self
-                    .locals
-                    .iter()
-                    .rposition(|scope| scope.contains_key(name))
-                {
-                    Some(index) => self
-                        .declared_locals
-                        .get(&(index + 1, name.clone()))
-                        .cloned(),
-                    None => self.field_type(self.me_type?, name),
+            Expr::Ident { name, .. } => match self.frame.get(name) {
+                Some(slot) if slot.definite => {
+                    let mut types = slot.bindings.iter().map(|id| self.declared.get(id));
+                    let first = types.next()??;
+                    types.all(|ty| ty == Some(first)).then(|| first.clone())
                 }
-            }
+                Some(_) => None,
+                None => self.field_type(self.me_type?, name),
+            },
             Expr::Paren { expr, .. } => self.declared_type(expr),
             Expr::MemberAccess { object, name, .. } => {
                 // The object was already inferred and reported once.
@@ -659,50 +669,279 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn bind_local(&mut self, name: &str, ty: Ty) {
-        if let Some(scope) = self.locals.last_mut() {
-            scope.insert(name.to_owned(), ty);
+    /// The composed type whose copy of a body is being checked.
+    fn receiver(&self) -> Option<&'a str> {
+        self.me_type.or(self.static_context)
+    }
+
+    /// Start a body: the runtime gives each one an empty frame.
+    fn new_frame(&mut self) {
+        self.frame = Frame::default();
+        self.kinds.clear();
+        self.declared.clear();
+    }
+
+    fn record(&mut self, name: &str, span: crate::ast::Span, target: UseTarget) {
+        if !self.dry_run {
+            let receiver = self.receiver();
+            self.uses.record(receiver, name, span, target);
         }
     }
 
-    fn local(&self, name: &str) -> Option<&Ty> {
-        self.locals.iter().rev().find_map(|scope| scope.get(name))
+    /// Declare a local whose declaration has run.
+    fn bind_local(&mut self, name: &str, span: crate::ast::Span, ty: Ty) -> BindingId {
+        let id = self.uses.declared(name, span);
+        self.kinds.insert(id, ty);
+        self.declared.remove(&id);
+        self.frame.define(name, id);
+        id
     }
 
-    fn invalidate_binding(&mut self, name: &str) {
-        // Runtime bindings may replace a frame local. Outside a guaranteed
-        // guard path neither its old kind nor its matched kind is certain.
-        if let Some(scope) = self
-            .locals
-            .iter_mut()
-            .rev()
-            .find(|scope| scope.contains_key(name))
+    fn predefined(&mut self, name: &str) -> UseTarget {
+        UseTarget::Resolved(self.uses.predefined(BindingKind::Predefined, name))
+    }
+
+    /// Bind a value use and return the binding's kind.
+    fn use_value(&mut self, name: &str, span: crate::ast::Span) -> Ty {
+        let (target, kind) = self.lookup(name);
+        self.record(name, span, target);
+        kind
+    }
+
+    /// The coverage options' implicit instance unit.
+    fn bind_inst(&mut self, unit: &str) {
+        let id = self.uses.predefined(BindingKind::Predefined, "inst");
+        self.kinds.insert(id, Ty::Object(unit.to_owned()));
+        self.declared.remove(&id);
+        self.frame.define("inst", id);
+    }
+
+    /// The binding `name` has as a value here, in the order the runtime
+    /// searches.
+    fn lookup(&mut self, name: &str) -> (UseTarget, Ty) {
+        if name == "me" || name == "self" {
+            let kind = match self.me_type {
+                Some(type_name) => Ty::Object(type_name.to_owned()),
+                None => Ty::Unknown,
+            };
+            return (self.predefined("me"), kind);
+        }
+        if let Some(port) = name.strip_suffix('$') {
+            let binding = self
+                .me_type
+                .and_then(|owner| self.names.composed_port_binding(owner, port));
+            let target = match binding {
+                Some(id) => UseTarget::Resolved(id),
+                None => UseTarget::Unresolved(uses::HDL_ACCESS),
+            };
+            return (target, Ty::Unknown);
+        }
+        // `$0`-`$N`, the string-match captures (clause 4.12).
+        if crate::string_match::capture_variable(name).is_some() {
+            return (self.predefined(name), Ty::Str);
+        }
+        if let Some(expr) = self.defines.get(name) {
+            let kind = match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
+                Some(crate::elab::Const::Int(_)) => Ty::Int,
+                Some(crate::elab::Const::Real(_)) => Ty::Real,
+                Some(crate::elab::Const::Bool(_)) => Ty::Bool,
+                Some(crate::elab::Const::Str(_)) => Ty::Str,
+                _ => Ty::Unknown,
+            };
+            let id = self.uses.predefined(BindingKind::Define, name);
+            return (UseTarget::Resolved(id), kind);
+        }
+        if name == "TEST_DONE" || crate::interp::predefined_constant(name).is_some() {
+            return (self.predefined(name), Ty::Int);
+        }
+        if name == "NULL" {
+            return (self.predefined(name), Ty::Void);
+        }
+        // `do .. keeping`: the item and its fields come before the frame.
+        if let Some((item, it)) = self.item_scope {
+            if name == "it" {
+                return (UseTarget::Resolved(it), Ty::Object(item.to_owned()));
+            }
+            if let Some((id, kind)) = self.field_binding(item, name) {
+                return (UseTarget::Resolved(id), kind);
+            }
+        }
+        let Some(slot) = self.frame.get(name).cloned() else {
+            return self.lookup_member(name);
+        };
+        let mut kinds = slot
+            .bindings
+            .iter()
+            .map(|id| self.kinds.get(id).cloned().unwrap_or(Ty::Unknown));
+        let first = kinds.next().unwrap_or(Ty::Unknown);
+        let mut kind = kinds.fold(first, shared_kind);
+        let mut bindings = slot.bindings;
+        if !slot.definite {
+            // The declaration may not have run: a member or enumerand of
+            // the same name is then what the runtime reads.
+            let (member, member_kind) = self.lookup_member(name);
+            match member {
+                UseTarget::Resolved(id) => bindings.push(id),
+                UseTarget::Ambiguous(ids) => bindings.extend(ids),
+                UseTarget::Unresolved(_) => {}
+            }
+            kind = shared_kind(kind, member_kind);
+        }
+        let target = match bindings.as_slice() {
+            [only] => UseTarget::Resolved(*only),
+            _ => UseTarget::Ambiguous(bindings),
+        };
+        (target, kind)
+    }
+
+    fn field_binding(&self, owner: &str, name: &str) -> Option<(BindingId, Ty)> {
+        let field = self.field_of(self.find_type(owner)?, name)?;
+        let id = self
+            .names
+            .composed_member_binding(owner, Namespace::Value, name)?;
+        Some((id, self.type_of(&field.ty)))
+    }
+
+    /// A bare name no local supplies: a field, static, port or enumerand.
+    fn lookup_member(&mut self, name: &str) -> (UseTarget, Ty) {
+        if let Some((id, kind)) = self
+            .me_type
+            .and_then(|owner| self.field_binding(owner, name))
         {
-            scope.insert(name.to_owned(), Ty::Unknown);
-        } else {
-            self.bind_local(name, Ty::Unknown);
+            return (UseTarget::Resolved(id), kind);
         }
+        if let Some(mut owner) = self.receiver() {
+            for _ in 0..64 {
+                if let Some(kind) = self.static_field(owner, name)
+                    && let Some(id) = self.names.composed_static_binding(owner, name)
+                {
+                    return (UseTarget::Resolved(id), kind);
+                }
+                match self.find_type(owner).and_then(|ty| ty.base.as_deref()) {
+                    Some(base) => owner = base,
+                    None => break,
+                }
+            }
+        }
+        if let Some(id) = self
+            .me_type
+            .and_then(|owner| self.names.composed_port_binding(owner, name))
+        {
+            return (UseTarget::Resolved(id), Ty::Unknown);
+        }
+        if name == "sys" {
+            return (self.predefined(name), Ty::Unknown);
+        }
+        let in_subtype = self
+            .me_type
+            .is_some_and(|owner| self.subtype_declares_member(owner, name));
+        let mut enumerands = self.names.composed_enumerand_bindings(name);
+        if !enumerands.is_empty() {
+            let kind = match self.names.enumerand_type_name(name) {
+                Some(type_name) if !in_subtype => Ty::Enum(type_name.to_owned()),
+                _ => Ty::Unknown,
+            };
+            let target = if enumerands.len() == 1 {
+                UseTarget::Resolved(enumerands.remove(0))
+            } else {
+                UseTarget::Ambiguous(enumerands)
+            };
+            return (target, kind);
+        }
+        if in_subtype {
+            return (UseTarget::Unresolved(uses::SUBTYPE_ONLY), Ty::Unknown);
+        }
+        if let Some((ty, field)) = self.names.inline_enumerand_field(name)
+            && let TypeExpr::InlineEnum { span, .. } = &self.types[ty].fields[field].ty
+        {
+            let id = self.uses.declared(name, *span);
+            return (UseTarget::Resolved(id), Ty::Unknown);
+        }
+        // The predefined message levels and check effects, which a
+        // declared enumerand of the same name shadows.
+        if matches!(name, "LOW" | "MEDIUM" | "HIGH") || crate::interp::is_check_effect(name) {
+            return (self.predefined(name), Ty::Unknown);
+        }
+        let reason = if self.unknown_receiver {
+            uses::UNKNOWN_RECEIVER
+        } else {
+            uses::UNKNOWN_NAME
+        };
+        (UseTarget::Unresolved(reason), Ty::Unknown)
     }
 
-    fn with_bindings<R>(
+    /// Run `check` with `it` and `index` bound as the runtime binds them
+    /// for one list item, restoring both after.
+    fn with_items<R>(
         &mut self,
-        bindings: &BTreeMap<String, Ty>,
+        span: crate::ast::Span,
+        element: Ty,
         check: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let start = self.binding_writes.len();
-        self.push_scope();
-        for (name, kind) in bindings {
-            self.bind_local(name, kind.clone());
-        }
+        let saved = ["it", "index"].map(|name| (name, self.frame.get(name).cloned()));
+        self.bind_local("it", span, element);
+        self.bind_local("index", span, Ty::Int);
         let result = check(self);
-        self.pop_scope();
-        // Writes observed under the temporary proof must also invalidate the
-        // surrounding frame when the proof's scope is removed.
-        for index in start..self.binding_writes.len() {
-            let name = self.binding_writes[index].clone();
-            self.invalidate_binding(&name);
+        for (name, slot) in saved {
+            self.frame.restore(name, slot);
         }
         result
+    }
+
+    /// Apply the bindings a guard proves on the path being entered.
+    fn prove(&mut self, proofs: &Proofs) {
+        for (name, (bindings, kind)) in proofs {
+            for id in bindings {
+                self.kinds.insert(*id, kind.clone());
+            }
+            self.frame.prove(name, bindings);
+        }
+    }
+
+    /// Check a path that may not run: what it declares may be bound after.
+    fn optional_path<R>(&mut self, proofs: &Proofs, check: impl FnOnce(&mut Self) -> R) -> R {
+        let skipped = self.frame.clone();
+        self.prove(proofs);
+        let result = check(self);
+        self.frame.join(&skipped);
+        result
+    }
+
+    /// Check one of two exclusive paths, then the other.
+    fn either_path<L, R>(
+        &mut self,
+        facts: &GuardFacts,
+        yes: impl FnOnce(&mut Self) -> L,
+        no: impl FnOnce(&mut Self) -> R,
+    ) -> (L, R) {
+        let entry = self.frame.clone();
+        self.prove(&facts.yes);
+        let left = yes(self);
+        let taken = std::mem::replace(&mut self.frame, entry);
+        self.prove(&facts.no);
+        let right = no(self);
+        self.frame.join(&taken);
+        (left, right)
+    }
+
+    /// Check a loop body. A later iteration sees the locals an earlier one
+    /// declared, so a first walk, keeping nothing but the frame, finds
+    /// them.
+    fn loop_body(&mut self, walk: impl Fn(&mut Self)) {
+        let mut entry = self.frame.clone();
+        if !self.dry_run {
+            let diagnostics = self.diagnostics.len();
+            let writes = self.binding_writes.len();
+            self.dry_run = true;
+            walk(self);
+            self.dry_run = false;
+            self.diagnostics.truncate(diagnostics);
+            self.binding_writes.truncate(writes);
+            entry.join(&self.frame);
+            self.frame = entry.clone();
+        }
+        walk(self);
+        self.frame.join(&entry);
     }
 
     /// Infer each operand once and carry explicit binding proofs through the
@@ -740,7 +979,7 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     &left.yes
                 };
-                let (right_kind, right) = self.with_bindings(entry, |this| this.infer_guard(rhs));
+                let (right_kind, right) = self.optional_path(entry, |this| this.infer_guard(rhs));
                 if *op != BinaryOp::Imply {
                     for kind in [&left_kind, &right_kind] {
                         self.check_logical_kind(kind, *span);
@@ -771,7 +1010,8 @@ impl<'a> TypeChecker<'a> {
                     ..
                 } = expr
                 {
-                    facts.yes.insert(name.clone(), self.type_of(ty));
+                    let id = self.uses.declared(name, expr.span());
+                    facts.yes.insert(name.clone(), (vec![id], self.type_of(ty)));
                 }
                 (kind, facts)
             }
@@ -871,11 +1111,11 @@ impl<'a> TypeChecker<'a> {
             return;
         }
         let expected = self.expected_kind.take();
-        let locals = self.locals.clone();
+        let frame = self.frame.clone();
         let writes = self.binding_writes.len();
         self.check_type_expr_inner(ty, 0);
         self.binding_writes.truncate(writes);
-        self.locals = locals;
+        self.frame = frame;
         self.expected_kind = expected;
     }
 
@@ -893,10 +1133,8 @@ impl<'a> TypeChecker<'a> {
             TypeExpr::List { element, key, .. } => {
                 self.check_type_expr_inner(element, depth + 1);
                 if let Some(key) = key {
-                    self.push_scope();
-                    self.bind_local("it", self.type_of(element));
-                    self.infer_with_hint(None, key);
-                    self.pop_scope();
+                    let item = self.type_of(element);
+                    self.with_items(key.span(), item, |this| this.infer_with_hint(None, key));
                 }
             }
             TypeExpr::WhenQualified { base, .. } => self.check_type_expr_inner(base, depth + 1),
@@ -1018,16 +1256,20 @@ impl<'a> TypeChecker<'a> {
     // ----------------------------------------------------------------
 
     fn check_body(&mut self, body: &[Stmt]) {
-        self.push_scope();
         for statement in body {
             self.check_statement(statement);
         }
-        self.pop_scope();
     }
 
     fn check_statement(&mut self, statement: &Stmt) {
         match statement {
-            Stmt::VarDecl { name, ty, init, .. } => {
+            Stmt::VarDecl {
+                name,
+                name_span,
+                ty,
+                init,
+                ..
+            } => {
                 if let Some(ty) = ty {
                     self.check_type_expr(ty);
                 } else if let Some(init) = init {
@@ -1054,8 +1296,10 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     Ty::Unknown
                 };
-                self.bind_local(name, declared.unwrap_or(inferred));
-                self.declare_local_type(name, ty.as_ref());
+                let id = self.bind_local(name, *name_span, declared.unwrap_or(inferred));
+                if let Some(ty) = ty {
+                    self.declared.insert(id, ty.clone());
+                }
                 if let (Some(ty), Some(init)) = (ty, init) {
                     self.check_store_width(init, ty);
                 }
@@ -1103,60 +1347,67 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 let (_, facts) = self.infer_guard(cond);
-                self.with_bindings(&facts.yes, |this| this.check_body(then_body));
-                if let Some(else_body) = else_body {
-                    self.with_bindings(&facts.no, |this| this.check_body(else_body));
-                }
+                self.either_path(
+                    &facts,
+                    |this| this.check_body(then_body),
+                    |this| {
+                        if let Some(else_body) = else_body {
+                            this.check_body(else_body);
+                        }
+                    },
+                );
             }
-            Stmt::While { cond, body, .. } => {
-                let (_, facts) = self.infer_guard(cond);
-                self.with_bindings(&facts.yes, |this| this.check_body(body));
-            }
-            Stmt::RepeatUntil { body, cond, .. } => {
-                self.check_body(body);
-                self.infer(cond);
-            }
+            Stmt::While { cond, body, .. } => self.loop_body(|this| {
+                let (_, facts) = this.infer_guard(cond);
+                this.optional_path(&facts.yes, |this| this.check_body(body));
+            }),
+            Stmt::RepeatUntil { body, cond, .. } => self.loop_body(|this| {
+                this.check_body(body);
+                this.infer(cond);
+            }),
             Stmt::Check {
                 condition,
                 else_body,
                 ..
             } => {
                 let (_, facts) = self.infer_guard(condition);
-                self.with_bindings(&facts.no, |this| this.check_body(else_body));
+                self.optional_path(&facts.no, |this| this.check_body(else_body));
             }
             Stmt::ForEach {
                 var,
                 index_var,
                 list,
                 body,
+                span,
                 ..
             } => {
                 let element = match self.infer(list) {
                     Ty::List(element) => *element,
                     _ => Ty::Unknown,
                 };
-                self.push_scope();
-                // The default element binding is `it`.
-                self.bind_local(var.as_deref().unwrap_or("it"), element);
-                if let Some(index_var) = index_var {
-                    self.bind_local(index_var, Ty::Int);
-                }
-                self.check_body(body);
-                self.pop_scope();
+                self.loop_body(|this| {
+                    // The default element binding is `it`.
+                    this.bind_local(var.as_deref().unwrap_or("it"), *span, element.clone());
+                    if let Some(index_var) = index_var {
+                        this.bind_local(index_var, *span, Ty::Int);
+                    }
+                    this.check_body(body);
+                });
             }
             Stmt::ForTo {
                 var,
                 from,
                 to,
                 body,
+                span,
                 ..
             } => {
                 self.infer(from);
                 self.infer(to);
-                self.push_scope();
-                self.bind_local(var, Ty::Int);
-                self.check_body(body);
-                self.pop_scope();
+                self.loop_body(|this| {
+                    this.bind_local(var, *span, Ty::Int);
+                    this.check_body(body);
+                });
             }
             Stmt::Case {
                 scrutinee,
@@ -1165,17 +1416,26 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 self.infer(scrutinee);
-                self.push_scope();
+                let entry = self.frame.clone();
+                let mut ends = Vec::new();
                 for (matchers, body) in arms {
+                    self.frame = entry.clone();
                     for matcher in matchers {
                         self.infer(matcher);
                     }
                     self.check_body(body);
+                    ends.push(std::mem::take(&mut self.frame));
                 }
+                self.frame = entry;
                 if let Some(default) = default {
                     self.check_body(default);
+                } else if let Some(end) = ends.pop() {
+                    // No arm need match.
+                    self.frame.join(&end);
                 }
-                self.pop_scope();
+                for end in &ends {
+                    self.frame.join(end);
+                }
             }
             Stmt::Print { exprs, .. } => {
                 for expr in exprs {
@@ -1196,8 +1456,10 @@ impl<'a> TypeChecker<'a> {
                 }
                 if matches!(bare, Expr::Ident { .. }) {
                     self.check_event_expr(bare, *span);
+                    self.use_event(bare);
+                } else {
+                    self.infer(target);
                 }
-                self.infer(target);
             }
             Stmt::Start { call, .. } | Stmt::Compute { call, .. } => {
                 self.infer(call);
@@ -1212,21 +1474,22 @@ impl<'a> TypeChecker<'a> {
                     self.check_temporal(te);
                 }
             }
-            Stmt::SeqDo { item, keeping, .. } if !keeping.is_empty() => {
-                if let Ty::Object(owner) = self.infer_ident(item)
+            Stmt::SeqDo {
+                item,
+                keeping,
+                span,
+            } => {
+                if let Ty::Object(owner) = self.use_value(item, *span)
+                    && !keeping.is_empty()
                     && let Some(ty) = self.find_type(&owner)
                 {
                     // The interpreter's keeping scope: `it` is the item,
                     // a bare item field names the item's field, and the
                     // `do`'s own scope (body locals, `me` and its fields)
                     // stays visible underneath for generation inputs.
-                    let mut scope = BTreeMap::new();
-                    for field in &ty.fields {
-                        scope.insert(field.name.clone(), self.type_of(&field.ty));
-                    }
-                    scope.insert("it".to_owned(), Ty::Object(ty.name.clone()));
-                    let original_scopes = self.locals.clone();
-                    self.locals.push(scope);
+                    let entry = self.frame.clone();
+                    let it = self.uses.declared("it", *span);
+                    self.item_scope = Some((&ty.name, it));
                     for constraint in keeping {
                         let kind = self.infer(&constraint.expr);
                         self.check_assignable(
@@ -1236,13 +1499,11 @@ impl<'a> TypeChecker<'a> {
                             "keeping constraint",
                         );
                     }
-                    self.locals = original_scopes;
+                    self.item_scope = None;
+                    self.frame = entry;
                 }
             }
-            Stmt::StopRun { .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. }
-            | Stmt::SeqDo { .. } => {}
+            Stmt::StopRun { .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 
@@ -1270,7 +1531,7 @@ impl<'a> TypeChecker<'a> {
             Expr::RealLiteral { .. } => Ty::Real,
             Expr::BoolLiteral { .. } => Ty::Bool,
             Expr::StringLiteral { .. } => Ty::Str,
-            Expr::Ident { name, .. } => self.infer_ident(name),
+            Expr::Ident { name, span } => self.use_value(name, *span),
             Expr::Paren { expr, .. } => self.infer(expr),
             Expr::MemberAccess {
                 object, name, span, ..
@@ -1357,13 +1618,18 @@ impl<'a> TypeChecker<'a> {
                 let old_static = self.static_context.take();
                 let old_expected = self.expected_kind.take();
                 let old_return = self.return_ty.take();
-                let old_locals = std::mem::take(&mut self.locals);
+                let old_frame = std::mem::take(&mut self.frame);
+                let old_item = self.item_scope.take();
+                let old_unknown = self.unknown_receiver;
                 self.me_type = match &result {
                     Ty::Object(name) => self.find_type(name).map(|ty| ty.name.as_str()),
                     _ => None,
                 };
+                self.unknown_receiver = self.me_type.is_none();
                 self.check_body(inits);
-                self.locals = old_locals;
+                self.unknown_receiver = old_unknown;
+                self.item_scope = old_item;
+                self.frame = old_frame;
                 self.return_ty = old_return;
                 self.me_type = old_me;
                 self.static_context = old_static;
@@ -1400,8 +1666,11 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 let (_, facts) = self.infer_guard(cond);
-                let left = self.with_bindings(&facts.yes, |this| this.infer(then_expr));
-                let right = self.with_bindings(&facts.no, |this| this.infer(else_expr));
+                let (left, right) = self.either_path(
+                    &facts,
+                    |this| this.infer(then_expr),
+                    |this| this.infer(else_expr),
+                );
                 shared_kind(left, right)
             }
             Expr::InSet { element, set, span } => {
@@ -1413,13 +1682,17 @@ impl<'a> TypeChecker<'a> {
                 ty,
                 binding,
                 negated,
-                ..
+                span,
             } => {
                 self.infer(expr);
                 self.check_type_expr(ty);
                 if !*negated && let Some(name) = binding {
+                    // Bound only when the test succeeds.
                     self.binding_writes.push(name.clone());
-                    self.invalidate_binding(name);
+                    let id = self.uses.declared(name, *span);
+                    let kind = self.type_of(ty);
+                    self.kinds.insert(id, kind);
+                    self.frame.may_define(name, id);
                 }
                 Ty::Bool
             }
@@ -1493,7 +1766,12 @@ impl<'a> TypeChecker<'a> {
                 // Choice tokens include a separate distribution grammar.
                 Ty::Unknown
             }
-            Expr::Evaluate { ty, var, body, .. } => {
+            Expr::Evaluate {
+                ty,
+                var,
+                body,
+                span,
+            } => {
                 if let Some(ty) = ty {
                     self.check_type_expr(ty);
                 }
@@ -1503,16 +1781,34 @@ impl<'a> TypeChecker<'a> {
                     .or_else(|| self.expected_kind.clone())
                     .unwrap_or(Ty::Unknown);
                 let saved = self.expected_kind.take();
-                self.push_scope();
-                self.bind_local(var.as_deref().unwrap_or("value"), result.clone());
+                let var = var.as_deref().unwrap_or("value");
+                let outer = self.frame.get(var).cloned();
+                self.bind_local(var, *span, result.clone());
                 self.check_body(body);
-                self.pop_scope();
+                self.frame.restore(var, outer);
                 self.expected_kind = saved;
                 result
             }
             Expr::StaticAccess {
-                type_name, member, ..
-            } => self.static_field(type_name, member).unwrap_or(Ty::Unknown),
+                type_name,
+                member,
+                member_span,
+                ..
+            } => {
+                let binding = self.names.composed_static_binding(type_name, member);
+                let enumerand = self
+                    .find_type(type_name)
+                    .and_then(|ty| ty.enumerals.iter().find(|entry| entry.name == *member));
+                let target = match (binding, enumerand) {
+                    (Some(id), _) => UseTarget::Resolved(id),
+                    (None, Some(entry)) => {
+                        UseTarget::Resolved(self.uses.declared(member, entry.name_span))
+                    }
+                    (None, None) => UseTarget::Unresolved(uses::NO_MEMBER),
+                };
+                self.record(member, *member_span, target);
+                self.static_field(type_name, member).unwrap_or(Ty::Unknown)
+            }
             // Leaves without ordinary expression children.
             Expr::Formal { .. } | Expr::HdlPath { .. } | Expr::AnnotationTypeRef { .. } => {
                 Ty::Unknown
@@ -1562,11 +1858,11 @@ impl<'a> TypeChecker<'a> {
                 inner = expr;
             }
             let kind = match inner {
-                Expr::Ident { name, .. } => {
+                Expr::Ident { name, span } => {
                     if self.names.is_enumerand_ambiguous(name) {
                         continue;
                     }
-                    self.infer_ident(name)
+                    self.use_value(name, *span)
                 }
                 Expr::MemberAccess { .. }
                 | Expr::QualifiedField { .. }
@@ -1679,7 +1975,8 @@ impl<'a> TypeChecker<'a> {
             }
             TemporalExpr::Exec { te, body } => {
                 self.check_temporal(te);
-                self.check_body(body);
+                // Run when the expression succeeds, in the same frame.
+                self.optional_path(&Proofs::new(), |this| this.check_body(body));
             }
             TemporalExpr::Repeat { low, high, te, .. } => {
                 if let Some(low) = low {
@@ -1739,50 +2036,31 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn infer_ident(&mut self, name: &str) -> Ty {
-        if name == "me" || name == "self" {
-            return match self.me_type {
-                Some(type_name) => Ty::Object(type_name.to_owned()),
-                None => Ty::Unknown,
-            };
+    /// An event named where the source writes an expression (`emit`, a
+    /// sampling event): bound in the event namespace.
+    fn use_event(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Paren { expr, .. } => self.use_event(expr),
+            Expr::Ident { name, span } => {
+                let binding = self.receiver().and_then(|owner| {
+                    self.names
+                        .composed_member_binding(owner, Namespace::Event, name)
+                        .or_else(|| self.names.composed_port_binding(owner, name))
+                });
+                let target = match binding {
+                    Some(id) => UseTarget::Resolved(id),
+                    None if crate::interp::is_every_cycle_event(name) || name == "cycle" => {
+                        self.predefined(name)
+                    }
+                    None => UseTarget::Unresolved(uses::UNKNOWN_NAME),
+                };
+                self.record(name, *span, target);
+            }
+            Expr::MemberAccess { object, .. } => {
+                self.infer(object);
+            }
+            _ => {}
         }
-        if name.ends_with('$') {
-            return Ty::Unknown;
-        }
-        // `$0`-`$N`, the string-match captures (clause 4.12).
-        if crate::string_match::capture_variable(name).is_some() {
-            return Ty::Str;
-        }
-        if let Some(expr) = self.defines.get(name) {
-            return match crate::elab::eval_const_expr(expr, &BTreeMap::new(), self.defines, 0) {
-                Some(crate::elab::Const::Int(_)) => Ty::Int,
-                Some(crate::elab::Const::Real(_)) => Ty::Real,
-                Some(crate::elab::Const::Bool(_)) => Ty::Bool,
-                Some(crate::elab::Const::Str(_)) => Ty::Str,
-                _ => Ty::Unknown,
-            };
-        }
-        if name == "TEST_DONE" || crate::interp::predefined_constant(name).is_some() {
-            return Ty::Int;
-        }
-        if name == "NULL" {
-            return Ty::Void;
-        }
-        if let Some(ty) = self.local(name) {
-            return ty.clone();
-        }
-        if let Some(ty) = self.me_field(name) {
-            return ty;
-        }
-        if let Some(owner) = self.me_type.or(self.static_context)
-            && let Some(kind) = self.bare_static_field(owner, name)
-        {
-            return kind;
-        }
-        if let Some(type_name) = self.names.enumerand_type_name(name) {
-            return Ty::Enum(type_name.to_owned());
-        }
-        Ty::Unknown
     }
 
     fn static_field(&self, owner: &str, name: &str) -> Option<Ty> {
@@ -1819,6 +2097,8 @@ impl<'a> TypeChecker<'a> {
     /// declared kind, or a known method's return kind (a method name
     /// read as a value falls to Unknown — it is rarely intended).
     fn infer_member(&mut self, object_ty: &Ty, name: &str, span: crate::ast::Span) -> Ty {
+        let target = self.member_target(object_ty, name);
+        self.record(name, span, target);
         let Ty::Object(type_name) = object_ty else {
             return Ty::Unknown;
         };
@@ -1864,6 +2144,32 @@ impl<'a> TypeChecker<'a> {
             span,
         ));
         Ty::Unknown
+    }
+
+    /// The binding a member name has on a receiver of this kind.
+    fn member_target(&mut self, object_ty: &Ty, name: &str) -> UseTarget {
+        let type_name = match object_ty {
+            Ty::Object(type_name) => type_name,
+            Ty::Unknown | Ty::Void => return UseTarget::Unresolved(uses::UNKNOWN_RECEIVER),
+            _ => return self.predefined(name),
+        };
+        if name.contains('$') {
+            return UseTarget::Unresolved(uses::HDL_ACCESS);
+        }
+        let names = self.names;
+        let binding = names
+            .composed_member_binding(type_name, Namespace::Value, name)
+            .or_else(|| names.composed_member_binding(type_name, Namespace::Method, name))
+            .or_else(|| names.composed_member_binding(type_name, Namespace::Event, name))
+            .or_else(|| names.composed_port_binding(type_name, name));
+        match binding {
+            Some(id) => UseTarget::Resolved(id),
+            None if self.subtype_declares_member(type_name, name) => {
+                UseTarget::Unresolved(uses::SUBTYPE_ONLY)
+            }
+            None if PREDEFINED_MEMBERS.contains(&name) => self.predefined(name),
+            None => UseTarget::Unresolved(uses::NO_MEMBER),
+        }
     }
 
     /// Whether the composed type declares an event or port `name`.
@@ -2001,6 +2307,8 @@ impl<'a> TypeChecker<'a> {
         if let Expr::Ident { name, .. } = callee
             && crate::builtins::is_builtin_routine(name)
         {
+            let target = self.predefined(name);
+            self.record(name, callee.span(), target);
             for arg in args {
                 self.infer(arg);
             }
@@ -2015,7 +2323,12 @@ impl<'a> TypeChecker<'a> {
         }
         match callee {
             // A bare method call on `me`.
-            Expr::Ident { name, .. } => {
+            Expr::Ident {
+                name,
+                span: callee_span,
+            } => {
+                let target = self.callee_target(name);
+                self.record(name, *callee_span, target);
                 let me_name = self.me_type.map(str::to_owned);
                 let method = me_name
                     .as_deref()
@@ -2069,6 +2382,8 @@ impl<'a> TypeChecker<'a> {
                 ..
             } => {
                 let object_ty = self.infer(object);
+                let target = self.member_target(&object_ty, name);
+                self.record(name, *member_span, target);
                 if name == "resize"
                     && let Ty::List(element) = &object_ty
                 {
@@ -2076,6 +2391,7 @@ impl<'a> TypeChecker<'a> {
                         let (expected, purpose) = match index {
                             0 => (Ty::Int, "resize size"),
                             1 if matches!(arg, Expr::Ident { name, .. } if name == "UNDEF") => {
+                                self.infer(arg);
                                 continue;
                             }
                             1 => (element.as_ref().clone(), "resize filler"),
@@ -2111,6 +2427,7 @@ impl<'a> TypeChecker<'a> {
                 {
                     if let [arg] = args {
                         if let Some(field) = crate::builtins::sort_field_name(arg) {
+                            // The argument names a field of the element.
                             self.infer_member(element, field, arg.span());
                         } else {
                             self.infer(arg);
@@ -2135,21 +2452,19 @@ impl<'a> TypeChecker<'a> {
                 if matches!(name.as_str(), "apply" | "split")
                     && let Ty::List(element) = &object_ty
                 {
-                    self.push_scope();
-                    self.bind_local("it", element.as_ref().clone());
-                    self.bind_local("index", Ty::Int);
                     let mut mapped = Ty::Unknown;
-                    for arg in args {
-                        mapped = self.infer(arg);
-                        if name == "apply" && matches!(mapped, Ty::Void | Ty::List(_)) {
-                            self.diagnostics.push(self.error(
-                                "E0223",
-                                "apply() requires a single value per item".to_owned(),
-                                arg.span(),
-                            ));
+                    self.with_items(span, element.as_ref().clone(), |this| {
+                        for arg in args {
+                            mapped = this.infer(arg);
+                            if name == "apply" && matches!(mapped, Ty::Void | Ty::List(_)) {
+                                this.diagnostics.push(this.error(
+                                    "E0223",
+                                    "apply() requires a single value per item".to_owned(),
+                                    arg.span(),
+                                ));
+                            }
                         }
-                    }
-                    self.pop_scope();
+                    });
                     return Ty::List(Box::new(if name == "apply" { mapped } else { Ty::Unknown }));
                 }
                 if matches!(name.as_str(), "crc_8" | "crc_32" | "crc_32_flip")
@@ -2175,12 +2490,7 @@ impl<'a> TypeChecker<'a> {
                     && args.len() <= 1
                 {
                     let item_kind = if let [argument] = args {
-                        self.push_scope();
-                        self.bind_local("it", element.as_ref().clone());
-                        self.bind_local("index", Ty::Int);
-                        let kind = self.infer(argument);
-                        self.pop_scope();
-                        kind
+                        self.with_items(span, element.as_ref().clone(), |this| this.infer(argument))
                     } else {
                         element.as_ref().clone()
                     };
@@ -2206,21 +2516,20 @@ impl<'a> TypeChecker<'a> {
                                 | "sort"
                         ))
                 {
-                    self.push_scope();
-                    self.bind_local("it", element.as_ref().clone());
-                    self.bind_local("index", Ty::Int);
-                    for arg in args {
-                        let argument_ty = self.infer_with_hint(predicate.then_some(Ty::Bool), arg);
-                        if predicate {
-                            self.check_assignable(
-                                &argument_ty,
-                                &Ty::Bool,
-                                arg.span(),
-                                "list predicate",
-                            );
+                    self.with_items(span, element.as_ref().clone(), |this| {
+                        for arg in args {
+                            let argument_ty =
+                                this.infer_with_hint(predicate.then_some(Ty::Bool), arg);
+                            if predicate {
+                                this.check_assignable(
+                                    &argument_ty,
+                                    &Ty::Bool,
+                                    arg.span(),
+                                    "list predicate",
+                                );
+                            }
                         }
-                    }
-                    self.pop_scope();
+                    });
                     return match name.as_str() {
                         "min_index" | "max_index" | "first_index" | "last_index" | "count" => {
                             Ty::Int
@@ -2249,7 +2558,13 @@ impl<'a> TypeChecker<'a> {
                         .map(|rt| self.type_of(rt))
                         .unwrap_or(Ty::Void);
                 }
-                let argument_types = self.infer_arguments(args, method);
+                // The items of a list whose kind is unknown are still bound.
+                let argument_types =
+                    if object_ty == Ty::Unknown && method.is_none() && is_item_routine(name) {
+                        self.with_items(span, Ty::Unknown, |this| this.infer_arguments(args, None))
+                    } else {
+                        self.infer_arguments(args, method)
+                    };
                 match &object_ty {
                     Ty::Object(_) => {
                         if let Some(method) = method {
@@ -2260,6 +2575,7 @@ impl<'a> TypeChecker<'a> {
                                 .map(|ty| self.type_of(ty))
                                 .unwrap_or(Ty::Void)
                         } else {
+                            // Already bound above; only the rule applies.
                             self.infer_member(&object_ty, name, *member_span)
                         }
                     }
@@ -2297,8 +2613,16 @@ impl<'a> TypeChecker<'a> {
                 Ty::Unknown
             }
             Expr::StaticAccess {
-                type_name, member, ..
+                type_name,
+                member,
+                member_span,
+                ..
             } => {
+                let target = match self.names.composed_static_method_binding(type_name, member) {
+                    Some(id) => UseTarget::Resolved(id),
+                    None => UseTarget::Unresolved(uses::NO_MEMBER),
+                };
+                self.record(member, *member_span, target);
                 let method = self.static_method(type_name, member);
                 let argument_types = self.infer_arguments(args, method);
                 let Some(method) = method else {
@@ -2319,6 +2643,40 @@ impl<'a> TypeChecker<'a> {
                 }
                 Ty::Unknown
             }
+        }
+    }
+
+    /// The binding of a bare callee name: a method of `me`, an out method
+    /// port or an inherited static method.
+    fn callee_target(&mut self, name: &str) -> UseTarget {
+        let names = self.names;
+        let method = self.me_type.and_then(|owner| {
+            names
+                .composed_member_binding(owner, Namespace::Method, name)
+                .or_else(|| names.composed_port_binding(owner, name.strip_suffix('$')?))
+        });
+        let inherited = || {
+            let owner = crate::elab::inherited_static_method_owner(
+                &self.elaborated.types,
+                names,
+                self.static_context?,
+                name,
+            )?;
+            names.composed_static_method_binding(owner, name)
+        };
+        if let Some(id) = method.or_else(inherited) {
+            UseTarget::Resolved(id)
+        } else if PREDEFINED_MEMBERS.contains(&name) {
+            self.predefined(name)
+        } else if self
+            .me_type
+            .is_some_and(|owner| self.subtype_declares_member(owner, name))
+        {
+            UseTarget::Unresolved(uses::SUBTYPE_ONLY)
+        } else if self.unknown_receiver {
+            UseTarget::Unresolved(uses::UNKNOWN_RECEIVER)
+        } else {
+            UseTarget::Unresolved(uses::UNKNOWN_NAME)
         }
     }
 
@@ -2605,6 +2963,28 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
+/// The list routines whose arguments are evaluated once per item.
+fn is_item_routine(name: &str) -> bool {
+    crate::builtins::is_list_predicate(name)
+        || matches!(
+            name,
+            "apply"
+                | "split"
+                | "sum"
+                | "product"
+                | "average"
+                | "min"
+                | "max"
+                | "min_value"
+                | "max_value"
+                | "min_index"
+                | "max_index"
+                | "all_different"
+                | "unique"
+                | "sort"
+        )
+}
+
 fn type_name_of(ty: &Ty) -> &str {
     match ty {
         Ty::Object(name) => name,
@@ -2643,6 +3023,7 @@ fn registered_static_member<'a, T>(
 
 /// One field's init value against its declared type (6.9.1/6.9.4).
 fn check_field_init(checker: &mut TypeChecker, field: &crate::ast::Field) {
+    checker.new_frame();
     checker.check_type_expr(&field.ty);
     let Some(init) = &field.init else {
         return;
@@ -2664,7 +3045,7 @@ fn check_method<'a>(
         .return_type
         .as_ref()
         .or(prototype.return_type.as_ref());
-    checker.push_scope();
+    checker.new_frame();
     for (index, parameter) in method.params.iter().enumerate() {
         let ty = parameter
             .ty
@@ -2677,20 +3058,24 @@ fn check_method<'a>(
             })
             .map(|ty| checker.type_of(ty))
             .unwrap_or(Ty::Unknown);
-        checker.bind_local(&parameter.name, ty);
+        let id = checker.bind_local(&parameter.name, parameter.name_span, ty);
         let declared = parameter.ty.as_ref().or_else(|| {
             prototype
                 .params
                 .get(index)
                 .and_then(|parameter| parameter.ty.as_ref())
         });
-        checker.declare_local_type(&parameter.name, declared);
+        if let Some(declared) = declared {
+            checker.declared.insert(id, declared.clone());
+        }
     }
     if let Some(ty) = checker.return_ty
         && !method.params.iter().any(|p| p.name == "result")
     {
-        checker.bind_local("result", checker.type_of(ty));
-        checker.declare_local_type("result", Some(ty));
+        let id = checker.uses.predefined(BindingKind::Predefined, "result");
+        checker.kinds.insert(id, checker.type_of(ty));
+        checker.declared.insert(id, ty.clone());
+        checker.frame.define("result", id);
     }
     // Bind every parameter before checking dependent annotation expressions;
     // even physically later parameters shadow owner fields.
@@ -2703,7 +3088,6 @@ fn check_method<'a>(
         checker.check_type_expr(ty);
     }
     checker.check_body(&method.body);
-    checker.pop_scope();
     checker.return_ty = None;
 }
 
@@ -2723,13 +3107,12 @@ fn check_coverage_options<'a>(
         let Ok(options) = crate::coverage::group_options(owner, &group.name) else {
             continue; // Structural errors already belong to elaboration.
         };
+        checker.new_frame();
         checker.check_coverage_boolean(options.when.as_ref(), "when");
-        checker.push_scope();
         if let Some(scope) = &options.unit_scope {
-            checker.bind_local("inst", Ty::Object(scope.clone()));
+            checker.bind_inst(scope);
         }
         checker.check_coverage_boolean(options.instance_no_collect.as_ref(), "instance_no_collect");
-        checker.pop_scope();
         for item in owner
             .covers
             .iter()
@@ -2739,38 +3122,37 @@ fn check_coverage_options<'a>(
             let Ok(item_options) = crate::coverage::item_options(item) else {
                 continue;
             };
+            checker.new_frame();
             checker.check_coverage_boolean(item_options.when.as_ref(), "when");
-            checker.push_scope();
             if let Some(scope) = &options.unit_scope {
-                checker.bind_local("inst", Ty::Object(scope.clone()));
+                checker.bind_inst(scope);
             }
             checker.check_coverage_boolean(
                 item_options.instance_no_collect.as_ref(),
                 "instance_no_collect",
             );
-            checker.pop_scope();
 
             // Ignore/illegal frames have no owner receiver. Basic item
             // aliases shadow owner fields; derived inputs bind only their
             // participating basic sources, with prev_ snapshots for a
             // transition. Composite-valued inputs remain unknown.
             checker.me_type = None;
-            checker.push_scope();
-            for (name, _) in &item.names {
+            checker.new_frame();
+            for (name, span) in &item.names {
                 let kind = kinds
                     .get(&group.name)
                     .and_then(|group| group.get(name))
                     .cloned()
                     .unwrap_or(Ty::Unknown);
-                checker.bind_local(name, kind.clone());
+                checker.bind_local(name, *span, kind.clone());
                 if item.kind == crate::ast::CoverItemKind::Transition {
-                    checker.bind_local(&format!("prev_{name}"), kind);
+                    checker.bind_local(&format!("prev_{name}"), *span, kind);
                 }
             }
             // The evaluator inserts the implicit unit after source
             // bindings, even if a basic item itself was named inst.
             if let Some(scope) = &options.unit_scope {
-                checker.bind_local("inst", Ty::Object(scope.clone()));
+                checker.bind_inst(scope);
             }
             for (name, expr) in [
                 ("ignore", &item_options.ignore),
@@ -2784,7 +3166,6 @@ fn check_coverage_options<'a>(
             ] {
                 checker.check_coverage_boolean(expr.as_ref(), name);
             }
-            checker.pop_scope();
             checker.me_type = Some(&owner.name);
         }
     }
@@ -2798,6 +3179,16 @@ fn check_coverage_options<'a>(
 /// so sibling access resolves). The diagnostics join the elaboration
 /// diagnostics (the CLI prints both).
 pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
+    run(elaborated).diagnostics
+}
+
+/// The binding of every value use in the composed bodies (TS-01), as the
+/// type pass takes it.
+pub fn bind_value_uses(elaborated: &Elaborated) -> UseTable {
+    run(elaborated).uses
+}
+
+fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
     let mut checker = TypeChecker::new(elaborated);
     for t in &elaborated.types {
         checker.me_type = Some(&t.name);
@@ -2824,6 +3215,7 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
             }
         }
         for constraint in &t.constraints {
+            checker.new_frame();
             checker.infer(&constraint.expr);
         }
         check_event_declarations(&mut checker, t);
@@ -2836,9 +3228,11 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 // Like the sampler, resolve an item without an explicit
                 // expression to its owner's field. Item names do not
                 // introduce locals for other sampled expressions.
+                checker.new_frame();
                 let (value, span) = if let Some(expr) = &item.expr {
                     (checker.infer(expr), expr.span())
                 } else if let Some((name, span)) = item.names.first() {
+                    checker.use_value(name, *span);
                     (checker.me_field(name).unwrap_or(Ty::Unknown), *span)
                 } else {
                     continue;
@@ -2861,8 +3255,13 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
                 }
             }
         }
+        for group in &t.covers {
+            checker.new_frame();
+            checker.use_event(&group.event);
+        }
         check_coverage_options(&mut checker, t, &coverage_kinds);
         for on in &t.ons {
+            checker.new_frame();
             if on.is_static || on.type_qualified.is_some() {
                 if registered_static_member(elaborated, &elaborated.static_ons, &t.name, |entry| {
                     entry.path == on.path
@@ -2881,12 +3280,16 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
         }
         for rule in &t.expects {
             checker.event_span = Some(rule.span);
+            checker.new_frame();
             checker.check_temporal(&rule.te);
+            checker.new_frame();
             checker.check_body(&rule.else_body);
         }
         for method in &t.methods {
             if let Some(event) = &method.tcm_event {
+                checker.new_frame();
                 checker.check_event_expr(event, method.name_span);
+                checker.use_event(event);
             }
             if method.is_static {
                 if registered_static_member(
@@ -2928,12 +3331,13 @@ pub fn check_types(elaborated: &Elaborated) -> Vec<Diagnostic> {
     for (owner, ons) in &elaborated.static_ons {
         checker.static_context = Some(owner);
         for on in ons {
+            checker.new_frame();
             checker.check_on_events(on);
             checker.check_body(&on.body);
         }
     }
     checker.static_context = None;
-    checker.diagnostics
+    checker
 }
 
 /// The dotted segments of an event written as an expression; `false` for
