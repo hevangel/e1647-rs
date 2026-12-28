@@ -628,8 +628,10 @@ disposable workers (see
   occurrence of an event in one virtual cycle is its own sampling point;
   propositions and edges are sampled once per cycle, sampling points follow
   emission order, and a sequence match ends at the end of its path. Atoms
-  under an explicit `@event` are sampled over that event's periods. Event-specific and per-instance compound timelines (TMP-01),
-  arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
+  under an explicit `@event` are sampled over that event's periods. An
+  `@event` TCM supplies that event as the default clock of its `wait` and
+  `sync` actions
+  ([TEMPORAL_TIMELINES.md](../spec/TEMPORAL_TIMELINES.md)). Arbitrary variable snapshots (TMP-02), and indexed temporal paths/active
   rebinding (TMP-04) are the other remaining temporal boundaries.
   A temporal wait
   unsatisfied after 1,000 cycles reports `E0409`, and unevaluable TEs
@@ -873,12 +875,10 @@ Two diagnostics explain most of the current boundary behavior:
   implementation decision awaiting qualification.
 - Further scoped callback handling, preserving static/on/evaluate restrictions.
   Scheduled instance value calls now retain expression/callee continuations,
-  including runtime-resolved receivers. Temporal histories still share one
-  global timeline. Finite real edge samples are retained; non-finite real
-  samples are not. Per-instance/event-specific compound timelines (TMP-01),
-  arbitrary variable snapshots rather than expression-result history
-  (TMP-02), a TCM's sampling event as the default clock (TMP-01),
-  indexed temporal paths and
+  including runtime-resolved receivers. Temporal histories are kept per
+  event and per wait or rule. Finite real edge samples are retained;
+  non-finite real samples are not. Arbitrary variable snapshots rather than
+  expression-result history (TMP-02), indexed temporal paths and
   active rebinding (TMP-04), and MVL/custom-numeric edges plus static
   edge-width legality (TMP-05) remain gaps. Dotted physical event identity
   is resolved. Precise e/HDL event ordering remains unfinished.

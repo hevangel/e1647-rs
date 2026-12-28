@@ -54,19 +54,19 @@ non-finite real samples are not retained. Each same-cycle occurrence of an
 event is its own sampling point, while propositions and edges are sampled
 once per cycle. Sampling points follow emission
 order, a sequence match ends at the end of its path, and temporal atoms
-under an explicit `@event` are sampled over that event's periods. A TCM's
-sampling event is not yet the default clock of the waits in its body
-(TMP-01). This is expression-result history, not arbitrary variable
-snapshots (TMP-02) or full event-specific timelines (TMP-01). The remaining edge gaps are MVL/custom-numeric edges and static
+under an explicit `@event` are sampled over that event's periods. In an
+`@event` TCM that event is the default clock of `wait` and `sync`. This is
+expression-result history, not arbitrary variable snapshots (TMP-02). The
+remaining edge gaps are MVL/custom-numeric edges and static
 edge-width checks (TMP-05).
 
 Each created instance owns its expect/assume monitors and expression samples;
 failure actions run on that instance. Newly created instances join monitoring,
 and declarations without instances create no monitors. Event paths bind when
 waits/rules begin; rebinding during an active attempt and indexed temporal
-paths (TMP-04), and full event-specific compound timelines
-(TMP-01) remain gaps. `detach(te)` evaluates on the single global timeline; `delay` and `exec`
-parse and report specific E0120 diagnostics until TMP-01 lands (TMP-06).
+paths (TMP-04) remain gaps. A top-level `detach` whose operand needs more
+than the current sampling point does not succeed; `delay` and `exec` parse
+and report specific E0120 diagnostics (TMP-06).
 Simulator-side `@sim` triggers sample at virtual cycle boundaries: single
 edges, `or` lists, `cycle @sim`, bare `@sim`, `true(exp) @sim` and grouped
 `and`/`or` guards. A group that mixes `and` and `or` reports E0402, and

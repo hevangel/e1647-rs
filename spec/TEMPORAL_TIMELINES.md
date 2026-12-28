@@ -179,16 +179,16 @@ injected histories remain the deterministic test seam.
   inconsistencies (global cycle timeline versus the sum of event
   timelines, per cycle); it is 0 on all fixtures.
 - Slice 3 (event clocks): landed for explicit `@event` sampling in rules
-  and waits (the counting rules are below). Not covered: a TCM's sampling
-  event is not the default clock of the temporal expressions in its body,
-  which still sample every cycle.
+  and waits, and for the default clock of a TCM body (the counting rules are
+  below).
 - Slice 4 (per-instance compound timelines): landed. Event keys are
   physical instance keys, a path cursor reads only its operands' event
   timelines and its own sample context, and a finished monitor releases
   that context's samples.
 - Slice 5 (same-cycle samples, TMP-03): landed for event occurrences; the
   counting rules are below.
-- Slices 6 and 7 (rebinding/indexed paths, HDL edges): not started.
+- Slices 6 and 7 (rebinding/indexed paths, HDL edges): not started; they
+  are TMP-04 and HDL-02.
 
 ## Counting same-cycle occurrences (TMP-03)
 
@@ -238,6 +238,27 @@ up to and including the next one.
   occurrences of the clock.
 - An occurrence counts only within the attempt: one that precedes the
   start of a wait or the end of the preceding sequence item is not sampled.
+
+## Default clock of a TCM
+
+In the body of an `@event` TCM, `event` (bound to the instance's physical
+event when the body starts) is the sampling event of every temporal action
+that names none (12.1.4, 17.1.2). Every-cycle events keep the global clock.
+
+- `wait cycle`, `wait [n]*cycle` and `sync` resume at the n-th later
+  occurrence of the clock. `wait [0]` does not suspend.
+- A temporal `wait`/`sync` is sampled as if written `(te) @event`; an inner
+  `@other` still overrides it. A `detach` of an atom with no clock of its own
+  is that atom.
+- The attempt starts after the clock occurrence the TCM is at: that
+  occurrence and everything emitted before it are not sampled.
+- A negation of a sequence, repeat, `and` or `or` is decided only where one
+  of its clocks occurs.
+- The waiting TCM resumes in the cycle of the clock occurrence. A completion
+  in the cycle the action started consumes one unit of the cycle budget, so
+  TCMs that emit each other's clock end with `E0409`.
+- A called TCM uses its own event; an ordinary method does not inherit one.
+  A TCM body run outside the scheduler counts cycles.
 
 ## Test matrix
 

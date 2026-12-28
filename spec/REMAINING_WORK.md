@@ -12,14 +12,17 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** After wave 40, 83 of 138 tasks (60.1%) are checked. Wave 40
+**Progress.** After wave 41, 84 of 138 tasks (60.9%) are checked. Wave 41
+completed TMP-01 (a TCM's sampling event is the default clock of its body).
+Wave 40
 completed TMP-11, TMP-12, HDL-03, LANG-29 and LANG-03 and advanced TMP-01
 (explicit event clocks, slice 3) and TS-01 (one shared binding model). HDL-09 was added for the bridge limits that
 HDL-03 left without an owner. Wave 39 completed LANG-04 and TMP-03, and
 advanced LANG-29, HDL-03, LANG-03, TMP-01 (slices 3, 4 and 5) and TS-01. It
 added TMP-11 and TMP-12 for two temporal gaps that had no owner. The 85% goal
-needs 118 of 138 checked (117.3 rounded up), so 35 more tasks remain; the gap
-is 24.9 percentage points. Earlier counts: before the LANG-03 tick 82 of 138
+needs 118 of 138 checked (117.3 rounded up), so 34 more tasks remain; the gap
+is 24.1 percentage points. Earlier counts: after wave 40 83 of 138 (60.1%);
+before the LANG-03 tick 82 of 138
 (59.4%); before the LANG-29 tick 81 of 138 (58.7%); before the HDL-03 tick 80
 of 137 (58.4%); after wave 38 and the COV-14 tick 76 of 135 (56.3%); before
 that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
@@ -27,21 +30,21 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 55 tasks are open.
-40 of them have at least one unchecked dependency, and 15 have all
-dependencies met (TS-01, TMP-01, GEN-01, EX-03, LANG-11, LANG-17,
-COV-01, HDL-01, HDL-09, WEB-03, QUAL-01, STD-01, STD-02, STD-03, STD-06).
+**What blocks 85%.** Counted from this file's task list: 54 tasks are open.
+34 of them have at least one unchecked dependency, and 20 have all
+dependencies met (TS-01, GEN-01, EX-03, EX-05, LANG-11, LANG-17, TMP-02,
+TMP-04, TMP-06, TMP-10, COV-01, HDL-01, HDL-02, HDL-09, WEB-03, QUAL-01,
+STD-01, STD-02, STD-03, STD-06).
 Eleven open tasks wait on things outside the repository: QUAL-01 (a licensed
 Specman adapter) and its dependents QUAL-02, QUAL-04, QUAL-05, QUAL-06,
 COV-10 and EX-07; WEB-03 (an independent security review); WEB-06 (errno on
 wasm); LANG-17 (a swap with no lawful source); and LANG-11 (a name audit
 that needs a lawful source). If every other open task were completed, the
 ceiling would be 127 of 138 (92.0%), so 85% is reachable only by finishing
-nearly all repo-internal work, including the large chains behind TS-01 (21
-open tasks depend on it, directly or transitively) and TMP-01 (8
-transitively, 7 directly); together they gate 28 of the 40
-dependency-blocked tasks. Of the 15 tasks ready now, 11 are repo-internal
-and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are blocked externally.
+nearly all repo-internal work, including the large chain behind TS-01 (21
+open tasks depend on it, directly or transitively). Of the 20 tasks ready
+now, 16 are repo-internal and 4 (QUAL-01, WEB-03, LANG-11, LANG-17) are
+blocked externally.
 
 ## How to use this plan
 
@@ -1051,7 +1054,7 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
 `docs/ARCHITECTURE.md` (“Remaining boundaries”), `src/temporal.rs` and
 `src/interp.rs` module limits.
 
-- [ ] **TMP-01 (L) — Implement event-specific and per-instance compound
+- [x] **TMP-01 (L) — Implement event-specific and per-instance compound
   timelines.** Replace the single global cycle-log model where compound
   temporal expressions require separate sampling clocks/histories. **Done
   when:** compound events on different instances/clocks do not share false
@@ -1099,7 +1102,12 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md)). The done-when is still
   not met: a TCM's sampling event is not the default clock of the waits in
   its body, so `wait {@a; @b}` or `wait [2]*cycle` in an `@c` TCM counts
-  global cycles.
+  global cycles. Wave 41 closes that gap: an `@event` TCM samples `wait`,
+  `sync` and `wait [n]*cycle` on its own instance's event, and the attempt
+  starts after the clock occurrence the TCM is at (fixtures
+  `tests/fixtures/temporal-clocks/tcm-clock-*`; rules in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md)). Design slices 6 (indexed
+  paths, rebinding) and 7 (HDL edges) are tracked as TMP-04 and HDL-02.
 - [ ] **TMP-02 (L) — Define and implement value-history semantics.** Move
   beyond expression-result snapshots toward the standard's required value
   sampling for temporal operands, without taking unbounded snapshots by
@@ -1129,7 +1137,10 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   TMP-01. **Done when:** their control/sampling semantics and failure cases
   are tested. Wave 26 implements `detach` on the single global timeline;
   `delay` and `exec` now parse and report specific E0120 diagnostics pending
-  TMP-01 (and HDL-02 for the time units of `delay`).
+  `exec` success instants (and HDL-02 for the time units of `delay`). A
+  top-level `detach` whose operand needs more than the current sampling point
+  (a sequence, or an atom on its own clock) does not succeed (found in wave
+  41).
 - [x] **TMP-07 (M) — Implement first-match repeats outside sequences.**
   Extend repeat handling beyond the current sequence-only support. **Done
   when:** match selection and backtracking behavior are pinned by temporal

@@ -497,22 +497,23 @@ reading, nothing else.
   wait. Rescans use those recorded values, including through mutable
   list references. This is expression-result history, not an arbitrary
   snapshot of every variable or a general event-specific timeline. Physical
-  event and rule ownership is per instance, with one global cycle log.
+  event and rule ownership is per instance.
   Each same-cycle occurrence of an event is its own
   sampling point, while propositions and edges are sampled once per cycle.
   Sampling points follow emission order, events that share a point are
   simultaneous, and a sequence match ends at the end of its path. Finite real samples are retained; non-finite real samples are
   not. MVL/custom-numeric edges and static edge-width checks (TMP-05),
-  event-specific and
-  per-instance compound timelines (TMP-01), arbitrary variable snapshots
+  arbitrary variable snapshots
   (TMP-02), and indexed temporal paths/active rebinding (TMP-04) remain
-  unsupported. `detach(te)` evaluates on the single global timeline;
+  unsupported. A top-level `detach` whose operand needs more than the
+  current sampling point does not succeed, and
   `delay` and `exec` report specific `E0120` diagnostics (TMP-06). Occurrences and samples live in the timeline model in
   `src/timeline.rs`. The global `temporal_log` was retired in wave 38 and
   expect rules and temporal waits read through timeline cursors; a
   cursor reads only its operands' timelines. Temporal atoms under an explicit
-  `@event` are sampled over that event's periods; a TCM's sampling event is
-  not the default clock of the waits in its body (TMP-01).
+  `@event` are sampled over that event's periods. In an `@event` TCM, `wait`
+  and `sync` without an explicit event use that event of the running
+  instance.
   Unbounded obligation windows exhaust when the run ends — that is the
   12.3.3 semantics, not a limitation.
 - Constraint solving beyond bounded shapes (`gen` handles the linear
@@ -533,9 +534,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 40,
-83 of its 138 tasks (60.1%) are checked; the 85% goal needs 118, a gap of
-35 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); after wave 41,
+84 of its 138 tasks (60.9%) are checked; the 85% goal needs 118, a gap of
+34 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

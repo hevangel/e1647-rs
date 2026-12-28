@@ -6912,3 +6912,18 @@ the e runtime's 32-bit methods.
   this project defines them for `e`.
 - The nine-state tables, cast and comparison rules are implementation
   decisions; they have not been compared with a reference simulator.
+
+## Wave 41: default sampling clock of a TCM
+
+- TMP-01: in an `@event` TCM, `wait`, `sync` and `wait [n]*cycle` count and
+  sample the instance's own event
+  (`tests/fixtures/temporal-clocks/tcm-clock-*`: two instances on different
+  clocks, compound waits, edges, a nested TCM on another clock, and the
+  cycle-budget guard).
+- Four fixtures (`tcm-calls/entry.e`, `value-calls/entry.e`,
+  `execution-integration/entry-alias.e` and `live-when-methods.e`) emitted a
+  TCM's clock once and finished only because later waits counted global
+  cycles. Their drivers now emit it again; their expected outputs are
+  unchanged.
+- The rules are this implementation's reading of 12.1.4 and 17.1.2; they have
+  not been compared with a reference simulator.
