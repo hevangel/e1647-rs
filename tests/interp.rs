@@ -6028,17 +6028,33 @@ fn interface_default_and_generated_fields_are_null() {
 // driver of its own).
 
 /// [`run_source`] over the composed two-module file: `imported`'s
-/// declarations splice in first, the per-file module-scope pass has run
-/// inside each `parse_unchecked`, and the well-formedness pass runs
-/// once over the merged set.
+/// declarations splice in first, the per-file module-scope pass sees each
+/// file as its own module, and the well-formedness pass runs once over the
+/// merged set.
 fn run_two_modules(imported: &str, source: &str, seed: u64) -> RunResult {
     let imported = e1647::parser::parse_unchecked(imported);
     let own = e1647::parser::parse_unchecked(source);
-    let mut declarations = imported.declarations;
-    declarations.extend(own.declarations);
+    // Two files are two modules: the model carries which declarations
+    // came from which, as `imports::load` records it.
+    let boundary = imported.declarations.len();
+    let mut loaded = e1647::imports::Loaded::default();
+    loaded.declarations = imported.declarations;
+    loaded.declarations.extend(own.declarations);
+    loaded.modules = [
+        ("imported.e", 0..boundary),
+        ("own.e", boundary..loaded.declarations.len()),
+    ]
+    .map(|(file, declarations)| e1647::imports::LoadedModule {
+        file: file.to_owned(),
+        declarations,
+        imports: Vec::new(),
+    })
+    .into();
+    let names = e1647::resolve::ResolveModel::from_loaded(&loaded);
+    let declarations = loaded.declarations;
     let mut diagnostics = imported.diagnostics;
     diagnostics.extend(own.diagnostics);
-    diagnostics.extend(e1647::check::check_declarations(&declarations));
+    diagnostics.extend(e1647::check::check_declarations_with(&declarations, &names));
     assert!(
         diagnostics.is_empty(),
         "diagnostics: {:?}",

@@ -12912,7 +12912,7 @@ impl<'a> Interp<'a> {
                 mode: true,
                 ..config.clone()
             };
-            self.coverage = crate::coverage::build_types(self.types, &schema_config);
+            self.coverage = crate::coverage::build_types(self.types, self.names, &schema_config);
             self.apply_per_inst_for_struct();
             self.overall_grade = None;
         }
@@ -23493,7 +23493,7 @@ impl<'a> Interp<'a> {
             .or(self.static_context.as_deref())
             .unwrap_or("");
         let resolve = |owner: &str, ty: &TypeExpr| {
-            crate::coverage::constant_scalar_type(self.types, owner, ty)
+            crate::coverage::constant_scalar_type(self.types, self.names, owner, ty)
                 .unwrap_or_else(|| ty.clone())
         };
         match expr {

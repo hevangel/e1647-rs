@@ -61,6 +61,7 @@ fn parse_with_imports(
         &names,
     ));
     let result = e1647::parser::ParseResult {
+        names: None,
         declarations: std::mem::take(&mut loaded.declarations),
         diagnostics,
     };

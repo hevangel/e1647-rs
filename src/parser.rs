@@ -239,15 +239,33 @@ fn binary_row_for(level: usize) -> Option<&'static [(&'static str, BinaryOp)]> {
 pub struct ParseResult {
     pub declarations: Vec<Declaration>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The binding model the well-formedness pass read, built from
+    /// `declarations`; `None` when that pass has not run.
+    pub names: Option<crate::resolve::ResolveModel>,
+}
+
+impl ParseResult {
+    /// Elaborate the parsed declarations over the model the checker read.
+    pub fn elaborate(&self) -> crate::elab::Elaborated {
+        match &self.names {
+            Some(names) => crate::elab::elaborate_with(&self.declarations, names.clone()),
+            None => crate::elab::elaborate(&self.declarations),
+        }
+    }
 }
 
 /// Parse e source text. Never panics on bad input; problems are reported as
 /// diagnostics.
 pub fn parse(source: &str) -> ParseResult {
     let mut result = parse_unchecked(source);
+    let names = crate::resolve::ResolveModel::from_declarations(&result.declarations);
     result
         .diagnostics
-        .extend(crate::check::check_declarations(&result.declarations));
+        .extend(crate::check::check_declarations_with(
+            &result.declarations,
+            &names,
+        ));
+    result.names = Some(names);
     result
 }
 
@@ -310,6 +328,7 @@ pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> Parse
             };
             diagnostics.push(Diagnostic::new("E0001", err.message, start, end));
             return ParseResult {
+                names: None,
                 declarations: Vec::new(),
                 diagnostics,
             };
@@ -325,8 +344,8 @@ pub fn parse_unchecked_with_state(source: &str, state: &mut ParseState) -> Parse
     let declarations = parser.parse_program();
     state.defined = std::mem::take(&mut parser.defined);
     diagnostics.extend(parser.diagnostics);
-    diagnostics.extend(crate::check::check_annotation_module_scope(&declarations));
     ParseResult {
+        names: None,
         declarations,
         diagnostics,
     }

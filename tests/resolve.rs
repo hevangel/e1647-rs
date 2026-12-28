@@ -902,7 +902,8 @@ fn composed_member_and_enumerand_queries_match_the_former_scans() {
     for (path, declarations) in fixture_programs() {
         let elaborated = e1647::elab::elaborate(&declarations);
         let types = &elaborated.types;
-        let fields = ResolveModel::from_composed_fields(types);
+        let mut fields = ResolveModel::new();
+        fields.note_composed_types(types);
         let enums = ResolveModel::from_composed_types(types);
         // What elaboration reads before the composed layer is adopted.
         let declared = ResolveModel::from_declarations(&declarations);

@@ -165,6 +165,10 @@ pub struct ResolveModel {
     /// Template declarations by name: the position of the first one in
     /// the declaration list the model was built from.
     templates: BTreeMap<String, usize>,
+    /// Declaration positions, block members and modules (TS-12).
+    declarations: declarations::DeclarationIndex,
+    /// Composed types indexed while elaboration produces them (TS-12).
+    pending: BTreeMap<String, declarations::PendingType>,
 }
 
 /// One composed type's binding, its position in the elaborated type list
@@ -177,6 +181,9 @@ struct ComposedType {
     methods: MemberIndex,
     events: MemberIndex,
     ports: MemberIndex,
+    /// Position of the first method of each name without an extension
+    /// modifier.
+    prototypes: BTreeMap<String, usize>,
     /// Enumerand name to binding and declaration-order position (empty
     /// unless this is a `type` declaration).
     enumerands: MemberIndex,
@@ -188,6 +195,7 @@ struct StaticMembers {
     fields: MemberIndex,
     methods: MemberIndex,
     events: MemberIndex,
+    prototypes: BTreeMap<String, usize>,
 }
 
 /// Member name to its binding and position in the declaring list (the
@@ -252,6 +260,8 @@ impl ResolveModel {
             composed_enumerands: BTreeMap::new(),
             composed_inline_enumerands: BTreeMap::new(),
             templates: BTreeMap::new(),
+            declarations: Default::default(),
+            pending: BTreeMap::new(),
         }
     }
 
@@ -419,6 +429,7 @@ impl ResolveModel {
     ) -> Self {
         let mut model = Self::new();
         model.modules = modules;
+        model.declarations = declarations::DeclarationIndex::build(declarations, decl_modules);
         let mut scopes: Vec<ScopeId> = Vec::with_capacity(declarations.len());
         // Slice 1: base declarations (module scope, order independent).
         for (position, (declaration, &module)) in declarations.iter().zip(decl_modules).enumerate()
@@ -894,6 +905,7 @@ impl ResolveModel {
     /// members) get new bindings, in scopes that name lookup never visits.
     /// Declaration-layer queries are therefore unchanged by this call.
     pub fn adopt_composed(&mut self, types: &[crate::elab::ElaboratedType]) {
+        self.note_composed_types(types);
         let declared = DeclaredSpans::collect(self);
         let origin = crate::lexer::Position {
             byte: 0,
@@ -921,6 +933,7 @@ impl ResolveModel {
                 methods: MemberIndex::new(),
                 events: MemberIndex::new(),
                 ports: MemberIndex::new(),
+                prototypes: BTreeMap::new(),
                 enumerands: MemberIndex::new(),
             };
             let adopt = |model: &mut Self,
@@ -984,6 +997,10 @@ impl ResolveModel {
                 );
                 let entry = composed.methods.entry(method.name.clone());
                 entry.or_insert((id, position));
+                if method.modifier.is_none() {
+                    let entry = composed.prototypes.entry(method.name.clone());
+                    entry.or_insert(position);
+                }
             }
             for (position, event) in ty.events.iter().enumerate() {
                 let id = adopt(
@@ -1063,6 +1080,10 @@ impl ResolveModel {
                 let statics = self.composed_statics.entry(owner.clone()).or_default();
                 let entry = statics.methods.entry(method.name.clone());
                 entry.or_insert((id, position));
+                if method.modifier.is_none() {
+                    let entry = statics.prototypes.entry(method.name.clone());
+                    entry.or_insert(position);
+                }
             }
             for (position, event) in events.get(owner).into_iter().flatten().enumerate() {
                 let found = declared.find(own, BindingKind::Event, &event.name, event.name_span);
@@ -1334,65 +1355,19 @@ impl ResolveModel {
         Some(self.composed.get(type_name)?.enumerands.get(name)?.1)
     }
 
-    /// Build the member view of elaborated (composed) types: one type
-    /// binding per composed type and one value binding per composed
-    /// field, carrying the field's type. `typeof()` resolution reads
-    /// member types through [`Self::composed_field_type`].
-    pub fn from_composed_fields(types: &[crate::elab::ElaboratedType]) -> Self {
-        let mut model = Self::new();
-        for ty in types {
-            let scope = model.push_scope(model.root(), ScopeKind::Type);
-            let binding = model.declare(
-                model.root(),
-                Namespace::Type,
-                BindingKind::Type,
-                &ty.name,
-                ty.span,
-                None,
-            );
-            model.binding_scopes.insert(binding, scope);
-            model.type_scope_names.insert(scope, ty.name.clone());
-            for field in &ty.fields {
-                model.declare(
-                    scope,
-                    Namespace::Value,
-                    BindingKind::Value,
-                    &field.name,
-                    field.name_span,
-                    Some(field.ty.clone()),
-                );
-            }
-        }
-        model
+    /// Position, in the composed type `type_name`'s method list, of the
+    /// first method `name` declared without an extension modifier.
+    pub fn composed_prototype_index(&self, type_name: &str, name: &str) -> Option<usize> {
+        self.composed.get(type_name)?.prototypes.get(name).copied()
     }
 
-    /// Replace the field types of the `index`th composed type in a
-    /// [`Self::from_composed_fields`] view with those of `ty`.
-    pub fn set_composed_field_types(&mut self, index: usize, ty: &crate::elab::ElaboratedType) {
-        // The view holds the root scope and then one scope per type.
-        let Some(scope) = self.scopes.get(index + 1) else {
-            return;
-        };
-        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
-        for field in &ty.fields {
-            let key = (Namespace::Value, field.name.clone());
-            let nth = seen.entry(&field.name).or_default();
-            if let Some(&id) = scope.bindings.get(&key).and_then(|ids| ids.get(*nth)) {
-                self.bindings[id.0 as usize].type_expr = Some(field.ty.clone());
-            }
-            *nth += 1;
-        }
-    }
-
-    /// The type of the first field `field` of the first composed type
-    /// named `type_name` (the `Type.field` member rule of `typeof()`).
-    pub fn composed_field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
-        let first = self.type_candidates(type_name).into_iter().next()?;
-        let scope = self.binding_scopes.get(&first)?;
-        let ids = self.scopes[scope.0 as usize]
-            .bindings
-            .get(&(Namespace::Value, field.to_owned()))?;
-        self.binding(*ids.first()?)?.type_expr.as_ref()
+    /// [`Self::composed_prototype_index`] for `owner`'s static methods.
+    pub fn static_prototype_index(&self, owner: &str, name: &str) -> Option<usize> {
+        self.composed_statics
+            .get(owner)?
+            .prototypes
+            .get(name)
+            .copied()
     }
 
     /// Method scopes declared for `method` in the named type itself
@@ -2184,6 +2159,8 @@ impl DeclaredSpans {
         found.first().map(|&(id, _)| id)
     }
 }
+
+mod declarations;
 
 #[cfg(test)]
 mod tests {

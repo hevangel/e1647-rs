@@ -316,7 +316,8 @@ pub fn evaluate(source: &str, operation: Operation, seed: u64) -> Response {
         ));
         return response;
     }
-    finish(response, &parsed.declarations)
+    let names = crate::resolve::ResolveModel::from_declarations(&parsed.declarations);
+    finish(response, &parsed.declarations, names)
 }
 
 /// Whether `path` is a normalized relative bundle path: 1 to
@@ -407,7 +408,8 @@ pub fn evaluate_bundle(
     if !response.diagnostics.is_empty() {
         return response;
     }
-    let mut response = finish(response, &loaded.declarations);
+    let names = crate::resolve::ResolveModel::from_loaded(&loaded);
+    let mut response = finish(response, &loaded.declarations, names);
     if let Some(bundle) = &mut response.bundle {
         bundle.diagnostic_files = response
             .diagnostics
@@ -483,10 +485,14 @@ pub fn evaluate_encoded_bundle(bytes: &[u8], operation: Operation, seed: u64) ->
 /// The stages after parsing, shared by single-source and bundle requests:
 /// well-formedness over the merged declarations, then (for check/run)
 /// composition and typing, then (for run) interpretation.
-fn finish(mut response: Response, declarations: &[crate::ast::Declaration]) -> Response {
+fn finish(
+    mut response: Response,
+    declarations: &[crate::ast::Declaration],
+    names: crate::resolve::ResolveModel,
+) -> Response {
     let operation = response.operation;
-    // One binding model for checking, elaboration and the run (TS-01).
-    let names = crate::resolve::ResolveModel::from_declarations(declarations);
+    // `names` is the one binding model for checking, elaboration and the
+    // run (TS-01).
     response
         .diagnostics
         .extend(crate::check::check_declarations_with(declarations, &names));
