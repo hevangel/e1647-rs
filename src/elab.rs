@@ -4074,8 +4074,11 @@ fn finalize_type_positions(types: &mut Vec<ElaboratedType>, model: &crate::resol
     }
     // (b) `typeof()`/`typeof_item()` resolution (5.9), in type order so
     // a field's resolved type feeds later resolutions.
+    // One member view serves the whole pass; each type's rewritten field
+    // types are written back into it.
+    let mut members = crate::resolve::ResolveModel::from_composed_fields(types);
     for index in 0..types.len() {
-        resolve_type_typeof(types, index);
+        resolve_type_typeof(types, &mut members, index);
     }
 }
 
@@ -4264,10 +4267,13 @@ fn synthesize_spelled_view(
 /// return and local-variable types. A placeholder whose argument's
 /// static type cannot be determined stays — the interpreter's value
 /// model yields nothing for it, and the checker has reported `E0208`.
-fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
+fn resolve_type_typeof(
+    types: &mut [ElaboratedType],
+    names: &mut crate::resolve::ResolveModel,
+    index: usize,
+) {
     // Phase 1 (read-only over `types`): the rewritten field types. Member
     // lookups resolve through the binding model of the composed fields.
-    let names = crate::resolve::ResolveModel::from_composed_fields(types);
     let mut env: BTreeMap<String, crate::ast::TypeExpr> = types[index]
         .fields
         .iter()
@@ -4275,7 +4281,7 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
         .collect();
     let mut new_field_types = Vec::with_capacity(types[index].fields.len());
     for field in &types[index].fields {
-        let resolved = resolve_typeof_in_type(&field.ty, &env, &names);
+        let resolved = resolve_typeof_in_type(&field.ty, &env, names);
         env.insert(field.name.clone(), resolved.clone());
         new_field_types.push(resolved);
     }
@@ -4283,25 +4289,25 @@ fn resolve_type_typeof(types: &mut [ElaboratedType], index: usize) {
     for (position, field) in types[index].fields.iter_mut().enumerate() {
         field.ty = new_field_types[position].clone();
     }
-    // Methods: parameters, return type and body locals, in order. The
-    // model is rebuilt so it sees the rewritten field types.
-    let names = crate::resolve::ResolveModel::from_composed_fields(types);
+    // Methods: parameters, return type and body locals, in order, against
+    // the rewritten field types.
+    names.set_composed_field_types(index, &types[index]);
     let mut new_methods = Vec::with_capacity(types[index].methods.len());
     for method in &types[index].methods {
         let mut method_env = env.clone();
         let mut new_method = method.clone();
         for param in &mut new_method.params {
             if let Some(ty) = &mut param.ty {
-                let resolved = resolve_typeof_in_type(ty, &method_env, &names);
+                let resolved = resolve_typeof_in_type(ty, &method_env, names);
                 method_env.insert(param.name.clone(), resolved.clone());
                 *ty = resolved;
             }
         }
         if let Some(return_type) = &mut new_method.return_type {
-            *return_type = resolve_typeof_in_type(return_type, &method_env, &names);
+            *return_type = resolve_typeof_in_type(return_type, &method_env, names);
         }
         for statement in &mut new_method.body {
-            resolve_statement_typeof(statement, &mut method_env, &names);
+            resolve_statement_typeof(statement, &mut method_env, names);
         }
         new_methods.push(new_method);
     }

@@ -1366,6 +1366,24 @@ impl ResolveModel {
         model
     }
 
+    /// Replace the field types of the `index`th composed type in a
+    /// [`Self::from_composed_fields`] view with those of `ty`.
+    pub fn set_composed_field_types(&mut self, index: usize, ty: &crate::elab::ElaboratedType) {
+        // The view holds the root scope and then one scope per type.
+        let Some(scope) = self.scopes.get(index + 1) else {
+            return;
+        };
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        for field in &ty.fields {
+            let key = (Namespace::Value, field.name.clone());
+            let nth = seen.entry(&field.name).or_default();
+            if let Some(&id) = scope.bindings.get(&key).and_then(|ids| ids.get(*nth)) {
+                self.bindings[id.0 as usize].type_expr = Some(field.ty.clone());
+            }
+            *nth += 1;
+        }
+    }
+
     /// The type of the first field `field` of the first composed type
     /// named `type_name` (the `Type.field` member rule of `typeof()`).
     pub fn composed_field_type(&self, type_name: &str, field: &str) -> Option<&TypeExpr> {
