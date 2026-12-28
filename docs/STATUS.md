@@ -378,7 +378,7 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
 | Custom numeric types + `numeric_i` dispatch | 5.2.15, clause 31 | values by value; missing `numeric_*` method is E0418 |
 | Simple macros | 15 | expand before parsing; captures are validated per category (E0821 for `file`, `cmd` and unknown ones; group repetition E0820) |
 | `repeat until`, the `do` sugar | 20 | |
-| Tables: `table … with { … }`, `csv_to_table`, the `table_manager` API | 26, 32.3 | token pre-pass between `#define` and macro expansion |
+| Tables: `table … with { … }`, `csv_to_table`, `excel_to_table`, the `table_manager` API | 26, 32.3 | token pre-pass between `#define` and macro expansion; `.xlsx` only, read by the project's own reader (no styles, so dates stay numbers; `.xls` refused) |
 | Annotations: `annotation @name`, attachments, the 35.4 query calls | 35 | recorded metadata, no semantic effect; `is_applicable` returns TRUE and the element/definition queries report precise `E0402` diagnostics |
 | `semaphore` / `rdv_semaphore` / `locker`, the resource-sharing TCMs | 33 | blocking `up()`/`down()`/`lock()` park on a FIFO wake pass; `try_up()`/`try_down()` never switch; `set_value`/`set_max_value` rules enforced |
 | Reflection catalogue + `instance_iterator` | 32.1–32.2 | catalogue in [REFLECTION_2019.md](REFLECTION_2019.md); the base iterator walks the instance tree |
@@ -540,7 +540,7 @@ reading, nothing else.
   handshake and sub-sequences run, EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
-  sockets, Excel readers, vendor coverage-database interchange (the
+  sockets, the legacy `.xls` format, vendor coverage-database interchange (the
   project-owned `.ucd` format landed in wave 37,
   [COVERAGE_DATABASE.md](COVERAGE_DATABASE.md)), message-manager
   tables, encryption, the full reflection model) — semaphores moved out
@@ -548,8 +548,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 46,
-95 of its 140 tasks (67.9%) are checked; the 85% goal needs 119, a gap of
-24 tasks.
+96 of its 140 tasks (68.6%) are checked; the 85% goal needs 119, a gap of
+23 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

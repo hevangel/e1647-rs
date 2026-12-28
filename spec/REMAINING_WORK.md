@@ -13,9 +13,9 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
-in CI and completed EX-03 and
-EX-05 (adding EX-14 for sequence kinds): 95 of 140 tasks (67.9%) are
-checked and the 85% goal needs 119, 24 more. Wave 45 completed GEN-01 (solver and interpreter integer
+in CI and completed EX-03,
+EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
+(68.6%) are checked and the 85% goal needs 119, 23 more. Wave 45 completed GEN-01 (solver and interpreter integer
 semantics) and GEN-03 (general division and modulo): 91 of 139 tasks (65.5%) were checked. Wave 44 ticked TMP-10 after its live fixture passed in CI and
 completed TMP-13 (braced `cycle` waits): 89 of 139 tasks (64.0%) are checked
 and the 85% goal needs 119, 30 more.
@@ -1667,10 +1667,14 @@ structs already landed.
   `interface_port ... using context, prefix=` and TLM socket changes.
   **Done when:** a scoped TLM model and independently authored examples are
   documented, or the exclusion remains explicit.
-- [ ] **STD-02 (M, candidate) — Implement Excel table readers.** Replace
+- [x] **STD-02 (M, candidate) — Implement Excel table readers.** Replace
   `excel_to_table()` / `read_table_from_excel()` stubs with a reviewed,
   dependency-conscious reader. **Done when:** supported formats/errors are
-  tested and no proprietary reader is required.
+  tested and no proprietary reader is required. Wave 46: `.xlsx` is read by
+  `src/xlsx.rs`, with no new dependency (`tests/excel_tables.rs`, workbooks
+  from `tests/data/make_xlsx.py`). Missing sheets and tables, `.xls`,
+  non-ZIP, truncated and corrupted files report E0401 at run time and E0136
+  from `excel_to_table`.
 - [ ] **STD-03 (M, candidate) — Implement messages/recording configuration.**
   Complete the clause 24.9 API beyond the three message hooks and
   message-manager tables. **Done when:** configuration affects recording in

@@ -55,8 +55,10 @@
 //! 32.3.3.10–32.3.3.13 defaults — an empty line is only
 //! whitespace/commas and ends a table, a tag line is the text until the
 //! first comma, the first row after the tag is the column-name header)
-//! and `excel_to_table(file-name, sheet, tag)`, which reports the
-//! honest `E0419` stub (no Excel reader). A user-defined operator —
+//! and `excel_to_table(file-name, sheet, tag)`, which reads the same
+//! layout from one worksheet of an `.xlsx` workbook (the project's own
+//! reader in `src/xlsx.rs`; the default extension is `.xlsx`; the binary
+//! `.xls` format is refused). A user-defined operator —
 //! 26.3's final `table_manager` method returning a table type — reports
 //! `E0136`: the pre-pass has no type information and cannot execute a
 //! method body at parse time, so no user-defined operator is
@@ -240,39 +242,110 @@ pub fn read_csv_tables(path: &str) -> Result<Vec<CsvTable>, String> {
     let resolved = with_csv_extension(path);
     let text = std::fs::read_to_string(&resolved)
         .map_err(|err| format!("cannot read '{resolved}': {err}"))?;
+    let rows = text.lines().enumerate().map(|(index, line)| {
+        let line = line.trim_end_matches('\r');
+        let cells = if is_empty_line(line) {
+            Vec::new()
+        } else {
+            csv_cells(line)
+        };
+        (cells, index + 1)
+    });
+    Ok(tables_from_rows(&resolved, None, rows))
+}
+
+/// Split rows into tagged tables (32.3.3): the first cell of a tag row
+/// names the table that follows, and a row without cells ends it.
+fn tables_from_rows(
+    file_name: &str,
+    sheet: Option<&str>,
+    all_rows: impl Iterator<Item = (Vec<String>, usize)>,
+) -> Vec<CsvTable> {
     let mut tables: Vec<CsvTable> = Vec::new();
     // The open table's tag and the rows so far.
     let mut open: Option<(String, CsvRows)> = None;
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim_end_matches('\r');
-        if is_empty_line(line) {
+    for (cells, number) in all_rows {
+        if cells.is_empty() {
             if let Some((tag, rows)) = open.take() {
-                tables.push(build_csv_table(&resolved, &tag, rows));
+                tables.push(build_csv_table(file_name, sheet, &tag, rows));
             }
             continue;
         }
         match &mut open {
             None => {
-                // A tag line opens the next table; the text after the
-                // first comma belongs to the tag line and is ignored.
-                open = Some((table_tag_from_row(line), Vec::new()));
+                // A tag row opens the next table; its other cells are
+                // ignored.
+                open = Some((cells[0].clone(), Vec::new()));
             }
-            Some((_, rows)) => {
-                rows.push((csv_cells(line), index + 1));
-            }
+            Some((_, rows)) => rows.push((cells, number)),
         }
     }
     if let Some((tag, rows)) = open.take() {
-        tables.push(build_csv_table(&resolved, &tag, rows));
+        tables.push(build_csv_table(file_name, sheet, &tag, rows));
     }
-    Ok(tables)
+    tables
+}
+
+/// The workbook path with the default extension applied (`.xlsx`).
+pub fn with_xlsx_extension(path: &str) -> String {
+    if std::path::Path::new(path).extension().is_none() {
+        format!("{path}.xlsx")
+    } else {
+        path.to_owned()
+    }
+}
+
+/// Largest workbook file read.
+const WORKBOOK_LIMIT: u64 = 64 << 20;
+
+/// Read the tables of one worksheet of an `.xlsx` workbook. The sheet
+/// follows the csv table layout: a tag row, the header row, the data rows
+/// and an empty row. Cell text is trimmed, data rows shorter than the
+/// header are padded with empty cells, and a row's line number is its
+/// worksheet row.
+pub fn read_excel_tables(path: &str, sheet: &str) -> Result<Vec<CsvTable>, String> {
+    use std::io::Read;
+    let resolved = with_xlsx_extension(path);
+    if std::path::Path::new(&resolved)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("xls"))
+    {
+        return Err(format!(
+            "'{resolved}': the legacy binary .xls format is not supported; save it as .xlsx"
+        ));
+    }
+    let cannot = |err: std::io::Error| format!("cannot read '{resolved}': {err}");
+    let mut bytes = Vec::new();
+    std::fs::File::open(&resolved)
+        .map_err(cannot)?
+        .take(WORKBOOK_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(cannot)?;
+    if bytes.len() as u64 > WORKBOOK_LIMIT {
+        return Err(format!("'{resolved}' is larger than 64 MiB"));
+    }
+    let rows = crate::xlsx::read_sheet(&bytes, sheet)
+        .map_err(|err| format!("cannot read '{resolved}': {err}"))?;
+    Ok(tables_from_rows(
+        &resolved,
+        Some(sheet),
+        rows.into_iter().map(|(number, cells)| (cells, number)),
+    ))
 }
 
 /// Assemble one csv table: the first row is the header (column names),
 /// the rest are data rows with their line numbers recorded.
-fn build_csv_table(file_name: &str, tag: &str, rows: CsvRows) -> CsvTable {
+fn build_csv_table(file_name: &str, sheet: Option<&str>, tag: &str, rows: CsvRows) -> CsvTable {
+    let sheet_name = sheet.map(str::to_owned);
+    // A worksheet row stops at its last filled cell, so short data rows
+    // are padded to the header.
+    let width = match (sheet, rows.first()) {
+        (Some(_), Some((header, _))) => header.len(),
+        _ => 0,
+    };
     let mut table = TableValue {
         file_name: Some(file_name.to_owned()),
+        sheet_name: sheet_name.clone(),
         read_only: true,
         ..TableValue::default()
     };
@@ -282,15 +355,17 @@ fn build_csv_table(file_name: &str, tag: &str, rows: CsvRows) -> CsvTable {
             cells: header_cells.clone(),
             file_name: Some(file_name.to_owned()),
             line: Some(*header_line),
-            sheet_name: None,
+            sheet_name: sheet_name.clone(),
         })));
     }
     for (cells, line) in rows.iter().skip(1) {
+        let mut cells = cells.clone();
+        cells.resize(cells.len().max(width), String::new());
         table.rows.push(Rc::new(RefCell::new(TableRowValue {
-            cells: cells.clone(),
+            cells,
             file_name: Some(file_name.to_owned()),
             line: Some(*line),
-            sheet_name: None,
+            sheet_name: sheet_name.clone(),
         })));
     }
     CsvTable {
@@ -1226,33 +1301,29 @@ fn expand_from_data(
     // a method body) — E0136.
     let span = (tokens[from_index].start, tokens[args_close].end);
     let table = match operator.as_str() {
-        "csv_to_table" => {
-            let (file_name, tag) =
-                operator_string_args(args, 2, "csv_to_table", span, diagnostics)?;
-            let read = read_csv_tables(&file_name);
-            let Ok(tables) = read else {
-                drop_diagnose(
-                    diagnostics,
-                    "E0136",
-                    format!(
-                        "table operator 'csv_to_table' failed: {} (26.3)",
-                        read.err().unwrap_or_default()
-                    ),
-                    tokens,
-                    from_index,
-                    args_close,
-                );
-                return None;
+        "csv_to_table" | "excel_to_table" => {
+            let excel = operator == "excel_to_table";
+            let expected = if excel { 3 } else { 2 };
+            let arguments = operator_string_args(args, expected, &operator, span, diagnostics)?;
+            let (file_name, tag) = (&arguments[0], &arguments[expected - 1]);
+            let read = if excel {
+                read_excel_tables(file_name, &arguments[1])
+            } else {
+                read_csv_tables(file_name)
             };
-            match tables.into_iter().find(|entry| entry.tag == tag) {
-                Some(entry) => entry.table,
-                None => {
+            let found = read.and_then(|tables| {
+                tables
+                    .into_iter()
+                    .find(|entry| &entry.tag == tag)
+                    .ok_or_else(|| format!("no table '{tag}' in '{file_name}'"))
+            });
+            match found {
+                Ok(entry) => entry.table,
+                Err(error) => {
                     drop_diagnose(
                         diagnostics,
                         "E0136",
-                        format!(
-                            "table operator 'csv_to_table' failed: no table '{tag}' in '{file_name}' (26.3)"
-                        ),
+                        format!("table operator '{operator}' failed: {error} (26.3)"),
                         tokens,
                         from_index,
                         args_close,
@@ -1260,16 +1331,6 @@ fn expand_from_data(
                     return None;
                 }
             }
-        }
-        "excel_to_table" => {
-            // The honest stub: no Excel reader exists in this stage.
-            diagnostics.push(Diagnostic::new(
-                "E0419",
-                "'excel_to_table()' is recognised (clause 26.3) but not implemented in this stage",
-                span.0,
-                span.1,
-            ));
-            return None;
         }
         _ => {
             diagnostics.push(Diagnostic::new(
@@ -1431,14 +1492,14 @@ fn cell_tokens(cell: &str, span: (Position, Position)) -> Vec<Token> {
     }
 }
 
-/// The two `csv_to_table` arguments as strings: string literals only.
+/// A predefined operator's arguments as strings: string literals only.
 fn operator_string_args(
     args: &[Token],
     expected: usize,
     operator: &str,
     span: (Position, Position),
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<(String, String)> {
+) -> Option<Vec<String>> {
     let mut parts: Vec<Vec<Token>> = Vec::new();
     let mut current: Vec<Token> = Vec::new();
     let mut depth = 0i32;
@@ -1488,8 +1549,7 @@ fn operator_string_args(
             }
         }
     }
-    let mut iter = values.into_iter();
-    Some((iter.next()?, iter.next()?))
+    Some(values)
 }
 
 // ---------------------------------------------------------------------------

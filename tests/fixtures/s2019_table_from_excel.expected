@@ -1,1 +1,1 @@
-4:15: error[E0419]: 'excel_to_table()' is recognised (clause 26.3) but not implemented in this stage
+4:15: error[E0136]: table operator 'excel_to_table' failed: 'tests/data/regs.xls': the legacy binary .xls format is not supported; save it as .xlsx (26.3)
