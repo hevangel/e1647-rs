@@ -13,7 +13,8 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 42 has completed TMP-04 (event rebinding and indexed
-temporal paths): 85 of 138 tasks (61.6%) are checked. After wave 41 it was 84
+temporal paths) and TMP-06 (`detach`, `delay`, `exec`): 86 of 138 tasks
+(62.3%) are checked. After wave 41 it was 84
 of 138 (60.9%). Wave 41
 completed TMP-01 (a TCM's sampling event is the default clock of its body).
 Wave 40
@@ -1139,7 +1140,7 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   and custom-numeric edges and static edge-width checks. **Depends:** TS-06,
   LANG-01. **Done when:** unsupported edge operands are diagnosed before
   runtime and supported edges have baseline/transition fixtures.
-- [ ] **TMP-06 (M) — Implement `detach`, `delay` and `exec`.** Parse and
+- [x] **TMP-06 (M) — Implement `detach`, `delay` and `exec`.** Parse and
   evaluate these temporal forms currently rejected with E0120. **Depends:**
   TMP-01. **Done when:** their control/sampling semantics and failure cases
   are tested. Wave 26 implements `detach` on the single global timeline;
@@ -1147,7 +1148,11 @@ Sources: `docs/STATUS.md` (“What does not work yet”),
   `exec` success instants (and HDL-02 for the time units of `delay`). A
   top-level `detach` whose operand needs more than the current sampling point
   (a sequence, or an atom on its own clock) does not succeed (found in wave
-  41).
+  41). Wave 42 fixes that case and implements `delay` (in virtual cycles, an
+  implementation decision) and `exec` (actions at each success point of the
+  operand, atomic, `E0902`); rules in
+  [TEMPORAL_TIMELINES.md](TEMPORAL_TIMELINES.md#detach-delay-and-exec),
+  fixtures in `tests/fixtures/temporal-forms/`.
 - [x] **TMP-07 (M) — Implement first-match repeats outside sequences.**
   Extend repeat handling beyond the current sequence-only support. **Done
   when:** match selection and backtracking behavior are pinned by temporal
