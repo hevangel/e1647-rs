@@ -1706,10 +1706,14 @@ Sources: `docs/e1647-rs_IEEE1647-2019_migration_plan.md` section 3 and
 into a milestone; semaphores are **not** in this list because clause 33
 structs already landed.
 
-- [ ] **STD-01 (L, candidate) — Model TLM.** Support
+- [x] **STD-01 (L, candidate) — Model TLM.** Support
   `interface_port ... using context, prefix=` and TLM socket changes.
   **Done when:** a scoped TLM model and independently authored examples are
-  documented, or the exclusion remains explicit.
+  documented, or the exclusion remains explicit. Wave 49 closes it on the
+  second branch: TLM is not modelled; `interface_port`,
+  `tlm_initiator_socket` and `tlm_target_socket` member declarations
+  report `E0744` (`tests/tlm_exclusion.rs`), and the exclusion is listed
+  under the deliberate scope boundaries.
 - [x] **STD-02 (M, candidate) — Implement Excel table readers.** Replace
   `excel_to_table()` / `read_table_from_excel()` stubs with a reviewed,
   dependency-conscious reader. **Done when:** supported formats/errors are
@@ -1783,6 +1787,8 @@ product decision rather than routine cleanup:
 
 - **IEEE 1647-2019 only.** There is no 2016 mode or per-revision test split.
   Legacy material is shared-subset/differential evidence only.
+- **No TLM model.** TLM ports and sockets (STD-01) are excluded and report
+  `E0744`.
 - **No conformance or commercial-compatibility claim.** A green corpus is
   evidence about that corpus, not about the whole standard.
 - **Resource bounds are not standard restrictions.** Coverage's 65536-based

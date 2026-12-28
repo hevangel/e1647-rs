@@ -90,6 +90,7 @@
 //! - `E0129` a defaulted template parameter followed by a non-defaulted
 //!   one (clause 8.5.4)
 //! - `E0131` `chosen_from` right side is not `read_only(exp)` (clause 10.5.8)
+//! - `E0744` a TLM port or socket declaration (excluded, STD-01)
 //! - `E0201` duplicate declaration name
 //! - `E0202` duplicate field name
 //! - `E0203` unknown type name
@@ -2398,7 +2399,18 @@ impl Parser {
             Some(TokenKind::Keyword(k)) if k == "import" => self.parse_import(),
             Some(TokenKind::Keyword(k)) if k == "define" => self.parse_define().map(|m| vec![m]),
             Some(TokenKind::Identifier(_)) => {
-                if matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == "(") {
+                if let Some(kind) = self.peek_tlm_kind() {
+                    self.error_here(
+                        "E0744",
+                        &format!(
+                            "'{kind}' is not supported: TLM ports and sockets are excluded \
+                             from this implementation"
+                        ),
+                    );
+                    self.recover_to_member_boundary();
+                    None
+                } else if matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == "(")
+                {
                     self.parse_method().map(|m| vec![m])
                 } else if self.peek_is_port_declaration() {
                     self.parse_port().map(|p| vec![p])
@@ -3768,6 +3780,32 @@ impl Parser {
                 Some(TokenKind::Identifier(id))
                     if id == "simple_port" || id == "event_port" || id == "method_port"
             )
+    }
+
+    /// The TLM port or socket kind in the type of the `name: …;` member
+    /// at the cursor. TLM is an explicit exclusion (`E0744`).
+    fn peek_tlm_kind(&self) -> Option<&'static str> {
+        if !matches!(self.peek_second_kind(), Some(TokenKind::Punctuation(p)) if p == ":") {
+            return None;
+        }
+        for token in self.tokens.iter().skip(self.pos + 2) {
+            match &token.kind {
+                TokenKind::Punctuation(p) if matches!(p.as_str(), ";" | "{" | "}") => break,
+                TokenKind::Identifier(word) => {
+                    for kind in [
+                        "interface_port",
+                        "tlm_initiator_socket",
+                        "tlm_target_socket",
+                    ] {
+                        if word == kind {
+                            return Some(kind);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn parse_port(&mut self) -> Option<Member> {
