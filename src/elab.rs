@@ -584,6 +584,8 @@ pub struct ElaboratedType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortInfo {
     pub name: String,
+    /// The declaration's name span, its identity in the binding model.
+    pub name_span: crate::ast::Span,
     pub hdl_path: Option<String>,
     /// An event port (9.5): carries events, not data — its `$` event is
     /// triggerable by sampling the bound HDL object per its `edge()`
@@ -3927,6 +3929,7 @@ pub(crate) fn substitute_condition(
 fn port_info(port: &crate::ast::PortDecl, paths: &BTreeMap<String, String>) -> PortInfo {
     PortInfo {
         name: port.name.clone(),
+        name_span: port.name_span,
         hdl_path: paths.get(&port.name).cloned(),
         is_event: matches!(&port.element, TypeExpr::Named { name, .. } if name == "event"),
         direction: port.direction,

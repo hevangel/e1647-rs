@@ -170,6 +170,7 @@ struct ComposedType {
     fields: MemberIndex,
     methods: MemberIndex,
     events: MemberIndex,
+    ports: MemberIndex,
     /// Enumerand name to binding and declaration-order position (empty
     /// unless this is a `type` declaration).
     enumerands: MemberIndex,
@@ -906,6 +907,7 @@ impl ResolveModel {
                 fields: MemberIndex::new(),
                 methods: MemberIndex::new(),
                 events: MemberIndex::new(),
+                ports: MemberIndex::new(),
                 enumerands: MemberIndex::new(),
             };
             let adopt = |model: &mut Self,
@@ -974,6 +976,18 @@ impl ResolveModel {
                     None,
                 );
                 let entry = composed.events.entry(event.name.clone());
+                entry.or_insert((id, position));
+            }
+            for (position, port) in ty.ports.iter().enumerate() {
+                let id = adopt(
+                    self,
+                    Namespace::Value,
+                    BindingKind::Value,
+                    &port.name,
+                    port.name_span,
+                    None,
+                );
+                let entry = composed.ports.entry(port.name.clone());
                 entry.or_insert((id, position));
             }
             self.composed.entry(ty.name.clone()).or_insert(composed);
@@ -1075,6 +1089,13 @@ impl ResolveModel {
             Namespace::Type => return None,
         };
         members.get(name).copied()
+    }
+
+    /// Position of the first port named `name` in the `ports` list of the
+    /// first composed type `type_name`. Ports are indexed apart from
+    /// fields.
+    pub fn composed_port_index(&self, type_name: &str, name: &str) -> Option<usize> {
+        Some(self.composed.get(type_name)?.ports.get(name)?.1)
     }
 
     /// Index (in the elaborated type list) of the first composed type

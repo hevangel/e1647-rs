@@ -11874,37 +11874,73 @@ impl<'a> Interp<'a> {
     /// lookup, not the instance's HDL-bound subset — every declared
     /// port is a member, bound or not.
     fn instance_has_port(&self, index: usize, name: &str) -> bool {
-        self.instance_port_declarations(index)
-            .any(|(_, port)| port.name == name)
+        self.instance_ports_named(index, name).next().is_some()
     }
 
+    /// The composed types whose ports instance `index` carries (its
+    /// nominal type and each active `when` view), each with the number of
+    /// leading ports a view inherits from its parent.
+    fn instance_port_views(
+        &self,
+        index: usize,
+    ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, usize)> + '_ {
+        let nominal = &self.instances[index].type_name;
+        self.types.iter().filter_map(move |view| {
+            let start = if &view.name == nominal {
+                0
+            } else if self.active_when_view(index, view) {
+                self.when_parent(view)
+                    .map_or(0, |parent| parent.ports.len())
+            } else {
+                return None;
+            };
+            Some((view, start))
+        })
+    }
+
+    /// Every port instance `index` carries, with the type declaring it.
     fn instance_port_declarations(
         &self,
         index: usize,
     ) -> impl Iterator<Item = (&'a crate::elab::ElaboratedType, &'a crate::elab::PortInfo)> + '_
     {
-        let nominal = &self.instances[index].type_name;
-        self.types
-            .iter()
-            .filter_map(move |view| {
-                let start = if &view.name == nominal {
-                    0
-                } else if self.active_when_view(index, view) {
-                    self.when_parent(view)
-                        .map_or(0, |parent| parent.ports.len())
-                } else {
-                    return None;
-                };
-                Some((view, &view.ports[start..]))
-            })
-            .flat_map(|(view, ports)| ports.iter().map(move |port| (view, port)))
+        self.instance_port_views(index)
+            .flat_map(|(view, start)| view.ports[start..].iter().map(move |port| (view, port)))
+    }
+
+    /// The declarations of port `name` that instance `index` carries, in
+    /// type order, located through the shared binding model.
+    fn instance_ports_named<'n>(
+        &'n self,
+        index: usize,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n {
+        self.instance_port_views(index)
+            .flat_map(move |(view, start)| self.ports_from(view, name, start))
+    }
+
+    /// The ports of `ty` named `name` at or after position `start`.
+    fn ports_from<'n>(
+        &self,
+        ty: &'a crate::elab::ElaboratedType,
+        name: &'n str,
+        start: usize,
+    ) -> impl Iterator<Item = &'a crate::elab::PortInfo> + 'n
+    where
+        'a: 'n,
+    {
+        let ports = self
+            .names
+            .composed_port_index(&ty.name, name)
+            .map_or(&[][..], |first| &ty.ports[first.max(start)..]);
+        ports.iter().filter(move |port| port.name == name)
     }
 
     fn instance_hdl_path(&self, index: usize, name: &str) -> Option<&str> {
         self.instances[index].port_path(name).or_else(|| {
-            self.instance_port_declarations(index)
-                .find(|(_, port)| port.name == name)
-                .and_then(|(_, port)| port.hdl_path.as_deref())
+            self.instance_ports_named(index, name)
+                .next()
+                .and_then(|port| port.hdl_path.as_deref())
         })
     }
 
@@ -12194,10 +12230,7 @@ impl<'a> Interp<'a> {
 
     /// The port's declared kind, for diagnostics.
     fn port_kind_name(&self, owner: usize, port: &str) -> &'static str {
-        let info = self
-            .instance_port_declarations(owner)
-            .find(|(_, info)| info.name == port)
-            .map(|(_, info)| info);
+        let info = self.instance_ports_named(owner, port).next();
         if info.is_some_and(|info| info.method.is_some()) {
             "a method_port"
         } else if info.is_some_and(|info| info.is_event) {
@@ -12210,9 +12243,9 @@ impl<'a> Interp<'a> {
     /// The method-port declaration of `port` on `owner`: its
     /// `method_type` name and whether it is an `in` port.
     fn method_port_info(&self, owner: usize, port: &str) -> Option<(String, bool)> {
-        self.instance_port_declarations(owner)
-            .find(|(_, info)| info.name == port)
-            .and_then(|(_, info)| info.method.as_ref())
+        self.instance_ports_named(owner, port)
+            .next()
+            .and_then(|info| info.method.as_ref())
             .map(|method| (method.type_name.clone(), method.is_in))
     }
 
@@ -12542,9 +12575,9 @@ impl<'a> Interp<'a> {
             if is_event {
                 // LANG-26: the driver rule also covers event ports.
                 let direction = |owner: usize| {
-                    self.instance_port_declarations(owner)
-                        .find(|(_, info)| info.name == name)
-                        .map(|(_, info)| info.direction)
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| info.direction)
                 };
                 if direction(source) == Some(crate::ast::PortDirection::Out)
                     && direction(target) == Some(crate::ast::PortDirection::Out)
@@ -12562,9 +12595,9 @@ impl<'a> Interp<'a> {
             }
             if !is_event {
                 let describe = |owner: usize| {
-                    self.instance_port_declarations(owner)
-                        .find(|(_, info)| info.name == name)
-                        .map(|(_, info)| (info.direction, info.element_name()))
+                    self.instance_ports_named(owner, &name)
+                        .next()
+                        .map(|info| (info.direction, info.element_name()))
                 };
                 if let (Some((source_dir, source_element)), Some((target_dir, target_element))) =
                     (describe(source), describe(target))
@@ -18313,8 +18346,8 @@ impl<'a> Interp<'a> {
             .into_iter()
             .filter(|member| *member != origin)
             .filter(|(partner, name)| {
-                self.instance_port_declarations(*partner)
-                    .any(|(_, port)| port.is_event && port.name == *name)
+                self.instance_ports_named(*partner, name)
+                    .any(|port| port.is_event)
             })
             .collect()
     }
@@ -25299,9 +25332,9 @@ impl<'a> Interp<'a> {
     /// The element type of a simple port declared on instance `index`
     /// (`None` for an event port or an unknown name).
     fn simple_port_element(&self, index: usize, port: &str) -> Option<&'a TypeExpr> {
-        self.instance_port_declarations(index)
-            .find(|(_, info)| info.name == port && !info.is_event)
-            .map(|(_, info)| &info.element)
+        self.instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| &info.element)
     }
 
     /// `port$ = value` write through the simulator bridge.
@@ -25316,9 +25349,9 @@ impl<'a> Interp<'a> {
             return Err(self.error("E0402", "port access requires an enclosing instance", span));
         };
         let declared = self
-            .instance_port_declarations(index)
-            .find(|(_, info)| info.name == port && !info.is_event)
-            .map(|(_, info)| (info.direction, &info.element));
+            .instance_ports_named(index, port)
+            .find(|info| !info.is_event)
+            .map(|info| (info.direction, &info.element));
         let declared_bits = declared.and_then(|(_, element)| port_signal_bits(element));
         let value = match declared {
             Some((direction, element)) => {
@@ -25425,10 +25458,7 @@ impl<'a> Interp<'a> {
         let mut elements: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut drivers: Vec<String> = Vec::new();
         for (owner, name) in members {
-            let Some((_, info)) = self
-                .instance_port_declarations(*owner)
-                .find(|(_, info)| info.name == *name)
-            else {
+            let Some(info) = self.instance_ports_named(*owner, name).next() else {
                 continue;
             };
             let label = format!("'{name}' of '{}'", self.instances[*owner].type_name);
@@ -25457,8 +25487,8 @@ impl<'a> Interp<'a> {
         }
         if drivers.len() > 1 {
             let kind = if members.iter().any(|(owner, name)| {
-                self.instance_port_declarations(*owner)
-                    .any(|(_, info)| info.name == *name && info.is_event)
+                self.instance_ports_named(*owner, name)
+                    .any(|info| info.is_event)
             }) {
                 "event port"
             } else {
@@ -25490,9 +25520,9 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<(), ExecError> {
         let is_event = |owner: usize, name: &str| {
-            self.instance_port_declarations(owner)
-                .find(|(_, info)| info.name == name)
-                .map(|(_, info)| info.is_event)
+            self.instance_ports_named(owner, name)
+                .next()
+                .map(|info| info.is_event)
         };
         let events = members
             .iter()
@@ -25553,9 +25583,9 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
     ) -> Result<SimplePortSource, ExecError> {
         let declaration = self
-            .instance_port_declarations(index)
-            .find(|(_, info)| info.name == port)
-            .map(|(_, info)| info.is_event);
+            .instance_ports_named(index, port)
+            .next()
+            .map(|info| info.is_event);
         let lone = || {
             self.instance_hdl_path(index, port)
                 .map(|path| SimplePortSource::Hdl(path.to_owned()))
@@ -25569,8 +25599,8 @@ impl<'a> Interp<'a> {
         }
         let members = self.port_bound_set(index, port);
         if let Some((owner, name)) = members.iter().find(|(owner, name)| {
-            self.instance_port_declarations(*owner)
-                .any(|(_, info)| info.name == *name && info.is_event)
+            self.instance_ports_named(*owner, name)
+                .any(|info| info.is_event)
         }) {
             return Err(self.error(
                 "E0427",

@@ -1202,6 +1202,16 @@ fn composed_type_and_member_lookups_match_the_former_scans() {
                 );
                 members_checked += 1;
             }
+            for port in &ty.ports {
+                assert_eq!(
+                    m.composed_port_index(&ty.name, &port.name),
+                    first.ports.iter().position(|p| p.name == port.name),
+                    "{}: {}.{} port",
+                    path.display(),
+                    ty.name,
+                    port.name
+                );
+            }
         }
         assert_eq!(m.composed_type_index("no_such_type"), None);
         assert_eq!(
