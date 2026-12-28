@@ -592,9 +592,9 @@ disposable workers (see
   completed before a suspended condition. Composed calls retain their last
   return value. A private `ExecError` separates suspension/stop control from
   public diagnostics; statement boundaries translate control into `Flow`.
-  Scoped evaluate/constructor actions, list callbacks, generation/coverage
-  observation, static methods, `on` blocks and check failure bodies remain
-  atomic. The [suspension legality matrix](#suspension-legality-matrix)
+  List callbacks resume through the same evaluation tree. Scoped
+  evaluate/constructor actions, generation/coverage observation, static
+  methods, `on` blocks and check failure bodies remain atomic. The [suspension legality matrix](#suspension-legality-matrix)
   classifies each boundary and its follow-up. Any additional legal
   suspension in scoped callbacks requires separate handling for their
   locals and partially committed effects. Static methods are not TCMs
@@ -824,7 +824,7 @@ is still atomic in the code today.
 | Scoped `evaluate { ... }` | Direct `wait`, `sync` or `return` | Clause 4.17.7 excludes all three; the parser rejects them with `E0123`. No continuation may make the direct forms legal. | **forbidden-by-rule** | Keep the parser rejection; no continuation task. |
 | Scoped `evaluate { ... }` | A called method that reaches a blocking clause 33 call or another suspension | The rule above bans the direct actions, not every method call. The evaluate body currently runs at `atomic_depth > 0`, so a blocking call reports `E0421` instead of resuming in the caller's TCM. | **legal-but-missing-continuation** | EX-02 preserves the scoped result local, caller context and already-evaluated parts. |
 | `new T with { ... }` constructor actions | `wait`/`sync` or a called method that suspends | No repository rule forbids time-consuming constructor actions. The constructor currently runs atomically; a direct wait advances the inline cycle counter and a blocking resource call reports `E0421`. | **legal-but-missing-continuation** | EX-02 preserves locals and partially committed initialization exactly once. |
-| Expression-taking list routines (`apply`, `has`, `all`, `sort`, extrema, aggregates, etc.) | A callback/per-item expression that reaches a suspension | Clause 27 pseudo-methods are expression-based; a method call inside the expression can suspend in the enclosing TCM. The callback runs atomically under `AtomicBoundary::ListCallback` (wave 36): a `wait`/`sync` reached through a called method reports `E0425`, and a blocking clause 33 call reports `E0421`. There is no traversal-position continuation; the diagnostics make the limit precise but do not satisfy EX-03, whose done-when requires resuming without replay. | **legal-but-missing-continuation** | EX-03 preserves traversal position, `it`/index bindings and mutation semantics without replay. |
+| Expression-taking list routines (`apply`, `has`, `all`, `sort`, extrema, aggregates, etc.) | A callback/per-item expression that reaches a suspension | Clause 27 pseudo-methods are expression-based; a method or TCM call inside the expression can suspend the enclosing TCM. The traversal resumes at the same item over the list snapshot taken at entry: completed items are not re-evaluated, `it`/`index` are restored, and changes made to the list meanwhile do not change the traversal (EX-03, `tests/fixtures/list-callbacks/`). Inside another atomic region the region's rule applies (`E0425`/`E0421`). | **resumes** (EX-03) | None. |
 | Generation constraints and coverage observation (sampling, `when`, `ignore`/`illegal`, derived-item evaluation) | Any time-consuming observation expression | Observation is deliberately a single-state action: it must not advance the scheduler while a generation/coverage sample is being taken. A `wait`, `sync` or temporal wait reached at runtime inside `gen`, `pre_generate`/`post_generate` or coverage expression evaluation, directly or through a called method, reports `E0425`. Clause 33 blocking calls report `E0421`, naming the boundary; non-pure derived coverage predicates report `E0224`; unsupported shapes report `E0402`. | **deliberately-atomic** (permanent, EX-04) | None; observation is not a continuation target unless a rule proves a legal case. |
 | Ordinary `Type::method()` static call from a scheduled TCM | `wait`/`sync` or a called method that suspends | Clause 17.2.2 makes a static method non-TCM: it has no instance or sampling event and cannot be `start`ed/`compute`d. That rule does not itself forbid time-consuming actions in an ordinary call; the caller's coroutine is the only scheduler context. The static call currently runs atomically. | **legal-but-missing-continuation** | EX-02 includes static-context/locals preservation for ordinary calls. |
 | `start Type::method()` or `compute Type::method()` | Any static-method scheduling | Clause 17.2.2: static methods are not TCMs; the interpreter rejects both forms with `E0402`. | **forbidden-by-rule** | Keep `E0402`; no continuation task. |
@@ -836,7 +836,7 @@ Two diagnostics explain most of the current boundary behavior:
 
 - `E0421` reports a clause 33 blocking call that needs a scheduler
   context and names the atomic boundary. In the permanently atomic
-  generation, coverage, failure-action and list-callback regions a
+  generation, coverage and failure-action regions a
   `wait`/`sync` reached through a method is `E0425`. In the other atomic
   regions (scoped `evaluate`, constructors, static calls) a direct `wait`/`sync` still advances the
   shared cycle counter inline. That inline spin is an approximation, not

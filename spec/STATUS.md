@@ -81,7 +81,9 @@ Scheduled instance calls preserve nested callee frames across waits and
 blocking resource calls, including calls in assignments, conditions,
 arguments, receivers and return expressions. Completed expression values,
 operator results and formatted print parts survive resumption without replay.
-Scoped `evaluate`/constructor actions, list callbacks, static methods and
+Expression-taking list routines resume at the same item over the snapshot
+taken at entry (EX-03).
+Scoped `evaluate`/constructor actions, static methods and
 `on` blocks remain atomic and are outside this scheduled value-call support.
 Generation, coverage observation and check/expect failure actions are
 permanently atomic: a `wait` or `sync` reached there reports E0425, and one

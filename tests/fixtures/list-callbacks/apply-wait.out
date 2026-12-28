@@ -1,0 +1,6 @@
+item 1
+mutated [1, 50, 3, 99]
+item 2
+item 3
+apply [10, 21, 32] it 7 calls 3
+list [1, 50, 3, 99]
