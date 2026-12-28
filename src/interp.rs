@@ -993,6 +993,25 @@ struct PathLevel {
     child: Option<Child>,
 }
 
+/// What a coroutine parked in the sequence driver handshake waits for
+/// (EX-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandshakeWait {
+    /// `get_next_item()` on this driver: a `do` to offer an item.
+    Item(usize),
+    /// A `do`: the driver's `item_done` for the offer with this serial.
+    Done(u64),
+}
+
+/// The items offered to one sequence driver.
+#[derive(Debug, Default)]
+struct DriverQueue {
+    offered: std::collections::VecDeque<(u64, Value)>,
+    /// The offer `get_next_item()` returned and `item_done` has not closed.
+    current: Option<u64>,
+    last_offer_cycle: Option<u64>,
+}
+
 /// A suspension raised by a synchronization action, collected by the
 /// scheduler when the turn unwinds.
 struct PendingSuspension {
@@ -1008,6 +1027,7 @@ struct PendingSuspension {
     /// A clause 33 sync wait riding the suspension (the blocking call
     /// parks until the wake pass services it).
     wake_sync: Option<(Rc<RefCell<SyncState>>, u64)>,
+    handshake: Option<HandshakeWait>,
 }
 
 /// One concurrently scheduled execution (clause 13.2.2): the main
@@ -1038,6 +1058,8 @@ struct Coroutine {
     /// held): the object and this call's waiter serial. The wake pass
     /// services the oldest waiter whose condition holds.
     wake_sync: Option<(Rc<RefCell<SyncState>>, u64)>,
+    /// Set while the coroutine is parked in the driver handshake.
+    handshake: Option<HandshakeWait>,
     /// Whether the coroutine is suspended at a temporal wait (drives
     /// the per-wait runaway guard).
     suspended_temporal: bool,
@@ -1426,6 +1448,13 @@ struct Interp<'a> {
     /// identity (`lock()` and `release()` are issued by the same
     /// entity, 31.2.5).
     current_coroutine_id: Option<u64>,
+    /// The declared sequences: their structs and driver units.
+    sequences: &'a [crate::elab::SequenceInfo],
+    /// The driver handshake state per driver instance (EX-05).
+    drivers: BTreeMap<usize, DriverQueue>,
+    next_do_serial: u64,
+    /// The handshake wait raised by the current turn.
+    pending_handshake: Option<HandshakeWait>,
     /// The serial source for coroutine ids.
     next_coroutine_id: u64,
     /// The log start of a resumed temporal wait, restored before the
@@ -2145,6 +2174,10 @@ fn run_inner_ucd(
         temporal_wait_sampling: BTreeMap::new(),
         coroutines: Vec::new(),
         method_layers: &elaborated.method_layers,
+        sequences: &elaborated.sequences,
+        drivers: BTreeMap::new(),
+        next_do_serial: 0,
+        pending_handshake: None,
         tracing: false,
         atomic_depth: 0,
         exec_context: Vec::new(),
@@ -2464,8 +2497,16 @@ fn run_inner_ucd(
         // scheduling round.
         interp.service_sync_waiters();
         let Some(index) = interp.coroutines.iter().position(|c| {
-            c.eligible_at_cycle <= interp.cycle && c.wake_event.is_none() && c.wake_sync.is_none()
+            c.eligible_at_cycle <= interp.cycle
+                && c.wake_event.is_none()
+                && c.wake_sync.is_none()
+                && c.handshake.is_none()
         }) else {
+            // Only idle drivers are left: no sequence can offer an item
+            // any more, so the run phase ends (EX-05).
+            if interp.only_idle_drivers() {
+                break;
+            }
             // Nobody eligible: suspended coroutines wait for the next
             // occurrence of their sampling event — one cycle passes.
             if interp.wait_budget == 0 {
@@ -2536,6 +2577,7 @@ fn run_inner_ucd(
         interp.tracing = true;
         interp.exec_context.clear();
         interp.pending_wake_sync = None;
+        interp.pending_handshake = None;
         interp.current_coroutine_id = Some(co.id);
         let previous_wait = (co.suspended_temporal, co.span, co.wait_start);
         interp.resume_wait_start = co.wait_start.take();
@@ -2973,6 +3015,7 @@ impl<'a> Interp<'a> {
             wake_event: None,
             clock: None,
             wake_sync: None,
+            handshake: None,
             suspended_temporal: false,
             temporal_waited: 0,
             span: origin_span(),
@@ -3035,6 +3078,7 @@ impl<'a> Interp<'a> {
             wake_event,
             clock: None,
             wake_sync: None,
+            handshake: None,
             suspended_temporal: false,
             temporal_waited: 0,
             span,
@@ -3084,6 +3128,12 @@ impl<'a> Interp<'a> {
                 sync.borrow_mut()
                     .waiters
                     .retain(|(waiting, _)| waiting != serial);
+            }
+            if let Some(HandshakeWait::Done(serial)) = co.handshake {
+                for queue in self.drivers.values_mut() {
+                    queue.offered.retain(|(offered, _)| *offered != serial);
+                    queue.current = queue.current.filter(|&current| current != serial);
+                }
             }
             self.retire_temporal_waits(co.id);
         }
@@ -3705,7 +3755,10 @@ impl<'a> Interp<'a> {
             ));
         }
         match (statement, child) {
-            (Stmt::Compute { .. } | Stmt::ExprStmt { .. }, Child::Call(call)) => self
+            (
+                Stmt::Compute { .. } | Stmt::ExprStmt { .. } | Stmt::SeqDo { .. },
+                Child::Call(call),
+            ) => self
                 .exec_statement_call(call.as_ref().clone(), frame, Some(rest))
                 .map(|flow| match flow {
                     Flow::Return(_) => Flow::Normal,
@@ -4322,16 +4375,7 @@ impl<'a> Interp<'a> {
                 item,
                 keeping,
                 span,
-            } => self.exec_gen_with_keeping(
-                &Expr::Ident {
-                    name: item.clone(),
-                    span: *span,
-                },
-                keeping,
-                frame,
-                me,
-                *span,
-            ),
+            } => self.exec_do(item, keeping, frame, me, *span),
             Stmt::Check {
                 name,
                 condition,
@@ -10325,6 +10369,155 @@ impl<'a> Interp<'a> {
         Ok(progress.result)
     }
 
+    fn is_sequence(&self, index: usize) -> bool {
+        let type_name = &self.instances[index].type_name;
+        self.sequences.iter().any(|seq| &seq.name == type_name)
+    }
+
+    /// Whether `name` on `receiver` is the built-in `get_next_item()` of a
+    /// sequence driver: a user body for the method replaces it.
+    fn is_get_next_item(&self, receiver: usize, name: &str, args: usize) -> bool {
+        if name != "get_next_item" || args != 0 {
+            return false;
+        }
+        let type_name = &self.instances[receiver].type_name;
+        self.sequences.iter().any(|seq| &seq.driver == type_name)
+            && resolve_method_blocks(self.types, self.names, type_name, name, origin_span())
+                .is_ok_and(|blocks| blocks.iter().all(|block| block.body.is_empty()))
+    }
+
+    fn no_item_context(&self, span: crate::ast::Span) -> ExecError {
+        self.error(
+            "E0961",
+            "'get_next_item()' blocks until a sequence offers an item: it needs a TCM context",
+            span,
+        )
+    }
+
+    /// The driver side of the handshake (EX-05): take the oldest offered
+    /// item, or park until a `do` offers one.
+    fn get_next_item(
+        &mut self,
+        driver: usize,
+        frame: &Frame,
+        span: crate::ast::Span,
+    ) -> Result<Value, ExecError> {
+        if !self.suspend_eligible() || self.sampling_temporal {
+            return Err(self.no_item_context(span));
+        }
+        let queue = self.drivers.entry(driver).or_default();
+        if queue.current.is_some() {
+            return Err(self.error(
+                "E0960",
+                "'get_next_item()' called again before 'emit item_done' for the previous item",
+                span,
+            ));
+        }
+        if let Some((serial, item)) = queue.offered.pop_front() {
+            queue.current = Some(serial);
+            return Ok(item);
+        }
+        self.pending_handshake = Some(HandshakeWait::Item(driver));
+        self.suspend_here(frame, span, false, self.cycle, false, None)?;
+        Err(ExecError::Suspend)
+    }
+
+    fn wake_handshake(&mut self, wait: HandshakeWait) {
+        for co in &mut self.coroutines {
+            if co.handshake == Some(wait) {
+                co.handshake = None;
+                co.eligible_at_cycle = self.cycle;
+            }
+        }
+    }
+
+    /// The driver emitted `item_done`: release the `do` of the current item.
+    fn complete_item(&mut self, driver: usize) {
+        if let Some(serial) = self
+            .drivers
+            .get_mut(&driver)
+            .and_then(|queue| queue.current.take())
+        {
+            self.wake_handshake(HandshakeWait::Done(serial));
+        }
+    }
+
+    fn only_idle_drivers(&self) -> bool {
+        !self.coroutines.is_empty()
+            && self.pending_reruns.is_empty()
+            && self.sim_triggers.is_empty()
+            && self
+                .coroutines
+                .iter()
+                .all(|co| matches!(co.handshake, Some(HandshakeWait::Item(_))))
+    }
+
+    /// `do <item>` (EX-05): generate the item, then either run it (a
+    /// sub-sequence) or offer it to the sequence's driver and block until
+    /// `item_done`. A body that cannot suspend only generates the item.
+    fn exec_do(
+        &mut self,
+        item: &str,
+        keeping: &[KeepConstraint],
+        frame: &mut Frame,
+        me: Option<usize>,
+        span: crate::ast::Span,
+    ) -> Result<Flow, ExecError> {
+        let target = Expr::Ident {
+            name: item.to_owned(),
+            span,
+        };
+        let flow = self.exec_gen_with_keeping(&target, keeping, frame, me, span)?;
+        if !matches!(flow, Flow::Normal) {
+            return Ok(flow);
+        }
+        let Some(sequence) = me.filter(|&index| self.is_sequence(index)) else {
+            return Ok(Flow::Normal);
+        };
+        let Some(&Value::Object(driver)) = self.instances[sequence].get("driver") else {
+            return Ok(Flow::Normal);
+        };
+        let value = self.eval(&target, frame, me)?;
+        let Value::Object(object) = value else {
+            return Ok(Flow::Normal);
+        };
+        if self.is_sequence(object) {
+            // The sub-sequence runs on its parent's driver, inside this
+            // coroutine: the `do` completes when its body returns.
+            match self.instances[object]
+                .fields
+                .iter_mut()
+                .find(|(name, _)| name == "driver")
+            {
+                Some((_, slot)) => *slot = Value::Object(driver),
+                None => self.instances[object]
+                    .fields
+                    .push(("driver".to_owned(), Value::Object(driver))),
+            }
+            let name = self.instances[object].type_name.clone();
+            if resolve_method_blocks(self.types, self.names, &name, "body", span).is_err() {
+                return Ok(Flow::Normal);
+            }
+            return self.begin_statement_call(object, "body", Vec::new(), span, frame);
+        }
+        if !self.suspend_eligible() || self.sampling_temporal {
+            return Ok(Flow::Normal);
+        }
+        let serial = self.next_do_serial;
+        self.next_do_serial += 1;
+        let cycle = self.cycle;
+        let queue = self.drivers.entry(driver).or_default();
+        queue.offered.push_back((serial, value));
+        // Several handshakes in one cycle spend the cycle budget, so a
+        // driver and a sequence that never wait end with E0409.
+        if queue.last_offer_cycle.replace(cycle) == Some(cycle) {
+            self.charge_zero_time(cycle as usize, span)?;
+        }
+        self.wake_handshake(HandshakeWait::Item(driver));
+        self.pending_handshake = Some(HandshakeWait::Done(serial));
+        self.suspend_here(frame, span, true, self.cycle, false, None)
+    }
+
     fn begin_statement_call(
         &mut self,
         receiver: usize,
@@ -10333,6 +10526,13 @@ impl<'a> Interp<'a> {
         span: crate::ast::Span,
         caller: &Frame,
     ) -> Result<Flow, ExecError> {
+        if self.is_get_next_item(receiver, name, args.len()) {
+            return match self.get_next_item(receiver, caller, span) {
+                Ok(_) => Ok(Flow::Normal),
+                Err(ExecError::Suspend) => Ok(Flow::Suspend),
+                Err(error) => Err(error),
+            };
+        }
         let method_owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
         let declared = resolve_method_blocks(self.types, self.names, &method_owner, name, span)
             .is_ok_and(|blocks| blocks.iter().any(|block| !block.is_static));
@@ -17616,6 +17816,11 @@ impl<'a> Interp<'a> {
             self.sample_active_rules(true);
         }
         self.wake_tcm_listeners(&key);
+        if let Some(owner) = owner
+            && path.rsplit('.').next() == Some("item_done")
+        {
+            self.complete_item(owner);
+        }
         let coverage = owner.map(|owner| self.event_cover_groups(owner, &key));
         self.run_on_blocks(path, owner, span)?;
         if let (Some(owner), Some(groups)) = (owner, coverage) {
@@ -19090,6 +19295,7 @@ impl<'a> Interp<'a> {
             span,
             wait_start,
             wake_sync: self.pending_wake_sync.take(),
+            handshake: self.pending_handshake.take(),
         });
         Ok(Flow::Suspend)
     }
@@ -20819,6 +21025,12 @@ impl<'a> Interp<'a> {
                 .evaluations
                 .last()
                 .is_some_and(|state| state.level + 1 == self.exec_context.len());
+        if self.is_get_next_item(receiver, name, args.len()) {
+            if !active {
+                return Err(self.no_item_context(span));
+            }
+            return self.get_next_item(receiver, caller, span);
+        }
         if !active {
             let owner = self.explicit_method_owner(receiver, name, span)?.to_owned();
             return self.call_method_on_type(receiver, &owner, name, args, span);
@@ -28313,6 +28525,7 @@ impl<'a> Interp<'a> {
                 co.span = suspension.span;
                 co.wait_start = suspension.wait_start;
                 co.wake_sync = suspension.wake_sync;
+                co.handshake = suspension.handshake;
                 TurnOutcome::Suspended
             }
             None => TurnOutcome::Error(self.error(

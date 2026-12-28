@@ -10,14 +10,28 @@ sequence frame_seq using item = frame_s, created_driver = frame_driver;
 extend packet_driver {
     event clk;
     !sent: uint;
-    run() is also { out("packet driver run\n"); start monitor(); };
+    bfm() @sys.any is {
+        while TRUE {
+            var item: packet_s = get_next_item();
+            out("packet driven ", item.n, "\n");
+            emit item_done;
+        };
+    };
+    run() is also { start bfm(); out("packet driver run\n"); start monitor(); };
     monitor() @clk is { while TRUE { wait cycle; out("  packet clk\n"); }; };
     check() is also { out("packet driver check: ", sent, "\n"); };
 };
 extend frame_driver {
     event clk;
     !sent: uint;
-    run() is also { out("frame driver run\n"); };
+    bfm() @sys.any is {
+        while TRUE {
+            var item: frame_s = get_next_item();
+            out("frame driven ", item.n, "\n");
+            emit item_done;
+        };
+    };
+    run() is also { start bfm(); out("frame driver run\n"); };
 };
 extend packet_seq {
     !req: packet_s;

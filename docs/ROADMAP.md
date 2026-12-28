@@ -563,7 +563,8 @@ in the same pull request that lands the work.
       operand pairs stay unbounded). The clause 13.2.2 event-driven
       scheduler runs started TCMs concurrently (see the next item and
       [STATUS.md](STATUS.md)); sequence bodies declared as TCMs are scheduled
-      too, while the driver handshake remains EX-05
+      too, with the `do`/`get_next_item`/`item_done` driver handshake and
+      sub-sequences (EX-05)
 - [~] Events, temporal expressions and time-consuming methods — started:
       event triggers are stored, `emit` records a firing and executes the
       event's `on` action blocks inline, in composition order (clause

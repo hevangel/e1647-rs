@@ -536,8 +536,8 @@ reading, nothing else.
   wide linear problems take checked solver candidates (GEN-02, open). `gen`
   of a nested path enforces enclosing and sibling constraints (GEN-04,
   open).
-- The sequence driver handshake (`do`/`get_next_item`/`item_done`) and
-  sub-sequences (EX-05), automatic
+- Sequence kinds such as `extend s_seq_kind_t: [INC]` (EX-14; the driver
+  handshake and sub-sequences run, EX-05), automatic
   coordination of the e and HDL schedulers, and a VHDL backend.
 - The remaining out-of-scope list of the 2019 migration plan (TLM
   sockets, Excel readers, vendor coverage-database interchange (the
@@ -548,8 +548,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 46,
-94 of its 139 tasks (67.6%) are checked; the 85% goal needs 119, a gap of
-25 tasks.
+95 of its 140 tasks (67.9%) are checked; the 85% goal needs 119, a gap of
+24 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
