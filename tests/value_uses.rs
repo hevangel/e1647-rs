@@ -2,6 +2,7 @@
 //! resolved, ambiguous or unresolved with a reason, and the bindings follow
 //! the interpreter's shadowing and lifetime rules.
 
+use e1647::lexer::{Token, TokenKind};
 use e1647::resolve::uses::{self, UseTable, UseTarget};
 use std::collections::BTreeSet;
 use std::fs;
@@ -43,6 +44,42 @@ fn value_uses_in(dump: &str) -> Vec<(String, usize)> {
             }
             let byte = rest.split(',').next().unwrap().parse().unwrap();
             out.push((name.to_owned(), byte));
+        }
+    }
+    out
+}
+
+/// The identifiers in the constant and predicate values of coverage
+/// options: `(name, start byte)`.
+fn option_values(tokens: &[Token]) -> Vec<(&str, usize)> {
+    let text = |index: usize| match tokens.get(index).map(|token| &token.kind) {
+        Some(TokenKind::Identifier(text) | TokenKind::Punctuation(text)) => text.as_str(),
+        Some(TokenKind::Keyword(text)) => text.as_str(),
+        _ => "",
+    };
+    let mut out = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let TokenKind::Identifier(name) = &token.kind else {
+            continue;
+        };
+        let key = |option: &str| (1..index).any(|at| text(at) == "=" && text(at - 1) == option);
+        let value = [
+            "at_least",
+            "weight",
+            "ranges",
+            "ignore",
+            "illegal",
+            "instance_ignore",
+            "instance_illegal",
+            "when",
+            "instance_no_collect",
+        ]
+        .into_iter()
+        .any(key);
+        let member = index > 0 && text(index - 1) == ".";
+        let type_name = (1..=2).any(|back| index >= back && text(index - back) == "is");
+        if value && !member && !type_name && !matches!(text(index + 1), "=" | "(") {
+            out.push((name.as_str(), token.start.byte));
         }
     }
     out
@@ -120,6 +157,20 @@ fn every_value_use_in_fixtures_and_examples_is_bound_or_explained() {
             .iter()
             .map(|used| (used.name.as_str(), used.span.0.byte))
             .collect();
+        // Coverage option values are kept as tokens, so check them there.
+        for ty in &elaborated.types {
+            for group in &ty.covers {
+                let lists = group.options.iter();
+                for tokens in lists.chain(group.items.iter().map(|item| &item.using)) {
+                    for (name, byte) in option_values(tokens) {
+                        checked += 1;
+                        if !seen.contains(&(name, byte)) {
+                            unlisted.insert((file.clone(), name.to_owned(), byte));
+                        }
+                    }
+                }
+            }
+        }
         let trees = [
             format!("{:?}", parsed.declarations),
             format!(

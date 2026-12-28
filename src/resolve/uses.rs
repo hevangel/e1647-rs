@@ -191,6 +191,13 @@ impl UseTable {
         }
     }
 
+    /// Whether any body copy has bound this site.
+    pub fn is_bound(&self, name: &str, byte: usize) -> bool {
+        self.recorded
+            .keys()
+            .any(|(_, start, _, used)| *start == byte && used == name)
+    }
+
     /// Record a use once per body copy; the first traversal wins.
     pub fn record(&mut self, receiver: Option<&str>, name: &str, span: Span, target: UseTarget) {
         let receiver = receiver.map(str::to_owned);

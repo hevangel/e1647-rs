@@ -915,6 +915,72 @@ impl<'a> TypeChecker<'a> {
         self.record(name, span, target);
     }
 
+    /// Bind each name in the value of a `key = value` option. Option
+    /// names, member names, type names and the words of `name` and `radix`
+    /// are not value uses.
+    fn bind_option_values(
+        &mut self,
+        item: Option<&crate::ast::CoverItemDecl>,
+        tokens: &[crate::lexer::Token],
+    ) {
+        use crate::lexer::TokenKind;
+        let punct = |index: usize| match tokens.get(index).map(|token| &token.kind) {
+            Some(TokenKind::Punctuation(text)) => text.as_str(),
+            _ => "",
+        };
+        let word = |index: usize| match tokens.get(index).map(|token| &token.kind) {
+            Some(TokenKind::Identifier(text) | TokenKind::Keyword(text)) => text.as_str(),
+            _ => "",
+        };
+        let mut key = "";
+        let mut depth = 0usize;
+        for (index, token) in tokens.iter().enumerate() {
+            match punct(index) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "," if depth == 0 => key = "",
+                "=" if depth == 0 && key.is_empty() && index > 0 => key = word(index - 1),
+                _ => {}
+            }
+            let TokenKind::Identifier(name) = &token.kind else {
+                continue;
+            };
+            let before = index.checked_sub(1).map_or("", punct);
+            let type_name = index.checked_sub(1).map_or("", word) == "is"
+                || index.checked_sub(2).map_or("", word) == "is";
+            if matches!(key, "" | "per_unit_instance" | "name")
+                || before == "."
+                || punct(index + 1) == "="
+                || punct(index + 1) == "("
+                || type_name
+            {
+                continue;
+            }
+            // A predicate the type pass parsed keeps its own frame.
+            if self.uses.is_bound(name, token.start.byte) {
+                continue;
+            }
+            let span = (token.start, token.end);
+            self.new_frame();
+            if let Some(item) = item
+                && (key.ends_with("ignore") || key.ends_with("illegal"))
+            {
+                for (source, at) in &item.names {
+                    self.bind_local(source, *at, Ty::Unknown);
+                }
+            }
+            if key.starts_with("instance_") {
+                self.bind_inst("");
+            }
+            if key == "radix" {
+                let target = self.predefined(name);
+                self.record(name, span, target);
+            } else {
+                self.use_value(name, span);
+            }
+        }
+    }
+
     /// Bind the uses of an expression the type rules do not cover.
     fn bind_only(&mut self, expr: &Expr) {
         let reported = self.diagnostics.len();
@@ -3298,6 +3364,20 @@ fn check_coverage_options<'a>(
     }
 }
 
+/// Bind the names written as coverage option values that the type rules do
+/// not parse: constant options such as `at_least` and `ranges`, and the
+/// predicates of options elaboration rejected.
+fn bind_coverage_values<'a>(checker: &mut TypeChecker<'a>, owner: &'a ElaboratedType) {
+    for group in &owner.covers {
+        for options in &group.options {
+            checker.bind_option_values(None, options);
+        }
+        for item in &group.items {
+            checker.bind_option_values(Some(item), &item.using);
+        }
+    }
+}
+
 /// The type-check pass over every composed type's members — method
 /// bodies, field init values, `keep` constraints, `on` bodies and
 /// coverage items and effective Boolean options (14.2-14.5). The
@@ -3390,6 +3470,7 @@ fn run(elaborated: &Elaborated) -> TypeChecker<'_> {
             checker.use_event(&group.event);
         }
         check_coverage_options(&mut checker, t, &coverage_kinds);
+        bind_coverage_values(&mut checker, t);
         for on in &t.ons {
             checker.new_frame();
             if on.is_static || on.type_qualified.is_some() {
