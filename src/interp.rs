@@ -98,6 +98,8 @@
 //! - `E0417` `chosen_from` contradiction (10.5.8): the read-only list is
 //!   empty, or none of its elements satisfies the other constraints on
 //!   paths through the target
+//! - `E0980` the joint generation of active `when` subtypes exceeds a
+//!   resource bound (GEN-11)
 //! - `E0317` a constraint involving a range-generated field whose shape
 //!   the reduced-set pass does not support (10.3.13; raised from `gen`)
 //! - `E0419` a call to a recognised 2019 predefined-library name that
@@ -1327,9 +1329,15 @@ struct PartialProblem {
 /// Rejection attempts before the sampler asks the solver for the
 /// translatable part of a constraint list (GEN-16).
 const PARTIAL_SOLVE_AFTER: usize = 100;
-const MAX_JOINT_INDEX_CHOICES: i128 = 8;
-const MAX_JOINT_INDEX_FIELDS: usize = 3;
-const MAX_JOINT_GUARDS: usize = 4;
+const JOINT_INDEX_SLOT_BOUND: &str = "one list index may reach at most 64 slots";
+const JOINT_INDEX_FIELD_BOUND: &str = "one list index may add at most 8 generated fields";
+const JOINT_GUARD_BOUND: &str = "at most 8 guards are split";
+
+/// Resource bounds of the joint solve of active `when` subtypes (GEN-11);
+/// a coupling constraint beyond one of them reports E0980.
+const MAX_JOINT_INDEX_CHOICES: i128 = 64;
+const MAX_JOINT_INDEX_FIELDS: usize = 8;
+const MAX_JOINT_GUARDS: usize = 8;
 
 enum GenerationTarget<'a> {
     Integer(&'a str),
@@ -6835,6 +6843,11 @@ impl<'a> Interp<'a> {
             .collect();
         let constraint_sets: Vec<Vec<&KeepConstraint>> =
             scoped.iter().map(|keeps| keeps.iter().collect()).collect();
+        let parent_names: BTreeSet<String> = parent
+            .fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect();
         // The soft subsets of the joint problem in GEN-05 priority order
         // (see `SoftSelection`), each narrowing the caller's selection. The
         // last subset drops every soft constraint of the joint problem.
@@ -6873,7 +6886,7 @@ impl<'a> Interp<'a> {
                 }
                 let message = if unproven {
                     format!(
-                        "no solution found for the constraints of active when subtypes of '{}'",
+                        "no solution found for the constraints of active when subtypes of '{}' within the search budget",
                         parent.name
                     )
                 } else {
@@ -6917,6 +6930,9 @@ impl<'a> Interp<'a> {
                             && fixed.iter().any(|held| held.name == field.name))
                 };
                 for mut expr in constraints {
+                    let couples_parent = !rgf_field_refs(&expr, &parent_names).is_empty();
+                    // The resource bound this constraint exceeded, if any.
+                    let mut exceeded = None;
                     let mut bind = |operand: JointOperand<'_>,
                                     required: bool,
                                     span: crate::ast::Span| {
@@ -7050,6 +7066,10 @@ impl<'a> Interp<'a> {
                                     return None;
                                 }
                                 let index_expr = generated_index(item, &is_fixed_name)?;
+                                if index_expr.fields.len() > MAX_JOINT_INDEX_FIELDS {
+                                    exceeded = Some(JOINT_INDEX_FIELD_BOUND);
+                                    return None;
+                                }
                                 // Bound each side before combining them. A small
                                 // net offset alone does not rule out intermediate
                                 // wraparound in the original typed expression.
@@ -7129,6 +7149,9 @@ impl<'a> Interp<'a> {
                                             return None;
                                         };
                                         if !(1..=MAX_JOINT_INDEX_CHOICES).contains(&stride) {
+                                            if stride > MAX_JOINT_INDEX_CHOICES {
+                                                exceeded = Some(JOINT_INDEX_SLOT_BOUND);
+                                            }
                                             return None;
                                         }
                                         stride as i64
@@ -7176,9 +7199,11 @@ impl<'a> Interp<'a> {
                                 // Small negative differences are either negative at
                                 // runtime or wrap above the maximum list length.
                                 let first_slot = first_slot.max(0);
-                                if last_slot >= MAX_GENERATED_LIST_LENGTH
-                                    || last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES
-                                {
+                                if last_slot >= MAX_GENERATED_LIST_LENGTH {
+                                    return None;
+                                }
+                                if last_slot - first_slot >= MAX_JOINT_INDEX_CHOICES {
+                                    exceeded = Some(JOINT_INDEX_SLOT_BOUND);
                                     return None;
                                 }
                                 let list_scope = owner_of(scope, position);
@@ -7464,7 +7489,15 @@ impl<'a> Interp<'a> {
                             boolean,
                         ))
                     };
-                    if !scope_generation_expr(&mut expr, true, true, &mut bind) {
+                    let scoped = scope_generation_expr(&mut expr, true, true, &mut bind);
+                    let over_guards = next_guard.is_some() && guards.len() >= MAX_JOINT_GUARDS;
+                    if !scoped
+                        && couples_parent
+                        && let Some(bound) = exceeded.or(over_guards.then_some(JOINT_GUARD_BOUND))
+                    {
+                        return Err(self.joint_bound_error(parent, bound));
+                    }
+                    if !scoped {
                         match next_guard.take() {
                             Some(key) if guards.len() < MAX_JOINT_GUARDS => {
                                 let mut alternate = guards.clone();
@@ -7539,6 +7572,12 @@ impl<'a> Interp<'a> {
                 }
                 outcome => outcome,
             };
+            let assignment = match assignment {
+                crate::solve::SolveOutcome::Unsupported => {
+                    crate::solve::solve_by_search(&problem, seed)
+                }
+                outcome => outcome,
+            };
             let solver_values = match assignment {
                 crate::solve::SolveOutcome::Solved(values)
                     if values.len() == problem.vars.len()
@@ -7563,6 +7602,12 @@ impl<'a> Interp<'a> {
                     continue 'attempt;
                 }
                 crate::solve::SolveOutcome::Unsat => continue 'attempt,
+                // The search gave up: a resource bound, not a reason to
+                // change strategy (GEN-11).
+                crate::solve::SolveOutcome::Unsupported => {
+                    unproven = true;
+                    continue 'attempt;
+                }
                 _ => {
                     declined = true;
                     continue 'attempt;
@@ -7650,6 +7695,17 @@ impl<'a> Interp<'a> {
             self.restore_generation_candidate(index, &checkpoint);
             continue 'attempt;
         }
+    }
+
+    fn joint_bound_error(&self, parent: &crate::elab::ElaboratedType, bound: &str) -> ExecError {
+        self.error(
+            "E0980",
+            format!(
+                "joint generation of the active when subtypes of '{}' exceeds a resource bound: {bound}",
+                parent.name
+            ),
+            parent.span,
+        )
     }
 
     fn gen_selected_view(
@@ -27685,9 +27741,6 @@ fn generated_index<'a>(
                 (name, None)
             }
         };
-        if index.fields.len() == MAX_JOINT_INDEX_FIELDS {
-            return false;
-        }
         index
             .fields
             .push(GeneratedIndexField { name, sign, stride });

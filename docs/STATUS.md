@@ -217,7 +217,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   interpreter's 32-bit wrapped arithmetic; bounded joint generation
   searches up to 262,144 candidates under the interpreter's own
   semantics before declaring a wrapped problem unsatisfiable. Larger
-  joint domains keep the documented solver limit. The CLI regression
+  joint domains report E0407 naming the search budget, and coupling
+  constraints beyond the slot, index-field or guard bounds report E0980
+  (GEN-11). The CLI regression
   verifies complete nested objects and lists across separate processes
   for both implicit generation and explicit `gen`. `select` distributions
   bias the sampler (see below).
@@ -550,8 +552,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
-100 of its 140 tasks (71.4%) are checked; the 85% goal needs 119, a gap of
-19 tasks.
+101 of its 140 tasks (72.1%) are checked; the 85% goal needs 119, a gap of
+18 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

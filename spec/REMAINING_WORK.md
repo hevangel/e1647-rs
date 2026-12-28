@@ -13,9 +13,9 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 47 completed GEN-02 (list sums and permutations),
-GEN-04 (connected field sets), GEN-08 (`chosen_from`) and GEN-09 (reduced
-sets): 100 of 140 tasks (71.4%) are checked and the 85% goal needs 119, 19
-more.
+GEN-04 (connected field sets), GEN-08 (`chosen_from`), GEN-09 (reduced
+sets) and GEN-11 (joint bounds): 101 of 140 tasks (72.1%) are checked and
+the 85% goal needs 119, 18 more.
 Wave 46 ticked HDL-02 and HDL-09 after their live cases passed
 in CI and completed EX-03,
 EX-05 (adding EX-14 for sequence kinds) and STD-02: 96 of 140 tasks
@@ -785,11 +785,17 @@ limits.
   `tests/fixtures/execution-integration/dynamic-when-enclosing-constraints.*`,
   `-unsat.e` (E0407) and `dynamic-when-enclosing-view-fields.e` (not run
   under `solver-pumpkin`, see GEN-14). Remaining gaps: GEN-14 and GEN-15.
-- [ ] **GEN-11 (M) — Generalize joint generation.** Remove or raise the
+- [x] **GEN-11 (M) — Generalize joint generation.** Remove or raise the
   current eight-slot/four-guard restrictions where semantics permit, keeping
   resource limits explicit and deterministic. **Depends:** GEN-02,
   GEN-04. **Done when:** larger joint problems solve or report a documented
-  resource bound rather than silently changing generation strategy.
+  resource bound rather than silently changing generation strategy. Wave 47:
+  the joint solve allows 64 slots (was 8) and 8 generated fields (was 3)
+  per index and 8 guard splits (was 4). A coupling constraint past a bound
+  reports E0980, and a solve past the backend limits now tries the
+  200,000-candidate search and then reports E0407 naming the budget instead
+  of falling back. Unsupported shapes, as opposed to sizes, still fall back.
+  Tests: `tests/joint_bounds.rs`.
 - [ ] **GEN-12 (L) — Support temporal constraints in generation.** Translate
   and solve temporal `keep` obligations instead of leaving them outside the
   solver. **Depends:** TMP-01, GEN-02. **Done when:** temporal obligations

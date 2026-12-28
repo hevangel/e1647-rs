@@ -266,7 +266,11 @@ reported only when no operation can wrap and the constraints stay
 unsatisfiable over the 32-bit type; otherwise `gen` falls back to sampling.
 A selected `when` view's solver answer is checked by the interpreter before
 it is kept. A joint solve too large to search reports E0407 "no solution
-found" rather than "unsatisfiable". Different backends may pick different
+found ... within the search budget" rather than "unsatisfiable". The joint
+solve of active `when` views allows 64 slots and 8 generated fields per
+list index and 8 split guards; a constraint coupling the views beyond one of
+these reports E0980 (GEN-11). Shapes the joint solver cannot express still
+fall back to view-by-view generation. Different backends may pick different
 solutions for the same seed.
 
 `keep {a; b; c}.all_different(it)` and `keep <list>.all_different(it)`

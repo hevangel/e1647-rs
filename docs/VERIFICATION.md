@@ -6961,3 +6961,6 @@ the e runtime's 32-bit methods.
   sets value by value for negation, implication and arithmetic shapes, and
   pins the E0317 and E0407 cases. The E0317 test in `tests/interp.rs` now
   lists only the shapes that remain unsupported. Native behaviour only.
+- GEN-11 (wave 47, complete): `tests/joint_bounds.rs` solves joint indexes
+  over 16 and 64 slots and six guards, and pins E0980 past 64 slots and
+  eight guards. Native behaviour only.
