@@ -22,7 +22,8 @@ The runner checks xezim 0.11.3, revision `058f2bba` (the full source pin is
 - Every wired `@sim` trigger form sampled from a live session at the
   virtual cycle boundaries (`sim-triggers`, TMP-08): an `or` list of edge
   items, `cycle @sim`, a `true(exp)` level on a simulated counter, and
-  grouped `and`/`or` guards, with exact per-step output. The same fixture
+  grouped `and`/`or` guards (including one group mixing both, TMP-10), with
+  exact per-step output. The same fixture
   runs against an injected history in tests/hdl_profile.rs and must print
   the same `.out`.
 - Both repository counter examples, including simple_port access, with exact
@@ -186,8 +187,7 @@ signals in one snapshot:
   values at the same post-NBA checkpoint.
 
 The fixture is part of the real xezim profile. It does not claim general
-IEEE 1647/1800 event ordering, and mixed temporal trigger wiring remains
-tracked separately as TMP-10.
+IEEE 1647/1800 event ordering.
 
 Signal paths contain 1..511 printable ASCII bytes without whitespace. The
 integer commands `GET` and `SET` (and so `hdl_get`/`hdl_set`) transport

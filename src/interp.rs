@@ -1104,10 +1104,10 @@ struct SimTrigger {
     event_name: String,
     /// The sampled items, in source order.
     items: Vec<SimTriggerItem>,
-    /// A grouped `and` guard: the event occurs at a sampling point only
-    /// when every item holds there. Otherwise (an `or` list or group) any
-    /// item holding is one occurrence.
-    all: bool,
+    /// The alternatives of the trigger, as ranges of `items`: the event
+    /// occurs at a sampling point when every item of one alternative holds
+    /// there, and once even if several alternatives do.
+    alternatives: Vec<std::ops::Range<usize>>,
     span: crate::ast::Span,
     subtype_local: bool,
 }
@@ -2024,17 +2024,24 @@ fn run_inner_ucd(
                 .filter_map(move |(position, event)| {
                     let trigger = event.trigger.as_ref()?;
                     // `@sim` is the simulation tick the virtual cycles stand
-                    // in for. A trigger with any item on another sampling
-                    // event is not wired here (event-to-event triggers are
-                    // a separate gap), so wiring only its `@sim` half
-                    // would under-report its occurrences.
-                    if trigger.items.is_empty()
-                        || trigger
-                            .items
-                            .iter()
-                            .any(|item| item.path.as_slice() != ["sim"])
-                    {
+                    // in for. Event-to-event triggers are not wired, so a
+                    // trigger that combines the two is rejected rather than
+                    // sampled for its `@sim` half alone.
+                    let on_sim = |item: &crate::ast::EventTriggerItem| item.path == ["sim"];
+                    if !trigger.items.iter().any(on_sim) {
                         return None;
+                    }
+                    if !trigger.items.iter().all(on_sim) {
+                        return Some(Err(ExecError::new(
+                            "E0903",
+                            format!(
+                                "unsupported trigger of event '{}': it combines '@sim' items \
+                                 with items on other events, which are not wired",
+                                event.name
+                            ),
+                            event.span.0,
+                            event.span.1,
+                        )));
                     }
                     let mut items = Vec::new();
                     for item in &trigger.items {
@@ -2048,24 +2055,21 @@ fn run_inner_ucd(
                             _ => return None,
                         }
                     }
-                    if trigger.group_op.as_deref() == Some("mixed") {
-                        return Some(Err(ExecError::new(
-                            "E0402",
-                            format!(
-                                "unsupported @sim trigger of event '{}': a grouped guard \
-                                 joining its items with both 'and' and 'or' is not sampled; \
-                                 use one operator per group",
-                                event.name
-                            ),
-                            event.span.0,
-                            event.span.1,
-                        )));
-                    }
+                    // The items of a group are split at its `or`s; an `or`
+                    // list has one alternative per item.
+                    let splits: Vec<usize> = match trigger.group_op.as_deref() {
+                        Some("and") => Vec::new(),
+                        Some("mixed") => trigger.or_before.clone(),
+                        _ => (1..items.len()).collect(),
+                    };
+                    let starts = std::iter::once(0).chain(splits.iter().copied());
+                    let ends = splits.iter().copied().chain(std::iter::once(items.len()));
+                    let alternatives = starts.zip(ends).map(|(from, to)| from..to).collect();
                     Some(Ok(SimTrigger {
                         type_name: ty.name.clone(),
                         event_name: event.name.clone(),
                         items,
-                        all: trigger.group_op.as_deref() == Some("and"),
+                        alternatives,
                         span: event.span,
                         subtype_local: !ty.when_of.is_empty() && position >= inherited,
                     }))
@@ -17180,13 +17184,12 @@ impl<'a> Interp<'a> {
                     let previous = self.sim_trigger_prev.insert(key, value);
                     holds.push(edge_fires(routine, previous, value));
                 }
-                let occurs = if trigger.all {
-                    holds.iter().all(|held| *held)
-                } else {
-                    holds.iter().any(|held| *held)
-                };
-                // One occurrence per sampling point, however many items
-                // of an `or` trigger hold there.
+                let occurs = trigger
+                    .alternatives
+                    .iter()
+                    .any(|range| holds[range.clone()].iter().all(|held| *held));
+                // One occurrence per sampling point, however many
+                // alternatives hold there.
                 if occurs
                     && let Err(diagnostic) = self.fire_event(
                         &trigger.event_name,

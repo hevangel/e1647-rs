@@ -551,9 +551,10 @@ disposable workers (see
   `SimTrigger` of `SimTriggerItem`s and sampled by
   `sample_sim_events(baseline)`: `or` lists, `cycle @sim`, bare `@sim`,
   `true(exp) @sim` levels and grouped `and`/`or` guards, where a group
-  occurs once per sampling point. A group mixing `and` and `or` records
-  `group_op = "mixed"` and reports `E0402`; triggers that combine `@sim`
-  items with other items are not wired (TMP-10). The clause
+  occurs once per sampling point. In a group mixing `and` and `or`, `and`
+  binds tighter and the parser records the `or` positions. A trigger that
+  combines `@sim` items with items on other events is rejected with `E0903`
+  (TMP-10). The clause
   13.2.2 scheduler runs concurrent TCMs: the `run()` bodies are the
   main coroutine and every `start`ed TCM joins the queue with the
   implicit sync cycle before it commences (a TCM declared `@event` with

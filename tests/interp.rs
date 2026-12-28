@@ -4895,46 +4895,57 @@ fn sim_multi_item_trigger_wakes_a_waiting_tcm() {
 }
 
 #[test]
-fn sim_trigger_mixing_and_or_in_one_group_is_reported() {
-    // TMP-08: a grouped guard joining its items with both `and` and `or`
-    // keeps no structure in the parsed item list, so it is reported
-    // (E0402) instead of being read as either operator, and never fires.
+fn sim_group_mixing_and_or_binds_and_first() {
+    // TMP-10: `(a and b or c)` is `(a and b) or c`. `clk` rises in cycles 1
+    // and 3, `en` is 1 in cycle 3 only, and `rst` falls in cycle 2; read as
+    // `a and (b or c)` the event would miss cycle 2.
     let mut signals = e1647::hdl::InjectedSignals::new();
-    signals.at("top.a", 0, 0).at("top.a", 1, 1);
-    let result = run_source_with_signals(
-        &sim_trigger_program(
-            "event e is (rise('top.a') and true('top.a' == 1) or fall('top.a')) @sim;",
-            2,
-        ),
-        1,
-        signals,
-    );
-    assert_eq!(result.output, "C 1\nC 2\n");
-    let rendered: Vec<String> = result.diagnostics.iter().map(|d| d.render()).collect();
-    assert_eq!(rendered.len(), 1, "{rendered:?}");
-    assert!(
-        rendered[0].contains("E0402") && rendered[0].contains("both 'and' and 'or'"),
-        "{rendered:?}"
-    );
+    for (cycle, (clk, en, rst)) in [(0, 0, 1), (1, 0, 1), (0, 0, 0), (1, 1, 0), (0, 0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        signals
+            .at("top.clk", cycle as u64, clk)
+            .at("top.en", cycle as u64, en)
+            .at("top.rst", cycle as u64, rst);
+    }
+    for event in [
+        "event e is (rise('top.clk') and true('top.en' == 1) or fall('top.rst')) @sim;",
+        "event e is (fall('top.rst') or rise('top.clk') and true('top.en' == 1)) @sim;",
+    ] {
+        let result = run_source_with_signals(&sim_trigger_program(event, 4), 1, signals.clone());
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert_eq!(result.output, "C 1\nE\nC 2\nE\nC 3\nC 4\n", "{event}");
+    }
 }
 
 #[test]
-fn sim_trigger_with_a_non_sim_item_is_not_wired() {
-    // A trigger mixing `@sim` with another sampling event stays unwired:
-    // event-to-event triggers are not sampled here, and firing only the
-    // `@sim` half would under-report the event.
-    let mut signals = e1647::hdl::InjectedSignals::new();
-    signals.at("top.a", 0, 0).at("top.a", 1, 1);
-    let result = run_source_with_signals(
-        &format!(
-            "extend sys {{ event other; }};\n{}",
-            sim_trigger_program("event e is rise('top.a') @sim or @other;", 2)
-        ),
-        1,
-        signals,
-    );
-    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
-    assert_eq!(result.output, "C 1\nC 2\n");
+fn sim_trigger_with_a_non_sim_item_is_rejected() {
+    // TMP-10: event-to-event triggers are not sampled, and firing only the
+    // `@sim` half would under-report the event, so the combination is E0903.
+    for event in [
+        "event e is rise('top.a') @sim or @other;",
+        "event e is cycle @sim or @other;",
+        "event e is rise('top.a') @sim or rise('top.a') @other;",
+    ] {
+        let mut signals = e1647::hdl::InjectedSignals::new();
+        signals.at("top.a", 0, 0).at("top.a", 1, 1);
+        let result = run_source_with_signals(
+            &format!(
+                "extend sys {{ event other; }};\n{}",
+                sim_trigger_program(event, 2)
+            ),
+            1,
+            signals,
+        );
+        assert_eq!(result.output, "C 1\nC 2\n", "{event}");
+        let rendered: Vec<String> = result.diagnostics.iter().map(|d| d.render()).collect();
+        assert_eq!(rendered.len(), 1, "{event}: {rendered:?}");
+        assert!(
+            rendered[0].contains("E0903") && rendered[0].contains("other events"),
+            "{rendered:?}"
+        );
+    }
 }
 
 #[test]
