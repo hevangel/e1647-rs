@@ -6957,3 +6957,7 @@ the e runtime's 32-bit methods.
   around a chosen element, binds and compares whole targets and reports
   E0417 for impossible choices. It replaces the E0402 pointer-equality
   test. Native behaviour only.
+- GEN-09 (wave 47, complete): `tests/range_generated.rs` compares reduced
+  sets value by value for negation, implication and arithmetic shapes, and
+  pins the E0317 and E0407 cases. The E0317 test in `tests/interp.rs` now
+  lists only the shapes that remain unsupported. Native behaviour only.

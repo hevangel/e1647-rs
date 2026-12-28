@@ -6839,14 +6839,14 @@ fn rgf_queries_before_generation() {
 
 #[test]
 fn rgf_unsupported_constraint_shapes_report_e0317() {
-    // T5.2: arithmetic over the rgf field, a comparison between two rgf
-    // fields, a negation over an rgf atom, and two atoms naming
-    // different fields are outside the supported shapes.
+    // T5.2, GEN-09: arithmetic over a field too wide to enumerate, a
+    // comparison between two rgf fields, a disjunction across two fields
+    // and a bitwise operator are outside the supported shapes.
     let shapes = [
         ("arith_s", "keep a + 1 < 5;"),
         ("coupled_s", "keep a < b;"),
-        ("negated_s", "keep !(a > 3);"),
-        ("two_field_s", "keep a > 3 && b < 10;"),
+        ("either_s", "keep a > 3 || b < 10;"),
+        ("bitwise_s", "keep (a & 1) == 1;"),
     ];
     for (name, constraint) in shapes {
         let source = format!(

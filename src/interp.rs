@@ -8429,26 +8429,59 @@ impl<'a> Interp<'a> {
                 rgf_constraints.push(constraint.clone());
             }
         }
-        // Every rgf-involving constraint must match a supported reduced-
-        // set shape (10.3.13), checked before anything is generated so an
-        // unsupported shape is a deterministic E0317.
+        // Every rgf-involving constraint must constrain one field's set at
+        // a time (10.3.13), checked before anything is generated so an
+        // unsupported shape is a deterministic E0317. A constraint outside
+        // the interval algebra is split into its conjuncts first (GEN-09).
         let rgf_order: Vec<String> = rgf_fields.iter().map(|(name, _)| name.clone()).collect();
-        for constraint in &rgf_constraints {
-            if let Err(field) = rgf_constraint_shape(constraint, &rgf_names, &rgf_order) {
-                return Err(self.error(
-                    "E0317",
-                    format!("unsupported constraint shape for range-generated field '{field}'"),
-                    type_span,
-                ));
-            }
-        }
-        // The per-field constraint bookkeeping: each rgf-involving
-        // constraint carries exactly one rgf atom (the shape check); the
-        // map groups them by the field that atom constrains.
         let mut per_field: BTreeMap<String, Vec<Expr>> = BTreeMap::new();
-        for constraint in &rgf_constraints {
-            if let Ok(Some(field)) = rgf_constraint_atom_field(constraint, &rgf_names, &rgf_order) {
-                per_field.entry(field).or_default().push(constraint.clone());
+        for constraint in rgf_constraints {
+            if let Ok(Some(field)) = rgf_constraint_atom_field(&constraint, &rgf_names, &rgf_order)
+            {
+                per_field.entry(field).or_default().push(constraint);
+                continue;
+            }
+            for conjunct in rgf_conjuncts(&constraint) {
+                let refs = rgf_field_refs(&conjunct, &rgf_names);
+                let Some(first) = refs.first() else {
+                    plain_constraints.push(conjunct);
+                    continue;
+                };
+                let unsupported = |field: &str, reason: &str| {
+                    self.error(
+                        "E0317",
+                        format!(
+                            "unsupported constraint shape for range-generated field '{field}': {reason}"
+                        ),
+                        type_span,
+                    )
+                };
+                if refs.iter().any(|name| name != first) {
+                    let field = rgf_first_in(&rgf_order, &refs);
+                    return Err(unsupported(&field, "it relates two range-generated fields"));
+                }
+                if rgf_constraint_atom_field(&conjunct, &rgf_names, &rgf_order).is_err() {
+                    if rgf_exp_generative(&conjunct) {
+                        return Err(unsupported(
+                            first,
+                            "select and bitwise operators do not reduce a set",
+                        ));
+                    }
+                    let small = rgf_fields
+                        .iter()
+                        .find(|(name, _)| name == first)
+                        .and_then(|(_, ty)| self.type_value_range_at(ty, false, 0))
+                        .is_some_and(|(low, high)| {
+                            high.saturating_sub(low) < RGF_ENUMERATION_LIMIT
+                        });
+                    if !small {
+                        return Err(unsupported(
+                            first,
+                            "it needs a field type of at most 65536 values",
+                        ));
+                    }
+                }
+                per_field.entry(first.clone()).or_default().push(conjunct);
             }
         }
         Ok((plain_constraints, per_field))
@@ -8559,8 +8592,19 @@ impl<'a> Interp<'a> {
                 method_owner: Some(view.name.clone()),
                 ..Frame::default()
             };
-            let contribution =
-                self.rgf_contribution(constraint, name, index, &full_set, view.span, &mut frame)?;
+            let names = BTreeSet::from([name.to_owned()]);
+            let order = [name.to_owned()];
+            let contribution = if rgf_constraint_atom_field(constraint, &names, &order).is_ok() {
+                self.rgf_contribution(constraint, name, index, &full_set, view.span, &mut frame)?
+            } else {
+                let target = RgfTarget {
+                    index,
+                    view: &owner.name,
+                    name,
+                    ty: field_ty,
+                };
+                self.rgf_enumerate(constraint, &target, full_range, view.span, &mut frame)?
+            };
             set = intersect_interval_sets(&set, &contribution);
         }
         if set.is_empty() {
@@ -8587,9 +8631,54 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
+    /// The exact value set of a single-field constraint outside the
+    /// interval algebra (GEN-09): evaluate it with the field holding each
+    /// value of its type, at most [`RGF_ENUMERATION_LIMIT`] of them.
+    fn rgf_enumerate(
+        &mut self,
+        constraint: &Expr,
+        target: &RgfTarget<'_>,
+        (low, high): (i128, i128),
+        span: crate::ast::Span,
+        frame: &mut Frame,
+    ) -> Result<Vec<(i128, i128)>, ExecError> {
+        let mut set: Vec<(i128, i128)> = Vec::new();
+        for value in low..=high {
+            let concrete = self.rgf_concrete_value(target.ty, value, span)?;
+            self.set_generated_field(target.index, target.view, target.name, concrete);
+            let holds = match self.eval(constraint, frame, Some(target.index)) {
+                Err(ExecError::Diagnostic(error))
+                    if error.code == "E0403" && has_variable_divisor(constraint) =>
+                {
+                    false
+                }
+                result => match result? {
+                    Value::Bool(holds) => holds,
+                    other => {
+                        return Err(self.error(
+                            "E0402",
+                            format!(
+                                "constraint did not evaluate to a boolean, got {}",
+                                self.value_kind(&other)
+                            ),
+                            span,
+                        ));
+                    }
+                },
+            };
+            if holds {
+                match set.last_mut() {
+                    Some((_, last)) if *last + 1 == value => *last = value,
+                    _ => set.push((value, value)),
+                }
+            }
+        }
+        Ok(set)
+    }
+
     /// The value set one supported constraint shape contributes to rgf
     /// field `field`, with the instance's other fields concrete. The
-    /// shape was validated by [`rgf_constraint_shape`]; every node that
+    /// shape was validated by [`rgf_constraint_atom_field`]; every node that
     /// does not involve the field is rgf-free and evaluates as a Boolean
     /// constant here.
     fn rgf_contribution(
@@ -8627,6 +8716,21 @@ impl<'a> Interp<'a> {
             }
             // An implication whose antecedent is FALSE contributes the
             // full type range (the constraint is vacuously satisfied).
+            // An antecedent over the field itself: everything outside it,
+            // or inside the consequent.
+            Expr::Binary {
+                op: BinaryOp::Imply,
+                lhs,
+                rhs,
+                ..
+            } if !rgf_field_refs(lhs, &BTreeSet::from([field.to_owned()])).is_empty() => {
+                let left = self.rgf_contribution(lhs, field, index, full_set, span, frame)?;
+                let right = self.rgf_contribution(rhs, field, index, full_set, span, frame)?;
+                Ok(union_interval_sets(
+                    &complement_interval_set(&left, full_set[0]),
+                    &right,
+                ))
+            }
             Expr::Binary {
                 op: BinaryOp::Imply,
                 lhs,
@@ -8659,6 +8763,11 @@ impl<'a> Interp<'a> {
                 {
                     let contained = self.rgf_set_contribution(set, index, span, frame)?;
                     return Ok(complement_interval_set(&contained, full_set[0]));
+                }
+                if !rgf_field_refs(inner, &BTreeSet::from([field.to_owned()])).is_empty() {
+                    let inner =
+                        self.rgf_contribution(inner, field, index, full_set, span, frame)?;
+                    return Ok(complement_interval_set(&inner, full_set[0]));
                 }
                 match self.eval(expr, frame, Some(index))? {
                     Value::Bool(true) => Ok(full_set.to_vec()),
@@ -26406,6 +26515,80 @@ fn rgf_exp_generative(expr: &Expr) -> bool {
     }
 }
 
+/// How many values of a range-generated field's type a constraint outside
+/// the interval algebra is evaluated over (GEN-09).
+const RGF_ENUMERATION_LIMIT: i128 = 1 << 16;
+
+/// The range-generated field being reduced.
+struct RgfTarget<'s> {
+    index: usize,
+    view: &'s str,
+    name: &'s str,
+    ty: &'s TypeExpr,
+}
+
+/// The constraints whose conjunction `expr` is: `a && b` splits, an
+/// implication distributes over its consequent's conjuncts, and `not (a ||
+/// b)` is `not a && not b`.
+fn rgf_conjuncts(expr: &Expr) -> Vec<Expr> {
+    match expr {
+        Expr::Paren { expr, .. } => rgf_conjuncts(expr),
+        Expr::Binary {
+            op: BinaryOp::LogicalAnd,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let mut conjuncts = rgf_conjuncts(lhs);
+            conjuncts.extend(rgf_conjuncts(rhs));
+            conjuncts
+        }
+        Expr::Binary {
+            op: BinaryOp::Imply,
+            lhs,
+            rhs,
+            span,
+        } => rgf_conjuncts(rhs)
+            .into_iter()
+            .map(|rhs| Expr::Binary {
+                op: BinaryOp::Imply,
+                lhs: lhs.clone(),
+                rhs: Box::new(rhs),
+                span: *span,
+            })
+            .collect(),
+        Expr::Unary {
+            op: UnaryOp::Not,
+            expr: inner,
+            span,
+        } => {
+            let mut inner = inner.as_ref();
+            while let Expr::Paren { expr, .. } = inner {
+                inner = expr;
+            }
+            let negate = |expr: &Expr| Expr::Unary {
+                op: UnaryOp::Not,
+                expr: Box::new(expr.clone()),
+                span: *span,
+            };
+            match inner {
+                Expr::Binary {
+                    op: BinaryOp::LogicalOr,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let mut conjuncts = rgf_conjuncts(&negate(lhs));
+                    conjuncts.extend(rgf_conjuncts(&negate(rhs)));
+                    conjuncts
+                }
+                _ => vec![expr.clone()],
+            }
+        }
+        _ => vec![expr.clone()],
+    }
+}
+
 /// The first involved rgf field in declaration order — the field an
 /// E0317 names.
 fn rgf_first_in(order: &[String], refs: &[String]) -> String {
@@ -26416,28 +26599,15 @@ fn rgf_first_in(order: &[String], refs: &[String]) -> String {
         .unwrap_or_else(|| refs.first().cloned().unwrap_or_default())
 }
 
-/// The supported reduced-set constraint shapes (10.3.13), checked before
-/// generation: `keep [soft] [bool-exp bool-op] rgf-exp rel-op exp
-/// [bool-op bool-exp]` with `bool-op ∈ {&&, ||, =>}` and `rel-op ∈
-/// {==, !=, in, not in, >, >=, <, <=}`, where the rgf side is a bare
-/// field reference, the other side contains no rgf references, no
-/// `select` and no generative bitwise operators. At most one rgf atom
-/// appears in the whole constraint: two atoms naming different fields
-/// would couple the fields' sets, which the per-field pass cannot
-/// split (`a > 3 && b < 10` is E0317; two atoms for the same field
-/// intersect or union soundly and stay supported). `Err` carries the
-/// first involved rgf field in declaration order, for the E0317
-/// message.
-fn rgf_constraint_shape(
-    constraint: &Expr,
-    rgf: &BTreeSet<String>,
-    order: &[String],
-) -> Result<(), String> {
-    rgf_shape_node(constraint, rgf, order).map(|_| ())
-}
-
-/// The field whose single rgf atom the (already shape-checked)
-/// constraint carries, or `None` when it is rgf-free.
+/// The one field whose set the constraint reduces within the interval
+/// algebra (10.3.13), `None` when it is rgf-free: `keep [soft] [bool-exp
+/// bool-op] rgf-exp rel-op exp [bool-op bool-exp]` with `bool-op` in `&&`,
+/// `||` and `=>`, `rel-op` in `==`, `!=`, `in`, `not in`, `>`, `>=`, `<` and
+/// `<=`, and `not` of such a shape. The rgf side is a bare field reference;
+/// the other side contains no rgf references, no `select` and no
+/// generative bitwise operators. Atoms of one field intersect, union and
+/// complement soundly. `Err` carries the first involved rgf field in
+/// declaration order, for the E0317 message.
 fn rgf_constraint_atom_field(
     constraint: &Expr,
     rgf: &BTreeSet<String>,
@@ -26476,18 +26646,21 @@ fn rgf_shape_node(
                 }
             }
         }
-        // The guard of an implication is a bool-exp: rgf-free.
+        // Both sides of an implication may constrain the same field.
         Expr::Binary {
             op: BinaryOp::Imply,
             lhs,
             rhs,
             ..
         } => {
-            let guard_refs = rgf_field_refs(lhs, rgf);
-            if !guard_refs.is_empty() {
-                return Err(rgf_first_in(order, &guard_refs));
+            let left = rgf_shape_node(lhs, rgf, order)?;
+            let right = rgf_shape_node(rhs, rgf, order)?;
+            match (left, right) {
+                (Some(left), Some(right)) if left != right => {
+                    Err(rgf_first_in(order, &[left, right]))
+                }
+                (left, right) => Ok(left.or(right)),
             }
-            rgf_shape_node(rhs, rgf, order)
         }
         Expr::Binary {
             op:
@@ -26544,12 +26717,7 @@ fn rgf_shape_node(
                     _ => Err(rgf_first_in(order, &element_refs)),
                 }
             } else {
-                let refs = rgf_field_refs(inner, rgf);
-                if refs.is_empty() {
-                    Ok(None)
-                } else {
-                    Err(rgf_first_in(order, &refs))
-                }
+                rgf_shape_node(inner, rgf, order)
             }
         }
         Expr::InSet { element, set, .. } => {

@@ -550,8 +550,8 @@ reading, nothing else.
 
 The dependency-ordered task breakdown for these gaps is
 [../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md); in wave 47,
-99 of its 140 tasks (70.7%) are checked; the 85% goal needs 119, a gap of
-20 tasks.
+100 of its 140 tasks (71.4%) are checked; the 85% goal needs 119, a gap of
+19 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the
