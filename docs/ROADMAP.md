@@ -273,7 +273,8 @@ in the same pull request that lands the work.
       sampled-source and selected-unit contexts. Constant scalar defines,
       numeric list aggregate results and CRC-8 window arguments carry
       known kinds. Composite predicate operands, other option types and
-      full name resolution remain unfinished (TS-01). The pass traverses statement
+      static diagnostics for unresolved names (TS-11) remain unfinished. Every
+      value use is bound under the runtime's frame rules (TS-01). The pass traverses statement
       values and nested operands, including membership, casts, bit slices,
       tables, typed/untyped `evaluate` bodies, `new ... with` initializers
       and temporal rule/wait values. New initializers use a fresh frame;

@@ -492,8 +492,9 @@ reading, nothing else.
   inference or full name-resolution pass. The scope/binding model
   in `src/resolve.rs` is built once per program, shared by the checker,
   elaboration and interpreter. Declaration and composition lookups go
-  through it (TS-12); value uses are not consumed from it yet (TS-01, TS-11
-  and TS-13 are open).
+  through it (TS-12), and the type pass binds every value use through it
+  (TS-01). Static diagnostics for unresolved and ambiguous names (TS-11) and
+  run-time binding identity (TS-13) are open.
   Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
@@ -555,9 +556,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). After wave 51,
-105 of its 143 tasks (73.4%) are checked; the 85% goal needs 122, a gap of
-17 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). After wave 52,
+106 of its 143 tasks (74.1%) are checked; the 85% goal needs 122, a gap of
+16 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

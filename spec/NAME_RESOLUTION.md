@@ -245,6 +245,29 @@ and recorded in the task docs. Required cases:
   `enumerand_type_name` answers only for unambiguous names, so the type
   pass no longer picks a different type from the interpreter.
 
+### Wave 52: value uses (TS-01)
+
+`typing.rs` takes the binding of every value use from `resolve::uses` and
+the composed layer. The declaration layer's block scopes (`resolve_use`)
+are not the rule here, because the interpreter keeps one flat frame per
+method, `on` block or `exec` block:
+
+- a local, loop item or `is a` binding stays bound after its block, and
+  shadows fields, statics and enumerands once its declaration has run;
+- where it may or may not have run (a branch, a loop body that reads it
+  before the declaration, a zero-iteration loop), the use is ambiguous
+  between the local and what the name would otherwise reach;
+- `evaluate` results, list-routine `it`/`index` and `do .. keeping` scopes
+  are restored afterwards; `new .. with` and each new body start empty.
+
+`UseTable` adds bindings for predefined names, defines, captures, `result`,
+`inst` and coverage sources after the model's ids. A use is recorded per
+composed receiver type, since inherited, `when`-view and template copies
+share source positions. Constants that elaboration folds and template
+bodies with no instance take the declaration layer's resolution. The
+remaining reasons for an unresolved use are in `resolve/uses.rs`; TS-11
+turns them into diagnostics where that is provable.
+
 ### Wave 50: one lookup category at a time
 
 Each category below takes its by-name declaration lookups from the shared
@@ -259,7 +282,7 @@ is still outside the model.
 | Templates | template declaration by name in elaboration and `check.rs`; composed types indexed as elaboration produces them (wave 51) | none for declaration lookups | done |
 | Fields | composed field by name in the type pass, elaboration and coverage constants; `when`-view field slots; block members in `check.rs` (wave 51) | run-time storage is `(name, value)` pairs | TS-13 |
 | Methods | method layers, typed method lookup, prototypes and the static-call hint (wave 51) | `is_static`/`modifier` selection compares names inside the layer at run time | TS-13 |
-| Bare identifiers | inline field enumerals | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-01 (type pass), TS-13 (interpreter) |
+| Bare identifiers | inline field enumerals; every value use in the type pass (wave 52) | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-13 |
 | Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited | TS-11 |
 | Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) | TS-11 |
 | Temporary models | wave 51 removed the `typeof()` field view and the empty model of template conditions; `parser::parse` returns the model its checks read | `elab::elaborate` and `check::check_declarations` build a model for a caller that has none | done |

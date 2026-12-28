@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 51 completed TS-12 (declaration and composition lookups
+**Progress.** Wave 52 completed TS-01 (every value use is bound in the type
+pass): 106 of 143 tasks (74.1%) are checked and the 85% goal needs 122, 16
+more. Wave 51 completed TS-12 (declaration and composition lookups
 through the shared model): 105 of 143 tasks (73.4%) are checked and the 85%
 goal needs 122, 17 more. Before it, TS-01 was split into TS-01, TS-11, TS-12 and TS-13 (planning
 only; nothing was implemented or ticked). The total moved from 140 to 143 and
@@ -60,19 +62,19 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 38 tasks are open,
-27 of them have at least one unchecked dependency, and 11 have all
-dependencies met. Of those 11, 6 are repo-internal (TS-01, COV-01,
-HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally (QUAL-01,
-WEB-03, WEB-06, LANG-11, LANG-17). TS-01 still has 21 open tasks behind it,
-directly or transitively, and TS-02 has 17.
+**What blocks 85%.** Counted from this file's task list: 37 tasks are open,
+23 of them have at least one unchecked dependency, and 14 have all
+dependencies met. Of those 14, 9 are repo-internal (TS-02, TS-11, TS-13,
+LANG-06, COV-01, HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally
+(QUAL-01, WEB-03, WEB-06, LANG-11, LANG-17). TS-02 has 17 open tasks behind
+it, directly or transitively.
 Eleven open tasks wait on things outside the repository:
 QUAL-01 (a licensed Specman adapter) and its dependents QUAL-02, QUAL-04,
 QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security review);
 WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source); and LANG-11
 (a name audit that needs a lawful source). If every other open task were
 completed, the ceiling would be 132 of 143 (92.3%), so 85% is still
-reachable, but it takes 18 of the 28 repo-internal open tasks. COV-01 also
+reachable, but it takes 16 of the 26 repo-internal open tasks. COV-01 also
 lacks a lawful source for `never`, STD-03 for its remaining message-manager
 and transaction-recording parts, and HDL-01 needs an independently available
 VHPI simulator. Without those three the ceiling is 129 of 143 (90.2%).
@@ -137,7 +139,7 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
 `docs/ARCHITECTURE.md` (“Remaining boundaries”),
 `docs/ROADMAP.md` (M1 symbol-resolution item).
 
-- [ ] **TS-01 (M): Bind every value use in the type pass.** First of the four
+- [x] **TS-01 (M): Bind every value use in the type pass.** First of the four
   parts of the former "implement a full name-resolution pass" task; TS-11,
   TS-12 and TS-13 hold the rest of that scope. Together they resolve type,
   field, method, parameter, local, enumeral, static, imported and qualified
@@ -238,14 +240,21 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   - the interpreter walks its own scope order for locals and fields, runtime
     storage and event identity are keyed by strings, and fallback removal
     (slice 6) is incomplete: TS-13.
-  State after wave 51 (TS-01 itself was not changed): `typing.rs` still
-  keeps locals in a stack of name-keyed maps (`locals`), declared local
-  types keyed by scope depth and name (`declared_locals`) and narrowing
-  invalidation by name (`binding_writes`), and `infer_ident` walks its own
-  order (`me`, captures, defines, predefined constants, locals, `me` fields,
-  bare statics, enumerands). Composed, `when`-view and template-instance
-  copies of a body share source spans, so a binding for a use has to be
-  chosen per composed receiver type, not per span alone.
+  Completed in wave 52: `src/resolve/uses.rs` holds the locals of the
+  running body under the interpreter's frame rules, and the type pass takes
+  the binding of every value use from it and from the composed model,
+  per receiver type, in place of its own name-keyed scopes.
+  `typing::bind_value_uses` returns the table, including predefined names,
+  `it`, `index`, `result`, captures, loop items and coverage sources.
+  `tests/value_uses.rs` checks that every value use in the `tests/fixtures/`
+  and `examples/` files that pass parsing and declaration checks is
+  resolved, ambiguous or unresolved with a reason (names no declaration
+  supplies are listed by file), and compares bindings with what the
+  interpreter reads. A local stays bound after its block, as at run time, so
+  a use that a declaration may or may not have reached is ambiguous.
+  `parse`, `elab` and `run` output and exit codes over the `.e` files of
+  `tests/fixtures/`, `examples/` and `qualification/probes/` were identical
+  before and after (`--seed 7`, 2706 invocations).
 - [ ] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
   Report the failure cases listed in the Diagnostics section of
   [NAME_RESOLUTION.md](NAME_RESOLUTION.md) from the shared model: unresolved
