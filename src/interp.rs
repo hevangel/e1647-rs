@@ -782,6 +782,10 @@ struct Frame {
     return_type: Option<TypeExpr>,
     /// The selected view remains available to a suspended method.
     method_owner: Option<String>,
+    /// The TCM's sampling event, bound to its physical key: the default
+    /// sampling clock of the body's temporal actions (17.1.2). `None`
+    /// outside a TCM and for the every-cycle events.
+    clock: Option<String>,
 }
 
 struct InstanceRule {
@@ -963,6 +967,8 @@ struct PendingSuspension {
     temporal: bool,
     span: crate::ast::Span,
     wait_start: Option<usize>,
+    /// The default sampling clock of a suspended temporal action.
+    clock: Option<String>,
     /// A clause 33 sync wait riding the suspension (the blocking call
     /// parks until the wake pass services it).
     wake_sync: Option<(Rc<RefCell<SyncState>>, u64)>,
@@ -988,6 +994,9 @@ struct Coroutine {
     /// (17.1.2: "as if the action sync @event was added at the top").
     /// Cleared when the event fires.
     wake_event: Option<String>,
+    /// Set while the coroutine is suspended at a temporal action sampled
+    /// by its TCM's event: an occurrence resumes it in the same cycle.
+    clock: Option<String>,
     /// Set while the coroutine is parked on a clause 33 blocking call
     /// (`up()` at the maximum, `down()` with no resource, `lock()` while
     /// held): the object and this call's waiter serial. The wake pass
@@ -1334,6 +1343,10 @@ struct Interp<'a> {
     rules_enabled: bool,
     sampling_temporal: bool,
     temporal_wait_contexts: BTreeMap<(Option<u64>, usize, usize, Option<usize>), u64>,
+    /// Pending `wait [n]*cycle`/`sync` actions under a TCM sampling event,
+    /// keyed like the temporal waits: the clock's occurrence total that
+    /// completes each.
+    clocked_waits: BTreeMap<(Option<u64>, usize, usize, Option<usize>), u64>,
     next_temporal_context: u64,
     temporal_edges: Vec<TemporalEdgeHistory>,
     temporal_wait_sampling: BTreeMap<u64, TemporalWaitSampling>,
@@ -2072,6 +2085,7 @@ fn run_inner_ucd(
         rules_enabled: false,
         sampling_temporal: false,
         temporal_wait_contexts: BTreeMap::new(),
+        clocked_waits: BTreeMap::new(),
         next_temporal_context: 1u64 << 32,
         temporal_edges: Vec::new(),
         temporal_wait_sampling: BTreeMap::new(),
@@ -2743,6 +2757,7 @@ impl<'a> Interp<'a> {
             me: Some(sys_index),
             eligible_at_cycle: 0,
             wake_event: None,
+            clock: None,
             wake_sync: None,
             suspended_temporal: false,
             temporal_waited: 0,
@@ -4143,6 +4158,9 @@ impl<'a> Interp<'a> {
                 self.for_to_loop(var, *down, end_v, body, frame, me, start_v, None)
             }
             Stmt::Wait { cycles, span } => {
+                if let Some(clock) = self.default_clock(frame) {
+                    return self.clocked_wait(Some(cycles), &clock, *span, frame, me);
+                }
                 let Value::Int(n) = self.eval(cycles, frame, me)? else {
                     return Err(self.error("E0402", "wait count must be an integer", *span));
                 };
@@ -4183,6 +4201,9 @@ impl<'a> Interp<'a> {
                     // of the default sampling event; in this model the
                     // default event fires every cycle.
                     self.reject_boundary_suspension("'sync'", *span)?;
+                    if let Some(clock) = self.default_clock(frame) {
+                        return self.clocked_wait(None, &clock, *span, frame, me);
+                    }
                     if self.suspend_eligible() {
                         return self.suspend_here(frame, *span, true, self.cycle + 1, false, None);
                     }
@@ -4337,6 +4358,7 @@ impl<'a> Interp<'a> {
                     // fires instead.
                     eligible_at_cycle,
                     wake_event,
+                    clock: None,
                     wake_sync: None,
                     suspended_temporal: false,
                     temporal_waited: 0,
@@ -9711,9 +9733,15 @@ impl<'a> Interp<'a> {
         progress: &crate::methods::Progress,
         kind: crate::methods::BodyKind,
         span: crate::ast::Span,
+        me: Option<usize>,
     ) -> Result<Frame, ExecError> {
         let mut frame = self.method_frame(block, program.prototype, &progress.args, span)?;
         frame.method_owner = program.owner.map(str::to_owned);
+        if let Some(me) = me {
+            frame.clock = self
+                .entry_event_key(program, &progress.args, me)?
+                .filter(|event| !is_every_cycle_event(event));
+        }
         if let Some(ty) = frame.return_type.clone()
             && !block.params.iter().any(|p| p.name == "result")
         {
@@ -9784,7 +9812,8 @@ impl<'a> Interp<'a> {
                 progress.pc += 1;
                 continue;
             };
-            let mut frame = self.method_execution_frame(method, program, &progress, kind, span)?;
+            let mut frame =
+                self.method_execution_frame(method, program, &progress, kind, span, me)?;
             if let Some(locals) = locals {
                 for (name, value) in locals {
                     frame
@@ -9918,7 +9947,14 @@ impl<'a> Interp<'a> {
                 let mut frame = if resume.is_some() {
                     call.frame.clone()
                 } else {
-                    self.method_execution_frame(method, &program, &call.progress, kind, call.span)?
+                    self.method_execution_frame(
+                        method,
+                        &program,
+                        &call.progress,
+                        kind,
+                        call.span,
+                        Some(call.receiver),
+                    )?
                 };
                 call.frame = frame.clone();
                 self.exec_context[call_level].child = Some(Child::Call(Box::new(call.clone())));
@@ -16793,6 +16829,8 @@ impl<'a> Interp<'a> {
             if co.wake_event.as_deref() == Some(path) {
                 co.wake_event = None;
                 co.eligible_at_cycle = cycle;
+            } else if co.clock.as_deref() == Some(path) {
+                co.eligible_at_cycle = cycle;
             }
         }
     }
@@ -18238,6 +18276,7 @@ impl<'a> Interp<'a> {
             frame: frame.clone(),
             eligible_at_cycle,
             wake_event: None,
+            clock: None,
             temporal,
             span,
             wait_start,
@@ -18264,6 +18303,7 @@ impl<'a> Interp<'a> {
         me: Option<usize>,
     ) -> Result<Flow, ExecError> {
         self.reject_boundary_suspension("a temporal 'wait'/'sync'", span)?;
+        let clock = self.default_clock(frame);
         let start = self.resume_wait_start.take().unwrap_or(self.cycle as usize);
         let key = (self.current_coroutine_id, span.0.byte, start, me);
         let context = *self.temporal_wait_contexts.entry(key).or_insert_with(|| {
@@ -18274,7 +18314,17 @@ impl<'a> Interp<'a> {
         let bound = if let Some(sampling) = self.temporal_wait_sampling.get(&context) {
             sampling.te.clone()
         } else {
-            match self.bind_temporal_events(te, frame, me) {
+            // The TCM's sampling event samples every atom without an
+            // explicit `@event` (12.1.4).
+            let clocked = clock
+                .as_ref()
+                .map(|clock| crate::ast::TemporalExpr::Sampled {
+                    te: Box::new(te.clone()),
+                    event: Box::new(crate::ast::TemporalExpr::EventRef {
+                        path: vec![clock.clone()],
+                    }),
+                });
+            match self.bind_temporal_events(clocked.as_ref().unwrap_or(te), frame, me) {
                 Ok(te) => te,
                 Err(error) => {
                     self.temporal_wait_contexts.remove(&key);
@@ -18282,7 +18332,13 @@ impl<'a> Interp<'a> {
                 }
             }
         };
-        let scope = path_scope(&bound, context);
+        let mut scope = path_scope(&bound, context);
+        // Under a default clock the attempt starts after the clock
+        // occurrence the TCM is at.
+        scope.after = clock.as_deref().and_then(|clock| {
+            let last = self.clock_samples(clock).last()?;
+            Some(crate::timeline::emission_order(last))
+        });
         self.temporal_wait_sampling
             .entry(context)
             .and_modify(|sampling| {
@@ -18295,7 +18351,15 @@ impl<'a> Interp<'a> {
                 observed: 0,
                 path: crate::timeline::PathCursor::scoped(scope),
             });
-        let result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        let mut result = self.temporal_wait_in_context(&bound, span, frame, me, (start, context));
+        if clock.is_some() && matches!(result, Ok(Flow::Normal)) {
+            result = self.charge_zero_time(start, span).map(|()| Flow::Normal);
+        }
+        if matches!(result, Ok(Flow::Suspend))
+            && let Some(pending) = &mut self.pending_suspension
+        {
+            pending.clock = clock;
+        }
         if !matches!(result, Ok(Flow::Suspend)) {
             self.temporal_wait_contexts.remove(&key);
             self.temporal_wait_sampling.remove(&context);
@@ -18304,6 +18368,96 @@ impl<'a> Interp<'a> {
                 .retain(|history| history.context != context);
         }
         result
+    }
+
+    /// The default sampling clock of a temporal action in `frame`. Only
+    /// a scheduled TCM can suspend for it: inline bodies keep counting
+    /// cycles, since nothing could emit the event while they spin.
+    fn default_clock(&self, frame: &Frame) -> Option<String> {
+        frame.clock.clone().filter(|_| self.suspend_eligible())
+    }
+
+    /// An action under a default clock can complete in the cycle it
+    /// started, on a later occurrence of the clock. Charge the cycle
+    /// budget for it, so TCMs that keep emitting each other's clock end
+    /// with `E0409` instead of looping within one cycle.
+    fn charge_zero_time(&mut self, start: usize, span: crate::ast::Span) -> Result<(), ExecError> {
+        if self.cycle as usize != start {
+            return Ok(());
+        }
+        if self.wait_budget == 0 {
+            return Err(self.error(
+                "E0409",
+                format!("cycle budget exceeded at cycle {}", self.cycle),
+                span,
+            ));
+        }
+        self.wait_budget -= 1;
+        Ok(())
+    }
+
+    /// Every occurrence so far of the event `key`, in emission order.
+    fn clock_samples(&self, key: &str) -> &[crate::timeline::Sample] {
+        self.shadow_event_timelines
+            .get(key)
+            .and_then(|id| self.shadow_timelines.get(*id))
+            .map_or(&[], |timeline| timeline.samples())
+    }
+
+    /// `wait [n]*cycle` (`sync` when `cycles` is `None`) in a TCM with a
+    /// sampling event: resume at the n-th later occurrence of `clock`.
+    fn clocked_wait(
+        &mut self,
+        cycles: Option<&Expr>,
+        clock: &str,
+        span: crate::ast::Span,
+        frame: &mut Frame,
+        me: Option<usize>,
+    ) -> Result<Flow, ExecError> {
+        self.reject_boundary_suspension("'wait'", span)?;
+        let coroutine = self.current_coroutine_id;
+        let resumed = self.resume_wait_start.take().and_then(|start| {
+            let key = (coroutine, span.0.byte, start, me);
+            Some((start, *self.clocked_waits.get(&key)?))
+        });
+        let (start, target) = match resumed {
+            Some(wait) => wait,
+            None => {
+                let count = match cycles {
+                    Some(cycles) => match self.eval(cycles, frame, me)? {
+                        Value::Int(n) if n >= 0 => n as u64,
+                        Value::Int(_) => {
+                            return Err(self.error(
+                                "E0402",
+                                "wait count must be non-negative",
+                                span,
+                            ));
+                        }
+                        _ => {
+                            return Err(self.error("E0402", "wait count must be an integer", span));
+                        }
+                    },
+                    None => 1,
+                };
+                if count == 0 {
+                    return Ok(Flow::Normal);
+                }
+                let seen = self.clock_samples(clock).len() as u64;
+                (self.cycle as usize, seen.saturating_add(count))
+            }
+        };
+        let key = (coroutine, span.0.byte, start, me);
+        if self.clock_samples(clock).len() as u64 >= target {
+            self.clocked_waits.remove(&key);
+            self.charge_zero_time(start, span)?;
+            return Ok(Flow::Normal);
+        }
+        self.clocked_waits.insert(key, target);
+        let flow = self.suspend_here(frame, span, false, self.cycle + 1, true, Some(start))?;
+        if let Some(pending) = &mut self.pending_suspension {
+            pending.clock = Some(clock.to_owned());
+        }
+        Ok(flow)
     }
 
     /// Only the previous in-progress state and newly appended states
@@ -18356,6 +18510,7 @@ impl<'a> Interp<'a> {
             .collect();
         self.temporal_wait_contexts
             .retain(|key, _| key.0 != Some(coroutine));
+        self.clocked_waits.retain(|key, _| key.0 != Some(coroutine));
         for context in contexts {
             self.temporal_wait_sampling.remove(&context);
             self.release_sample_timeline(context);
@@ -26365,7 +26520,11 @@ fn event_port_event_name(port: &str) -> String {
 fn path_scope(te: &crate::ast::TemporalExpr, context: u64) -> crate::timeline::PathScope {
     let mut events = BTreeSet::new();
     crate::temporal::collect_event_keys(te, &mut events);
-    crate::timeline::PathScope { events, context }
+    crate::timeline::PathScope {
+        events,
+        context,
+        after: None,
+    }
 }
 
 fn is_every_cycle_event(path: &str) -> bool {
@@ -27107,11 +27266,12 @@ impl<'a> Interp<'a> {
                 continue;
             };
             if co.path.is_empty() {
-                co.frame =
-                    match self.method_execution_frame(method, &program, &progress, kind, co.span) {
-                        Ok(frame) => frame,
-                        Err(error) => return TurnOutcome::Error(error),
-                    };
+                co.frame = match self
+                    .method_execution_frame(method, &program, &progress, kind, co.span, co.me)
+                {
+                    Ok(frame) => frame,
+                    Err(error) => return TurnOutcome::Error(error),
+                };
             }
             match self.run_body(&method.body, co) {
                 Ok(Flow::Suspend) => {
@@ -27173,6 +27333,7 @@ impl<'a> Interp<'a> {
                 co.frame = suspension.frame;
                 co.eligible_at_cycle = suspension.eligible_at_cycle;
                 co.wake_event = suspension.wake_event;
+                co.clock = suspension.clock;
                 co.suspended_temporal = suspension.temporal;
                 co.span = suspension.span;
                 co.wait_start = suspension.wait_start;

@@ -11,6 +11,8 @@ extend sys {
         wait [2]*cycle;
         out("ready\n");
         emit sys.ready;
+        wait cycle;
+        emit sys.ready;
     };
     run() is also {
         start producer();
