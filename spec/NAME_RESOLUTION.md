@@ -266,7 +266,17 @@ composed receiver type, since inherited, `when`-view and template copies
 share source positions. Constants that elaboration folds and template
 bodies with no instance take the declaration layer's resolution. The
 remaining reasons for an unresolved use are in `resolve/uses.rs`; TS-11
-turns them into diagnostics where that is provable.
+(wave 53) reports the one that is provable, `UNKNOWN_NAME`.
+
+### Wave 53: diagnostics (TS-11)
+
+`typing.rs` reports `E0745` for a value, method or `Type::` qualifier that
+nothing declares and `E0746` for static/instance misuse. When a context
+gives a shared enumerand a type, the use is rebound from ambiguous to that
+declaration, so the table and the interpreter agree; without one it is
+`E0741`. The interpreter takes the type from the other operand for
+membership, list equality and `in_table` rows, and from the receiver for
+`is_a_permutation` and keyed-list lookups.
 
 ### Wave 50: one lookup category at a time
 
@@ -283,18 +293,9 @@ is still outside the model.
 | Fields | composed field by name in the type pass, elaboration and coverage constants; `when`-view field slots; block members in `check.rs` (wave 51) | run-time storage is `(name, value)` pairs | TS-13 |
 | Methods | method layers, typed method lookup, prototypes and the static-call hint (wave 51) | `is_static`/`modifier` selection compares names inside the layer at run time | TS-13 |
 | Bare identifiers | inline field enumerals; every value use in the type pass (wave 52) | locals and instance fields are found in run-time storage by string; no `BindingId` flows from a reference to the interpreter | TS-13 |
-| Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type) | set literals, other predefined-method arguments and `keep` forms have not been audited | TS-11 |
-| Static unknown identifiers | nothing | unknown names are reported when executed (`E0401`) | TS-11 |
+| Enumerands | list literals and `add`/`add0`/`push`/`push0`/`insert` arguments bind to the element type (they took the first declaring type); set literals, membership, list equality, other list methods, `keep` forms and `in_table` rows (wave 53) | none found | done |
+| Static unknown identifiers | `E0745` before execution (wave 53) | uses that cannot be proven wrong stay for the runtime | done |
 | Temporary models | wave 51 removed the `typeof()` field view and the empty model of template conditions; `parser::parse` returns the model its checks read | `elab::elaborate` and `check::check_declarations` build a model for a caller that has none | done |
-
-A static unknown-identifier diagnostic needs more than
-`unresolved_use_references`. Over the `tests/fixtures/` and `examples/`
-files that pass parsing and declaration checks, it lists 2607 references
-with 103 distinct names, mostly predefined routines, constants, message
-levels and coverage option words. The model needs a namespace of
-predefined names, and scopes for `it`, `index`, `result` and capture
-variables, before an unresolved reference can be an error. Some fixtures
-also require unknown names to stay unchecked.
 
 Wave 51 completed TS-12. `src/resolve/declarations.rs` holds the queries:
 declaration positions by name, block members, the module of each
