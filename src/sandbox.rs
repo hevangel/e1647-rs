@@ -503,9 +503,9 @@ fn finish(
     response
         .diagnostics
         .extend(elaborated.diagnostics.iter().cloned());
-    response
-        .diagnostics
-        .extend(crate::typing::check_types(&elaborated));
+    let mut type_diagnostics = crate::typing::check_types(&elaborated);
+    crate::diagnostic::drop_explained(&mut type_diagnostics, &response.diagnostics);
+    response.diagnostics.extend(type_diagnostics);
     if !response.diagnostics.is_empty() || operation == Operation::Check {
         return response;
     }

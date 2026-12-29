@@ -1,0 +1,5 @@
+7:15: error[E0745]: unresolved value 'missing' in 's': no local, field, static, enumerand, define or predefined name declares it
+8:9: error[E0745]: unresolved value 'missing_target' in 's': no local, field, static, enumerand, define or predefined name declares it
+9:9: error[E0745]: unresolved method 'nothing_here' in 's': no method, method port or predefined routine declares it
+10:29: error[E0745]: unresolved type 'Nope': no type of that name is declared
+12:19: error[E0745]: unresolved value 'absent' in 's': no local, field, static, enumerand, define or predefined name declares it

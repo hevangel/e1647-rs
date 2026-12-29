@@ -128,7 +128,9 @@ fn run(
             sources.print(&elaborated.diagnostics);
             // The conservative type check over the composed method
             // bodies (definite mismatches only — see src/typing.rs).
-            let type_diagnostics = e1647::typing::check_types(&elaborated);
+            let mut type_diagnostics = e1647::typing::check_types(&elaborated);
+            e1647::diagnostic::drop_explained(&mut type_diagnostics, &result.diagnostics);
+            e1647::diagnostic::drop_explained(&mut type_diagnostics, &elaborated.diagnostics);
             sources.print(&type_diagnostics);
             if result.diagnostics.is_empty()
                 && elaborated.diagnostics.is_empty()

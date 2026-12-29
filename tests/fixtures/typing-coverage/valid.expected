@@ -1,1 +1,1 @@
-OK
+18:30: error[E0745]: unresolved method 'unknown_routine' in 'covered_s': no method, method port or predefined routine declares it

@@ -1,1 +1,8 @@
-OK
+10:28: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+11:28: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+11:42: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+11:53: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+12:26: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+12:51: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+13:58: error[E0745]: unresolved method 'unknown' in 'owner_s': no method, method port or predefined routine declares it
+17:46: error[E0745]: unresolved value 'unknown_list' in 'owner_s': no local, field, static, enumerand, define or predefined name declares it

@@ -89,11 +89,15 @@ fn option_values(tokens: &[Token]) -> Vec<(&str, usize)> {
 /// Each is wrong on purpose or undeclared in a parse-only fixture.
 const UNKNOWN: &[(&str, &[&str])] = &[
     ("call-boundaries.e", &["unknown"]),
+    // A predefined routine this stage lacks; TS-11 does not report it.
+    ("conservative.e", &["min"]),
     ("define_in_excluded_branch_ignored.e", &["N"]),
     ("expect_member.e", &["smp"]),
     ("initializer-context.e", &["flag"]),
     ("scopes.e", &["later", "mystery"]),
     ("static-body.e", &["label"]),
+    // Instance members used bare in a static method (E0746).
+    ("static_misuse.e", &["size", "x"]),
     // `it` is not bound inside `new .. with`, as at run time.
     ("template_declaration.e", &["it"]),
     (
@@ -110,6 +114,10 @@ const UNKNOWN: &[(&str, &[&str])] = &[
         &["unknown_static", "unknown_value"],
     ),
     ("unknowns-and-events.e", &["unknown", "unknown_list"]),
+    (
+        "unresolved.e",
+        &["absent", "missing", "missing_target", "nothing_here"],
+    ),
     ("valid.e", &["unknown_routine"]),
 ];
 

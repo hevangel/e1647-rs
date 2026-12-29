@@ -44,6 +44,18 @@ impl Diagnostic {
     }
 }
 
+/// Drop the name diagnostics (`E0745`, `E0746`) on a line that an earlier
+/// pass already rejected, such as `E0204` in a `keep` or `E0216` in a
+/// static method: the earlier diagnostic says more about the same use.
+pub fn drop_explained(names: &mut Vec<Diagnostic>, earlier: &[Diagnostic]) {
+    names.retain(|name| {
+        !matches!(name.code, "E0745" | "E0746")
+            || earlier
+                .iter()
+                .all(|other| other.start.line != name.start.line)
+    });
+}
+
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.render())

@@ -1,0 +1,4 @@
+9:29: error[E0746]: instance value 'x' of 's' cannot be used in a static context: there is no instance (clause 17.2.2)
+9:43: error[E0746]: instance method 'size' of 's' cannot be used in a static context: there is no instance (clause 17.2.2)
+14:9: error[E0746]: static field 'count' is accessed through an instance of 's'; write 'base_s::count' (clause 4.17.4)
+16:23: error[E0746]: static field 'count' is accessed through an instance of 's'; write 'base_s::count' (clause 4.17.4)

@@ -1,1 +1,1 @@
-OK
+3:25: error[E0745]: unresolved value 'UNKNOWN_WIDTH' in 'unresolved_s': no local, field, static, enumerand, define or predefined name declares it

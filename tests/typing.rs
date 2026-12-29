@@ -666,7 +666,7 @@ extend sys {\n    ev_reset: event;\n    run() is also {\n        // Enumerals co
         // An interface-typed slot takes the implementing struct.\n        var s: shape_i = new impl_s;\n\
         // A when-only member is conditionally present: silent.\n        var w: whened_s;\n        var t: uint = w.tone;\n\
         // The predefined any-instance members are not declared per type.\n        me.get_children();\n        var p: string = me.hdl_path();\n\
-        // Template instances, untyped vars and unknown routines.\n        var boxed: box_t of (uint) = new box_t of (uint);\n        var mystery = unknown_thing(\"arg\");\n\
+        // Template instances, untyped vars and builtin routines.\n        var boxed: box_t of (uint) = new box_t of (uint);\n        var mystery := append(\"arg\");\n\
         print n, t, p, boxed, mystery;\n    };\n};\n";
     let parsed = e1647::parser::parse(source);
     let elaborated = e1647::elab::elaborate(&parsed.declarations);
