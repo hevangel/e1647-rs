@@ -268,7 +268,8 @@ in the same pull request that lands the work.
       element kinds and equal-kind conditional branches (clause 18).
       Scalar/list aliases resolve with bounded recursion. Unknown or
       ambiguous kinds and custom numeric dispatch remain conservative;
-      there is no flow-sensitive or interprocedural inference. Coverage
+      there is no flow-sensitive inference, and interprocedural inference
+      covers untyped parameters only (TS-02, partial). Coverage
       Boolean options now report definite mismatches in their owner,
       sampled-source and selected-unit contexts. Constant scalar defines,
       numeric list aggregate results and CRC-8 window arguments carry
