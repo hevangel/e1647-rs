@@ -183,8 +183,22 @@ finds it. A local stays bound after the block that declared it, so a later
 use of the name reads the local, not a field, once the declaration has run.
 Where the pass cannot tell whether it ran, the use has a definite kind only
 if every candidate has that kind. A port read by name is no longer treated
-as a same-named enumerand (`E0741`). Unknown names are still reported when
-executed (`E0401`; TS-11).
+as a same-named enumerand (`E0741`).
+
+Typed expressions (TS-02, partial, wave 53): `typing::infer_program` returns
+each expression's kind. An untyped parameter takes the kind all calls of that
+method name supply, unless the program has ports or implemented interfaces, a
+call of the name has a receiver of unknown type or the body stores another
+kind into it. A member declared only in subtypes has the kind their
+declarations share. The interpreter does not read the table.
+
+Unresolved names (TS-11, wave 53): a value, method or `Type::` qualifier that
+nothing declares is `E0745`, and static/instance misuse is `E0746`, both
+before execution. The pass leaves a use to run time when it cannot prove it
+wrong: subtype members, unknown receivers, template bodies and predefined
+names or routines that are not implemented. A shared enumerand takes its type
+from a comparison, membership, list method or typed context, and is `E0741`
+where nothing supplies one.
 
 Name diagnostics of the type pass (TS-01, wave 43): `E0740` for an event
 path that names no declared event (event definitions, `on`, `expect`,

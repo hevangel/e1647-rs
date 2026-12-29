@@ -1,0 +1,1 @@
+6:23: error[E0307]: 's::missing': 'missing' is not a static member declared in 's' (clause 4.17.4)

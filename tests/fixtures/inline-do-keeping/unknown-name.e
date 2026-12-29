@@ -1,5 +1,5 @@
 -- A bare name that is neither an item field nor visible in the `do`'s
--- scope stays unresolved, and generation reports it.
+-- scope stays unresolved, and E0745 reports it before the run.
 struct item_s {
     value: uint(bits: 3);
 };

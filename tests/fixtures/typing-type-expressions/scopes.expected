@@ -1,1 +1,2 @@
-OK
+12:33: error[E0745]: unresolved value 'mystery' in 'owner_s': no local, field, static, enumerand, define or predefined name declares it
+13:41: error[E0745]: unresolved value 'later' in 'box_t of (uint)': no local, field, static, enumerand, define or predefined name declares it

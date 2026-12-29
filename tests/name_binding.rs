@@ -100,8 +100,12 @@ fn diagnostics_from_imported_files_name_that_file() {
             "<'\n\nextend sys { m() is { var x: int = \"s\" }; };\n'>\n",
         ),
         (
-            "E0401",
+            "E0745",
             "<'\n\nextend sys { run() is also { nothing() }; };\n'>\n",
+        ),
+        (
+            "E0404",
+            "<'\n\nextend sys { run() is also { var l: list of int; print l[1] }; };\n'>\n",
         ),
     ];
     for (code, lib) in cases {

@@ -72,7 +72,8 @@ pub struct UseTable {
     predefined: BTreeMap<String, BindingId>,
     added: Vec<Binding>,
     uses: Vec<ValueUse>,
-    recorded: BTreeMap<(Option<String>, usize, usize, String), ()>,
+    /// The position of each recorded use in `uses`.
+    recorded: BTreeMap<(Option<String>, usize, usize, String), usize>,
 }
 
 impl UseTable {
@@ -202,13 +203,39 @@ impl UseTable {
     pub fn record(&mut self, receiver: Option<&str>, name: &str, span: Span, target: UseTarget) {
         let receiver = receiver.map(str::to_owned);
         let key = (receiver.clone(), span.0.byte, span.1.byte, name.to_owned());
-        if self.recorded.insert(key, ()).is_none() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.recorded.entry(key) {
+            entry.insert(self.uses.len());
             self.uses.push(ValueUse {
                 name: name.to_owned(),
                 span,
                 receiver,
                 target,
             });
+        }
+    }
+}
+
+impl UseTable {
+    /// The context chose one of the declarations of a shared enumerand.
+    /// A use that bound to anything else (a local, a member) keeps it.
+    pub(crate) fn supply_enumerand(
+        &mut self,
+        receiver: Option<&str>,
+        name: &str,
+        span: Span,
+        id: BindingId,
+    ) {
+        let key = (
+            receiver.map(str::to_owned),
+            span.0.byte,
+            span.1.byte,
+            name.to_owned(),
+        );
+        if let Some(&position) = self.recorded.get(&key)
+            && let UseTarget::Ambiguous(ids) = &self.uses[position].target
+            && ids.contains(&id)
+        {
+            self.uses[position].target = UseTarget::Resolved(id);
         }
     }
 }

@@ -88,7 +88,9 @@ See [BROWSER_SANDBOX.md](BROWSER_SANDBOX.md).
   names stay unchecked), a bare enumerand several types declare in an
   untyped `var` initializer or a `print`/`out`/`outf`/`append` argument
   (E0741, since wave 48 also casts, member receivers and two ambiguous
-  operands), and a repeated event declaration without `is only` (E0742). Traversal includes nested membership/casts/slices/tables,
+  operands, and since wave 53 set values and `in_table` tuples), a repeated
+  event declaration without `is only` (E0742), an unresolved value, method or
+  type qualifier (E0745) and static/instance misuse (E0746). Traversal includes nested membership/casts/slices/tables,
   scoped `evaluate` and `new ... with` bodies, all statement value children,
   and temporal rule/wait proposition and repeat-bound expressions. Explicit
   `evaluate`, bit-slice and `in_table` results retain known kinds. Known
@@ -488,13 +490,15 @@ reading, nothing else.
   mismatches across method bodies, field init values, `keep`
   constraints, `on` bodies, coverage items and the synthesized `when`
   views; local declarations propagate known initializer kinds, but
-  ambiguous kinds stay unknown and there is no interprocedural type
-  inference or full name-resolution pass. The scope/binding model
+  ambiguous kinds stay unknown. Since wave 53 an untyped parameter takes the
+  kind all calls of that method name agree on (TS-02, partial: none when the
+  program has ports or implemented interfaces), and there is no full
+  name-resolution pass. The scope/binding model
   in `src/resolve.rs` is built once per program, shared by the checker,
   elaboration and interpreter. Declaration and composition lookups go
   through it (TS-12), and the type pass binds every value use through it
-  (TS-01). Static diagnostics for unresolved and ambiguous names (TS-11) and
-  run-time binding identity (TS-13) are open.
+  (TS-01). Unresolved and ambiguous names and static/instance misuse are
+  static diagnostics (TS-11); run-time binding identity (TS-13) is open.
   Supported coverage option syntax and unit scopes are checked. Boolean filters/visibility and
   ignore/illegal predicates report definite type mismatches with owner,
   sampled-source and selected-unit bindings. Constant scalar defines,
@@ -556,9 +560,9 @@ reading, nothing else.
   of it when the clause 33 structs landed.
 
 The dependency-ordered task breakdown for these gaps is
-[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). After wave 52,
-106 of its 143 tasks (74.1%) are checked; the 85% goal needs 122, a gap of
-16 tasks.
+[../spec/REMAINING_WORK.md](../spec/REMAINING_WORK.md). After wave 53,
+107 of its 143 tasks (74.8%) are checked; the 85% goal needs 122, a gap of
+15 tasks.
 
 **No IEEE conformance is claimed.** Where this implementation's reading
 of a clause is an approximation, the approximation is documented in the

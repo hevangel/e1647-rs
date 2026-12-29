@@ -12,7 +12,9 @@ out-of-scope standard features, not committed near-term work. Deliberate
 profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
-**Progress.** Wave 52 completed TS-01 (every value use is bound in the type
+**Progress.** Wave 53 completed TS-11 (static diagnostics for unresolved and
+ambiguous names) and advanced TS-02 (still open): 107 of 143 tasks (74.8%)
+are checked and the 85% goal needs 122, 15 more. Wave 52 completed TS-01 (every value use is bound in the type
 pass): 106 of 143 tasks (74.1%) are checked and the 85% goal needs 122, 16
 more. Wave 51 completed TS-12 (declaration and composition lookups
 through the shared model): 105 of 143 tasks (73.4%) are checked and the 85%
@@ -62,9 +64,9 @@ that tick 75 of 135 (55.6%); before wave 38 74 of 135 (54.8%); after wave 36
 (51.9%); after wave 33 64 of 129 (49.6%); after wave 32 59 of 125 (47%);
 after wave 31 54 of 122 (44%).
 
-**What blocks 85%.** Counted from this file's task list: 37 tasks are open,
-23 of them have at least one unchecked dependency, and 14 have all
-dependencies met. Of those 14, 9 are repo-internal (TS-02, TS-11, TS-13,
+**What blocks 85%.** Counted from this file's task list: 36 tasks are open,
+23 of them have at least one unchecked dependency, and 13 have all
+dependencies met. Of those 13, 8 are repo-internal (TS-02, TS-13,
 LANG-06, COV-01, HDL-01, STD-03, STD-04, STD-06) and 5 are blocked externally
 (QUAL-01, WEB-03, WEB-06, LANG-11, LANG-17). TS-02 has 17 open tasks behind
 it, directly or transitively.
@@ -74,7 +76,7 @@ QUAL-05, QUAL-06, COV-10 and EX-07; WEB-03 (an independent security review);
 WEB-06 (errno on wasm); LANG-17 (a swap with no lawful source); and LANG-11
 (a name audit that needs a lawful source). If every other open task were
 completed, the ceiling would be 132 of 143 (92.3%), so 85% is still
-reachable, but it takes 16 of the 26 repo-internal open tasks. COV-01 also
+reachable, but it takes 15 of the 25 repo-internal open tasks. COV-01 also
 lacks a lawful source for `never`, STD-03 for its remaining message-manager
 and transaction-recording parts, and HDL-01 needs an independently available
 VHPI simulator. Without those three the ceiling is 129 of 143 (90.2%).
@@ -255,7 +257,7 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   `parse`, `elab` and `run` output and exit codes over the `.e` files of
   `tests/fixtures/`, `examples/` and `qualification/probes/` were identical
   before and after (`--seed 7`, 2706 invocations).
-- [ ] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
+- [x] **TS-11 (M): Diagnose unresolved and ambiguous names statically.**
   Report the failure cases listed in the Diagnostics section of
   [NAME_RESOLUTION.md](NAME_RESOLUTION.md) from the shared model: unresolved
   and ambiguous names, qualified members the named type does not declare,
@@ -265,7 +267,26 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   names have defined diagnostics with fixtures, including imported names
   resolved through module scopes; names that are not statically provable
   stay conservative; and the audited forms bind the same enumerand in the
-  checker and at run time.
+  checker and at run time. Completed in wave 53. The type pass reports a
+  value, method or `Type::` qualifier that nothing declares (`E0745`) and an
+  instance member in a static body or a static field or method reached through
+  an instance (`E0746`), so `check`, `elab` and `run` reject them, including
+  in code that never runs. Qualified members the type does not declare
+  (`E0307`), rejected duplicates (`E0201`, `E0206`) and missing imports
+  (`E0205`) already had diagnostics. A shared enumerand with no type context
+  is `E0741`, now also in a set value, `x in [x]` and an `in_table` tuple.
+  Uses that cannot be proven wrong stay unreported: members of subtype views,
+  receivers of unknown type, template bodies, `keep bind` and list-key words,
+  members of the enclosing object inside `new .. with`, and predefined names
+  and routines this stage does not implement (the lists in `src/typing.rs`,
+  written from the implementation's own reading and not reference-checked).
+  The audit found set literals, list membership and equality, `keep` forms,
+  list literals passed to methods, `is_a_permutation`, keyed-list lookups and
+  `in_table` rows reading the first declaring type's enumerand; the fixed
+  forms are tested in `tests/name_diagnostics.rs`. Fixtures that held unknown
+  names now expect `E0745` or `E0746`. `parse`, `elab` and `run --seed 7`
+  output over the existing `.e` files of `tests/fixtures/`, `examples/` and
+  `qualification/probes/` changed only for those fixtures.
 - [x] **TS-12 (M): Resolve declaration and composition lookups through the
   shared model.** Replace the name comparisons in `elab.rs` composition
   (composed-type indices, `when`-view synthesis, template, interface,
@@ -305,6 +326,18 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   the value bindings, not the runtime adoption).
   **Done when:** inference is not limited to the currently supported context
   shapes and unknown kinds are exceptional rather than routine.
+  Partly done in wave 53. `typing::infer_program` returns the inferred kind of
+  each expression per composed receiver. An untyped parameter takes the kind
+  every call of that method name supplies, through several methods. Members
+  declared only in subtypes, `sys` and more builtin routines have kinds.
+  Over the fixtures, examples and probes that parse, 1010 of 24562 typed
+  expressions are still unknown. Remaining: the interpreter does not read the
+  typed table, so untyped `evaluate`/`new` work only in the contexts it
+  already resolves from declarations; parameters are not inferred when the
+  program has ports or implemented interfaces, when callers disagree or when
+  a call of that name has a receiver of unknown type; and casts, port and HDL
+  values, events, `select`, the `covers`/`files`/`driver` objects and
+  template value formals stay unknown.
 - [ ] **TS-03 (L) — Complete flow-sensitive and operand narrowing.** Cover
   arbitrary joins, rebinding, loop-carried values, tested operands and
   pre-elaboration type-expression checks. **Depends:** TS-01 (narrowing facts

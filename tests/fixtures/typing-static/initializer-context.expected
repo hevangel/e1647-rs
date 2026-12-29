@@ -1,1 +1,2 @@
+3:27: error[E0746]: instance value 'flag' of 'owner_s' cannot be used in a static context: there is no instance (clause 17.2.2)
 4:29: error[E0220]: field init value: a value of kind 'int' cannot be stored into 'string'

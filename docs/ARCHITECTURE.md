@@ -239,8 +239,9 @@ disposable workers (see
   aliases, custom numeric dispatch, mixed/empty list elements and
   ambiguous alternatives stay unknown. Arithmetic on unknown operands
   also remains unknown. This is declaration inference, with no
-  flow-sensitive narrowing or interprocedural inference; full name
-  resolution remains a gap.
+  flow-sensitive narrowing. The only interprocedural step gives an
+  untyped parameter the kind its calls agree on (TS-02, partial); full
+  name resolution remains a gap.
   Expression traversal is exhaustive over the AST's ordinary value children:
   membership elements and sets, casts, bit slices, table tuples/rows, set
   literals, select weights, chosen-from targets/lists and unknown callees.

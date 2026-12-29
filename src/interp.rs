@@ -22766,6 +22766,9 @@ impl<'a> Interp<'a> {
                             let mut found = false;
                             for item in items {
                                 let item_value = self.eval_with_hint(value_enum_hint(&value), item, frame, me)?;
+                                // A shared enumerand on the left takes the item's type.
+                                let mut value = value.clone();
+                                self.retype_bare_enumeral(element, &mut value, &item_value);
                                 if self.membership_equal(&value, &item_value, *span)? {
                                     found = true;
                                     break;
@@ -22775,6 +22778,15 @@ impl<'a> Interp<'a> {
                         }
                     }
                     crate::ast::InSetExpr::Range(low, high) => {
+                        let mut value = value.clone();
+                        if self.is_shared_enumerand(element) {
+                            for bound in [low, high] {
+                                if matches!(bound.as_ref(), Expr::Ident { .. }) {
+                                    let other = self.eval_with_hint(None, bound, frame, me)?;
+                                    self.retype_bare_enumeral(element, &mut value, &other);
+                                }
+                            }
+                        }
                         let hint = value_enum_hint(&value);
                         let low = self.set_literal_bound(hint.clone(), low, frame, me, *span)?;
                         let high = self.set_literal_bound(hint, high, frame, me, *span)?;
@@ -22791,7 +22803,27 @@ impl<'a> Interp<'a> {
                         self.set_membership(&value, &intervals, *span)?
                     }
                     crate::ast::InSetExpr::Expr(set_expr) => {
-                        let container = self.eval_with_hint(None, set_expr, frame, me)?;
+                        // A literal's shared enumerands take the element's type.
+                        let hint = match &value {
+                            Value::List(list) => {
+                                list.items.borrow().first().and_then(value_enum_hint)
+                            }
+                            value => value_enum_hint(value),
+                        }
+                        .filter(|_| self.holds_shared_enumerand(set_expr))
+                        .map(|element| TypeExpr::List {
+                            element: Box::new(element),
+                            key: None,
+                            span: origin_span(),
+                        });
+                        let container = self.eval_with_hint(hint, set_expr, frame, me)?;
+                        let mut value = value.clone();
+                        if let Value::List(list) = &container
+                            && let Some(other) = list.items.borrow().first()
+                        {
+                            // ... and a shared enumerand on the left takes the list's.
+                            self.retype_bare_enumeral(element, &mut value, other);
+                        }
                         match container {
                             Value::Set(intervals) => self.set_membership(&value, &intervals, *span)?,
                             Value::List(list) => {
@@ -23746,7 +23778,24 @@ impl<'a> Interp<'a> {
     /// an untyped `evaluate`/`new`, or a bare enumerand several types declare.
     fn args_need_context(&self, args: &[Expr]) -> bool {
         args.iter()
-            .any(|arg| expr_needs_context(arg) || self.is_shared_enumerand(arg))
+            .any(|arg| expr_needs_context(arg) || self.holds_shared_enumerand(arg))
+    }
+
+    /// Whether `expr` is a shared enumerand, or a list literal or ternary
+    /// holding one.
+    fn holds_shared_enumerand(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Paren { expr, .. } => self.holds_shared_enumerand(expr),
+            Expr::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self.holds_shared_enumerand(then_expr) || self.holds_shared_enumerand(else_expr),
+            Expr::ListConcat { items, .. } => {
+                items.iter().any(|item| self.holds_shared_enumerand(item))
+            }
+            _ => self.is_shared_enumerand(expr),
+        }
     }
 
     /// Whether `expr` is a bare enumerand several types declare, so the
@@ -23775,7 +23824,11 @@ impl<'a> Interp<'a> {
         let Expr::MemberAccess { object, name, .. } = callee else {
             return;
         };
-        if !matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert")
+        let keyed = matches!(name.as_str(), "key" | "key_exists" | "key_index");
+        let whole = name == "is_a_permutation";
+        if !(keyed
+            || whole
+            || matches!(name.as_str(), "add" | "add0" | "push" | "push0" | "insert"))
             || !args.iter().any(shared)
         {
             return;
@@ -23786,14 +23839,27 @@ impl<'a> Interp<'a> {
         else {
             return;
         };
-        let TypeExpr::List { element, .. } = &receiver else {
+        let TypeExpr::List { element, key, .. } = &receiver else {
             return;
         };
+        hints.resize(args.len(), None);
+        // `is_a_permutation` takes a whole list, the key lookups a key.
+        if keyed || whole {
+            let hint = if whole {
+                Some(receiver.clone())
+            } else {
+                key.as_deref()
+                    .and_then(|key| self.key_expr_type(element, key))
+            };
+            if let Some(first) = hints.first_mut() {
+                *first = hint;
+            }
+            return;
+        }
         let nested = matches!(
             self.resolved_hint_type(element, 0),
             Some(TypeExpr::List { .. })
         );
-        hints.resize(args.len(), None);
         for (hint, arg) in hints.iter_mut().zip(args) {
             if self.is_shared_enumerand(arg) || nested && shared(arg) {
                 *hint = Some((**element).clone());
@@ -23801,6 +23867,23 @@ impl<'a> Interp<'a> {
                 *hint = Some(receiver.clone());
             }
         }
+    }
+
+    /// The declared type of a keyed list's key expression: the element
+    /// itself for `it`, else the field path it names.
+    fn key_expr_type(&self, element: &TypeExpr, key: &Expr) -> Option<TypeExpr> {
+        let (owner, name) = match key {
+            Expr::Ident { name, .. } if name == "it" => return Some(element.clone()),
+            Expr::Ident { name, .. } => (element.clone(), name),
+            Expr::MemberAccess { object, name, .. } => (self.key_expr_type(element, object)?, name),
+            _ => return None,
+        };
+        let TypeExpr::Named { name: owner, .. } = self.resolved_hint_type(&owner, 0)? else {
+            return None;
+        };
+        let owner = self.type_named(&owner)?;
+        let field = owner.fields.iter().find(|field| field.name == *name)?;
+        Some(field.ty.clone())
     }
 
     fn call_arg_hints(
@@ -23835,7 +23918,8 @@ impl<'a> Interp<'a> {
     ) -> Result<bool, ExecError> {
         match element {
             crate::ast::TableElem::Scalar(expr) => {
-                let other = self.eval(expr, frame, me)?;
+                let mut other = self.eval(expr, frame, me)?;
+                self.retype_bare_enumeral(expr, &mut other, value);
                 if !table_values_compatible(value, &other) {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 }
@@ -23852,7 +23936,8 @@ impl<'a> Interp<'a> {
             }
             crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
                 for item in items {
-                    let item_value = self.eval(item, frame, me)?;
+                    let mut item_value = self.eval(item, frame, me)?;
+                    self.retype_bare_enumeral(item, &mut item_value, value);
                     if !table_values_compatible(value, &item_value) {
                         return Err(self.error("E0412", "in_table element type mismatch", span));
                     }
@@ -23954,29 +24039,56 @@ impl<'a> Interp<'a> {
     /// type declares `MAIN`) takes the type of the value it is compared
     /// with (EX-14).
     fn retype_bare_enumeral(&self, expr: &Expr, value: &mut Value, other: &Value) {
-        let Expr::Ident { name, .. } = expr else {
-            return;
-        };
-        let (
-            Value::Enum {
-                type_name,
-                name: held,
-            },
-            Value::Enum {
-                type_name: wanted, ..
-            },
-        ) = (value, other)
-        else {
-            return;
-        };
-        if held == name
-            && type_name != wanted
-            && self
-                .names
-                .composed_enumerand_owners(name)
-                .any(|owner| owner == wanted)
-        {
-            type_name.clone_from(wanted);
+        match expr {
+            Expr::Paren { expr, .. } => self.retype_bare_enumeral(expr, value, other),
+            // Whichever branch ran, only its own spelling can match.
+            Expr::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.retype_bare_enumeral(then_expr, value, other);
+                self.retype_bare_enumeral(else_expr, value, other);
+            }
+            // A list literal is a fresh list, so its items take the
+            // element type of the list it is compared with.
+            Expr::ListConcat { items, .. } => {
+                let (Value::List(list), Value::List(other)) = (value, other) else {
+                    return;
+                };
+                let Some(wanted) = other.items.borrow().first().cloned() else {
+                    return;
+                };
+                for item in items {
+                    for held in list.items.borrow_mut().iter_mut() {
+                        self.retype_bare_enumeral(item, held, &wanted);
+                    }
+                }
+            }
+            Expr::Ident { name, .. } => {
+                let (
+                    Value::Enum {
+                        type_name,
+                        name: held,
+                    },
+                    Value::Enum {
+                        type_name: wanted, ..
+                    },
+                ) = (value, other)
+                else {
+                    return;
+                };
+                if held == name
+                    && type_name != wanted
+                    && self
+                        .names
+                        .composed_enumerand_owners(name)
+                        .any(|owner| owner == wanted)
+                {
+                    type_name.clone_from(wanted);
+                }
+            }
+            _ => {}
         }
     }
 

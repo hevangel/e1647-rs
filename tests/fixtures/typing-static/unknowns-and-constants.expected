@@ -1,1 +1,2 @@
-OK
+7:23: error[E0745]: unresolved method 'unknown_static' in 'owner_s': no method, method port or predefined routine declares it
+9:16: error[E0745]: unresolved value 'unknown_value' in 'owner_s': no local, field, static, enumerand, define or predefined name declares it
