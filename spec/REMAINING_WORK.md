@@ -13,8 +13,8 @@ profile and resource boundaries are collected separately at the end rather
 than disguised as defects.
 
 **Progress.** Wave 53 completed TS-11 (static diagnostics for unresolved and
-ambiguous names): 107 of 143 tasks (74.8%) are checked and the 85% goal needs
-122, 15 more. Wave 52 completed TS-01 (every value use is bound in the type
+ambiguous names) and advanced TS-02 (still open): 107 of 143 tasks (74.8%)
+are checked and the 85% goal needs 122, 15 more. Wave 52 completed TS-01 (every value use is bound in the type
 pass): 106 of 143 tasks (74.1%) are checked and the 85% goal needs 122, 16
 more. Wave 51 completed TS-12 (declaration and composition lookups
 through the shared model): 105 of 143 tasks (73.4%) are checked and the 85%
@@ -326,6 +326,18 @@ Sources: `docs/STATUS.md` (“What does not work yet” and “Elaboration”),
   the value bindings, not the runtime adoption).
   **Done when:** inference is not limited to the currently supported context
   shapes and unknown kinds are exceptional rather than routine.
+  Partly done in wave 53. `typing::infer_program` returns the inferred kind of
+  each expression per composed receiver. An untyped parameter takes the kind
+  every call of that method name supplies, through several methods. Members
+  declared only in subtypes, `sys` and more builtin routines have kinds.
+  Over the fixtures, examples and probes that parse, 1010 of 24562 typed
+  expressions are still unknown. Remaining: the interpreter does not read the
+  typed table, so untyped `evaluate`/`new` work only in the contexts it
+  already resolves from declarations; parameters are not inferred when the
+  program has ports or implemented interfaces, when callers disagree or when
+  a call of that name has a receiver of unknown type; and casts, port and HDL
+  values, events, `select`, the `covers`/`files`/`driver` objects and
+  template value formals stay unknown.
 - [ ] **TS-03 (L) — Complete flow-sensitive and operand narrowing.** Cover
   arbitrary joins, rebinding, loop-carried values, tested operands and
   pre-elaboration type-expression checks. **Depends:** TS-01 (narrowing facts

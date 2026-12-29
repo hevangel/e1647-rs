@@ -490,8 +490,10 @@ reading, nothing else.
   mismatches across method bodies, field init values, `keep`
   constraints, `on` bodies, coverage items and the synthesized `when`
   views; local declarations propagate known initializer kinds, but
-  ambiguous kinds stay unknown and there is no interprocedural type
-  inference or full name-resolution pass. The scope/binding model
+  ambiguous kinds stay unknown. Since wave 53 an untyped parameter takes the
+  kind all calls of that method name agree on (TS-02, partial: none when the
+  program has ports or implemented interfaces), and there is no full
+  name-resolution pass. The scope/binding model
   in `src/resolve.rs` is built once per program, shared by the checker,
   elaboration and interpreter. Declaration and composition lookups go
   through it (TS-12), and the type pass binds every value use through it

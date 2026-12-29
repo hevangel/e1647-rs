@@ -185,6 +185,13 @@ Where the pass cannot tell whether it ran, the use has a definite kind only
 if every candidate has that kind. A port read by name is no longer treated
 as a same-named enumerand (`E0741`).
 
+Typed expressions (TS-02, partial, wave 53): `typing::infer_program` returns
+each expression's kind. An untyped parameter takes the kind all calls of that
+method name supply, unless the program has ports or implemented interfaces, a
+call of the name has a receiver of unknown type or the body stores another
+kind into it. A member declared only in subtypes has the kind their
+declarations share. The interpreter does not read the table.
+
 Unresolved names (TS-11, wave 53): a value, method or `Type::` qualifier that
 nothing declares is `E0745`, and static/instance misuse is `E0746`, both
 before execution. The pass leaves a use to run time when it cannot prove it
