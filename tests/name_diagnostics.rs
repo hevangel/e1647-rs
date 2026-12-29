@@ -154,6 +154,16 @@ fn audited_forms_bind_one_enumerand_in_both_stages() {
         ("", "print l.is_a_permutation({x; z; z});", "TRUE\n"),
         ("", "l.add(x); print l.count(it == v);", "2\n"),
         ("", "take({x; x});", "FALSE TRUE\n"),
+        (
+            "",
+            "l.insert(0, x); l.push0(x); l.add0({x}); print l.count(it == v);",
+            "4\n",
+        ),
+        ("", "l.resize(5, x); print l.count(it == v);", "3\n"),
+        ("", "print (v) in_table { x; };", "TRUE\n"),
+        ("", "print (v) in_table { [x, z]; };", "TRUE\n"),
+        ("keep f in [x..x];", "print p.f == v;", "TRUE\n"),
+        ("keep f not in [x];", "print p.f == v;", "FALSE\n"),
         ("", "print v == (TRUE ? x : z);", "TRUE\n"),
         (
             "",

@@ -23918,7 +23918,8 @@ impl<'a> Interp<'a> {
     ) -> Result<bool, ExecError> {
         match element {
             crate::ast::TableElem::Scalar(expr) => {
-                let other = self.eval(expr, frame, me)?;
+                let mut other = self.eval(expr, frame, me)?;
+                self.retype_bare_enumeral(expr, &mut other, value);
                 if !table_values_compatible(value, &other) {
                     return Err(self.error("E0412", "in_table element type mismatch", span));
                 }
@@ -23935,7 +23936,8 @@ impl<'a> Interp<'a> {
             }
             crate::ast::TableElem::Set(crate::ast::InSetExpr::Items(items)) => {
                 for item in items {
-                    let item_value = self.eval(item, frame, me)?;
+                    let mut item_value = self.eval(item, frame, me)?;
+                    self.retype_bare_enumeral(item, &mut item_value, value);
                     if !table_values_compatible(value, &item_value) {
                         return Err(self.error("E0412", "in_table element type mismatch", span));
                     }

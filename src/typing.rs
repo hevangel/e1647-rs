@@ -2287,16 +2287,31 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::InTable { tuple, rows, .. } => {
-                for expr in tuple {
-                    self.infer(expr);
-                }
+                let kinds: Vec<Ty> = tuple
+                    .iter()
+                    .map(|expr| {
+                        // Rows are matched against this value, so it
+                        // needs a type of its own.
+                        self.check_untyped_enumerand(expr);
+                        self.infer(expr)
+                    })
+                    .collect();
                 for row in rows {
-                    for item in row {
+                    for (position, item) in row.iter().enumerate() {
+                        let kind = kinds.get(position).unwrap_or(&Ty::Unknown);
                         match item {
                             crate::ast::TableElem::Scalar(expr) => {
                                 self.infer(expr);
+                                self.supply_enum(expr, kind);
                             }
-                            crate::ast::TableElem::Set(set) => self.check_set(set),
+                            crate::ast::TableElem::Set(set) => {
+                                self.check_set(set);
+                                if let crate::ast::InSetExpr::Items(items) = set {
+                                    for value in items {
+                                        self.supply_enum(value, kind);
+                                    }
+                                }
+                            }
                             crate::ast::TableElem::TypeSet { ty, .. } => self.check_type_expr(ty),
                         }
                     }
